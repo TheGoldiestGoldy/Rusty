@@ -24,6 +24,14 @@ A review of `940a792` found seven problems. All were real and are fixed:
 | Publication could lose a waiting live edit | A waiting request goes first |
 | A panic in a start lost a permit | A drop guard returns it |
 
+A recheck of `63912ca` found three more. All were real and are fixed:
+
+| Finding | Fix |
+| --- | --- |
+| A value set by hand while a request waited could be lost, and then overwritten in the project | Values set by hand are kept apart from automation already. The ones that changed since a worker began to start are sent to it before it plays. When a plug-in says its state changed, as after a preset loaded in its window, that state is captured and the plug-in starts again |
+| A publication job that appeared while a live edit waited stopped the sound and reloaded every plug-in | Publication compiles the edit; the edit runs on its own only if no publication did |
+| Each missing plug-in's saved state was copied and hashed on every frame | It is compared in place and copied only when a worker starts |
+
 Also fixed: a live edit used to replace a waiting Session take. Now it gives way, and still runs if the take is called off.
 
 Two callers still start plug-ins on the interface thread on purpose: an external MIDI clock start (the clock cannot be kept waiting) and offline export (not changed). Saving automated plug-in state also still starts its offline worker in place.
@@ -45,7 +53,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Applied |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1652 passed, 0 failed (16 of them for this module) |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1658 passed, 0 failed (22 of them for this module) |
 | Clippy | `cargo clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed |
 | Release | only the probe test build | App release not built |
 | Source layout, licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -53,13 +61,18 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Audio output | none; tests hide sound devices | Not tested |
 | Regression | new tests run with the gate switched off | 6 of 7 failed (play waited 1.0 s and 5.1 s); the blocked-plug-in test passes either way |
 | Review findings | the new tests on the code of `940a792` plus merged `main` | 7 of the first 8 failed. The scene test was corrected, then failed with that fault put back. The panic test was written with the fix and was not seen failing |
+| Recheck findings | the new tests on the code of `63912ca` | The knob, window and preset tests for a recording, the window test for Play, and the publication test failed. The preset test for Play was added with the fix |
 
 The code was written before the tests; the tests were then shown to fail with the gate switched off.
 
 ## 4. Known issues and limitations
 
 - The older tests show "playback follows" by the compile running with the started worker. The new ones play through a silent ALSA output. Nobody listened.
-- A knob turned by hand while a recording or restart waits starts that plug-in again, with the new value. A value moved only by automation in that time can be lost when the worker is replaced.
+- A value set by hand while a request waits is kept. A value moved only by automation in that time can be lost when the worker is replaced.
+- "My state changed" counts once per plug-in and wait, because some plug-ins say it for automation too. A second preset loaded in the plug-in's window while that plug-in starts again is lost. A plug-in that says it for automation can start once more.
+- A window change that the plug-in reports neither as a touched parameter nor as a changed state is not noticed.
+- While publication prepares a full restart, a preset loaded in a plug-in's window is not captured, as before.
+- A knob moved less than one audio block before Record is pressed may miss that capture. Not seen, not tested.
 - A clock Start still holds the window until the plug-ins answer. A recording that waited then is not started, and a message says so.
 - If the sample rate changes while Play waits, the compile starts the plug-ins itself, as before.
 - A restart that needs new workers during playback stops the sound, then waits. Before, it stopped the sound and froze. The transport shows stopped meanwhile; Space asks to play again, Stop cancels.
@@ -83,4 +96,4 @@ The code was written before the tests; the tests were then shown to fail with th
 
 ## 7. Next-agent handoff
 
-The storage guard showed 67.13 of 70 GB after the last build. Check it before the next build.
+The storage guard showed 67.60 of 70 GB after the last build. Check it before the next build.

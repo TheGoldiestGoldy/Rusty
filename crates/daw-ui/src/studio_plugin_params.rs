@@ -67,7 +67,18 @@ impl Studio {
             let Some(runtime) = self.live_plugin_runtimes.get(key) else {
                 continue;
             };
-            self.dirty |= runtime.control.take_dirty_notice();
+            if runtime.control.take_dirty_notice() {
+                self.dirty = true;
+                if let Some(insert) = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|model| model.id == track)
+                    .and_then(|model| model.live_inserts.get(index))
+                {
+                    self.plugin_starts.state_announced(insert.uid);
+                }
+            }
             if let Some((sequence, id)) = runtime.control.take_touched_notice() {
                 touches.push((sequence, track, index, id));
             }
@@ -80,6 +91,7 @@ impl Studio {
                 continue;
             }
             self.dirty = true;
+            self.plugin_starts.state_announced(uid);
             if let Some(track_model) = self.project.tracks.iter().find(|model| model.id == track) {
                 for rack in &track_model.racks {
                     let mut contains = false;
@@ -435,7 +447,7 @@ impl Studio {
         if !insert.enabled {
             return;
         }
-        if let Err(error) = capture_running_insert(insert, rate, runtime)
+        if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime)
             && let Some(name) = name
         {
             self.error = Some(format!("{name}: kept previous plug-in state ({error})"));
@@ -444,7 +456,7 @@ impl Studio {
 
     /// Give the worker a moment to apply the last value before its state is
     /// captured (the capture rides on the next block anyway).
-    fn wait_for_param_echo(&self, control: &LivePluginControl) {
+    pub(super) fn wait_for_param_echo(&self, control: &LivePluginControl) {
         let before = control.with_params(|table| table.revision).unwrap_or(0);
         let deadline = Instant::now() + Duration::from_millis(40);
         while Instant::now() < deadline

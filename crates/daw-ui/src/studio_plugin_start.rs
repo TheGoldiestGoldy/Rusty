@@ -9,9 +9,14 @@
 //! itself, as before.
 //!
 //! What holds:
-//! - A request captures the state of running plug-ins once, when it is made.
+//! - A request captures the state of running plug-ins when it is made.
 //! - A worker is never started again because automation moved a running
-//!   plug-in after that. Only an edit to the insert starts a new one.
+//!   plug-in after that.
+//! - A value set by hand meanwhile, with a knob or in the plug-in's window,
+//!   goes to the started worker before it plays. Automation never writes those
+//!   values.
+//! - When the plug-in says its state changed, as after a preset loaded in its
+//!   window, that state is captured and the worker starts again, once per wait.
 //! - A cancelled request never starts later.
 //! - Every request runs, is cancelled, or says why it did not start.
 //!
@@ -21,6 +26,7 @@
 //! project it was made from.
 
 use super::*;
+use daw_core::plugin_state::PluginStateBlob;
 use std::sync::Condvar;
 
 /// Starts that may run at once. The rest wait their turn.
@@ -64,10 +70,9 @@ struct Waiting {
     previous_status: String,
 }
 
-struct Job {
+struct Job<'a> {
     identity: u64,
-    state: u64,
-    insert: ClapLiveInsert,
+    insert: &'a ClapLiveInsert,
     instrument: bool,
     rate: u32,
 }
@@ -75,7 +80,11 @@ struct Job {
 struct Slot {
     uid: u64,
     identity: u64,
-    state: u64,
+    state: Option<PluginStateBlob>,
+    /// What the running plug-in had when this start began, and what somebody
+    /// has changed since.
+    by_hand: ByHand,
+    changed: ByHand,
     cancel: Arc<AtomicBool>,
     receiver: Option<Receiver<Started>>,
     started: Option<Started>,
@@ -122,12 +131,32 @@ impl Drop for Permit {
     }
 }
 
+/// Values set by hand, here or in the plug-in's window, by parameter.
+type ByHand = Vec<(u32, f64)>;
+
+/// Capture a running insert into the project. Workers already started for it
+/// stay good, unless the plug-in had said that its state changed.
+pub(super) fn capture_insert(
+    starts: &mut PluginStarts,
+    insert: &mut ClapLiveInsert,
+    rate: u32,
+    runtime: &LivePluginRuntime,
+) -> Result<(), String> {
+    let before = insert.state.clone();
+    capture_running_insert(insert, rate, runtime)?;
+    starts.state_captured(insert.uid, &before, &insert.state);
+    Ok(())
+}
+
 /// Plug-ins started ahead of a compile. Dropping a result nobody took stops
 /// its worker from the bridge thread, never from the interface thread.
 #[derive(Default)]
 pub(super) struct PluginStarts {
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
+    /// Inserts whose plug-in said its state changed; true until captured. This
+    /// counts once per wait, because some say so for automation too.
+    announced: HashMap<u64, bool>,
     running: Arc<(Mutex<usize>, Condvar)>,
     /// A live edit or monitor start gave way to `waiting`. It runs if that
     /// goes away before anything was compiled.
@@ -161,25 +190,6 @@ pub(super) fn plugin_identity(
     hash.finish()
 }
 
-/// A worker started from an older saved state must not be used.
-pub(super) fn state_key(insert: &ClapLiveInsert) -> u64 {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    insert
-        .state
-        .as_ref()
-        .map(|state| {
-            (
-                state.version,
-                &state.format,
-                &state.plugin_uid,
-                state.sample_rate,
-                &state.data_hex,
-            )
-        })
-        .hash(&mut hash);
-    hash.finish()
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_HOST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -199,22 +209,41 @@ impl PluginStarts {
     /// The worker started for this insert. One that is still starting is
     /// waited for: starting a second one would take longer.
     pub(super) fn take(&mut self, identity: u64, insert: &ClapLiveInsert) -> Option<Started> {
-        let state = state_key(insert);
         let at = self
             .slots
             .iter()
-            .position(|slot| slot.identity == identity && slot.state == state)?;
+            .position(|slot| slot.identity == identity && slot.state == insert.state)?;
         let slot = self.slots.remove(at);
-        slot.started.or_else(|| slot.receiver?.recv().ok())
+        let started = slot.started.or_else(|| slot.receiver?.recv().ok());
+        if let Some(Ok((_, control, _))) = &started {
+            for &(id, value) in &slot.changed {
+                control.set_param(id, value);
+            }
+        }
+        started
     }
 
-    /// A running plug-in's state was captured into the project. That is not an
-    /// edit, so workers already started for the insert stay good.
-    pub(super) fn state_captured(&mut self, uid: u64, before: u64, after: u64) {
+    fn state_captured(
+        &mut self,
+        uid: u64,
+        before: &Option<PluginStateBlob>,
+        after: &Option<PluginStateBlob>,
+    ) {
+        if self.announced.get(&uid) == Some(&true) {
+            self.announced.insert(uid, false);
+            return;
+        }
         for slot in &mut self.slots {
-            if slot.uid == uid && slot.state == before {
-                slot.state = after;
+            if slot.uid == uid && slot.state == *before {
+                slot.state.clone_from(after);
             }
+        }
+    }
+
+    /// The plug-in said that its state changed.
+    pub(super) fn state_announced(&mut self, uid: u64) {
+        if self.slots.iter().any(|slot| slot.uid == uid) {
+            self.announced.entry(uid).or_insert(true);
         }
     }
 
@@ -227,6 +256,7 @@ impl PluginStarts {
     }
 
     fn clear_slots(&mut self) {
+        self.announced.clear();
         for slot in self.slots.drain(..) {
             slot.cancel.store(true, Ordering::Release);
         }
@@ -238,16 +268,21 @@ impl PluginStarts {
 
     /// Keep matching starts, begin the missing ones and stop the rest.
     /// True when every wanted plug-in has answered.
-    fn reconcile(&mut self, jobs: Vec<Job>) -> bool {
+    fn reconcile(&mut self, jobs: Vec<Job<'_>>, by_hand: impl Fn(u64) -> ByHand) -> bool {
         let mut old = std::mem::take(&mut self.slots);
         for job in jobs {
             let same = old
                 .iter()
-                .position(|slot| slot.identity == job.identity && slot.state == job.state);
-            let slot = match same {
+                .position(|slot| slot.identity == job.identity && slot.state == job.insert.state);
+            let now = by_hand(job.insert.uid);
+            let mut slot = match same {
                 Some(at) => old.remove(at),
-                None => self.spawn(job),
+                None => self.spawn(job, now.clone()),
             };
+            slot.changed = now
+                .into_iter()
+                .filter(|value| !slot.by_hand.contains(value))
+                .collect();
             self.slots.push(slot);
         }
         for slot in old {
@@ -256,15 +291,15 @@ impl PluginStarts {
         self.slots.iter_mut().all(Slot::poll)
     }
 
-    fn spawn(&self, job: Job) -> Slot {
+    fn spawn(&self, job: Job<'_>, by_hand: ByHand) -> Slot {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let running = Arc::clone(&self.running);
-        let uid = job.insert.uid;
+        let insert = job.insert.clone();
+        let (rate, instrument) = (job.rate, job.instrument);
         #[cfg(test)]
         let host = TEST_HOST.with(|host| host.borrow().clone());
-        let (identity, state) = (job.identity, job.state);
         let spawned = std::thread::Builder::new()
             .name("rusty-plugin-start".into())
             .spawn(move || {
@@ -274,11 +309,7 @@ impl PluginStarts {
                 if !cancelled.load(Ordering::Acquire) {
                     // A cancelled result is dropped here, which stops it.
                     let _ = sender.send(prepare_live_plugin_with_transport(
-                        &job.insert,
-                        job.rate,
-                        job.instrument,
-                        false,
-                        false,
+                        &insert, rate, instrument, false, false,
                     ));
                 }
             });
@@ -286,9 +317,11 @@ impl PluginStarts {
             .err()
             .map(|error| Err(format!("could not start the plug-in: {error}").into()));
         Slot {
-            uid,
-            identity,
-            state,
+            uid: job.insert.uid,
+            identity: job.identity,
+            state: job.insert.state.clone(),
+            by_hand,
+            changed: ByHand::new(),
             cancel,
             receiver: started.is_none().then_some(receiver),
             started,
@@ -327,7 +360,8 @@ impl Studio {
             self.plugin_starts.refresh_owed |= pending.is_some_and(StartRequest::is_refresh);
             // As in the compile: keep moved parameters before a worker is
             // replaced. Nothing is replaced when no worker is missing.
-            if !self.requested_plugin_jobs(request).is_empty() {
+            if self.request_needs_plugins(request) {
+                self.poll_native_plugin_edits();
                 self.report_plugin_worker_failures();
                 self.capture_moved_plugin_states();
             }
@@ -351,20 +385,82 @@ impl Studio {
         false
     }
 
-    fn requested_plugin_jobs(&mut self, request: StartRequest) -> Vec<Job> {
-        let (view, adopt) = match request {
+    /// The view a request compiles, and whether it keeps running workers.
+    fn request_scope(&self, request: StartRequest) -> (View, bool) {
+        match request {
             StartRequest::Play { view } => (view, false),
             StartRequest::Rebuild => (self.playback_view, true),
             StartRequest::SessionTake { .. } => (View::Session, false),
             StartRequest::Monitor | StartRequest::Record => (self.view, false),
-        };
-        self.plugin_start_jobs(view, adopt)
+        }
+    }
+
+    fn request_needs_plugins(&self, request: StartRequest) -> bool {
+        let (view, adopt) = self.request_scope(request);
+        !self.plugin_start_jobs(view, adopt).is_empty()
     }
 
     /// Follows edits made while the request waits.
     fn requested_plugins_started(&mut self, request: StartRequest) -> bool {
-        let jobs = self.requested_plugin_jobs(request);
-        self.plugin_starts.reconcile(jobs)
+        let (view, adopt) = self.request_scope(request);
+        self.missing_plugins_started(view, adopt)
+    }
+
+    fn missing_plugins_started(&mut self, view: View, adopt: bool) -> bool {
+        self.project.ensure_insert_uids();
+        // The jobs borrow the project: nothing is copied for a worker that
+        // is already starting.
+        let mut starts = std::mem::take(&mut self.plugin_starts);
+        let ready = starts.reconcile(self.plugin_start_jobs(view, adopt), |uid| {
+            self.mapped_plugins()
+                .find(|&(_, running, _)| running == uid)
+                .and_then(|(.., runtime)| runtime.control.manual_parameter_values().ok())
+                .unwrap_or_default()
+        });
+        self.plugin_starts = starts;
+        ready
+    }
+
+    /// Track, insert and worker of every running plug-in the project maps.
+    fn mapped_plugins(&self) -> impl Iterator<Item = (u64, u64, &LivePluginRuntime)> {
+        let flat = self
+            .live_clap_controls
+            .iter()
+            .filter_map(|(&(track, index), key)| {
+                let model = self.project.tracks.iter().find(|model| model.id == track)?;
+                Some((track, model.live_inserts.get(index)?.uid, key))
+            });
+        let racked = self
+            .live_rack_plugin_controls
+            .iter()
+            .map(|(&(track, uid), key)| (track, uid, key));
+        flat.chain(racked)
+            .filter_map(|(track, uid, key)| Some((track, uid, self.live_plugin_runtimes.get(key)?)))
+    }
+
+    /// Capture plug-ins that said their state changed while their replacement
+    /// started. True when there were any.
+    fn capture_announced_states(&mut self) -> bool {
+        self.poll_native_plugin_edits();
+        // Without a stream, running or parked, no worker answers.
+        if self.driver.is_none() && self.parked_driver.is_none() {
+            return false;
+        }
+        let mut tracks: Vec<u64> = self
+            .mapped_plugins()
+            .filter(|(_, uid, _)| self.plugin_starts.announced.get(uid) == Some(&true))
+            .map(|(track, ..)| track)
+            .collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        for &track in &tracks {
+            self.capture_running_plugin_states(Some(track));
+        }
+        // A failed capture has been reported; it is not tried again.
+        for announced in self.plugin_starts.announced.values_mut() {
+            *announced = false;
+        }
+        !tracks.is_empty()
     }
 
     /// Run `work` without waiting for a later frame: what it compiles takes
@@ -382,6 +478,11 @@ impl Studio {
             .plugin_starts
             .pending()
             .is_some_and(StartRequest::is_take);
+        if let Some(request) = self.plugin_starts.pending() {
+            // Take what was changed since the last frame along.
+            self.capture_announced_states();
+            self.requested_plugins_started(request);
+        }
         self.finish_waiting();
         self.with_plugins_in_place(Self::start_playback);
         if take {
@@ -428,7 +529,12 @@ impl Studio {
     /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
         let Some(waiting) = &self.plugin_starts.waiting else {
-            if std::mem::take(&mut self.plugin_starts.refresh_owed) {
+            if self.plugin_starts.refresh_owed {
+                // Publication compiles the edit too, without a restart.
+                if self.publication_transaction_blocks_restart() {
+                    return;
+                }
+                self.plugin_starts.refresh_owed = false;
                 if self.playing {
                     self.restart_for_edit();
                 } else {
@@ -445,10 +551,16 @@ impl Studio {
             self.cancel_plugin_starts();
             return;
         }
-        if !self.requested_plugins_started(request) {
+        if !self.requested_plugins_started(request)
+            || self.capture_announced_states() && !self.requested_plugins_started(request)
+        {
             return;
         }
         self.finish_waiting();
+        if request == StartRequest::Rebuild && self.publication_transaction_blocks_restart() {
+            self.plugin_starts.refresh_owed = true;
+            return;
+        }
         self.plugin_starts.resumed = Some(request);
         match request {
             StartRequest::Play { view } => {
@@ -487,7 +599,7 @@ impl Studio {
                 self.cancel_waiting_take();
                 return false;
             }
-            if !self.requested_plugin_jobs(request).is_empty() {
+            if self.request_needs_plugins(request) {
                 // Start the workers at the rate the take will open at.
                 self.prepare_recording_rate();
             }
@@ -516,13 +628,12 @@ impl Studio {
         if self.plugin_starts.waiting.is_some() {
             return false;
         }
-        let jobs = self.plugin_start_jobs(view, adopt);
-        self.plugin_starts.reconcile(jobs)
+        self.missing_plugins_started(view, adopt)
     }
 
     /// The workers a compile would start: the same tracks, inserts and refusals
     /// as `compiled_export_routing`.
-    fn plugin_start_jobs(&mut self, view: View, adopt: bool) -> Vec<Job> {
+    fn plugin_start_jobs<'a>(&'a self, view: View, adopt: bool) -> Vec<Job<'a>> {
         let session = view == View::Session;
         let any = self.project.tracks.iter().any(|track| {
             track.live_inserts.iter().any(|insert| insert.enabled) || !track.racks.is_empty()
@@ -536,7 +647,6 @@ impl Studio {
         {
             return Vec::new();
         }
-        self.project.ensure_insert_uids();
         let rate = self.sample_rate;
         let has_host = plugin_host_path().is_ok_and(|host| host.is_file());
         let mut jobs = Vec::new();
@@ -548,7 +658,7 @@ impl Studio {
                 }
             }
         }
-        let mut want = |insert: &ClapLiveInsert,
+        let mut want = |insert: &'a ClapLiveInsert,
                         track: u64,
                         slot: Option<usize>,
                         instrument: bool,
@@ -574,8 +684,7 @@ impl Studio {
                     Some(left) if *left > 0 => *left -= 1,
                     _ => jobs.push(Job {
                         identity,
-                        state: state_key(insert),
-                        insert: insert.clone(),
+                        insert,
                         instrument,
                         rate,
                     }),

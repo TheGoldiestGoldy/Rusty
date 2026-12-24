@@ -320,7 +320,7 @@ mod studio_plugin_render;
 
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
-use studio_plugin_start::{PluginStarts, StartRequest, plugin_identity, state_key};
+use studio_plugin_start::{PluginStarts, StartRequest, capture_insert, plugin_identity};
 
 #[path = "studio_live_plugins.rs"]
 mod studio_live_plugins;
@@ -5462,9 +5462,12 @@ impl Studio {
     }
 
     fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
-        if self.driver.is_none() {
-            return;
+        if self.driver.is_some() {
+            self.capture_running_plugin_states(track_filter);
         }
+    }
+
+    fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
         for track in &mut self.project.tracks {
@@ -5476,18 +5479,11 @@ impl Studio {
                 if !insert.enabled {
                     return;
                 }
-                let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key)) else {
-                    return;
-                };
-                let before = state_key(insert);
-                match capture_running_insert(insert, rate, runtime) {
-                    Ok(()) => {
-                        let after = state_key(insert);
-                        self.plugin_starts.state_captured(insert.uid, before, after);
-                    }
-                    Err(error) => {
-                        warnings.push(format!("{name}: kept previous plug-in state ({error})"));
-                    }
+                if let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key))
+                    && let Err(error) =
+                        capture_insert(&mut self.plugin_starts, insert, rate, runtime)
+                {
+                    warnings.push(format!("{name}: kept previous plug-in state ({error})"));
                 }
             };
             for (index, insert) in track.live_inserts.iter_mut().enumerate() {

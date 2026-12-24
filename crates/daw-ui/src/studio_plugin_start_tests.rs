@@ -267,6 +267,22 @@ fn record_waits_before_arming_and_a_second_press_calls_it_off() {
     assert_no_child_left(&folder, 1);
 }
 
+fn rack_with(track: &mut Track, plugin: ClapLiveInsert) {
+    let mut chain = daw_core::device_rack::RackChain::new(11);
+    chain.devices.push(RackDevice::Plugin(Box::new(plugin)));
+    track.racks.push(DeviceRack {
+        uid: 10,
+        kind: RackKind::Audio,
+        selector: 0,
+        chains: vec![chain],
+        macros: Default::default(),
+    });
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        effects: vec![TrackEffectRef::Rack(10)],
+        ..Default::default()
+    });
+}
+
 /// The list of workers to start has to match what the compile starts, or the
 /// compile is left to start one itself on the interface thread.
 #[test]
@@ -302,21 +318,7 @@ fn every_worker_the_compile_needs_is_started_ahead() {
         },
     );
     let mut racked = Track::new(5, "Rack", TrackKind::Audio);
-    let mut chain = daw_core::device_rack::RackChain::new(11);
-    chain
-        .devices
-        .push(RackDevice::Plugin(Box::new(quick("rack"))));
-    racked.racks.push(DeviceRack {
-        uid: 10,
-        kind: RackKind::Audio,
-        selector: 0,
-        chains: vec![chain],
-        macros: Default::default(),
-    });
-    racked.device_chain = Some(daw_core::TrackDeviceChain {
-        effects: vec![TrackEffectRef::Rack(10)],
-        ..Default::default()
-    });
+    rack_with(&mut racked, quick("rack"));
     studio.project.tracks.extend([group, midi, racked]);
     studio.project.session = Some(daw_core::session::Session {
         scenes: vec![30],
@@ -353,15 +355,14 @@ fn held(folder: &Folder, clap: &Path, name: &str) -> PathBuf {
     )
 }
 
-/// One frame while automation moves every running plug-in.
+/// One frame. The automation lane of `playing_studio` moves the plug-in; the
+/// mark makes every capture ask for its state, as a moved value does.
 fn automated_frame(studio: &mut Studio, ctx: &egui::Context) {
-    static STEP: AtomicU64 = AtomicU64::new(0);
-    let value = (STEP.fetch_add(1, Ordering::Relaxed) % 97) as f64 / 97.0;
     for runtime in studio.live_plugin_runtimes.values() {
-        runtime.control.set_param(7, value);
-        runtime.control.mark_state_dirty();
+        runtime.control.update_params(|table| table.dirty = true);
     }
     std::thread::sleep(Duration::from_millis(2));
+    studio.poll_native_plugin_edits();
     studio.poll_publication_live_rebuild();
     studio.poll_plugin_starts(ctx);
 }
@@ -388,6 +389,15 @@ fn playing_studio(folder: &Folder, clap: &Path) -> Studio {
     let mut studio = studio_with(vec![insert(bundle)]);
     studio.backend = Backend::Alsa;
     studio.computer_keyboard = true;
+    studio.project.tracks[0].live_inserts[0].uid = 42;
+    let mut lane = AutomationLane::new(AutomationTarget::PluginParam {
+        insert_uid: 42,
+        param_id: 7,
+    });
+    for beat in 0..1_000 {
+        lane.set_point(MusicalTime::from_ticks(beat * PPQ), (beat % 2) as f32);
+    }
+    studio.project.tracks[0].automation.push(lane);
     let mut keys = Track::new(2, "Keys", TrackKind::Midi);
     keys.armed = true;
     studio.project.tracks.push(keys);
@@ -450,7 +460,11 @@ fn a_session_take_starts_once_while_automation_moves_a_running_plugin() {
             automated_frame(&mut studio, &ctx);
         }
         // Saving the project while waiting captures the moved state too.
-        studio.capture_live_plugin_states(None);
+        let before = studio.project.tracks[0].live_inserts[0].state.clone();
+        wait_until("automation never moved the plug-in", || {
+            studio.capture_live_plugin_states(None);
+            studio.project.tracks[0].live_inserts[0].state != before
+        });
         folder.release();
         frames_until(&mut studio, "the take never started", |studio| {
             studio.midi_take.is_some()
@@ -692,4 +706,176 @@ fn a_panic_gives_back_its_start_permit_and_the_right_to_wait() {
     });
     assert!(std::panic::catch_unwind(work).is_err());
     assert_eq!(studio.plugin_starts.in_place, 0);
+}
+
+/// How somebody sets a value while a request waits for its plug-ins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ByHand {
+    RackKnob,
+    PluginWindow,
+    PresetInPluginWindow,
+}
+
+/// What the worker itself plays, 0 to 1. The fixture saves Level (-1 to 1)
+/// first in its state.
+fn worker_level(control: &LivePluginControl) -> f64 {
+    let state = control.capture_state(Duration::from_secs(2)).unwrap();
+    (f64::from_le_bytes(state[..8].try_into().unwrap()) + 1.0) / 2.0
+}
+
+#[test]
+fn a_rack_knob_turned_while_a_recording_waits_reaches_it() {
+    set_by_hand_while_waiting(ByHand::RackKnob, true);
+}
+
+#[test]
+fn a_move_in_the_plugin_window_while_a_recording_waits_reaches_it() {
+    set_by_hand_while_waiting(ByHand::PluginWindow, true);
+}
+
+#[test]
+fn a_move_in_the_plugin_window_while_play_waits_reaches_it() {
+    set_by_hand_while_waiting(ByHand::PluginWindow, false);
+}
+
+#[test]
+fn a_preset_loaded_in_the_plugin_window_while_play_waits_reaches_it() {
+    set_by_hand_while_waiting(ByHand::PresetInPluginWindow, false);
+}
+
+#[test]
+fn a_preset_loaded_in_the_plugin_window_while_a_recording_waits_reaches_it() {
+    set_by_hand_while_waiting(ByHand::PresetInPluginWindow, true);
+}
+
+fn set_by_hand_while_waiting(by_hand: ByHand, record: bool) {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut plugin = insert(held(&folder, &clap, "monitored"));
+        folder.release();
+        plugin.uid = 42;
+        let racked = by_hand == ByHand::RackKnob;
+        let mut studio = studio_with(if racked {
+            Vec::new()
+        } else {
+            vec![plugin.clone()]
+        });
+        if racked {
+            rack_with(&mut studio.project.tracks[0], plugin);
+        }
+        studio.backend = Backend::Alsa;
+        studio.computer_keyboard = true;
+        let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+        keys.armed = true;
+        studio.project.tracks.push(keys);
+        studio.next_id = 100;
+        studio.start_monitor_driver();
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.driver.is_some(), "{:?}", studio.error);
+        let control = studio
+            .live_plugin_runtimes
+            .values()
+            .next()
+            .unwrap()
+            .control
+            .clone();
+        if by_hand == ByHand::PresetInPluginWindow {
+            // The worker holds a value that neither the project nor the
+            // table of values set in Rusty will learn about.
+            control.set_param(7, 0.9);
+            studio.wait_for_param_echo(&control);
+            control.take_params_dirty();
+        }
+        fs::write(folder.hold(), "").unwrap();
+        if record {
+            studio.toggle_recording();
+        } else {
+            press_play(&mut studio);
+        }
+        assert!(studio.transport_waits_for_plugins());
+        wait_until("the worker never started", || folder.pids().len() == 2);
+        match by_hand {
+            ByHand::RackKnob => studio
+                .apply_rack_edit(
+                    1,
+                    10,
+                    RackEdit::PluginValue {
+                        uid: 42,
+                        param: 7,
+                        value: Some(0.9),
+                        commit: true,
+                    },
+                )
+                .unwrap(),
+            ByHand::PluginWindow => {
+                control.set_param(7, 0.9);
+                control.mark_param_touched(
+                    7,
+                    &[daw_engine::plugin_params::PluginParamValue {
+                        id: 7,
+                        value: 0.9,
+                        text: String::new(),
+                    }],
+                );
+                studio.wait_for_param_echo(&control);
+            }
+            ByHand::PresetInPluginWindow => control.mark_state_dirty(),
+        }
+        folder.release();
+        let ctx = egui::Context::default();
+        wait_until("the request never ran", || {
+            studio.poll_native_plugin_edits();
+            studio.poll_plugin_starts(&ctx);
+            studio.playing
+        });
+        // Only a preset needs a worker started from the new state.
+        let starts = 2 + usize::from(by_hand == ByHand::PresetInPluginWindow);
+        assert_eq!(folder.pids().len(), starts, "{by_hand:?}");
+        let control = studio
+            .live_plugin_runtimes
+            .values()
+            .next()
+            .unwrap()
+            .control
+            .clone();
+        wait_until("the value set by hand was lost", || {
+            (worker_level(&control) - 0.9).abs() < 0.01
+        });
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.midi_take.is_some(), record);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_live_edit_leaves_the_sound_alone_when_a_publication_follows_it() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_studio(&folder, &clap);
+        let playback = studio.playback_instance;
+        let mut added = insert(held(&folder, &clap, "added"));
+        added.uid = 77;
+        studio.project.tracks[0].live_inserts.push(added);
+        studio.restart_for_edit();
+        studio.publication_refresh_pending = Some(PendingPublicationRefresh::default());
+        studio.schedule_publication_live_rebuild(None);
+        assert!(studio.publication_rebuild_job.is_some());
+        folder.release();
+        frames_until(&mut studio, "the edit was never heard", |studio| {
+            studio.live_plugin_runtimes.len() == 2 && studio.publication_rebuild_job.is_none()
+        });
+        let ctx = egui::Context::default();
+        let compiles = studio.graph_compiles;
+        for _ in 0..10 {
+            automated_frame(&mut studio, &ctx);
+        }
+        assert_eq!(studio.graph_compiles, compiles, "the edit was built twice");
+        assert_eq!(studio.playback_instance, playback, "the sound stopped");
+        assert_eq!(folder.pids().len(), 2, "plug-ins were loaded again");
+        assert!(studio.playing && studio.deferred_publication_refresh.is_none());
+    });
+    assert!(ran);
 }
