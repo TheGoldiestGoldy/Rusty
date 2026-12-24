@@ -151,7 +151,7 @@ pub enum Source {
         channels: Option<daw_core::RecordInputChannels>,
         cursor: u64,
         fallback: std::sync::Arc<RecordingMonitor>,
-        fallback_cursor: u64,
+        fallback_cursor: MonitorCursor,
     },
     /// Sample-aligned synthesized metronome; first beat of the bar is accented.
     /// No samples, timers or allocations are required in the audio callback.
@@ -758,7 +758,7 @@ impl Source {
                         )
                     })
                 } else {
-                    fallback.take(fallback_cursor)
+                    fallback.take_clocked(fallback_cursor)
                 }
             }
             Self::Metronome {
