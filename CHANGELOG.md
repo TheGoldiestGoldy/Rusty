@@ -7,6 +7,12 @@
 - Removing one of two copies of the same plug-in during playback no longer gives the other copy the removed one's settings.
 - A plug-in knob you turn while playback is stopped, or while Play waits for plug-ins, is no longer lost. It reaches the project once playback runs. If you save before that, Rusty says that those values are not saved yet and keeps the project marked as changed.
 
+## 24 December 2026 · Damaged audio files
+
+- A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
+- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+
 ## 24 December 2026 · Drum step drags stay in view
 
 - Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.
@@ -44,6 +50,10 @@
 - If an interface disappears, a message above the status bar says which device it was, what stopped, how many seconds were kept on which tracks, and what to do next. When the device returns, nothing plays, records or monitors until you ask.
 - When several armed tracks record together, every one of them draws its take while it grows.
 - Recover Session says why a session can't be recovered and what you can still open.
+
+## 24 December 2026 · Quick drum step edits undo separately
+
+- Two rapid clicks on a drum step now apply in order, even when both arrive together. Each completed grid paint stroke is one Undo step, without ending a separate tempo or text edit.
 
 ## 24 December 2026 · Clearer audio latency status
 

@@ -1591,7 +1591,7 @@ fn wav_sample_from_bytes(
     bytes: &[u8],
 ) -> Result<f32, daw_engine::AudioLoadError> {
     use daw_engine::AudioLoadError;
-    Ok(match (tag, width) {
+    let sample = match (tag, width) {
         (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
         (1, 2) => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
         (1, 3) => (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32 / 8_388_608.0,
@@ -1607,7 +1607,8 @@ fn wav_sample_from_bytes(
                 "wav: unsupported sample format".into(),
             ));
         }
-    })
+    };
+    Ok(daw_engine::audio_file::usable_sample(sample))
 }
 
 pub(super) struct PlainWavResampler {

@@ -46,11 +46,39 @@ impl From<std::io::Error> for AudioLoadError {
     }
 }
 
+/// Run a decoder over a file from anywhere. Symphonia can panic on a damaged
+/// header (a sample rate of zero, for one); that is this file's error, not the
+/// end of Rusty.
+pub(crate) fn contained<T>(read: impl FnOnce() -> T) -> Result<T, &'static str> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .map_err(|_| "the file is too damaged to read")
+}
+
+/// A sample read from a file, made safe for the mix: not-a-number and
+/// infinity become silence, and a value too large to sum is limited. A float
+/// file can hold any bit pattern, and one NaN stays in a filter for ever.
+pub fn usable_sample(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0e6, 1.0e6)
+    } else {
+        0.0
+    }
+}
+
 /// Load and decode WAV/FLAC/MP3/OGG and other enabled Symphonia formats.
 /// Stereo channels use the first two channels; mono is copied to L/R.
 /// Multichannel downmix is NOT implemented. Linear offline SRC is a temporary
 /// quality compromise, and must be replaced before professional exports.
 pub fn decode_to_source(
+    path: &Path,
+    project_sample_rate: u32,
+    start_frame: u64,
+) -> Result<Source, AudioLoadError> {
+    contained(|| decode_resident(path, project_sample_rate, start_frame))
+        .unwrap_or_else(|error| Err(AudioLoadError::Decode(error.into())))
+}
+
+fn decode_resident(
     path: &Path,
     project_sample_rate: u32,
     start_frame: u64,
@@ -120,8 +148,8 @@ pub fn decode_to_source(
         }
         for channels in float_samples.samples().chunks_exact(count) {
             frames.push(StereoFrame {
-                left: channels[0],
-                right: channels.get(1).copied().unwrap_or(channels[0]),
+                left: usable_sample(channels[0]),
+                right: usable_sample(channels.get(1).copied().unwrap_or(channels[0])),
             });
         }
     }
@@ -160,13 +188,26 @@ pub fn decode_open_file_to_chunks(
     file: File,
     path: &Path,
     project_sample_rate: u32,
+    consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    contained(|| decode_chunks(file, path, project_sample_rate, consume))
+        .unwrap_or_else(|error| Err(AudioLoadError::Decode(error.into())))
+}
+
+fn decode_chunks(
+    file: File,
+    path: &Path,
+    project_sample_rate: u32,
     mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
 ) -> Result<u64, AudioLoadError> {
     use rubato::Resampler;
+    use std::os::unix::fs::FileExt;
 
     if project_sample_rate == 0 {
         return Err(AudioLoadError::InvalidSampleRate);
     }
+    let mut magic = [0_u8; 4];
+    let aiff = file.read_exact_at(&mut magic, 0).is_ok() && &magic == b"FORM";
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
@@ -296,8 +337,8 @@ pub fn decode_open_file_to_chunks(
             .ok_or(AudioLoadError::TooLong)?;
         if let Some(resampler) = resampler.as_mut() {
             for channel in samples.samples().chunks_exact(channels) {
-                wave_in[0][pending] = channel[0];
-                wave_in[1][pending] = channel.get(1).copied().unwrap_or(channel[0]);
+                wave_in[0][pending] = usable_sample(channel[0]);
+                wave_in[1][pending] = usable_sample(channel.get(1).copied().unwrap_or(channel[0]));
                 pending += 1;
                 if pending == chunk_in {
                     process(
@@ -317,16 +358,23 @@ pub fn decode_open_file_to_chunks(
             let mut frames = Vec::with_capacity(count);
             for channel in samples.samples().chunks_exact(channels) {
                 frames.push(StereoFrame {
-                    left: channel[0],
-                    right: channel.get(1).copied().unwrap_or(channel[0]),
+                    left: usable_sample(channel[0]),
+                    right: usable_sample(channel.get(1).copied().unwrap_or(channel[0])),
                 });
             }
             // Same-rate packets are bounded by the decoder packet size.
             consume(&frames)?;
         }
     }
+    // Symphonia counts the 8-byte header of an AIFF sound chunk as audio, so
+    // a whole file holds that many frames less than it reports.
+    let surplus = if aiff {
+        aiff_surplus_frames(decoder.codec_params())
+    } else {
+        0
+    };
     if let Some(expected) = expected_input
-        && input_frames != expected
+        && !(expected.saturating_sub(surplus)..=expected).contains(&input_frames)
     {
         return Err(AudioLoadError::Decode(format!(
             "source declared {expected} frames but decoded {input_frames}"
@@ -355,6 +403,21 @@ pub fn decode_open_file_to_chunks(
         }
     }
     Ok(output_frames)
+}
+
+fn aiff_surplus_frames(params: &symphonia::core::codecs::CodecParameters) -> u64 {
+    use symphonia::core::codecs::{CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F64BE};
+    let width = match (params.bits_per_sample, params.codec) {
+        (Some(bits), _) => u64::from(bits.div_ceil(8)),
+        (None, CODEC_TYPE_PCM_F32BE) => 4,
+        (None, CODEC_TYPE_PCM_F64BE) => 8,
+        // A-law and mu-law.
+        (None, _) => 1,
+    };
+    let channels = params
+        .channels
+        .map_or(1, |channels| channels.count() as u64);
+    8 / (width * channels).max(1)
 }
 
 // Rubato rounds its chunk up to complete input/output rate-ratio units. A
@@ -403,6 +466,9 @@ pub fn resample_band_limited(
     if input.is_empty() || input_rate == output_rate {
         return Ok(input.to_vec());
     }
+    // The sample rate comes from the file. An absurd one would ask the
+    // resampler for gigabytes.
+    check_chunked_resampler_workspace(input_rate, output_rate)?;
     let frames = (input.len() as u128 * u128::from(output_rate)).div_ceil(u128::from(input_rate));
     let frames = usize::try_from(frames).map_err(|_| AudioLoadError::TooLong)?;
     if frames > MAX_FRAMES {

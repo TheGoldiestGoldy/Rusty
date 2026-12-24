@@ -7,9 +7,11 @@ use daw_core::preset::DevicePreset;
 use daw_core::sfz::parse_sfz;
 use daw_core::{BuiltinEffectKind, MusicalTime, load_project_bytes, project_to_json};
 use serde_json::Value;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::time::{Duration, Instant};
+
+#[path = "support/hostile.rs"]
+mod hostile;
+use hostile::{Rng, damage_bytes, survive};
 
 const EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Eq3,
@@ -37,51 +39,6 @@ const EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Phaser,
     BuiltinEffectKind::AutoPan,
 ];
-
-/// Cases per loader. Set RUSTY_HOSTILE_CASES for a longer search.
-fn cases() -> u64 {
-    std::env::var("RUSTY_HOSTILE_CASES")
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(1_500)
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, limit: usize) -> usize {
-        // SplitMix64.
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) % limit.max(1) as u64) as usize
-    }
-}
-
-fn damage_bytes(bytes: &mut Vec<u8>, rng: &mut Rng) {
-    for _ in 0..=rng.below(6) {
-        if bytes.is_empty() {
-            return;
-        }
-        let at = rng.below(bytes.len());
-        match rng.below(6) {
-            0 => bytes[at] = rng.below(256) as u8,
-            1 => bytes[at] ^= 1 << rng.below(8),
-            2 => bytes[at] = 0xFF,
-            3 => bytes.truncate(at),
-            4 => {
-                let end = (at + rng.below(64)).min(bytes.len());
-                let part = bytes[at..end].to_vec();
-                bytes.splice(at..at, part);
-            }
-            _ => {
-                let end = (at + 4).min(bytes.len());
-                bytes[at..end].fill([0x00, 0x7F, 0xFF][rng.below(3)]);
-            }
-        }
-    }
-}
 
 fn leaves<'a>(value: &'a mut Value, out: &mut Vec<&'a mut Value>) {
     let inner = match value {
@@ -125,30 +82,6 @@ fn damage_json(value: &mut Value, rng: &mut Rng) {
         let at = rng.below(found.len());
         *found[at] = extremes[rng.below(extremes.len())].clone();
     }
-}
-
-/// Run `load` on every damaged input and report the first panic or stall.
-fn survive(name: &str, inputs: impl Fn(&mut Rng) -> Vec<u8>, load: impl Fn(&[u8])) {
-    let first = std::env::var("RUSTY_HOSTILE_SEED")
-        .ok()
-        .and_then(|text| text.parse().ok());
-    let seeds = first.map_or(0..cases(), |seed: u64| seed..seed + 1);
-    let mut failures = Vec::new();
-    for seed in seeds {
-        let input = inputs(&mut Rng(seed));
-        let started = Instant::now();
-        let result = catch_unwind(AssertUnwindSafe(|| load(&input)));
-        if result.is_err() {
-            failures.push(format!("{name}: seed {seed} panicked"));
-        }
-        if started.elapsed() > Duration::from_secs(5) {
-            failures.push(format!("{name}: seed {seed} took {:?}", started.elapsed()));
-        }
-        if failures.len() == 5 {
-            break;
-        }
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 fn projects() -> Vec<Vec<u8>> {
@@ -340,4 +273,35 @@ fn a_project_that_could_not_be_opened_again_is_not_written() {
     let huge = huge.to_string();
     let error = load_project_bytes(huge.as_bytes()).err().unwrap();
     assert!(error.contains("out of range"), "{error}");
+}
+
+#[test]
+fn damaged_saved_plugin_state_is_refused_or_bounded() {
+    use daw_core::plugin_state::{FORMAT_CLAP, MAX_PLUGIN_STATE_BYTES, PluginStateBlob};
+    let raw: Vec<u8> = (0..=255).collect();
+    let blob = PluginStateBlob::from_bytes(FORMAT_CLAP, "id", 48_000, &raw).unwrap();
+    assert_eq!(blob.decode(FORMAT_CLAP).unwrap(), raw);
+    let saved = serde_json::to_value(&blob).unwrap();
+    survive(
+        "plugin state",
+        |rng| {
+            let mut value = saved.clone();
+            if rng.below(2) == 0 {
+                damage_json(&mut value, rng);
+                return serde_json::to_vec(&value).unwrap();
+            }
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            damage_bytes(&mut bytes, rng);
+            bytes
+        },
+        |bytes| {
+            let Ok(blob) = serde_json::from_slice::<PluginStateBlob>(bytes) else {
+                return;
+            };
+            if let Ok(state) = blob.decode(FORMAT_CLAP) {
+                assert_eq!(state.len() * 2, blob.data_hex.len());
+                assert!(state.len() <= MAX_PLUGIN_STATE_BYTES);
+            }
+        },
+    );
 }

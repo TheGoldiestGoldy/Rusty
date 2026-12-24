@@ -532,6 +532,10 @@ pub fn decode(bytes: &[u8], urids: &dyn UridTable) -> Result<StateData, String> 
 }
 
 #[cfg(test)]
+#[path = "lv2_state_hostile_tests.rs"]
+mod hostile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
