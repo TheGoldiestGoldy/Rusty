@@ -3,7 +3,7 @@
 ## 24 December 2026 · File windows no longer stop the interface
 
 - While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
-- One file window opens at a time. If another project opens while you are choosing, Rusty does not apply the old answer to it and asks you to choose again.
+- Until you answer the file window, Rusty takes no other clicks or keys, so the answer always applies to what you had selected. Press Esc in Rusty to cancel it. Closing Rusty waits for the answer.
 - A cancelled folder window returns to the export choices.
 
 ## 24 December 2026 · Plug-ins from shared projects ask first

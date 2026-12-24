@@ -1495,6 +1495,12 @@ impl RustyApp {
 }
 
 impl eframe::App for RustyApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let AppPhase::Running(studio) = &mut self.phase {
+            studio.hold_input_for_file_window(input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let AppPhase::Loading(boot) = &mut self.phase {
             self.startup.mark_splash();

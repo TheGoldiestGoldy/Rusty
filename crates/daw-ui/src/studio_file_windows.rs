@@ -4,11 +4,14 @@ use crate::file_window::{Answer, FileWindow};
 
 type WindowAnswered = Box<dyn FnOnce(&mut Studio, Answer)>;
 
+const FILE_WINDOW_OPEN: &str = "answer the open file window, or press esc here to cancel it";
+
 /// The one open file window and what to do with its answer.
 struct OpenFileWindow {
     window: FileWindow,
     /// The project it was opened for. An answer never reaches another one.
     project: u64,
+    cancelled: bool,
     answered: WindowAnswered,
 }
 
@@ -28,7 +31,7 @@ impl Studio {
 
     fn open_window_command(&mut self, command: &mut Command, answered: impl FnOnce(&mut Self, Answer) + 'static) {
         if self.file_window.is_some() {
-            self.status = "finish the open file window first".into();
+            self.status = FILE_WINDOW_OPEN.into();
             return;
         }
         match FileWindow::open(command) {
@@ -36,8 +39,10 @@ impl Studio {
                 self.file_window = Some(OpenFileWindow {
                     window,
                     project: self.project_generation,
+                    cancelled: false,
                     answered: Box::new(answered),
                 });
+                self.status = FILE_WINDOW_OPEN.into();
             }
             Err(error) => {
                 self.error = Some(error);
@@ -106,24 +111,55 @@ impl Studio {
         );
     }
 
-    /// Run the answer of a window that has closed. Called once a frame,
-    /// between gestures.
-    fn poll_file_window(&mut self, ctx: &egui::Context) {
+    /// While a window is open the interface keeps drawing but takes no new
+    /// input, so an answer always finds the project, selection and dialog it
+    /// was asked for. Escape closes the window. Releases pass, or a held key
+    /// or button would stay down.
+    fn hold_input_for_file_window(&mut self, input: &mut egui::RawInput) {
         let Some(open) = &mut self.file_window else { return };
-        let Some(answer) = open.window.poll() else {
+        input.dropped_files.clear();
+        input.hovered_files.clear();
+        input.events.retain(|event| match event {
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                open.cancelled = true;
+                false
+            }
+            egui::Event::Key { pressed, .. } | egui::Event::PointerButton { pressed, .. } => !pressed,
+            egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::WindowFocused(_) => true,
+            _ => false,
+        });
+    }
+
+    /// Run the answer of a window that has closed, once a frame. True when
+    /// an answer ran.
+    fn poll_file_window(&mut self, ctx: &egui::Context) -> bool {
+        let Some(open) = &mut self.file_window else { return false };
+        let answer = if open.cancelled { Some(Answer::Cancelled) } else { open.window.poll() };
+        let answered = answer.is_some();
+        if let Some(answer) = answer {
+            let open = self.file_window.take().expect("checked above");
+            if self.status == FILE_WINDOW_OPEN {
+                self.status.clear();
+            }
+            if open.project == self.project_generation {
+                (open.answered)(self, answer);
+            } else if matches!(answer, Answer::Confirmed(_)) {
+                self.status = "another project opened meanwhile. choose the file again.".into();
+            }
+            if self.file_window.is_none() {
+                self.file_window_abandoned();
+            }
+            ctx.request_repaint();
+        }
+        if self.file_window.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
-            return;
-        };
-        let open = self.file_window.take().expect("checked above");
-        if open.project == self.project_generation {
-            (open.answered)(self, answer);
-        } else if matches!(answer, Answer::Confirmed(_)) {
-            self.status = "another project opened meanwhile. choose the file again.".into();
+            // Quitting now would drop a save that is still asking.
+            if ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status = FILE_WINDOW_OPEN.into();
+            }
         }
-        if self.file_window.is_none() {
-            self.file_window_abandoned();
-        }
-        ctx.request_repaint();
+        answered
     }
 
     /// A New Project that waits for a save must not start after a later,
@@ -162,7 +198,7 @@ mod file_window_tests {
         studio.poll_file_window(&egui::Context::default());
         assert!(studio.file_window.is_some());
         ask(&mut studio, "echo /music/second.wav");
-        assert_eq!(studio.status, "finish the open file window first");
+        assert_eq!(studio.status, FILE_WINDOW_OPEN);
         answer(&mut studio);
         assert_eq!(studio.status, "chose /music/ take .wav");
     }
@@ -174,6 +210,66 @@ mod file_window_tests {
         assert!(studio.install_unsaved_project(Studio::empty_project()));
         answer(&mut studio);
         assert!(studio.status.starts_with("another project opened"), "{}", studio.status);
+    }
+
+    #[test]
+    fn input_waits_for_the_window_and_escape_cancels_it() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        ask(&mut studio, "sleep 30");
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = egui::RawInput {
+            events: vec![key(egui::Key::Delete, true), key(egui::Key::A, false), egui::Event::Text("x".into())],
+            dropped_files: vec![egui::DroppedFile::default()],
+            ..Default::default()
+        };
+        studio.hold_input_for_file_window(&mut input);
+        assert_eq!(input.events, [key(egui::Key::A, false)]);
+        assert!(input.dropped_files.is_empty());
+        let ctx = egui::Context::default();
+        assert!(!studio.poll_file_window(&ctx));
+        input.events = vec![key(egui::Key::Escape, true)];
+        studio.hold_input_for_file_window(&mut input);
+        assert!(studio.poll_file_window(&ctx));
+        assert!(studio.file_window.is_none());
+        input.events = vec![key(egui::Key::Delete, true)];
+        studio.hold_input_for_file_window(&mut input);
+        assert_eq!(input.events.len(), 1);
+    }
+
+    #[test]
+    fn an_answer_arrives_while_a_control_has_keyboard_focus() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        ask(&mut studio, "echo /music/focused.wav");
+        let started = Instant::now();
+        while studio.file_window.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("focused control")));
+                studio.update_with_drop_release(ctx, None);
+            });
+        }
+        assert_eq!(studio.status, "chose /music/focused.wav");
+    }
+
+    #[test]
+    fn rusty_stays_open_while_a_save_is_still_asking() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_sample_rate(48_000);
+        ask(&mut studio, "sleep 30");
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let output = ctx.run(input, |ctx| {
+            studio.poll_file_window(ctx);
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
     }
 
     #[test]

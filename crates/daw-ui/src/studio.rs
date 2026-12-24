@@ -6411,6 +6411,9 @@ impl Studio {
         if ctx.input(|i| i.pointer.any_released()) {
             self.automation_pointer_released();
         }
+        // Before the history looks at this frame, so an answer that edits the
+        // project becomes an ordinary undo step.
+        let answered = self.poll_file_window(ctx);
         let gesture_active = ctx.input(|i| i.pointer.any_down())
             || ctx.wants_keyboard_input()
             || self.tap.burst_active(tap_now)
@@ -6428,7 +6431,8 @@ impl Studio {
             self.master_focus = None;
         }
         let selection = self.editor_selection();
-        let had_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
+        let had_input =
+            answered || ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
             .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.
@@ -6456,9 +6460,6 @@ impl Studio {
         // save completion checks the document revision.
         if !gesture_active {
             self.drain_decoded_pad();
-            self.poll_file_window(ctx);
-        } else if self.file_window.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Apply save results after the visible project's input and history.
         // An edit or Record action delivered on this frame belongs to it.
