@@ -10626,7 +10626,7 @@ fn suppress_history_test_midi(studio: &mut Studio) {
     // well beyond the test timeout, without disabling injected receivers.
     studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
     studio.midi_ports.clear();
-    studio.midi_global_mappings.clear();
+    studio.midi_map.clear_global();
 }
 
 fn locate_master_fader_slot(

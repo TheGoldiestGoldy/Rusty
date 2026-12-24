@@ -1252,12 +1252,10 @@ impl Studio {
                     // MIDI learn and computer keyboard, beside TAP. Hidden in
                     // the narrowest bar so the scope keeps its place.
                     if ui.available_width() >= 1200.0 {
-                    let midi_active = self.midi_mappings_panel
-                        || self.midi_learn.is_some()
-                        || self.midi_learn_conflict.is_some();
+                    let midi_active = self.midi_map.active();
                     if eg_key(ui, "midi_map", Vec2::new(metrics.click_key, 40.0), "MIDI", midi_active, EgKeyStyle::Toggle)
                         .help("MIDI LEARN", "map a hardware control to a parameter or transport action. key: ctrl+m.").clicked() {
-                        self.midi_mappings_panel = !self.midi_mappings_panel;
+                        self.midi_map.toggle_panel();
                     }
                     if eg_key(ui, "computer_keys", Vec2::new(metrics.click_key, 40.0), "KEYS", self.computer_keyboard, EgKeyStyle::Toggle)
                         .help("COMPUTER KEYS", "play the selected midi track from the a-k row. z/x octave, c/v velocity. key: k.").clicked() {

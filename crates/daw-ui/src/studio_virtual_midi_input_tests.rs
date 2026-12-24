@@ -120,7 +120,7 @@ fn virtual_controller_connects_by_live_address_reports_activity_and_routes_to_th
         "activity is reported for the live port"
     );
     // Without a remote flag the control does not touch mappings.
-    assert!(studio.midi_global_mappings.is_empty());
+    assert!(studio.midi_map.global().is_empty());
     assert!(studio.project.midi_mappings.is_empty());
 }
 
