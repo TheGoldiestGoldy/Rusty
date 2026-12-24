@@ -34,7 +34,7 @@ No speaker, headphone or hardware check was made.
 ## 4. Known limits
 
 - While another track records a tap of this track, its MON can't be switched until Stop.
-- With MON off, a live input can still drive a sidechain detector keyed from that track. It is never heard itself. This is unchanged from main.
+- With MON off, a live input can still drive a sidechain detector keyed from that track. It is not heard unless LISTEN is pressed on that compressor. This is unchanged from main.
 - Record with no tracks still creates an auto stereo track.
 - `--check-project` finds a portable project's media only when run from the project folder. Existing behaviour.
 
