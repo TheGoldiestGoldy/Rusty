@@ -6851,7 +6851,7 @@ fn closing_the_output_fades_the_sound_that_is_playing() {
         enabled: true,
     });
     studio.history = ProjectHistory::new(&studio.project);
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(1 << 25);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(1 << 25);
     studio.backend = Backend::Alsa;
     studio.start_playback();
     assert!(studio.playing, "{:?}", studio.error);
@@ -10241,7 +10241,7 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
             Some(handover_frame)
         );
         const CAPTURED: usize = 16_384;
-        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(CAPTURED);
+        let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(CAPTURED);
         daw_engine::media::test_gates::clear_warp_underruns();
         drop(reject);
         drop(gate);
@@ -10502,7 +10502,7 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
         vec![origin_frame, origin_frame, origin_frame]
     );
 
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(16_384);
     drop(gate);
     let deadline = Instant::now() + Duration::from_secs(10);
     while studio.publication_rebuild_job.is_some()
@@ -14081,7 +14081,7 @@ fn capture_rate_remains_authoritative_through_finalization() {
     // onset uses the resampled take.
     studio.settings.preferred_sample_rate = Some(switched_rate);
     install_private_alsa_driver(&mut studio);
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(16_384);
     studio.playhead_frame = 0;
     studio.start_playback();
     assert!(studio.playing, "{:?}", studio.error);
