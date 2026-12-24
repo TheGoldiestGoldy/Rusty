@@ -16,10 +16,11 @@ This page holds only current rules. Put dated results in `docs/agent-reports/`, 
 The interface files became real modules that day, so an ordinary merge gives false conflicts. Commit your work, then run this from your clean worktree:
 
 ```bash
+git fetch origin
 python3 scripts/ui_modules.py port origin/main
 ```
 
-If your branch has no such script, get it with `git show origin/main:scripts/ui_modules.py > /tmp/ui_modules.py` and run that copy. It converts your side the same way and merges main. Only real conflicts remain. Nothing is committed for you.
+If your branch has no such script, get it with `git show origin/main:scripts/ui_modules.py > /tmp/ui_modules.py` and run that copy. It converts your side the same way and merges main. Only real conflicts remain, marked as after `git merge`. Nothing is committed for you.
 
 ## Rules for code
 
@@ -55,8 +56,9 @@ Write the test first and see it fail. Don't delete, weaken or ignore a test to m
 ## Deliver
 
 - Open one draft pull request per branch. Get an independent read-only review of the exact commit, fix what it finds, and have the new commit rechecked. Merge only with an approval, green CI and authority to merge. Never force push.
-- Install only from merged `main`, in a clean worktree, with `scripts/install-rusty-local.sh`.
+- Install only from merged `main`, in a clean worktree, with `scripts/install-rusty-local.sh`. Then check `rusty --version` and open the app once.
 - Don't change the computer's sound settings, spend money, publish, or touch user projects without the owner's permission.
+- Never copy another product's artwork, sounds, code or trade dress. Check files and reports for private details and secrets before you push them.
 - Add user-visible changes to `CHANGELOG.md`.
 - Write `docs/agent-reports/YYYY-MM-DD-short-task-report.md` from [the template](docs/AGENT_REPORT_TEMPLATE.md), with all seven sections.
 

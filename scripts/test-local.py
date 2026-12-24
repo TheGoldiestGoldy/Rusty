@@ -36,6 +36,12 @@ ENV = {
 QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
 
 
+def check_storage():
+    guard = Path.home() / "Desktop/Rustie-launch-plan/storage-guard.py"
+    if guard.is_file() and subprocess.run([sys.executable, guard, "--check"], stdout=subprocess.DEVNULL).returncode:
+        sys.exit("Stopped: Rusty's folders are over the storage limit.")
+
+
 def build(arguments):
     command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
     done = subprocess.run([*command, *arguments], cwd=ROOT, env=ENV, stdout=subprocess.PIPE, text=True)
@@ -68,6 +74,7 @@ def main():
     split = arguments.index("--") if "--" in arguments else len(arguments)
     packages, filters = arguments[:split] or ["--workspace"], arguments[split + 1 :]
     if SHARED.is_dir():
+        check_storage()
         lock = open(SHARED / "build.lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
         ENV.update(CARGO_TARGET_DIR=str(SHARED / "target"), CARGO_INCREMENTAL="0")
@@ -85,7 +92,8 @@ def main():
         if not code:
             continue
         failed = re.findall(r"^test (\S+) (?:- should panic )?\.\.\. FAILED", output, re.M)
-        if not failed:
+        # After a crash the remaining tests never ran.
+        if not failed or code != 101 or "\ntest result: " not in output:
             broken.append(program[0])
             print(output[-3000:])
         for name in failed:
@@ -99,6 +107,7 @@ def main():
     if packages == ["--workspace"] and not filters:
         if subprocess.run(["cargo", "test", "--locked", "--doc", "--workspace", "-q"], cwd=ROOT, env=ENV).returncode:
             broken.append("documentation tests")
+    check_storage()
     print(f"{passed} passed, {len(broken)} failed", *broken, sep="\n  ")
     sys.exit(bool(broken))
 

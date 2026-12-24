@@ -12,7 +12,7 @@
 - `scripts/check-source-layout.py` runs in CI. It stops pasted source, files that grow past their limit, and interface code that waits for a program.
 - `scripts/test-local.py` runs the tests without access to sound devices, like CI.
 - `AGENTS.md` holds only current rules. The dated notes moved to `docs/history/`. The codebase map is new.
-- Three small fixes from review: the hint about an open file window shows above older messages, a waiting audio track is not added under an open window, and a refused save stays in view after a device loss.
+- Three small fixes from review: the hint about an open file window shows above older messages, a waiting audio track is not added under an open window, and an error that is not about a device loss stays in view after one.
 
 ## 2. Current state and real screenshots
 
@@ -26,7 +26,7 @@ The number of tests is the same before and after the conversion: 1,664 in `daw-u
 
 - This is a first step. `Studio` is still one large type, and seven interface and engine files are longer than 4,500 lines.
 - `use super::*;` still gives each module everything its parent exports.
-- The layout check recognises `.output()` and `.status()`. It can't see every way to block.
+- The layout check recognises the usual ways to wait for a program. It can't see every way to block.
 - While a file window is open, MON can't be switched off by mouse until the window is answered or cancelled with Esc.
 
 ## 5. What remains

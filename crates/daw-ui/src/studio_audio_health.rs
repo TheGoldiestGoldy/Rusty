@@ -1237,6 +1237,7 @@ impl Studio {
                 .trim_end()
                 .to_owned(),
             );
+            self.name_loss_detail();
             self.status = if lost
                 .id
                 .as_ref()

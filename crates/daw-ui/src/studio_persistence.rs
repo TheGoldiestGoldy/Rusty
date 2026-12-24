@@ -2231,7 +2231,7 @@ impl Studio {
 
     pub(super) fn collect_all_and_save(&mut self) {
         if self.recorder.is_some() {
-            self.error = Some(FINISH_TAKE_TO_COLLECT.into());
+            self.error = Some("finish the wav take before collecting project media.".into());
             return;
         }
         if self.save_job.is_some() {

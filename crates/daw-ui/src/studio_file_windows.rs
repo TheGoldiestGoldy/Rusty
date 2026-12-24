@@ -335,9 +335,13 @@ mod file_window_tests {
                 });
             texts.collect::<Vec<_>>().join("|")
         };
-        assert!(shown(&mut studio).contains(FILE_WINDOW_OPEN));
+        let text = shown(&mut studio);
+        assert!(
+            text.contains(FILE_WINDOW_OPEN) && text.contains("a plug-in is off"),
+            "{text}"
+        );
         studio.file_window = None;
-        assert!(shown(&mut studio).contains("a plug-in is off"));
+        assert!(!shown(&mut studio).contains(FILE_WINDOW_OPEN));
     }
 
     #[test]

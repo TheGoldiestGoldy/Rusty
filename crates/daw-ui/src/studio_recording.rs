@@ -6017,6 +6017,7 @@ impl Studio {
         let slot = self.session_record_target.take();
         let _ = recording.preview.take_queued();
         let prior_error = self.error.take();
+        let about_loss = self.is_loss_detail(prior_error.as_deref());
         match recording.preview.wait_finalization() {
             Ok(group) if group.generation == recording.clock.generation => {
                 self.media_loader.merge_worker(group.loader);
@@ -6044,6 +6045,9 @@ impl Studio {
                 Some(error) => format!("{prior} {error}"),
                 None => prior,
             });
+        }
+        if about_loss {
+            self.name_loss_detail();
         }
     }
 
@@ -7882,6 +7886,7 @@ impl Studio {
             let queued = recording.preview.take_queued();
             let generation = recording.clock.generation;
             let prior_error = self.error.take();
+            let about_loss = self.is_loss_detail(prior_error.as_deref());
             let outcome = match completed {
                 Ok(group) if group.generation == generation => {
                     self.media_loader.merge_worker(group.loader);
@@ -7913,6 +7918,9 @@ impl Studio {
                     Some(error) => format!("{prior} {error}"),
                     None => prior,
                 });
+            }
+            if about_loss {
+                self.name_loss_detail();
             }
             if let Some(intent) = queued {
                 if !outcome.restart_eligible {
@@ -8085,6 +8093,7 @@ impl Studio {
             self.error = Some(format!(
                 "native capture stopped delivering audio. {outcome}"
             ));
+            self.name_loss_detail();
             return;
         }
         if let Some(recording) = self.recorder.as_ref() {
@@ -8108,6 +8117,7 @@ impl Studio {
             Some(outcome) => format!("{message}. {outcome}"),
             None => format!("{message}."),
         });
+        self.name_loss_detail();
         self.status = "recording stopped: capture interrupted".into();
     }
 

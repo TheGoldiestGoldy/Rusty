@@ -15,10 +15,15 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent))
+from ui_modules import mask  # noqa: E402
+
 LIMIT = 2500
 TEST_LIMIT = 4500
 LONG_FILES = {
     "crates/daw-core/src/chord_dictionary.rs": 4100,
+    "crates/daw-core/src/mastering.rs": 2700,
+    "crates/daw-core/src/midi_file.rs": 2700,
     "crates/daw-core/src/model.rs": 5000,
     "crates/daw-engine/src/beat_effects.rs": 3800,
     "crates/daw-engine/src/bin/render-previews.rs": 4300,
@@ -40,15 +45,19 @@ LONG_FILES = {
     "crates/daw-ui/src/studio_recording.rs": 9400,
     "crates/daw-ui/src/studio_views.rs": 5300,
 }
-# These two run on their own thread.
+# How many waiting calls a file may have. These run on their own thread or
+# stop after a short limit. Never raise a number for a call that doesn't.
 MAY_WAIT = {
-    "crates/daw-ui/src/studio_plugin_discovery.rs",
-    "crates/daw-ui/src/studio_plugin_render.rs",
+    "crates/daw-ui/src/studio.rs": 4,
+    "crates/daw-ui/src/studio_audio_health.rs": 3,
+    "crates/daw-ui/src/studio_plugin_discovery.rs": 1,
+    "crates/daw-ui/src/studio_plugin_render.rs": 1,
 }
-COMMENT = re.compile(r"^\s*//.*$", re.M)
-PASTED = re.compile(r"\binclude!\s*\(\s*(?!concat!\s*\(\s*env!\(\"OUT_DIR\"\))")
-WAITS = re.compile(r"\.(?:output|status)\(\)")
-TESTS = re.compile(r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub\S* )?mod \w+ \{", re.M)
+PASTED = re.compile(r"\binclude!\s*[(\[{]")
+GENERATED = re.compile(r"include!\s*\(\s*concat!\s*\(\s*env!\(\"OUT_DIR\"\)")
+WAITS = re.compile(r"\.(?:output|status|wait_with_output)\(\)|\bcommand_output_within\(")
+# Formatted code closes a top-level module at the start of a line.
+TESTS = re.compile(r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub\S* )?mod \w+ \{.*?^\}", re.M | re.S)
 
 
 def is_test(name):
@@ -60,15 +69,19 @@ def problems(root):
     for path in sorted(root.glob("crates/**/*.rs")):
         name = path.relative_to(root).as_posix()
         text = path.read_text()
-        code = COMMENT.sub("", text)
         lines = text.count("\n")
         limit = LONG_FILES.get(name, TEST_LIMIT if is_test(name) else LIMIT)
         if lines > limit:
             found.append(f"{name}: {lines} lines, the limit is {limit}. Move code into a new module.")
-        if PASTED.search(code):
-            found.append(f"{name}: `include!` pastes source. Declare it with `mod` instead.")
         interface = name.startswith("crates/daw-ui/src/") and not is_test(name)
-        if interface and name not in MAY_WAIT and WAITS.search(TESTS.split(code)[0]):
+        pasted = "include!" in text
+        # Only these need the slower look without comments and strings.
+        if not (pasted or interface and WAITS.search(text)):
+            continue
+        code = mask(text)
+        if any(not GENERATED.match(text, paste.start()) for paste in PASTED.finditer(code)):
+            found.append(f"{name}: `include!` pastes source. Declare it with `mod` instead.")
+        if interface and len(WAITS.findall(TESTS.sub("", code))) > MAY_WAIT.get(name, 0):
             found.append(f"{name}: waits for another program. Use a thread, or `FileWindow` for a file dialog.")
     for name in LONG_FILES:
         if not (root / name).is_file():

@@ -5,11 +5,6 @@
 
 use super::*;
 
-pub(super) const FINISH_TAKE_TO_SAVE: &str =
-    "finish the wav take before saving so its finalized file and clip are included in the project.";
-pub(super) const FINISH_TAKE_TO_COLLECT: &str =
-    "finish the wav take before collecting project media.";
-
 #[derive(Debug)]
 pub(super) struct LossNotice {
     pub(super) device: String,
@@ -110,6 +105,21 @@ impl Studio {
         });
     }
 
+    /// The current error is the technical side of the loss just noted. Any
+    /// later error is about something else and stays in the status bar.
+    pub(super) fn name_loss_detail(&mut self) {
+        if let Some(notice) = &mut self.audio_health.loss {
+            notice.detail = self.error.clone();
+        }
+    }
+
+    /// Publishing the take adds its outcome to the technical error, which then
+    /// still belongs to the loss.
+    pub(super) fn is_loss_detail(&self, error: Option<&str>) -> bool {
+        let detail = self.audio_health.loss.as_ref();
+        error.is_some() && detail.is_some_and(|notice| notice.detail.as_deref() == error)
+    }
+
     /// Fill in what was kept once the take is published. An explicit Record
     /// or Play ends the notice.
     pub(super) fn update_loss_notice(&mut self) {
@@ -138,14 +148,8 @@ impl Studio {
                 (seconds > 0.0).then(|| (track.name.clone(), seconds))
             })
             .collect();
-        // A refused save is not about the device, so it stays in view.
-        let detail = self
-            .error
-            .clone()
-            .filter(|error| error != FINISH_TAKE_TO_SAVE && error != FINISH_TAKE_TO_COLLECT);
         if let Some(notice) = &mut self.audio_health.loss {
             notice.kept = Some(kept);
-            notice.detail = detail;
         }
     }
 
@@ -207,10 +211,7 @@ impl Studio {
 
     /// Whether the status bar would only repeat the notice in technical words.
     pub(super) fn loss_notice_covers_error(&self) -> bool {
-        self.audio_health
-            .loss
-            .as_ref()
-            .is_some_and(|notice| notice.detail.is_some() && notice.detail == self.error)
+        self.is_loss_detail(self.error.as_deref())
     }
 
     /// The notice, directly above the status bar.
@@ -293,18 +294,19 @@ mod loss_notice_tests {
     use super::*;
 
     #[test]
-    fn a_refused_save_stays_visible_after_a_device_loss() {
+    fn only_the_error_of_the_loss_itself_moves_into_the_notice() {
         let mut studio = Studio::with_sample_rate(48_000);
-        for refusal in [FINISH_TAKE_TO_SAVE, FINISH_TAKE_TO_COLLECT] {
-            studio.note_output_loss("Interface".into(), true);
-            studio.error = Some(refusal.into());
-            studio.update_loss_notice();
-            assert!(studio.audio_health.loss.as_ref().unwrap().kept.is_some());
-            assert!(!studio.loss_notice_covers_error(), "{refusal}");
-        }
         studio.note_output_loss("Interface".into(), true);
         studio.error = Some("the stream stopped".into());
+        studio.name_loss_detail();
         studio.update_loss_notice();
         assert!(studio.loss_notice_covers_error());
+        studio.note_output_loss("Interface".into(), true);
+        studio.error = Some("the stream stopped".into());
+        studio.name_loss_detail();
+        studio.error = Some("autosave warning: the disk is full".into());
+        studio.update_loss_notice();
+        assert!(studio.audio_health.loss.as_ref().unwrap().kept.is_some());
+        assert!(!studio.loss_notice_covers_error());
     }
 }

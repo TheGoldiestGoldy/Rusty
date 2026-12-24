@@ -6,11 +6,12 @@ Main made this change once, on 24 December 2026. A branch that started earlier
 still has the old layout, and git cannot merge the two by itself. For such a
 branch run, from its own clean worktree:
 
+    git fetch origin
     python3 scripts/ui_modules.py port origin/main
 
 It applies the same conversion to the branch and to its starting point, then
 merges main with an ordinary three-way merge. Real conflicts are left for you
-with the usual markers; nothing is committed or pushed.
+to resolve, as after `git merge`; nothing is committed or pushed.
 
     python3 scripts/ui_modules.py convert <folder with studio.rs>
 
@@ -412,8 +413,6 @@ def port(main):
         merged = git(
             "merge-tree",
             "--write-tree",
-            "--name-only",
-            "--no-messages",
             f"--merge-base={converted(base, scratch)}",
             converted(head, scratch),
             main,
@@ -421,14 +420,25 @@ def port(main):
         )
     if merged.returncode not in (0, 1):
         sys.exit(merged.stderr)
-    tree, *conflicts = merged.stdout.split()
+    result, _, messages = merged.stdout.partition("\n\n")
+    tree, *stages = result.splitlines()
     git("merge", "--no-commit", "--no-ff", "-s", "ours", main)
-    git("read-tree", "-m", "-u", "HEAD", tree)
+    placed = git("read-tree", "-m", "-u", "HEAD", tree, check=False)
+    if placed.returncode:
+        git("merge", "--abort")
+        sys.exit(f"Nothing was changed. {placed.stderr}")
+    if stages:
+        # Git must know which files still have a conflict.
+        names = dict.fromkeys(line.split("\t", 1)[1] for line in stages)
+        clear = [f"0 {'0' * 40}\t{name}" for name in names]
+        git("update-index", "--index-info", input="\n".join([*clear, *stages]) + "\n")
     print(f"Merged {main}. Nothing is committed yet.")
-    if conflicts:
-        print("Resolve the conflict markers in:", *conflicts, sep="\n  ")
+    if stages:
+        print(messages.strip())
+        print("Resolve these conflicts and `git add` each file. `git merge --abort` goes back.")
     print("Then run the format, Clippy and test checks, and commit.")
     print("If a name is private now, write `pub(super)` where it is defined.")
+    sys.exit(bool(stages))
 
 
 if __name__ == "__main__":
