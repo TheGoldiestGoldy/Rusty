@@ -59,6 +59,7 @@ pub struct LilvInstance {
     pub pimpl: *mut c_void,
 }
 
+// SAFETY: these follow the declarations in `lilv/lilv.h`.
 #[link(name = "lilv-0")]
 unsafe extern "C" {
     pub fn lilv_world_new() -> *mut LilvWorld;

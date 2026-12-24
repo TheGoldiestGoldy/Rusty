@@ -139,7 +139,7 @@ class PortTests(unittest.TestCase):
 
 
 class UnsafeCommentTests(unittest.TestCase):
-    """Every unsafe block or impl needs a SAFETY comment nearby; the allowance is exact."""
+    """Every unsafe block, impl, trait or extern block needs a SAFETY comment nearby; the allowance is exact."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
@@ -171,6 +171,24 @@ class UnsafeCommentTests(unittest.TestCase):
         self.assertEqual(len(found), 1, found)
         self.assertIn("crates/daw-ui/src/bad.rs", found[0])
         self.assertIn("line 2, 4", found[0])
+
+    def test_reports_an_undocumented_extern_block_and_trait(self):
+        self.write(
+            "crates/daw-ui/src/bad.rs",
+            'unsafe extern "C" {\n    fn f();\n}\n\nunsafe extern {\n    fn g();\n}\n\npub unsafe trait Y {}\n',
+        )
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("line 1, 5, 9", found[0])
+
+    def test_accepts_a_documented_extern_block_and_trait_and_ignores_pointer_types(self):
+        self.write(
+            "crates/daw-ui/src/ok.rs",
+            '// SAFETY: matches the C header.\n#[link(name = "x")]\nunsafe extern "C" {\n    fn f();\n}\n'
+            "// SAFETY: implementors keep the pointer live.\nunsafe trait Y {}\n"
+            '\n\n\n\n\n\ntype F = Option<unsafe extern "C" fn(u32)>;\npub unsafe extern "C" fn h() {}\n',
+        )
+        self.assertEqual(layout.problems(self.root), [])
 
     def test_the_word_outside_a_comment_does_not_count(self):
         self.write("crates/daw-ui/src/bad.rs", 'let s = "SAFETY";\nunsafe { f() }\n')
