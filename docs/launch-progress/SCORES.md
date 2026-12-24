@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 23 DEC 2026 21:14 · LISBON.
+Snapshot: 23 DEC 2026 23:06 · LISBON.
 
-Q01: merged Stop/seek smoothing and interrupted-take recovery; physical AIR capture, device return and listening still open.
+Q06: pointer-targeted drops and native card hot-swap merged; desktop listening, master-strip drop behavior and remaining swap variants open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -17,7 +17,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 03 | Explain real latency and apply buffers safely | — |   |
 | 04 | Close the direct ALSA listening gap | 100% | Owner reported six tracks played without clicks or gaps through direct ALSA on the AIR 192\|6 at 48 kHz and a 128-frame period, installed build bfafd287f82a. This closes the scoped one-machine listening check, not two-machine acceptance. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
 | 05 | Verify the installed editable chain prerequisite | 75% | On matched app and worker 937764449d01, verified Clean Finish and Drum Glue, order and edits, undo, cold reopen, decoded exports, bypass, monitor exclusion, and unchanged impulse peak position. Owner heard both Master audition states cleanly. The separate recipe UI and schema 21 draft and broader listening remain unqualified. [#209](https://github.com/TheGoldiestGoldy/Rusty/pull/209), [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
-| 06 | Close delayed sample import and selection gaps | 85% | 23 Dec 03:35 UTC: installed 7bdf296124b1 with matched manifest per delivery record; private X11 Nautilus drop added a third clip and one Undo restored the original two, with saved reopen. Native Wayland-to-XWayland owner desktop gesture, pointer destination and audible hot-swap remain open. [#247](https://github.com/TheGoldiestGoldy/Rusty/pull/247), [#250](https://github.com/TheGoldiestGoldy/Rusty/pull/250), [#258](https://github.com/TheGoldiestGoldy/Rusty/pull/258), [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-06) |
+| 06 | Close delayed sample import and selection gaps | 92% | 23 Dec 23:06 UTC: #268 merged at beee365 after Rust checks and DevSkim passed on bdef085. Regressions cover pointer-targeted track and Session drops, ordered multiple-file import, built-in effect replacement and one Undo, and sampler readiness and Undo. Agent reported private Wayland-to-XWayland drags; installed owner desktop drag/listening not verified. Master-strip target review finding remains open; external plug-in, MIDI-effect and nested-rack swap unqualified. [#268](https://github.com/TheGoldiestGoldy/Rusty/pull/268), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51456111580), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/pull/268#discussion_r5039485600), [#258](https://github.com/TheGoldiestGoldy/Rusty/pull/258) |
 | 07 | Edit selected notes and zoom pitch rows | — |   |
 | 08 | Reproduce mixed CLAP and LV2 export | — |   |
 

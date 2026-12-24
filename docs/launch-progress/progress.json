@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 21:14  /  LISBON",
-  "note": "Q01: merged Stop/seek smoothing and interrupted-take recovery; physical AIR capture, device return and listening still open.",
+  "asof": "23 DEC 2026 23:06  /  LISBON",
+  "note": "Q06: pointer-targeted drops and native card hot-swap merged; desktop listening, master-strip drop behavior and remaining swap variants open.",
   "groups": [
     [
       "First session",
@@ -104,15 +104,19 @@
             [
               11,
               10
+            ],
+            [
+              13,
+              7
             ]
           ],
           "unscored": false,
-          "evidence": "23 Dec 03:35 UTC: installed 7bdf296124b1 with matched manifest per delivery record; private X11 Nautilus drop added a third clip and one Undo restored the original two, with saved reopen. Native Wayland-to-XWayland owner desktop gesture, pointer destination and audible hot-swap remain open.",
+          "evidence": "23 Dec 23:06 UTC: #268 merged at beee365 after Rust checks and DevSkim passed on bdef085. Regressions cover pointer-targeted track and Session drops, ordered multiple-file import, built-in effect replacement and one Undo, and sampler readiness and Undo. Agent reported private Wayland-to-XWayland drags; installed owner desktop drag/listening not verified. Master-strip target review finding remains open; external plug-in, MIDI-effect and nested-rack swap unqualified.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/247",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/250",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/258",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-06"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/268",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51456111580",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/268#discussion_r5039485600",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/258"
           ]
         },
         {
@@ -1389,6 +1393,11 @@
       "23 DEC 21:14 · TAKES",
       "#8798d1",
       "2026-12-23T21:14:13+00:00"
+    ],
+    [
+      "23 DEC 23:06 · DROP/SWAP",
+      "#8d9abf",
+      "2026-12-23T23:06:19+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1404,10 +1413,12 @@
     "#aab5e0",
     "#67b7a5",
     "#9e81cb",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    12
+    12,
+    13
   ],
-  "rendered_at": "2026-12-23T21:15:46.884245+00:00"
+  "rendered_at": "2026-12-23T23:07:40.126150+00:00"
 }
