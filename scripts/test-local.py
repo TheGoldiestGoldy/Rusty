@@ -71,7 +71,11 @@ def run(program, *arguments):
         # With nothing noted the program never ran to an end: always a failure.
         code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1
         output.seek(0)
-        return code, output.read().decode(errors="replace")
+        printed = output.read().decode(errors="replace")
+        # A test program that stops early can still exit with success.
+        if not code and not re.search(r"^test result: ", printed, re.M):
+            code = 1
+        return code, printed
 
 
 def main():
