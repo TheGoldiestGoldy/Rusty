@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Drum step drags stay in view
+
+- Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.
+
 ## 24 December 2026 · Plug-in parameter searches stay with their device
 
 - Each plug-in card keeps its own search, focus and scroll position when you reorder, close or reopen the card. Removing or replacing a plug-in discards its search. Searches are not saved to the project.
