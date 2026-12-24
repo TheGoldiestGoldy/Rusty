@@ -434,8 +434,8 @@ fn refuse_huge_numbers(bytes: &[u8]) -> Result<(), String> {
                 if (number.len() > 38 || number.contains(&b'e') || number.contains(&b'E'))
                     && std::str::from_utf8(number)
                         .ok()
-                        .and_then(|number| number.parse::<f64>().ok())
-                        .is_some_and(|number| number.abs() > f64::from(f32::MAX))
+                        .and_then(|number| number.parse::<f32>().ok())
+                        .is_some_and(f32::is_infinite)
                 {
                     return Err("Invalid project: a number is out of range".into());
                 }
@@ -462,17 +462,22 @@ pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, Strin
 /// thread from shared track snapshots.
 pub fn versioned_json(value: Value, pretty: bool) -> Result<Vec<u8>, String> {
     let value = versioned_value(value)?;
-    // A value that is not a number is written as `null`. Find that out now,
-    // while the last good file is still on disk.
-    Project::deserialize(&value).map_err(|error| {
-        format!("Not saved, because the file could not be opened again: {error}")
-    })?;
-    if pretty {
+    let bytes = if pretty {
         serde_json::to_vec_pretty(&value)
     } else {
         serde_json::to_vec(&value)
     }
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    check_readable(&bytes)?;
+    Ok(bytes)
+}
+
+/// A value that is not a number is written as `null`, which most fields
+/// cannot read. Find that out while the last good file is still on disk.
+pub(crate) fn check_readable(bytes: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<Project>(bytes)
+        .map(drop)
+        .map_err(|error| format!("Not saved, because the file could not be opened again: {error}"))
 }
 
 /// Stamp a serialized project object with the current schema version.

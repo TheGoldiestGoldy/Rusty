@@ -6433,8 +6433,7 @@ impl Studio {
             self.master_focus = None;
         }
         let selection = self.editor_selection();
-        let had_input =
-            answered || ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
+        let had_input = answered || ctx.input(|i| !i.events.is_empty() || i.pointer.any_released());
         self.history
             .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.

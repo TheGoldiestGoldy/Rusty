@@ -315,14 +315,29 @@ fn presets_with_impossible_values_never_panic() {
 
 #[test]
 fn a_project_that_could_not_be_opened_again_is_not_written() {
+    // Save and autosave write a snapshot; templates write the project.
+    let save = |project: &daw_core::Project| {
+        let snapshot = daw_core::ProjectSnapshot::new(project).to_json(false);
+        assert_eq!(snapshot.is_ok(), project_to_json(project, false).is_ok());
+        snapshot
+    };
     let mut project = daw_core::Project::new("song", daw_core::Tempo::from_bpm(120.0).unwrap());
-    project.metronome_volume = f32::NAN;
-    let error = project_to_json(&project, false).unwrap_err();
-    assert!(error.starts_with("Not saved"), "{error}");
-    project.metronome_volume = 0.5;
-    let saved = String::from_utf8(project_to_json(&project, false).unwrap()).unwrap();
-    assert!(saved.contains("\"metronome_volume\":0.5"), "{saved}");
-    let huge = saved.replace("\"metronome_volume\":0.5", "\"metronome_volume\":1e39");
+    let mut track = daw_core::Track::new(1, "Audio", daw_core::TrackKind::Audio);
+    track.volume = f32::NAN;
+    project.tracks.push(track);
+    assert!(save(&project).unwrap_err().starts_with("Not saved"));
+    project.tracks[0].volume = 0.5;
+    project.metronome_volume = f32::INFINITY;
+    assert!(save(&project).unwrap_err().starts_with("Not saved"));
+    project.metronome_volume = f32::MAX;
+    let saved = String::from_utf8(save(&project).unwrap()).unwrap();
+    assert!(
+        load_project_bytes(saved.as_bytes()).is_ok(),
+        "the largest number is a number"
+    );
+    let mut huge: Value = serde_json::from_str(&saved).unwrap();
+    huge["metronome_volume"] = Value::from(1e39);
+    let huge = huge.to_string();
     let error = load_project_bytes(huge.as_bytes()).err().unwrap();
     assert!(error.contains("out of range"), "{error}");
 }
