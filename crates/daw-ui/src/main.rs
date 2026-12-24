@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod crash_log;
 mod file_drag;
 mod file_window;
 mod midi_clock_out;
@@ -171,6 +172,7 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    crash_log::install(rusty_full_version());
     if let Ok(exe) = std::env::current_exe() {
         daw_engine::driver::set_jack_control_executable(exe);
     }

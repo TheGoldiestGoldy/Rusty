@@ -4975,10 +4975,12 @@ impl Studio {
                 let path = path.clone();
                 self.save_project_to(path, None);
             }
-            _ => self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
-                Ok(path) => studio.ask_to_copy_media(path),
-                Err(error) => studio.error = Some(error),
-            }),
+            _ => {
+                self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
+                    Ok(path) => studio.ask_to_copy_media(path),
+                    Err(error) => studio.error = Some(error),
+                })
+            }
         }
     }
 

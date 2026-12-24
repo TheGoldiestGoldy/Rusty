@@ -308,6 +308,7 @@ fn v3_to_v4(mut value: Value) -> Result<Value, String> {
 
 /// Parse, migrate and deserialize a project file.
 pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
+    refuse_huge_numbers(bytes)?;
     // Fast path: a current file deserializes straight into `Project`
     // without building a JSON tree. Anything else (older, newer, or a file
     // the current model cannot read directly) takes the migration path.
@@ -408,6 +409,43 @@ fn sampler_warnings(project: &mut Project) -> Vec<String> {
     }
 }
 
+/// A number above the `f32` range reads as infinity. It would then be saved
+/// as `null`, and that file could not be opened again.
+fn refuse_huge_numbers(bytes: &[u8]) -> Result<(), String> {
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                while at < bytes.len()
+                    && matches!(bytes[at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    at += 1;
+                }
+                let number = &bytes[start..at];
+                // Ordinary numbers are too short to be huge without an exponent.
+                if (number.len() > 38 || number.contains(&b'e') || number.contains(&b'E'))
+                    && std::str::from_utf8(number)
+                        .ok()
+                        .and_then(|number| number.parse::<f64>().ok())
+                        .is_some_and(|number| number.abs() > f64::from(f32::MAX))
+                {
+                    return Err("Invalid project: a number is out of range".into());
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    Ok(())
+}
+
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
     project.tracks.iter().try_for_each(|track| {
         track.validate_warp_maps()?;
@@ -424,6 +462,11 @@ pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, Strin
 /// thread from shared track snapshots.
 pub fn versioned_json(value: Value, pretty: bool) -> Result<Vec<u8>, String> {
     let value = versioned_value(value)?;
+    // A value that is not a number is written as `null`. Find that out now,
+    // while the last good file is still on disk.
+    Project::deserialize(&value).map_err(|error| {
+        format!("Not saved, because the file could not be opened again: {error}")
+    })?;
     if pretty {
         serde_json::to_vec_pretty(&value)
     } else {

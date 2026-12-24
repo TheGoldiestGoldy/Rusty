@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Damaged files and a crash log
+
+- Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.
+- A project with an impossibly large number is refused with a clear message when you open it.
+- After an internal failure, `~/.cache/rusty/crash.log` holds the version, time, place and message. It stays on your computer.
+
 ## 24 December 2026 · File windows no longer stop the interface
 
 - While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
