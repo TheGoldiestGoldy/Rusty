@@ -593,6 +593,10 @@ impl Studio {
                         None
                     }
                 }),
+            // Tests play into ALSA's null output, which never waits as a sound
+            // card does. With real-time priority its callback would keep a
+            // processor to itself and hold up the threads under test.
+            promote_realtime: !cfg!(test),
             ..DriverConfig::default()
         }
     }
