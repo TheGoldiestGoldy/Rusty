@@ -594,6 +594,73 @@ mod input_monitor_tests {
         }
     }
 
+    #[test]
+    fn i2_staged_auto_device_change_retires_mon_before_rebinding() {
+        let (mut studio, dir, discovery) = studio("staged-auto");
+        studio.project.tracks[0].record_input = None;
+        studio.project.tracks[0].record_input_id = None;
+        studio.project.tracks[0].armed = true;
+        studio.selected_track = Some(1);
+        studio.toggle_input_monitor(1);
+        assert!(studio.input_monitored(1));
+        studio.note_auto_inputs();
+        let other = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.other"),
+            label: "Other".into(),
+            channels: 2,
+        };
+        // Discovery completes after MON was enabled, but before this poll.
+        discovery.send(Ok(vec![other.clone()])).unwrap();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.poll_track_input(ctx));
+        assert_eq!(studio.track_capture_settings(Some(1)).unwrap().0.id, other.id);
+        assert!(!studio.input_monitored(1), "MON must turn off in the same poll before the replacement can feed audio");
+        assert!(studio.auto_input_changed(&[1]), "Record still requires confirmation");
+        assert!(!studio.auto_input_changed(&[1]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn i3_successful_missing_input_retires_idle_probe_but_failed_discovery_does_not() {
+        for missing_channel in [false, true] {
+            let (mut studio, dir, discovery) = studio("staged-missing");
+            studio.project.tracks[0].armed = true;
+            studio.selected_track = Some(1);
+            if missing_channel {
+                studio.project.tracks[0].record_input_channels = RecordInputChannels::Mono2;
+            }
+            let channels = InputChannelMap::Mono(usize::from(missing_channel));
+            studio.input_probes.insert(1, InputProbe {
+                source_id: air().id,
+                channels,
+                rate: RATE,
+                input: Err("existing probe".into()),
+                attempted_at: Instant::now(),
+            });
+            let ctx = egui::Context::default();
+            discovery.send(Err("enumeration failed".into())).unwrap();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| studio.poll_track_input(ctx));
+            assert!(studio.input_probes.contains_key(&1), "failed discovery is not proof of disconnection");
+
+            let (sender, receiver) = std::sync::mpsc::channel();
+            studio.capture_refresh = Some(receiver);
+            let mut other = air();
+            if missing_channel {
+                other.channels = 1;
+            } else {
+                // A same-label source must never substitute for the saved id.
+                other.id = cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.other");
+            }
+            sender.send(Ok(vec![other])).unwrap();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| studio.poll_track_input(ctx));
+            assert!(studio.track_capture_settings(Some(1)).is_err());
+            assert!(!studio.input_probes.contains_key(&1), "successful discovery proved the old route unavailable");
+            assert!(matches!(studio.track_input_status(1), TrackInputStatus::Unavailable(_)));
+            assert_eq!(studio.project.tracks[0].record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Writes the owner's Queue 02 test song through the app's own save code.
     #[test]
     #[ignore = "writes a test project; set RUSTY_Q02_PROJECT_DIR"]
