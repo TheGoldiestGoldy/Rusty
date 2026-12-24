@@ -2591,8 +2591,14 @@ impl Studio {
                         continue;
                     }
                     let prepared = if plugin_mode == PluginGraphMode::Offline {
-                        prepare_offline_plugin(insert, self.sample_rate, false)
-                            .map_err(PluginActivationFailure::from)
+                        Self::prepare_offline_insert(
+                            insert,
+                            group.id,
+                            index,
+                            node_id,
+                            false,
+                            self.sample_rate,
+                        )
                     } else {
                         Self::prepare_live_insert(
                             &mut previous_runtimes,
@@ -2977,8 +2983,14 @@ impl Studio {
                             && self.plugin_manager.blocked_reason(&insert.bundle).is_none()
                         {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                prepare_offline_plugin(insert, self.sample_rate, true)
-                                    .map_err(PluginActivationFailure::from)
+                                Self::prepare_offline_insert(
+                                    insert,
+                                    track.id,
+                                    index,
+                                    id,
+                                    true,
+                                    self.sample_rate,
+                                )
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
@@ -3036,8 +3048,14 @@ impl Studio {
                                     continue;
                                 }
                                 let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                    prepare_offline_plugin(insert, self.sample_rate, false)
-                                        .map_err(PluginActivationFailure::from)
+                                    Self::prepare_offline_insert(
+                                        insert,
+                                        track.id,
+                                        index,
+                                        id,
+                                        false,
+                                        self.sample_rate,
+                                    )
                                 } else {
                                     Self::prepare_live_insert(
                                         &mut previous_runtimes,
@@ -3205,8 +3223,14 @@ impl Studio {
                                 continue;
                             }
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                prepare_offline_plugin(insert, self.sample_rate, false)
-                                    .map_err(PluginActivationFailure::from)
+                                Self::prepare_offline_insert(
+                                    insert,
+                                    track.id,
+                                    index,
+                                    node_id,
+                                    false,
+                                    self.sample_rate,
+                                )
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
@@ -4812,6 +4836,24 @@ impl Studio {
         if keep_control {
             controls.insert((track, index), key);
         }
+    }
+
+    /// Offline workers are always fresh, but still need distinct registration
+    /// keys so later inserts cannot replace earlier workers before rendering.
+    fn prepare_offline_insert(
+        insert: &ClapLiveInsert,
+        track: u64,
+        index: usize,
+        node_id: u32,
+        instrument: bool,
+        rate: u32,
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
+    {
+        let (mut effect, control, mut runtime) = prepare_offline_plugin(insert, rate, instrument)?;
+        let key = live_adoption_key(insert, track, index, node_id, rate);
+        effect.set_runtime_key(key);
+        runtime.adoption_key = key;
+        Ok((effect, control, runtime))
     }
 
     /// Prepare the realtime effect for one insert, adopting the still-running
