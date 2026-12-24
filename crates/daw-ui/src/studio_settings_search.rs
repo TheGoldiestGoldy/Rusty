@@ -63,7 +63,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (
             Audio,
             "stream status",
-            "check the live backend, sample rate, buffer, output delay and dropouts (xruns).",
+            "check the live backend, rate, buffer duration, predicted output delay and dropouts (xruns). not measured round-trip latency.",
         ),
         (
             Audio,

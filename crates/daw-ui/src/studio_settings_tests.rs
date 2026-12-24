@@ -421,3 +421,88 @@ fn existing_tutorial_marker_is_left_alone_by_settings() {
     assert_eq!(fs::read(config.join("tutorial-seen")).unwrap(), b"1");
     fs::remove_dir_all(config).unwrap();
 }
+
+fn latency_stream_info(negotiated: Option<u32>) -> daw_engine::driver::DriverInfo {
+    use daw_engine::driver::BufferSelection;
+    daw_engine::driver::DriverInfo {
+        backend: "Alsa".into(),
+        device: "test".into(),
+        device_id: "alsa:test".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        physical_output_channels: 2,
+        requested_fixed_buffer_frames: Some(128),
+        buffer_selection: BufferSelection::Fixed,
+        negotiated_buffer_frames: negotiated,
+        jack_buffer_frames_at_open: None,
+        jack_route: None,
+        rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+        render_workers: 0,
+    }
+}
+
+#[test]
+fn stream_status_labels_prediction_not_round_trip() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .predicted_playback_delay_us
+        .store(8100, Ordering::Relaxed);
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(256, Ordering::Relaxed);
+    telemetry
+        .health
+        .callback_frames_min
+        .store(128, Ordering::Relaxed);
+    telemetry
+        .health
+        .callback_frames_max
+        .store(256, Ordering::Relaxed);
+    telemetry.health.backend_xruns.store(3, Ordering::Relaxed);
+    telemetry.health.timing_gaps.store(4, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 32, false);
+    assert!(line.contains("PREDICTED OUTPUT 8.1 MS"), "{line}");
+    assert!(line.contains("set 32, asked 128"), "{line}");
+    assert!(line.contains("backend 256"), "{line}");
+    assert!(line.contains("callback 128-256"), "{line}");
+    assert!(line.contains("XRUN 3 · GAPS 4"), "{line}");
+}
+
+#[test]
+fn stream_status_distinguishes_callback_backend_and_saved_blocks() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(512, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, false);
+    assert!(line.contains("CALLBACK BLOCK 10.7 MS"), "{line}");
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(0, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, false);
+    assert!(line.contains("BACKEND BUFFER 5.3 MS"), "{line}");
+    let line = stream_status_metrics(&latency_stream_info(None), &telemetry, 128, false);
+    assert!(line.contains("SET BUFFER 2.7 MS"), "{line}");
+}
+
+#[test]
+fn stream_status_does_not_present_stale_prediction_as_live() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .predicted_playback_delay_us
+        .store(8100, Ordering::Relaxed);
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(256, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, true);
+    assert!(line.contains("LAST PREDICTED OUTPUT 8.1 MS"), "{line}");
+    telemetry
+        .predicted_playback_delay_us
+        .store(0, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, true);
+    assert!(line.contains("LAST CALLBACK BLOCK 5.3 MS"), "{line}");
+}
