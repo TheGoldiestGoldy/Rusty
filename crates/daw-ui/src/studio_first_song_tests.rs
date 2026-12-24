@@ -163,7 +163,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     studio.marker_rename = Some((1, "old marker".into()));
     studio.piano_keyboard_focus = true;
     studio.piano_note_owned = true;
-    studio.track_meters.insert(1, EgMeter::default());
+    studio.meters.set_track(1, EgMeter::default());
     let (_render_tx, render_rx) = std::sync::mpsc::channel();
     studio.plugin_job = Some(render_rx);
     studio.new_project_request(NewProjectTarget::Blank);
@@ -195,7 +195,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     assert_eq!(studio.selected_tracks, vec![1]);
     assert!(!studio.piano_keyboard_focus);
     assert!(!studio.piano_note_owned);
-    assert!(studio.track_meters.is_empty());
+    assert!(studio.meters.has_no_tracks());
     assert!(
         studio.plugin_job.is_none(),
         "old render cannot target the new project"

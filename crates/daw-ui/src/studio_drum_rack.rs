@@ -1530,10 +1530,10 @@ impl Studio {
                 painter.rect_filled(scope_rect, 2.0, EG_VOID);
                 painter.rect_stroke(scope_rect, 2.0, Stroke::new(1.5_f32, EG_LINE2),
                     egui::StrokeKind::Inside);
-                let live = ui.ctx().style().animation_time > 0.0 && (self.playing || !self.master_meters_idle());
+                let live = ui.ctx().style().animation_time > 0.0 && (self.playing || !self.meters.master_idle());
                 self.refresh_master_scope(scope_rect.width().round() as usize, live);
                 let inner = scope_rect.shrink2(Vec2::new(3.0, 8.0));
-                eg_scope(&painter, inner, &self.scope_samples);
+                eg_scope(&painter, inner, self.meters.scope());
                 eg_scanlines(&painter, inner);
                 painter.text(scope_rect.left_top() + Vec2::new(4.0, 3.0),
                     egui::Align2::LEFT_TOP, "OUT · SCOPE", eg_mono(7.5), EG_ASH);

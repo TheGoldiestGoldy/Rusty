@@ -1151,8 +1151,8 @@ impl Studio {
         let focused_slot = self.session_slot;
         let active = &self.session_active;
         let meters = &self.session_meters;
-        let track_meters = self.track_meters.clone();
-        let master_meter = self.master_meter_mono();
+        let track_meters = &self.meters;
+        let master_meter = self.meters.master_mono();
 
         egui::ScrollArea::both()
             .id_salt("slate_session_surface")
@@ -1217,7 +1217,7 @@ impl Studio {
                         eg_mono(9.0), if is_selected_track { EG_EMBER } else { EG_ASH });
                     eg_segment_meter(&painter, Rect::from_min_size(
                         header.min + Vec2::new(12.0, 45.0), Vec2::new(track_w - 65.0, 4.0)),
-                        track_meters.get(&track.id).copied().unwrap_or_default(), 24, false);
+                        track_meters.track(track.id), 24, false);
                     let track_id = track.id;
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 87.0, 25.0), Vec2::new(24.0, 22.0)),
