@@ -34,6 +34,69 @@ pub(super) enum TempoLaneEdit {
     Meter(u32, TimeSignature),
 }
 
+/// Wheel input previews the opening tempo until the gesture is idle. No
+/// audio/recording clock sees this proposed value until a single commit.
+const TEMPO_WHEEL_IDLE: f64 = 0.18;
+
+#[derive(Clone, Copy)]
+struct TempoWheelPreview {
+    project: u64,
+    playback: u64,
+    transport: u64,
+    playing: bool,
+    original: Tempo,
+    bpm: f64,
+    deadline: f64,
+}
+
+impl TempoWheelPreview {
+    fn new(studio: &Studio, now: f64) -> Self {
+        let original = studio
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .unwrap_or_default();
+        Self {
+            project: studio.project_generation,
+            playback: studio.playback_instance,
+            transport: studio.transport_context_revision,
+            playing: studio.playing,
+            original,
+            bpm: original.bpm(),
+            deadline: now + TEMPO_WHEEL_IDLE,
+        }
+    }
+
+    fn rounded_bpm(self) -> f64 {
+        (self.bpm * 20.0).round() / 20.0
+    }
+
+    fn matches(self, studio: &Studio) -> bool {
+        self.project == studio.project_generation
+            && self.playback == studio.playback_instance
+            && self.transport == studio.transport_context_revision
+            && self.playing == studio.playing
+            && studio.recorder.is_none()
+            && studio.midi_take.is_none()
+            && studio.session_performance.is_none()
+            && !studio.waiting_for_record_start()
+            && studio.project.tempo_map.tempo_at(MusicalTime::ZERO).ok() == Some(self.original)
+    }
+
+    fn commit(self, studio: &mut Studio) -> bool {
+        let Ok(next) = Tempo::from_bpm(self.rounded_bpm()) else {
+            return false;
+        };
+        if next == self.original || !self.matches(studio) {
+            return false;
+        }
+        let _ = studio.project.tempo_map.insert(MusicalTime::ZERO, next);
+        studio.dirty = true;
+        studio.note_recording_plan_changed();
+        true
+    }
+}
+
 /// ctx-memory key of the frozen snap while a tempo point is being dragged.
 const TEMPO_DRAG_FROZEN: &str = "arrangement_tempo_drag_frozen";
 
@@ -929,6 +992,19 @@ impl Studio {
 
     pub(super) fn studio_transport(&mut self, ctx: &egui::Context) {
         let mut action: Option<&'static str> = None;
+        let wheel_id = egui::Id::new("tempo_lcd_wheel_preview");
+        let now = ctx.input(|i| i.time);
+        let mut wheel_preview = ctx.data_mut(|data| {
+            let pending = data.get_temp::<TempoWheelPreview>(wheel_id);
+            data.remove::<TempoWheelPreview>(wheel_id);
+            pending
+        });
+        // Keyboard/MIDI actions and project replacement may happen before the
+        // top bar draws. Never apply a stale preview to their new clock/take.
+        let mut canceled_wheel = wheel_preview.is_some_and(|p| !p.matches(self));
+        if canceled_wheel {
+            wheel_preview = None;
+        }
         egui::TopBottomPanel::top("slate_main_transport")
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
@@ -1125,38 +1201,42 @@ impl Studio {
                     eg_scanlines(&painter, lcd);
                     lcd_response.help("POSITION", "playhead position in bars and in time.");
                     // Tempo LCD: drag or wheel the opening BPM up/down.
-                    let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick))
+                    let playback_bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick))
                         .unwrap_or(120.0);
+                    let bpm = wheel_preview.map_or(playback_bpm, |p| p.rounded_bpm());
                     let (tempo_rect, _) = ui.allocate_exact_size(Vec2::new(metrics.tempo_lcd, 46.0), Sense::hover());
                     let painter = ui.painter_at(tempo_rect);
                     eg_lcd_backdrop(&painter, tempo_rect);
                     eg_label(&painter, tempo_rect.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
-                        "tempo", EG_EMBER.gamma_multiply(0.45));
+                        if wheel_preview.is_some() { "opening" } else { "tempo" }, EG_EMBER.gamma_multiply(0.45));
                     eg_dot_matrix(&painter, tempo_rect.left_top() + Vec2::new(10.0, 17.0),
                         &format!("{bpm:5.1}").replace(' ', "0"), metrics.tempo_pitch, EG_EMBER, true);
                     eg_scanlines(&painter, tempo_rect);
                     let tempo_response = ui.interact(tempo_rect, egui::Id::new("tempo_lcd_bpm"),
                         if recording { Sense::hover() } else { Sense::click_and_drag() })
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                        .help("TEMPO", "displays the playhead tempo. drag or scroll to edit the opening bpm. wheel: 1 bpm per notch; shift: 0.1 bpm or fine drag.");
-                    let dragging = tempo_response.dragged();
-                    let wheel = if !recording && !ui.input(|i| i.pointer.any_down() || i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
+                        .help("TEMPO", "displays the playhead tempo. drag or scroll to edit the opening bpm. wheel previews opening tempo until you pause scrolling: 1 bpm per notch; shift: 0.1 bpm or fine drag.");
+                    let wheel = if action.is_none() && !recording && !self.waiting_for_record_start()
+                        && !ui.input(|i| i.pointer.any_down() || i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
                         f64::from(eg_wheel_nudge_by(ui, &tempo_response, 0.0, 1.0, 0.1))
                     } else { 0.0 };
-                    if !recording && (dragging || wheel != 0.0) {
+                    if wheel.is_finite() && wheel != 0.0 {
+                        let pending = wheel_preview.get_or_insert_with(|| TempoWheelPreview::new(self, now));
+                        // Preserve sub-step precision across trackpad frames.
+                        pending.bpm = (pending.bpm + wheel).clamp(20.0, 300.0);
+                        pending.deadline = now + TEMPO_WHEEL_IDLE;
+                        ctx.request_repaint();
+                    }
+                    if !recording && tempo_response.dragged() {
                         let fine = ui.input(|i| i.modifiers.shift);
                         let opening = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                             .map_or(120.0, |tempo| tempo.bpm());
-                        let delta = if dragging {
-                            -f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 }
-                        } else { wheel };
-                        let next = (opening + delta).clamp(20.0, 300.0);
-                        if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0)
-                            && self.project.tempo_map.tempo_at(MusicalTime::ZERO).ok() != Some(tempo) {
+                        let next = (opening - f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 })
+                            .clamp(20.0, 300.0);
+                        if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0) {
                             let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
                             self.dirty = true;
                             self.note_recording_plan_changed();
-                            if wheel != 0.0 { action = Some("refresh"); }
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
@@ -1462,7 +1542,32 @@ impl Studio {
                     });
                 }
             });
+        if let Some(pending) = wheel_preview {
+            if !pending.matches(self) {
+                canceled_wheel = true;
+            } else if matches!(action, Some("play" | "pause" | "stop")) {
+                // That transport action applies the current project/clock;
+                // avoid restarting as well as dispatching the action.
+                pending.commit(self);
+            } else if action.is_some() {
+                // Record and other actions that may own an existing clock or
+                // replace the project must use the last committed tempo.
+                canceled_wheel = true;
+            } else if now >= pending.deadline && !ctx.input(|i| i.pointer.any_down()) {
+                if pending.commit(self) {
+                    action = Some("refresh");
+                }
+            } else {
+                ctx.data_mut(|data| data.insert_temp(wheel_id, pending));
+                ctx.request_repaint_after(Duration::from_secs_f64(
+                    (pending.deadline - now).max(0.016),
+                ));
+            }
+        }
         self.menu_action(action);
+        if canceled_wheel {
+            self.status.push_str(" • tempo scroll preview canceled");
+        }
     }
 
     pub(super) fn return_to_start_action(&mut self) -> Option<&'static str> {

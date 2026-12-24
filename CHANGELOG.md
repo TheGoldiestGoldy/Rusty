@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Damaged audio files
+
+- A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
+- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+
 ## 24 December 2026 · Drum step drags stay in view
 
 - Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.
@@ -38,6 +44,10 @@
 - When several armed tracks record together, every one of them draws its take while it grows.
 - Recover Session says why a session can't be recovered and what you can still open.
 
+## 24 December 2026 · Quick drum step edits undo separately
+
+- Two rapid clicks on a drum step now apply in order, even when both arrive together. Each completed grid paint stroke is one Undo step, without ending a separate tempo or text edit.
+
 ## 24 December 2026 · Clearer audio latency status
 
 - Audio Settings labels the predicted output delay separately from callback, backend or saved buffer duration. A stalled stream marks its last readings. None of these numbers is a measured round trip; the existing recording correction is separate.
@@ -48,7 +58,7 @@
 
 ## 24 December 2026 · Scroll to adjust the opening tempo
 
-- Hover over the TEMPO display and scroll to change the opening tempo by 1 BPM per notch; hold Shift for 0.1 BPM. The display still follows the playhead, and later tempo points and recording locks are unchanged.
+- Hover over TEMPO and scroll to preview the opening tempo by 1 BPM per notch; hold Shift for 0.1 BPM. The preview applies once scrolling stops, without changing recording clocks mid-gesture.
 
 ## 23 December 2026 · Drop where you release, swap from the device
 

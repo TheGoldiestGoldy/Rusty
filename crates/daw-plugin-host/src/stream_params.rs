@@ -79,3 +79,7 @@ impl Reported {
         self.values.get(&id).is_none_or(|old| *old != value)
     }
 }
+
+#[cfg(test)]
+#[path = "stream_params_hostile_tests.rs"]
+mod hostile_tests;

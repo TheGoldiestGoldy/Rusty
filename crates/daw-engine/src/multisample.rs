@@ -294,7 +294,9 @@ fn wav_loop_points(path: &Path) -> Option<(u64, u64)> {
 
 /// Decode a sample file to interleaved i16 at its own rate.
 pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
-    decode_with_symphonia(path).or_else(|error| {
+    let decoded = crate::audio_file::contained(|| decode_with_symphonia(path))
+        .unwrap_or_else(|error| Err(format!("{}: {error}", path.display())));
+    decoded.or_else(|error| {
         let is_wav = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
