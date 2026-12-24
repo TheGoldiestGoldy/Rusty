@@ -38,6 +38,14 @@ impl Folder {
         self.0.join("started")
     }
 
+    fn hold(&self) -> PathBuf {
+        self.0.join("hold")
+    }
+
+    fn release(&self) {
+        fs::remove_file(self.hold()).unwrap();
+    }
+
     fn pids(&self) -> Vec<u32> {
         fs::read_to_string(self.log())
             .unwrap_or_default()
@@ -328,4 +336,360 @@ fn every_worker_the_compile_needs_is_started_ahead() {
     let compiled = studio.compiled_graph();
     assert!(compiled.is_ok(), "{:?}", compiled.err());
     assert_eq!(folder.pids().len(), 5, "the compile started one itself");
+}
+
+/// The real test plug-in, which answers only once the folder is
+/// released. No test has to guess how long a start takes.
+fn held(folder: &Folder, clap: &Path, name: &str) -> PathBuf {
+    fs::write(folder.hold(), "").unwrap();
+    let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+    folder.bundle(
+        name,
+        &format!(
+            "shift 2; while [ -e '{}' ]; do sleep 0.02; done; exec '{worker}' \"$mode\" '{}' \"$@\"",
+            folder.hold().display(),
+            clap.display()
+        ),
+    )
+}
+
+/// One frame while automation moves every running plug-in.
+fn automated_frame(studio: &mut Studio, ctx: &egui::Context) {
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    let value = (STEP.fetch_add(1, Ordering::Relaxed) % 97) as f64 / 97.0;
+    for runtime in studio.live_plugin_runtimes.values() {
+        runtime.control.set_param(7, value);
+        runtime.control.mark_state_dirty();
+    }
+    std::thread::sleep(Duration::from_millis(2));
+    studio.poll_publication_live_rebuild();
+    studio.poll_plugin_starts(ctx);
+}
+
+fn frames_until(studio: &mut Studio, what: &str, done: impl Fn(&Studio) -> bool) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(studio) {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {:?} {}",
+            studio.error,
+            studio.status
+        );
+        automated_frame(studio, &ctx);
+    }
+}
+
+/// The Arrangement playing one running plug-in on track 1, and an armed MIDI
+/// track 2 with an empty Session slot in scene 30.
+fn playing_studio(folder: &Folder, clap: &Path) -> Studio {
+    let bundle = held(folder, clap, "running");
+    folder.release();
+    let mut studio = studio_with(vec![insert(bundle)]);
+    studio.backend = Backend::Alsa;
+    studio.computer_keyboard = true;
+    let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+    keys.armed = true;
+    studio.project.tracks.push(keys);
+    studio.next_id = 100;
+    studio.project.session = Some(daw_core::session::Session {
+        scenes: vec![30],
+        ..Default::default()
+    });
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(
+        studio.playing && studio.driver.is_some(),
+        "{:?}",
+        studio.error
+    );
+    assert_eq!(studio.live_plugin_runtimes.len(), 1);
+    assert_eq!(folder.pids().len(), 1);
+    studio
+}
+
+#[test]
+fn publication_finishes_while_automation_moves_a_running_plugin() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        for full in [false, true] {
+            let folder = Folder::new();
+            let mut studio = playing_studio(&folder, &clap);
+            let compiles = studio.graph_compiles;
+            if full {
+                assert!(studio.schedule_publication_full_restart(None, None, None));
+            } else {
+                studio.publication_refresh_pending = Some(PendingPublicationRefresh::default());
+                studio.schedule_publication_live_rebuild(None);
+                assert!(studio.publication_rebuild_job.is_some());
+            }
+            frames_until(&mut studio, "publication never finished", |studio| {
+                studio.graph_compiles > compiles && studio.publication_rebuild_job.is_none()
+            });
+            assert!(studio.playing && studio.publication_failure.is_none());
+            // A live refresh keeps the worker, a restart starts one new one.
+            assert_eq!(folder.pids().len(), 1 + usize::from(full));
+            assert_eq!(studio.live_plugin_runtimes.len(), 1);
+        }
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_session_take_starts_once_while_automation_moves_a_running_plugin() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let ctx = egui::Context::default();
+        let mut studio = playing_studio(&folder, &clap);
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        assert!(studio.plugin_starts.pending().is_some());
+        wait_until("the worker never started", || folder.pids().len() == 2);
+        for _ in 0..10 {
+            automated_frame(&mut studio, &ctx);
+        }
+        // Saving the project while waiting captures the moved state too.
+        studio.capture_live_plugin_states(None);
+        folder.release();
+        frames_until(&mut studio, "the take never started", |studio| {
+            studio.midi_take.is_some()
+        });
+        assert_eq!(folder.pids().len(), 2, "a worker was started again");
+        assert!(studio.plugin_starts.pending().is_none());
+        studio.cancel_session_take();
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_live_edit_keeps_the_sound_until_its_plugin_is_ready() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_studio(&folder, &clap);
+        let compiles = studio.graph_compiles;
+        let mut added = insert(held(&folder, &clap, "added"));
+        added.uid = 77;
+        studio.project.tracks[0].live_inserts.push(added);
+        studio.restart_for_edit();
+        assert!(studio.playing && studio.driver.is_some());
+        assert_eq!(studio.status, STARTING);
+        // Publication work that is dropped meanwhile must not take the edit
+        // with it.
+        studio.publication_refresh_pending = Some(PendingPublicationRefresh::default());
+        studio.schedule_publication_live_rebuild(None);
+        assert!(studio.publication_rebuild_job.is_some());
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            automated_frame(&mut studio, &ctx);
+        }
+        studio.publication_rebuild_job = None;
+        studio.publication_refresh_pending = None;
+        assert_eq!(studio.graph_compiles, compiles);
+        folder.release();
+        frames_until(&mut studio, "the edit was never heard", |studio| {
+            studio.live_plugin_runtimes.len() == 2
+        });
+        assert!(studio.playing);
+        assert_eq!(folder.pids().len(), 2, "the running worker was kept");
+        assert_ne!(studio.status, STARTING);
+    });
+    assert!(ran);
+}
+
+#[test]
+fn an_edit_neither_replaces_a_waiting_take_nor_gets_lost_with_it() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_studio(&folder, &clap);
+        let compiles = studio.graph_compiles;
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        let waiting = studio.plugin_starts.pending();
+        studio.restart_for_edit();
+        assert!(
+            studio.plugin_starts.pending() == waiting,
+            "the take was lost"
+        );
+        studio.toggle_session_take(2, 30);
+        assert!(studio.plugin_starts.pending().is_none());
+        folder.release();
+        frames_until(&mut studio, "the edit was never heard", |studio| {
+            studio.graph_compiles > compiles
+        });
+        assert!(studio.playing && studio.midi_take.is_none());
+    });
+    assert!(ran);
+}
+
+fn clock_input(
+    studio: &mut Studio,
+) -> mpsc::SyncSender<(daw_engine::midi_clock::ClockMessage, u64)> {
+    let (send, receive) = mpsc::sync_channel(8);
+    studio.clock_receivers.insert("clock".into(), receive);
+    studio.midi_ports.insert(
+        "clock".into(),
+        MidiPortSetting {
+            sync: true,
+            ..Default::default()
+        },
+    );
+    // No device scan: it would drop this made-up port.
+    studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(60));
+    send
+}
+
+#[test]
+fn a_clock_start_takes_over_a_waiting_request_and_its_workers() {
+    use daw_engine::midi_clock::ClockMessage;
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        for record in [false, true] {
+            let folder = Folder::new();
+            let mut studio = studio_with(vec![insert(held(&folder, &clap, "clocked"))]);
+            studio.backend = Backend::Alsa;
+            let clock = clock_input(&mut studio);
+            if record {
+                studio.toggle_recording();
+            } else {
+                press_play(&mut studio);
+            }
+            assert!(studio.plugin_starts.pending().is_some());
+            wait_until("the worker never started", || folder.pids().len() == 1);
+            clock.send((ClockMessage::Start, 0)).unwrap();
+            // The clock is not kept waiting for a later frame, so the worker
+            // has to answer during this call.
+            let hold = folder.hold();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                fs::remove_file(hold).unwrap();
+            });
+            studio.poll_midi_events();
+            release.join().unwrap();
+            assert!(studio.playing, "{:?}", studio.error);
+            assert!(studio.plugin_starts.pending().is_none());
+            assert!(studio.plugin_starts.slots.is_empty());
+            assert_eq!(folder.pids().len(), 1, "a duplicate worker was started");
+            assert_eq!(studio.error.is_some(), record, "{:?}", studio.error);
+            let compiles = studio.graph_compiles;
+            let ctx = egui::Context::default();
+            for _ in 0..5 {
+                automated_frame(&mut studio, &ctx);
+            }
+            assert_eq!(studio.graph_compiles, compiles);
+            assert_eq!(folder.pids().len(), 1);
+            assert!(studio.recorder.is_none());
+        }
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_clock_stop_cancels_a_waiting_play() {
+    use daw_engine::midi_clock::ClockMessage;
+    use_fake_worker();
+    let folder = Folder::new();
+    let mut studio = studio_with(vec![insert(folder.bundle("stopped", HANG))]);
+    let clock = clock_input(&mut studio);
+    press_play(&mut studio);
+    clock.send((ClockMessage::Stop, 0)).unwrap();
+    studio.poll_midi_events();
+    assert!(studio.plugin_starts.pending().is_none());
+    studio.poll_plugin_starts(&egui::Context::default());
+    assert!(studio.plugin_starts.slots.is_empty());
+    assert_eq!(studio.graph_compiles, 0);
+}
+
+#[test]
+fn changing_the_view_calls_off_a_waiting_recording() {
+    use_fake_worker();
+    for slot in [false, true] {
+        let folder = Folder::new();
+        let mut studio = studio_with(vec![insert(folder.bundle("view", HANG))]);
+        studio.project.tracks[0].armed = true;
+        if slot {
+            studio.view = View::Session;
+            studio.toggle_session_take(1, 30);
+        } else {
+            studio.toggle_recording();
+        }
+        assert!(studio.plugin_starts.pending().is_some());
+        studio.change_view(if slot {
+            View::Arrangement
+        } else {
+            View::Session
+        });
+        assert!(studio.plugin_starts.pending().is_none());
+        studio.poll_plugin_starts(&egui::Context::default());
+        assert!(studio.plugin_starts.slots.is_empty());
+        assert_eq!(studio.graph_compiles, 0);
+        assert!(studio.session_performance.is_none() && studio.recorder.is_none());
+        assert_eq!(studio.status, "recording not started");
+        assert!(studio.error.is_some(), "the person was not told");
+    }
+}
+
+#[test]
+fn a_track_stopped_while_waiting_does_not_bring_back_the_first_scene() {
+    use_fake_worker();
+    let folder = Folder::new();
+    let mut studio = studio_with(vec![insert(folder.bundle("scene", "exit 1"))]);
+    studio.view = View::Session;
+    studio.project.session = Some(daw_core::session::Session {
+        scenes: vec![30],
+        ..Default::default()
+    });
+    studio.project.tracks[0].session_slots.insert(
+        30,
+        Clip {
+            id: 4,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(daw_core::MidiClip::new(Vec::new())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        },
+    );
+    press_play(&mut studio);
+    assert!(studio.plugin_starts.pending().is_some());
+    assert_eq!(studio.session_active.len(), 1, "Play picks the first scene");
+    // What the track's stop key does while nothing plays.
+    studio.session_active.remove(&1);
+    // Nothing may open and replace the map with what it plays.
+    studio.audio_health.lost_device = Some(LostOutput {
+        id: None,
+        label: "gone".into(),
+        backend: Backend::Alsa,
+        jack_route: None,
+    });
+    wait_for_plugin_starts(&mut studio);
+    assert_eq!(studio.graph_compiles, 1);
+    assert!(studio.session_active.is_empty());
+}
+
+#[test]
+fn a_panic_gives_back_its_start_permit_and_the_right_to_wait() {
+    let running = Arc::new((Mutex::new(0), Condvar::new()));
+    for _ in 0..=MAX_STARTING {
+        let running = Arc::clone(&running);
+        let start = std::thread::spawn(move || {
+            let _permit = Permit::wait(running);
+            panic!("a start that fails badly");
+        });
+        assert!(start.join().is_err());
+    }
+    assert_eq!(*running.0.lock().unwrap(), 0);
+
+    let mut studio = studio_with(Vec::new());
+    let work = std::panic::AssertUnwindSafe(|| {
+        studio.with_plugins_in_place(|_| panic!("work that fails badly"))
+    });
+    assert!(std::panic::catch_unwind(work).is_err());
+    assert_eq!(studio.plugin_starts.in_place, 0);
 }

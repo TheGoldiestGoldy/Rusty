@@ -1444,9 +1444,7 @@ impl Studio {
             return;
         }
         // Whatever this starts must happen now, with the media just prepared.
-        self.plugin_starts.direct += 1;
-        self.poll_publication_job();
-        self.plugin_starts.direct -= 1;
+        self.with_plugins_in_place(Self::poll_publication_job);
     }
 
     fn poll_publication_job(&mut self) {

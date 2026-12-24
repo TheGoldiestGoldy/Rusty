@@ -2,11 +2,23 @@
 //! Start live plug-in workers before a graph is compiled.
 //!
 //! A worker that loads slowly or never answers used to hold the interface
-//! thread inside the compile. Play, live edits, recording and publication now
-//! ask `plugins_ready` first. It starts the missing workers on background
-//! threads, and the request runs again once they have all answered. The compile
-//! then takes the started workers. A compile that finds none starts the worker
+//! thread inside the compile. Play, live edits and recording now ask
+//! `plugins_ready` first. It starts the missing workers on background threads
+//! and runs the request again once they have all answered. The compile then
+//! takes the started workers. A compile that finds none starts the worker
 //! itself, as before.
+//!
+//! What holds:
+//! - A request captures the state of running plug-ins once, when it is made.
+//! - A worker is never started again because automation moved a running
+//!   plug-in after that. Only an edit to the insert starts a new one.
+//! - A cancelled request never starts later.
+//! - Every request runs, is cancelled, or says why it did not start.
+//!
+//! One request waits at a time. Publication is not a request: its job is its
+//! own queue, so it only asks whether its workers are ready. It lets a waiting
+//! request go first, and never captures, because its job is valid only for the
+//! project it was made from.
 
 use super::*;
 use std::sync::Condvar;
@@ -14,6 +26,7 @@ use std::sync::Condvar;
 /// Starts that may run at once. The rest wait their turn.
 const MAX_STARTING: usize = 4;
 const STARTING: &str = "starting plug-ins…";
+const NOT_RECORDING: &str = "recording not started";
 
 pub(super) type Started =
     Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>;
@@ -21,9 +34,9 @@ pub(super) type Started =
 /// What runs again once the plug-ins have answered.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartRequest {
+    /// The first scene is already chosen when Play starts to wait.
     Play {
         view: View,
-        select_first_scene: bool,
     },
     Monitor,
     Rebuild,
@@ -32,11 +45,17 @@ pub(super) enum StartRequest {
         track: u64,
         scene: u64,
     },
-    /// The publication job stays queued and runs itself.
-    Publication {
-        view: View,
-        adopt: bool,
-    },
+}
+
+impl StartRequest {
+    /// Brings the running graph up to date; nobody pressed a transport key.
+    fn is_refresh(self) -> bool {
+        matches!(self, Self::Monitor | Self::Rebuild)
+    }
+
+    fn is_take(self) -> bool {
+        matches!(self, Self::Record | Self::SessionTake { .. })
+    }
 }
 
 struct Waiting {
@@ -54,6 +73,7 @@ struct Job {
 }
 
 struct Slot {
+    uid: u64,
     identity: u64,
     state: u64,
     cancel: Arc<AtomicBool>,
@@ -77,6 +97,31 @@ impl Slot {
     }
 }
 
+/// One of the `MAX_STARTING` places. Dropping it lets the next start go, also
+/// when the start panicked.
+struct Permit(Arc<(Mutex<usize>, Condvar)>);
+
+impl Permit {
+    fn wait(running: Arc<(Mutex<usize>, Condvar)>) -> Self {
+        let (count, freed) = &*running;
+        let mut count = count.lock().unwrap_or_else(|error| error.into_inner());
+        while *count >= MAX_STARTING {
+            count = freed.wait(count).unwrap_or_else(|error| error.into_inner());
+        }
+        *count += 1;
+        drop(count);
+        Self(running)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let (count, freed) = &*self.0;
+        *count.lock().unwrap_or_else(|error| error.into_inner()) -= 1;
+        freed.notify_one();
+    }
+}
+
 /// Plug-ins started ahead of a compile. Dropping a result nobody took stops
 /// its worker from the bridge thread, never from the interface thread.
 #[derive(Default)]
@@ -84,8 +129,13 @@ pub(super) struct PluginStarts {
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
     running: Arc<(Mutex<usize>, Condvar)>,
-    /// Above zero while a caller needs the transport at once.
-    pub(super) direct: u32,
+    /// A live edit or monitor start gave way to `waiting`. It runs if that
+    /// goes away before anything was compiled.
+    refresh_owed: bool,
+    /// The request that has waited and is running now.
+    resumed: Option<StartRequest>,
+    /// Above zero while a caller cannot wait for a later frame.
+    in_place: u32,
 }
 
 /// Everything about one insert that a worker is started with, apart from the
@@ -112,7 +162,7 @@ pub(super) fn plugin_identity(
 }
 
 /// A worker started from an older saved state must not be used.
-fn state_key(insert: &ClapLiveInsert) -> u64 {
+pub(super) fn state_key(insert: &ClapLiveInsert) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     insert
         .state
@@ -146,21 +196,32 @@ pub(super) fn plugin_host_path() -> Result<PathBuf, String> {
 }
 
 impl PluginStarts {
-    /// The worker started for this insert, if one has answered.
+    /// The worker started for this insert. One that is still starting is
+    /// waited for: starting a second one would take longer.
     pub(super) fn take(&mut self, identity: u64, insert: &ClapLiveInsert) -> Option<Started> {
         let state = state_key(insert);
-        self.slots.iter_mut().for_each(|slot| {
-            slot.poll();
-        });
-        let at = self.slots.iter().position(|slot| {
-            slot.identity == identity && slot.state == state && slot.started.is_some()
-        })?;
-        self.slots.remove(at).started
+        let at = self
+            .slots
+            .iter()
+            .position(|slot| slot.identity == identity && slot.state == state)?;
+        let slot = self.slots.remove(at);
+        slot.started.or_else(|| slot.receiver?.recv().ok())
     }
 
-    /// Drop what a finished compile left behind.
-    pub(super) fn drop_unused(&mut self) {
+    /// A running plug-in's state was captured into the project. That is not an
+    /// edit, so workers already started for the insert stay good.
+    pub(super) fn state_captured(&mut self, uid: u64, before: u64, after: u64) {
+        for slot in &mut self.slots {
+            if slot.uid == uid && slot.state == before {
+                slot.state = after;
+            }
+        }
+    }
+
+    /// A finished compile holds every edit so far. Drop what it left behind.
+    pub(super) fn compiled(&mut self) {
         if self.waiting.is_none() {
+            self.refresh_owed = false;
             self.clear_slots();
         }
     }
@@ -200,6 +261,7 @@ impl PluginStarts {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let running = Arc::clone(&self.running);
+        let uid = job.insert.uid;
         #[cfg(test)]
         let host = TEST_HOST.with(|host| host.borrow().clone());
         let (identity, state) = (job.identity, job.state);
@@ -208,34 +270,23 @@ impl PluginStarts {
             .spawn(move || {
                 #[cfg(test)]
                 TEST_HOST.with(|slot| *slot.borrow_mut() = host);
-                let (count, freed) = &*running;
-                let mut count = count.lock().unwrap_or_else(|error| error.into_inner());
-                while *count >= MAX_STARTING {
-                    count = freed.wait(count).unwrap_or_else(|error| error.into_inner());
-                }
+                let _permit = Permit::wait(running);
                 if !cancelled.load(Ordering::Acquire) {
-                    *count += 1;
-                    drop(count);
-                    let started = prepare_live_plugin_with_transport(
+                    // A cancelled result is dropped here, which stops it.
+                    let _ = sender.send(prepare_live_plugin_with_transport(
                         &job.insert,
                         job.rate,
                         job.instrument,
                         false,
                         false,
-                    );
-                    // A cancelled result is dropped here, which stops it.
-                    let _ = sender.send(started);
-                    let (count, _) = &*running;
-                    *count.lock().unwrap_or_else(|error| error.into_inner()) -= 1;
-                } else {
-                    drop(count);
+                    ));
                 }
-                freed.notify_one();
             });
         let started = spawned
             .err()
             .map(|error| Err(format!("could not start the plug-in: {error}").into()));
         Slot {
+            uid,
             identity,
             state,
             cancel,
@@ -245,43 +296,43 @@ impl PluginStarts {
     }
 }
 
+/// Counts `in_place` back down, also when the work inside panics.
+struct InPlace<'a>(&'a mut Studio);
+
+impl Drop for InPlace<'_> {
+    fn drop(&mut self) {
+        self.0.plugin_starts.in_place -= 1;
+    }
+}
+
 impl Studio {
     /// Call before a realtime compile. True: go on now. False: the missing
     /// plug-ins are starting, and `request` runs again when they have answered.
     pub(super) fn plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.direct > 0 {
+        if self.plugin_starts.in_place > 0
+            || self
+                .plugin_starts
+                .resumed
+                .take_if(|r| *r == request)
+                .is_some()
+        {
             return true;
         }
-        let (view, adopt) = match request {
-            StartRequest::Play { view, .. } => (view, false),
-            StartRequest::Rebuild => (self.playback_view, true),
-            StartRequest::Publication { view, adopt } => (view, adopt),
-            StartRequest::SessionTake { .. } => (View::Session, false),
-            StartRequest::Monitor | StartRequest::Record => (self.view, false),
-        };
-        // A monitor or publication refresh never replaces what the user asked
-        // for. That compile will hold the newer edits anyway.
-        if matches!(
-            request,
-            StartRequest::Monitor | StartRequest::Publication { .. }
-        ) && matches!(
-            self.plugin_starts.pending(),
-            Some(
-                StartRequest::Play { .. } | StartRequest::Record | StartRequest::SessionTake { .. }
-            )
-        ) {
+        let pending = self.plugin_starts.pending();
+        if pending.is_some_and(|pending| !pending.is_refresh()) && request.is_refresh() {
+            self.plugin_starts.refresh_owed = true;
             return false;
         }
-        // Ask running workers for their state only when the answer is used,
-        // not on every frame spent waiting.
-        if self.plugin_starts.pending() == Some(request) {
-            let jobs = self.plugin_start_jobs(view, adopt, false);
-            if !self.plugin_starts.reconcile(jobs) {
-                return false;
+        if pending != Some(request) {
+            self.plugin_starts.refresh_owed |= pending.is_some_and(StartRequest::is_refresh);
+            // As in the compile: keep moved parameters before a worker is
+            // replaced. Nothing is replaced when no worker is missing.
+            if !self.requested_plugin_jobs(request).is_empty() {
+                self.report_plugin_worker_failures();
+                self.capture_moved_plugin_states();
             }
         }
-        let jobs = self.plugin_start_jobs(view, adopt, true);
-        if self.plugin_starts.reconcile(jobs) {
+        if self.requested_plugins_started(request) {
             self.finish_waiting();
             return true;
         }
@@ -300,6 +351,51 @@ impl Studio {
         false
     }
 
+    fn requested_plugin_jobs(&mut self, request: StartRequest) -> Vec<Job> {
+        let (view, adopt) = match request {
+            StartRequest::Play { view } => (view, false),
+            StartRequest::Rebuild => (self.playback_view, true),
+            StartRequest::SessionTake { .. } => (View::Session, false),
+            StartRequest::Monitor | StartRequest::Record => (self.view, false),
+        };
+        self.plugin_start_jobs(view, adopt)
+    }
+
+    /// Follows edits made while the request waits.
+    fn requested_plugins_started(&mut self, request: StartRequest) -> bool {
+        let jobs = self.requested_plugin_jobs(request);
+        self.plugin_starts.reconcile(jobs)
+    }
+
+    /// Run `work` without waiting for a later frame: what it compiles takes
+    /// the started plug-ins and starts any others itself.
+    pub(super) fn with_plugins_in_place<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.plugin_starts.in_place += 1;
+        let in_place = InPlace(self);
+        work(in_place.0)
+    }
+
+    /// An external clock cannot be kept waiting. Its start replaces a waiting
+    /// request and uses the workers started for it.
+    pub(super) fn start_playback_for_clock(&mut self) {
+        let take = self
+            .plugin_starts
+            .pending()
+            .is_some_and(StartRequest::is_take);
+        self.finish_waiting();
+        self.with_plugins_in_place(Self::start_playback);
+        if take {
+            self.error = Some("recording not started: the external clock started playback.".into());
+        }
+    }
+
+    /// True while Play or a recording waits to start the transport.
+    pub(super) fn transport_waits_for_plugins(&self) -> bool {
+        self.plugin_starts
+            .pending()
+            .is_some_and(|pending| !pending.is_refresh())
+    }
+
     fn finish_waiting(&mut self) {
         if let Some(waiting) = self.plugin_starts.waiting.take()
             && self.status == STARTING
@@ -308,15 +404,39 @@ impl Studio {
         }
     }
 
-    /// Forget the request and stop the workers started for it.
+    /// Forget every request and stop the workers started for it.
     pub(super) fn cancel_plugin_starts(&mut self) {
         self.finish_waiting();
+        self.plugin_starts.refresh_owed = false;
         self.plugin_starts.clear_slots();
     }
 
-    /// Once per frame: run the remembered request when all have answered.
+    /// Call off a recording that waits for its plug-ins, and nothing else.
+    pub(super) fn cancel_waiting_take(&mut self) -> bool {
+        let take = self
+            .plugin_starts
+            .pending()
+            .is_some_and(StartRequest::is_take);
+        if take {
+            self.finish_waiting();
+            self.plugin_starts.clear_slots();
+            self.status = NOT_RECORDING.into();
+        }
+        take
+    }
+
+    /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
         let Some(waiting) = &self.plugin_starts.waiting else {
+            if std::mem::take(&mut self.plugin_starts.refresh_owed) {
+                if self.playing {
+                    self.restart_for_edit();
+                } else {
+                    self.start_monitor_driver();
+                }
+            } else if self.publication_rebuild_job.is_none() {
+                self.plugin_starts.clear_slots();
+            }
             return;
         };
         let (request, project) = (waiting.request, waiting.project);
@@ -325,25 +445,17 @@ impl Studio {
             self.cancel_plugin_starts();
             return;
         }
-        if matches!(request, StartRequest::Publication { .. }) {
-            if self.publication_rebuild_job.is_none() {
-                self.cancel_plugin_starts();
-            }
+        if !self.requested_plugins_started(request) {
             return;
         }
-        // Asking again follows edits made meanwhile.
-        if !self.plugins_ready(request) {
-            return;
-        }
+        self.finish_waiting();
+        self.plugin_starts.resumed = Some(request);
         match request {
-            StartRequest::Play {
-                view,
-                select_first_scene,
-            } => {
+            StartRequest::Play { view } => {
                 if !self.playing {
                     let visible = self.view;
                     self.view = view;
-                    self.start_playback_with_sources(select_first_scene);
+                    self.start_playback_with_sources(false);
                     self.view = visible;
                 }
             }
@@ -353,43 +465,33 @@ impl Studio {
                     self.restart_for_edit();
                 }
             }
-            StartRequest::Record => {
-                if !self.playing {
-                    self.toggle_recording();
-                }
-            }
-            StartRequest::SessionTake { track, scene } => {
-                if self.session_record_target.is_none() {
-                    self.toggle_session_take(track, scene);
-                }
-            }
-            StartRequest::Publication { .. } => {}
+            StartRequest::Record => self.toggle_recording(),
+            StartRequest::SessionTake { track, scene } => self.toggle_session_take(track, scene),
         }
-        // A remembered failure is used once and forgotten.
-        self.plugin_starts.drop_unused();
+        self.plugin_starts.resumed = None;
+        if request.is_take()
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.session_performance.is_none()
+        {
+            self.status = NOT_RECORDING.into();
+        }
     }
 
     /// The gate for Record. It runs before anything is armed, so a count-in
     /// or punch starts only once the plug-ins are ready.
     pub(super) fn record_plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.direct > 0 {
-            return true;
+        if self.plugin_starts.in_place == 0 && self.plugin_starts.resumed != Some(request) {
+            if self.plugin_starts.pending() == Some(request) {
+                // Pressing Record again while waiting calls it off.
+                self.cancel_waiting_take();
+                return false;
+            }
+            if !self.requested_plugin_jobs(request).is_empty() {
+                // Start the workers at the rate the take will open at.
+                self.prepare_recording_rate();
+            }
         }
-        if self.plugin_starts.pending() == Some(request) {
-            // Pressing Record again while waiting calls it off.
-            self.cancel_plugin_starts();
-            self.status = "recording not started".into();
-            return false;
-        }
-        let view = match request {
-            StartRequest::SessionTake { .. } => View::Session,
-            _ => self.view,
-        };
-        if self.plugin_start_jobs(view, false, false).is_empty() {
-            return true;
-        }
-        // Start the workers at the rate the take will open at.
-        self.prepare_recording_rate();
         self.plugins_ready(request)
     }
 
@@ -411,12 +513,16 @@ impl Studio {
                 (job.expected_view, false)
             }
         };
-        self.plugins_ready(StartRequest::Publication { view, adopt })
+        if self.plugin_starts.waiting.is_some() {
+            return false;
+        }
+        let jobs = self.plugin_start_jobs(view, adopt);
+        self.plugin_starts.reconcile(jobs)
     }
 
     /// The workers a compile would start: the same tracks, inserts and refusals
     /// as `compiled_export_routing`.
-    fn plugin_start_jobs(&mut self, view: View, adopt: bool, capture: bool) -> Vec<Job> {
+    fn plugin_start_jobs(&mut self, view: View, adopt: bool) -> Vec<Job> {
         let session = view == View::Session;
         let any = self.project.tracks.iter().any(|track| {
             track.live_inserts.iter().any(|insert| insert.enabled) || !track.racks.is_empty()
@@ -431,11 +537,6 @@ impl Studio {
             return Vec::new();
         }
         self.project.ensure_insert_uids();
-        // As in the compile: keep moved parameters before a worker is replaced.
-        if capture {
-            self.report_plugin_worker_failures();
-            self.capture_moved_plugin_states();
-        }
         let rate = self.sample_rate;
         let has_host = plugin_host_path().is_ok_and(|host| host.is_file());
         let mut jobs = Vec::new();

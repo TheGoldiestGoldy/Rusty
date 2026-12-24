@@ -30,10 +30,7 @@ impl Studio {
         if starts_transport && !self.record_plugins_ready(request) {
             return;
         }
-        self.plugin_starts.direct += 1;
-        self.toggle_session_take_now(track_id, scene);
-        self.plugin_starts.direct -= 1;
-        self.plugin_starts.drop_unused();
+        self.with_plugins_in_place(|studio| studio.toggle_session_take_now(track_id, scene));
     }
 
     fn toggle_session_take_now(&mut self, track_id: u64, scene: u64) {

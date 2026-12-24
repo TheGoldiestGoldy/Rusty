@@ -320,7 +320,7 @@ mod studio_plugin_render;
 
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
-use studio_plugin_start::{PluginStarts, StartRequest, plugin_identity};
+use studio_plugin_start::{PluginStarts, StartRequest, plugin_identity, state_key};
 
 #[path = "studio_live_plugins.rs"]
 mod studio_live_plugins;
@@ -2814,7 +2814,7 @@ impl Studio {
             studio.compiled_export_routing(plugin_mode, allow_adoption, None)
         });
         if plugin_mode == PluginGraphMode::Realtime {
-            self.plugin_starts.drop_unused();
+            self.plugin_starts.compiled();
         }
         compiled
     }
@@ -4799,10 +4799,7 @@ impl Studio {
             && recording.is_none()
             && capture.is_none()
             && !record_performance
-            && !self.plugins_ready(StartRequest::Play {
-                view: self.view,
-                select_first_scene,
-            })
+            && !self.plugins_ready(StartRequest::Play { view: self.view })
         {
             self.playing = false;
             return;
@@ -5479,10 +5476,18 @@ impl Studio {
                 if !insert.enabled {
                     return;
                 }
-                if let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key))
-                    && let Err(error) = capture_running_insert(insert, rate, runtime)
-                {
-                    warnings.push(format!("{name}: kept previous plug-in state ({error})"));
+                let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key)) else {
+                    return;
+                };
+                let before = state_key(insert);
+                match capture_running_insert(insert, rate, runtime) {
+                    Ok(()) => {
+                        let after = state_key(insert);
+                        self.plugin_starts.state_captured(insert.uid, before, after);
+                    }
+                    Err(error) => {
+                        warnings.push(format!("{name}: kept previous plug-in state ({error})"));
+                    }
                 }
             };
             for (index, insert) in track.live_inserts.iter_mut().enumerate() {

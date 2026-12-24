@@ -8659,10 +8659,7 @@ impl Studio {
         if starts_transport && !self.record_plugins_ready(StartRequest::Record) {
             return;
         }
-        self.plugin_starts.direct += 1;
-        self.toggle_recording_now();
-        self.plugin_starts.direct -= 1;
-        self.plugin_starts.drop_unused();
+        self.with_plugins_in_place(Self::toggle_recording_now);
     }
 
     fn toggle_recording_now(&mut self) {
