@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Regression tests for plug-in parameter wheel persistence (310-wheel).
+// Regression tests for plug-in parameter wheel persistence (310-wheel) and
+// for each card's own parameter search (Queue 12).
 
 use super::plugin_param_tests::{fixture_insert, with_fixture};
 use super::*;
@@ -433,4 +434,397 @@ fn wheel_on_another_parameter_finishes_the_previous_burst_first() {
         studio.history.observe(&mut studio.project, none, false);
         assert_eq!(studio.history.undo_len(), undo_before + 2);
     });
+}
+
+/// Parameter cards over stand-in workers: only the parameter tables are real,
+/// so these tests need neither the test CLAP nor the worker binary.
+struct SearchCards {
+    studio: Studio,
+    ctx: egui::Context,
+    /// Dropping these ends the stand-in bridge threads.
+    bridges: Vec<std::sync::mpsc::Sender<()>>,
+    next_key: u64,
+}
+
+impl SearchCards {
+    fn new(tracks: &[(u64, &[u64])]) -> Self {
+        let mut cards = Self {
+            studio: Studio::with_sample_rate(48_000),
+            ctx: eg_test_context(),
+            bridges: Vec::new(),
+            next_key: 1,
+        };
+        cards.studio.project = search_project("search", tracks);
+        cards.connect();
+        cards
+    }
+
+    /// Give every insert a running stand-in worker at its present index, as a
+    /// graph rebuild does.
+    fn connect(&mut self) {
+        self.studio.live_plugin_runtimes.clear();
+        self.studio.live_clap_controls.clear();
+        self.bridges.clear();
+        let slots: Vec<(u64, usize, PathBuf)> = self
+            .studio
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .live_inserts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, insert)| (track.id, index, insert.bundle.clone()))
+            })
+            .collect();
+        for (track, index, bundle) in slots {
+            let (effect, _worker) = live_plugin_pair();
+            let control = effect.control();
+            control.load_params(
+                [(1, "Threshold"), (2, "Balance"), (3, "Balance Fine")]
+                    .into_iter()
+                    .map(|(id, name)| {
+                        let param = param(id, name, 0.0, 1, 0, 0.5);
+                        let value = daw_engine::plugin_params::PluginParamValue {
+                            id,
+                            value: param.value,
+                            text: param.text,
+                        };
+                        (param.info, value)
+                    })
+                    .collect(),
+            );
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            self.bridges.push(stop);
+            let runtime = LivePluginRuntime {
+                bridge: std::thread::spawn(move || {
+                    let _ = stopped.recv();
+                }),
+                missed_blocks: effect.missed_counter(),
+                class_id: "test".into(),
+                control,
+                adoption_key: self.next_key,
+                bridge_delay_blocks: 1,
+                pid: Arc::default(),
+                bundle,
+                failure: Arc::default(),
+                failure_reported: false,
+                track,
+                slot: index,
+                rack_uid: None,
+                rack_worker: 0,
+                instrument: false,
+            };
+            self.next_key += 1;
+            Studio::register_live_insert(
+                &mut self.studio.live_plugin_runtimes,
+                &mut self.studio.live_clap_controls,
+                track,
+                index,
+                runtime,
+                true,
+            );
+        }
+    }
+
+    /// Draw the cards at these (track, index) places and return the
+    /// "shown / total PARAMS" count of each, in order.
+    fn frame(&mut self, cards: &[(u64, usize)], events: Vec<egui::Event>) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 1_000.0))),
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        let output = self.ctx.run(input, |ctx| {
+            studio.poll_native_plugin_edits();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for &(track, index) in cards {
+                    // The position is in the parent id on purpose, as it is
+                    // for an instrument card.
+                    ui.push_id(("card", index), |ui| {
+                        studio.plugin_param_section(ui, track, index, true);
+                    });
+                }
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .text()
+                    .strip_suffix(" PARAMS")
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Focus one card's field and type into it, as the user does.
+    fn type_into(&mut self, cards: &[(u64, usize)], at: (u64, usize), text: &str) {
+        self.frame(cards, Vec::new());
+        let id = param_search_id(at.0, self.uid(at));
+        self.ctx.memory_mut(|memory| memory.request_focus(id));
+        self.frame(cards, Vec::new());
+        self.frame(cards, vec![egui::Event::Text(text.into())]);
+    }
+
+    fn uid(&self, (track, index): (u64, usize)) -> u64 {
+        self.inserts(track)[index].uid
+    }
+
+    fn inserts(&self, track: u64) -> &Vec<ClapLiveInsert> {
+        &self
+            .studio
+            .project
+            .tracks
+            .iter()
+            .find(|model| model.id == track)
+            .unwrap()
+            .live_inserts
+    }
+
+    fn inserts_mut(&mut self, track: u64) -> &mut Vec<ClapLiveInsert> {
+        &mut self.studio.project.track_mut(track).unwrap().live_inserts
+    }
+
+    fn text(&self, track: u64, uid: u64) -> &str {
+        self.studio
+            .param_search
+            .get(&(track, uid))
+            .map_or("", |search| search.text.as_str())
+    }
+
+    fn focused(&self) -> Option<egui::Id> {
+        self.ctx.memory(|memory| memory.focused())
+    }
+}
+
+fn search_insert(uid: u64) -> ClapLiveInsert {
+    let mut insert = fixture_insert(PathBuf::from("/nowhere/search.clap"));
+    insert.uid = uid;
+    insert
+}
+
+fn search_project(name: &str, tracks: &[(u64, &[u64])]) -> Project {
+    let mut project = Project::new(name, Tempo::default());
+    project.tracks.clear();
+    for &(id, uids) in tracks {
+        let mut track = Track::new(id, "Search", TrackKind::Audio);
+        track.live_inserts = uids.iter().map(|&uid| search_insert(uid)).collect();
+        project.tracks.push(track);
+    }
+    project
+}
+
+#[test]
+fn param_search_on_one_card_leaves_the_other_card_unfiltered() {
+    let mut cards = SearchCards::new(&[(1, &[11, 22])]);
+    let both = [(1, 0), (1, 1)];
+    assert_eq!(cards.frame(&both, Vec::new()), ["3 / 3", "3 / 3"]);
+
+    cards.type_into(&both, (1, 0), "thresh");
+    assert_eq!(cards.frame(&both, Vec::new()), ["1 / 3", "3 / 3"]);
+    cards.type_into(&both, (1, 1), "balance");
+    assert_eq!(cards.frame(&both, Vec::new()), ["1 / 3", "2 / 3"]);
+    assert_eq!(cards.text(1, 11), "thresh");
+    assert_eq!(cards.text(1, 22), "balance");
+}
+
+#[test]
+fn param_search_separates_equal_uids_on_different_tracks() {
+    let mut cards = SearchCards::new(&[(1, &[11]), (2, &[11])]);
+    let both = [(1, 0), (2, 0)];
+    cards.type_into(&both, (1, 0), "thresh");
+    assert_eq!(cards.frame(&both, Vec::new()), ["1 / 3", "3 / 3"]);
+    assert_eq!(cards.text(1, 11), "thresh");
+    assert_eq!(cards.text(2, 11), "");
+}
+
+#[test]
+fn param_search_normalizes_missing_and_duplicate_uids_before_keying() {
+    let mut cards = SearchCards::new(&[(1, &[0, 0, 33, 33])]);
+    let all = [(1, 0), (1, 1), (1, 2), (1, 3)];
+    cards.type_into(&all, (1, 0), "thresh");
+    assert_eq!(
+        cards.frame(&all, Vec::new()),
+        ["1 / 3", "3 / 3", "3 / 3", "3 / 3"]
+    );
+    cards.type_into(&all, (1, 3), "balance");
+    assert_eq!(
+        cards.frame(&all, Vec::new()),
+        ["1 / 3", "3 / 3", "3 / 3", "2 / 3"]
+    );
+    let uids: HashSet<u64> = cards.inserts(1).iter().map(|insert| insert.uid).collect();
+    assert_eq!(uids.len(), 4, "every device has its own uid");
+    assert!(!uids.contains(&0));
+    assert!(cards.studio.param_search.keys().all(|key| key.1 != 0));
+}
+
+#[test]
+fn param_search_text_and_focus_follow_a_reordered_device() {
+    let mut cards = SearchCards::new(&[(1, &[11, 22])]);
+    let both = [(1, 0), (1, 1)];
+    cards.type_into(&both, (1, 0), "thresh");
+    let field = param_search_id(1, 11);
+    assert_eq!(cards.focused(), Some(field));
+
+    cards.inserts_mut(1).swap(0, 1);
+    cards.connect();
+    assert_eq!(cards.frame(&both, Vec::new()), ["3 / 3", "1 / 3"]);
+    assert_eq!(cards.focused(), Some(field));
+    cards.frame(&both, vec![egui::Event::Text("old".into())]);
+    assert_eq!(cards.text(1, 11), "threshold", "typing goes on in place");
+    assert_eq!(cards.text(1, 22), "");
+}
+
+#[test]
+fn param_search_scroll_offset_follows_a_reordered_device() {
+    let mut cards = SearchCards::new(&[(1, &[11, 22])]);
+    let both = [(1, 0), (1, 1)];
+    // Enough rows to overflow the list.
+    let control = cards.studio.plugin_control(1, 0).unwrap();
+    let many = |control: &LivePluginControl| {
+        control.update_params(|table| {
+            let row = table.params[0].clone();
+            table.params = (0..40)
+                .map(|id| {
+                    let mut row = row.clone();
+                    row.info.id = id;
+                    row
+                })
+                .collect();
+        });
+    };
+    many(&control);
+    cards.frame(&both, Vec::new());
+    // UiBuilder::id hashes its argument even when given an Id. ScrollArea
+    // then derives its persistent state from that child UI's id.
+    let scroll_id = |uid| egui::Id::new(param_list_id(1, uid)).with(egui::Id::new("rows"));
+    let scroll = scroll_id(11);
+    let mut state = egui::scroll_area::State::load(&cards.ctx, scroll)
+        .expect("the list keeps its scroll under the device id");
+    state.offset.y = 120.0;
+    state.store(&cards.ctx, scroll);
+    cards.inserts_mut(1).swap(0, 1);
+    cards.connect();
+    many(&cards.studio.plugin_control(1, 1).unwrap());
+    cards.frame(&both, Vec::new());
+    let offset = |uid| {
+        let id = scroll_id(uid);
+        egui::scroll_area::State::load(&cards.ctx, id)
+            .unwrap()
+            .offset
+            .y
+    };
+    assert_eq!(offset(11), 120.0);
+    assert_eq!(offset(22), 0.0);
+}
+
+#[test]
+fn param_search_is_not_inherited_after_removal_or_replacement() {
+    let mut cards = SearchCards::new(&[(1, &[11, 22])]);
+    let both = [(1, 0), (1, 1)];
+    cards.type_into(&both, (1, 0), "thresh");
+
+    // The neighbour moves into the removed device's place.
+    cards.inserts_mut(1).remove(0);
+    cards.connect();
+    assert_eq!(cards.frame(&[(1, 0)], Vec::new()), ["3 / 3"]);
+    assert!(!cards.studio.param_search.contains_key(&(1, 11)));
+
+    // A new device replaces the neighbour in the same place.
+    cards.type_into(&[(1, 0)], (1, 0), "balance");
+    cards.inserts_mut(1)[0] = search_insert(0);
+    cards.connect();
+    assert_eq!(cards.frame(&[(1, 0)], Vec::new()), ["3 / 3"]);
+    assert_eq!(cards.text(1, cards.uid((1, 0))), "");
+    assert!(!cards.studio.param_search.contains_key(&(1, 22)));
+
+    // The app's frame poll forgets a removed device with no card drawn.
+    cards.type_into(&[(1, 0)], (1, 0), "thresh");
+    cards.inserts_mut(1).clear();
+    cards.connect();
+    cards.studio.poll_native_plugin_edits();
+    assert!(cards.studio.param_search.is_empty());
+}
+
+#[test]
+fn param_search_text_and_focus_return_when_the_card_reopens() {
+    let mut cards = SearchCards::new(&[(1, &[11, 22])]);
+    let both = [(1, 0), (1, 1)];
+    cards.type_into(&both, (1, 0), "thresh");
+    let field = param_search_id(1, 11);
+    for _ in 0..3 {
+        cards.frame(&[], Vec::new());
+    }
+    assert_ne!(cards.focused(), Some(field), "a hidden field cannot type");
+    cards.frame(&both, Vec::new());
+    assert_eq!(cards.focused(), Some(field));
+    cards.frame(&both, vec![egui::Event::Text("old".into())]);
+    assert_eq!(cards.text(1, 11), "threshold");
+
+    // Focus given up while the card is open stays given up.
+    cards.ctx.memory_mut(|memory| memory.surrender_focus(field));
+    cards.frame(&both, Vec::new());
+    cards.frame(&[], Vec::new());
+    cards.frame(&[], Vec::new());
+    cards.frame(&both, Vec::new());
+    assert_eq!(cards.focused(), None);
+    assert_eq!(cards.text(1, 11), "threshold");
+
+    // A reopened card does not take the keyboard from another field.
+    cards.type_into(&both, (1, 0), "!");
+    for _ in 0..3 {
+        cards.frame(&[(1, 1)], Vec::new());
+    }
+    let other = param_search_id(1, 22);
+    cards.ctx.memory_mut(|memory| memory.request_focus(other));
+    cards.frame(&[(1, 1)], Vec::new());
+    cards.frame(&both, Vec::new());
+    assert_eq!(cards.focused(), Some(other));
+}
+
+#[test]
+fn param_search_is_cleared_for_a_project_with_the_same_ids() {
+    let mut cards = SearchCards::new(&[(1, &[11])]);
+    let card = [(1, 0)];
+    cards.type_into(&card, (1, 0), "thresh");
+    let field = param_search_id(1, 11);
+    assert!(
+        !serde_json::to_string(&cards.studio.project)
+            .unwrap()
+            .contains("thresh"),
+        "the search is never saved"
+    );
+
+    assert!(cards.studio.install_project_at(
+        None,
+        search_project("other", &[(1, &[11])]),
+        HashMap::new(),
+        Vec::new(),
+    ));
+    assert!(cards.studio.param_search.is_empty());
+    cards.connect();
+    assert_eq!(cards.frame(&card, Vec::new()), ["3 / 3"]);
+    assert_eq!(cards.text(1, 11), "");
+    assert_ne!(cards.focused(), Some(field), "focus is not inherited");
+
+    // Undo in the new project's field must not bring the old text back.
+    cards.ctx.memory_mut(|memory| memory.request_focus(field));
+    cards.frame(&card, Vec::new());
+    cards.frame(
+        &card,
+        vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert_eq!(cards.text(1, 11), "");
 }

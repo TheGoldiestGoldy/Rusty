@@ -56,13 +56,20 @@ def build(arguments):
 
 
 def run(program, *arguments):
+    """Run one test program. Returns its own exit code and what it printed."""
     executable, folder = program
-    # Its own X server: a client that quits must not reset another's.
-    command = [*QUIET, "xvfb-run", "-a", executable, *arguments]
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryDirectory() as scratch:
+        status = Path(scratch, "status")
+        # xvfb-run can fail while it stops its X server, after the tests have
+        # passed, so a shell inside it notes how the program itself ended.
+        record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
+        # Its own X server: a client that quits must not reset another's.
+        command = [*QUIET, "xvfb-run", "-a", *record, executable, *arguments]
         code = subprocess.run(
             command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
         ).returncode
+        # With nothing noted the program never ran to an end: always a failure.
+        code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1
         output.seek(0)
         return code, output.read().decode(errors="replace")
 
