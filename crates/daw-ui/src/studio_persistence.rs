@@ -20,6 +20,12 @@ fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
         file.sync_all().map_err(|e|format!("sync save tempfile: {e}"))?;
         drop(file);
         std::fs::rename(&tmp,path).map_err(|e|format!("Commit project save: {e}"))?;
+        // Persist the new name too, or a power cut can bring back the old
+        // file. The save itself is complete, and some network filesystems
+        // cannot sync a folder, so a failure here is only reported.
+        if let Err(error)=crate::project_media::sync_directory(dir) {
+            eprintln!("Rusty saved the file, but could not sync its folder: {error}");
+        }
         Ok(())
     })();
     if result.is_err(){let _=std::fs::remove_file(&tmp);}

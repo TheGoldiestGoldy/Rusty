@@ -1779,6 +1779,7 @@ impl Studio {
             mastering: MasteringUi::default(),
             dirty: false,
         };
+        studio.refresh_trusted_plugin_folders();
         if studio.view == View::Session {
             studio.selected_clip = studio
                 .project
@@ -5436,6 +5437,12 @@ impl Studio {
                 self.missing_media[0].path.display()
             ));
             self.status = "project opened with missing audio".into();
+        }
+        if let Some(notice) = self.plugin_permission_notice() {
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{error}. {notice}"),
+                None => notice,
+            });
         }
         self.dirty = false;
         if !self.midi_connections.is_empty() {
