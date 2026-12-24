@@ -294,7 +294,6 @@ impl Studio {
         &self,
         ui: &mut egui::Ui,
         id: u64,
-        slot: usize,
         saved: &ClapLiveInsert,
         instrument: bool,
     ) {
@@ -305,7 +304,7 @@ impl Studio {
             ui.weak("bypassed");
         } else if !saved.bundle.exists() {
             ui.colored_label(SUNSET, "assigned bundle missing");
-        } else if let Some(error) = self.live_plugin_errors.get(&(id, slot)) {
+        } else if let Some(error) = self.live_plugin_errors.get(&(id, saved.uid)) {
             ui.colored_label(SUNSET, "plug-in activation failed")
                 .help("ERROR", error);
         } else if self.driver.is_none() {
@@ -314,7 +313,7 @@ impl Studio {
             let runtimes: Vec<&LivePluginRuntime> = self
                 .live_plugin_runtimes
                 .values()
-                .filter(|runtime| runtime.track == id && runtime.slot == slot)
+                .filter(|runtime| runtime.serves(id, saved))
                 .collect();
             if runtimes.is_empty() {
                 ui.weak("assigned · worker is idle");
@@ -608,7 +607,7 @@ impl Studio {
                     live_action = Some("toggle");
                 }
                 let instrument = target_track.and_then(Track::live_instrument_index) == saved_slot;
-                self.live_insert_status(ui, id, saved_slot.unwrap_or(0), saved, instrument);
+                self.live_insert_status(ui, id, saved, instrument);
                 ui.small(if saved.state.is_some() {
                     "project contains native state"
                 } else {

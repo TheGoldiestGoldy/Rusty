@@ -318,12 +318,23 @@ pub(super) struct LivePluginRuntime {
     pub(super) bridge: std::thread::JoinHandle<()>,
     pub(super) missed_blocks: Arc<std::sync::atomic::AtomicU64>,
     pub(super) class_id: String,
+    /// The insert this worker was started for, and the class it asked for: the
+    /// worker may answer with a more exact `class_id`. See `serves`.
+    pub(super) uid: u64,
+    pub(super) asked_class: String,
+    /// The saved state in the project that this worker continues from. It
+    /// differs from the insert's when undo or a preset replaced that state.
+    pub(super) continues: std::cell::RefCell<Option<daw_core::plugin_state::PluginStateBlob>>,
+    /// Values set by hand that the project's state may lack.
+    pub(super) hand_set: std::cell::RefCell<HandSet>,
     /// Control side of this bridge: state capture, parameter table, latency.
     pub(super) control: LivePluginControl,
     /// Stable running-worker identity (`live_adoption_key`). A graph edit
     /// whose insert keeps this key adopts the running worker and bridge
     /// instead of respawning them.
     pub(super) adoption_key: u64,
+    /// `plugin_identity` of the insert this worker was started for.
+    pub(super) identity: u64,
     pub(super) bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pub(super) pid: Arc<std::sync::atomic::AtomicU32>,
@@ -339,23 +350,55 @@ pub(super) struct LivePluginRuntime {
     pub(super) instrument: bool,
 }
 
+impl LivePluginRuntime {
+    /// Whether this worker runs `insert` of `track`. The project can change
+    /// while the graph still plays the previous one.
+    pub(super) fn serves(&self, track: u64, insert: &ClapLiveInsert) -> bool {
+        self.track == track
+            && self.uid == insert.uid
+            && self.bundle == insert.bundle
+            && (insert.class_id == self.class_id || insert.class_id == self.asked_class)
+    }
+}
+
+/// The worker that answers for an insert: its state, values and card. This is
+/// the only way from the project to a running worker. `controls` is by track
+/// and insert uid, because an index means another insert after an edit.
+pub(super) fn running_insert<'a>(
+    runtimes: &'a HashMap<u64, LivePluginRuntime>,
+    controls: &HashMap<(u64, u64), u64>,
+    track: u64,
+    insert: &ClapLiveInsert,
+) -> Option<&'a LivePluginRuntime> {
+    runtimes
+        .get(controls.get(&(track, insert.uid))?)
+        .filter(|runtime| runtime.serves(track, insert))
+}
+
 /// A stable identity for a running live worker: everything that must stay
 /// the same for an edit to adopt the worker instead of respawning it —
 /// the insert's [`ClapLiveInsert::runtime_key`] (track, chain place, bundle,
-/// class), the node it renders in (a Session track's monitor and lane are
+/// class) and uid, its role, the node it renders in (a Session track's monitor and lane are
 /// separate instances) and the sample rate the child was opened at.
 pub(crate) fn live_adoption_key(
     insert: &ClapLiveInsert,
     track: u64,
     index: usize,
     node_id: u32,
+    instrument: bool,
     rate: u32,
 ) -> u64 {
     let base = insert.runtime_key(track, index);
-    // Second FNV-1a round folds the node id and rate in without clashing
+    // Second FNV-1a round folds the rest in without clashing
     // with `runtime_key` values themselves.
     let mut hash = 0x6c69_7665_5f6b_6579_u64; // "live_key"
-    for value in [base, u64::from(node_id), u64::from(rate)] {
+    for value in [
+        base,
+        insert.uid,
+        u64::from(node_id),
+        u64::from(instrument),
+        u64::from(rate),
+    ] {
         for byte in value.to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -674,7 +717,7 @@ pub(super) fn prepare_live_plugin_with_transport(
     if (is_clap || is_lv2) && insert.class_id.trim().is_empty() {
         return Err(String::from("select a plug-in class before enabling live processing").into());
     }
-    let host = crate::plugin_worker_path()?;
+    let host = studio_plugin_start::plugin_host_path()?;
     if !host.is_file() {
         return Err(format!("live plug-in helper missing: {}", host.display()).into());
     }
@@ -794,12 +837,15 @@ pub(super) fn prepare_live_plugin_with_transport(
             // O_NONBLOCK prevents the final read from blocking after a partial
             // plugin response, even if the plugin stops mid-frame.
             let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+            // SAFETY: reads the flags of our owned child stdin descriptor.
             let input_flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
             if flags < 0
                 || input_flags < 0
+                // SAFETY: changes only the flags of the owned stdout descriptor.
                 || unsafe {
                     libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
                 } < 0
+                // SAFETY: changes only the flags of the owned stdin descriptor.
                 || unsafe {
                     libc::fcntl(input.as_raw_fd(), libc::F_SETFL, input_flags | libc::O_NONBLOCK)
                 } < 0
@@ -1192,11 +1238,16 @@ pub(super) fn prepare_live_plugin_with_transport(
     effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
         class_id,
+        uid: insert.uid,
+        asked_class: insert.class_id.clone(),
+        continues: std::cell::RefCell::new(insert.state.clone()),
+        hand_set: std::cell::RefCell::new(HandSet::new(&control)),
         bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),
         control: control.clone(),
         adoption_key: 0,
+        identity: 0,
         pid: child_pid,
         bundle: insert.bundle.clone(),
         failure,
@@ -1435,8 +1486,10 @@ mod live_worker_pipe_safety_tests {
             .spawn()
             .expect("spawn unread pipe");
         let mut input = child.stdin.take().unwrap();
+        // SAFETY: reads the flags of the pipe this test owns.
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
+        // SAFETY: changes only the flags of the same owned pipe.
         assert!(
             unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0
         );

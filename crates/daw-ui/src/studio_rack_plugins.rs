@@ -18,6 +18,7 @@ pub(super) struct RackPluginBuild<'a> {
     pub(super) adopt: bool,
     pub(super) primary: bool,
     pub(super) keys: &'a mut Vec<RackKeyRoute>,
+    pub(super) warm: &'a mut PluginStarts,
     pub(super) planned: &'a mut Vec<u64>,
     pub(super) previous: &'a mut HashMap<u64, LivePluginRuntime>,
     pub(super) runtimes: &'a mut HashMap<u64, LivePluginRuntime>,
@@ -61,7 +62,7 @@ impl RackPluginBuild<'_> {
             return Ok(node);
         }
         let key = rack_live_adoption_key(insert, track.id, id, self.rate, instrument);
-        let prepared = self.prepare_worker(insert, key, instrument);
+        let prepared = self.prepare_worker(track.id, insert, key, instrument);
         match prepared {
             Ok((mut effect, mut runtime)) => {
                 node.latency_samples = effect.declared_latency_samples();
@@ -147,6 +148,7 @@ impl RackPluginBuild<'_> {
 
     fn prepare_worker(
         &mut self,
+        track: u64,
         insert: &ClapLiveInsert,
         key: u64,
         instrument: bool,
@@ -156,6 +158,7 @@ impl RackPluginBuild<'_> {
             && !runtime.bridge.is_finished()
         {
             self.planned.push(key);
+            runtime.continues.replace(insert.state.clone());
             let effect = live_adoption_placeholder(
                 runtime.rack_worker,
                 insert.uid,
@@ -165,8 +168,19 @@ impl RackPluginBuild<'_> {
             return Ok((effect, runtime));
         }
         let offline = self.mode == PluginGraphMode::Offline;
-        let (mut effect, _, mut runtime) =
-            prepare_live_plugin_with_transport(insert, self.rate, instrument, offline, false)?;
+        let identity = plugin_identity(insert, track, None, instrument, self.rate);
+        let warm = (!offline)
+            .then(|| self.warm.take(identity, insert))
+            .flatten();
+        let started = warm.unwrap_or_else(|| {
+            prepare_live_plugin_with_transport(insert, self.rate, instrument, offline, false)
+        });
+        let (mut effect, _, mut runtime) = started?;
+        runtime.identity = identity;
+        runtime.continues.replace(insert.state.clone());
+        if !offline {
+            runtime.hand_over(self.warm.kept.values(track, insert));
+        }
         // The lookup key identifies the saved placement. A different worker
         // must never inherit an old graph's voice state at that placement.
         static WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

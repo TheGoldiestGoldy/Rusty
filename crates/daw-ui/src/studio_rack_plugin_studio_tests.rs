@@ -150,7 +150,7 @@ fn external_instrument_rack_filters_notes_and_only_inherits_its_running_worker()
 
     let first = studio.compiled_graph().unwrap();
     let graph_keys = first.node_keys();
-    let key = studio.live_rack_plugin_controls[&(1, 12)];
+    let key = studio.live_plugin_controls[&(1, 12)];
     let instance = studio.live_plugin_runtimes[&key].rack_worker;
     let successor = studio
         .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)

@@ -467,7 +467,8 @@ impl Studio {
         let plan_inputs_changed = Self::recording_plan_inputs_differ(&before, &self.project);
         let restored_project = std::mem::replace(&mut self.project, before);
         self.sync_os_drop_lineage();
-        self.project = restored_project;
+        let before = std::mem::replace(&mut self.project, restored_project);
+        self.forget_values_before_history_step(&before);
         self.restore_editor_selection(restored);
         self.sync_os_drop_lineage();
         self.session_active.retain(|track, clip| {

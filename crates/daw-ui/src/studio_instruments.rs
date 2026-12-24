@@ -301,6 +301,9 @@ impl Studio {
                 self.switch_sample_rate(rate);
             }
         }
+        if publication_opening_rate.is_none() && !self.plugins_ready(StartRequest::Monitor) {
+            return;
+        }
         let compiled = self.compiled_graph();
         let Some(graph) = self.apply_error(compiled) else {
             return;
