@@ -70,7 +70,7 @@ if ! rust_ok; then
     rustup update stable
   else
     say "Installing Rust with rustup"
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal  # DevSkim: ignore DS440001,DS440016 - rustup documents TLS 1.2 as the minimum
   fi
   . "$HOME/.cargo/env"
 fi
