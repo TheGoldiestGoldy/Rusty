@@ -1716,3 +1716,212 @@ fn step_edit_reaches_the_compiled_schedule() {
                 ))
     );
 }
+
+/// The backend may deliver two complete clicks in one UI frame.
+fn two_step_clicks_in_one_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    first: Pos2,
+    second: Pos2,
+) {
+    let none = egui::Modifiers::NONE;
+    frame(
+        ctx,
+        studio,
+        vec![
+            Event::PointerMoved(first),
+            button(first, true, none),
+            button(first, false, none),
+            Event::PointerMoved(second),
+            button(second, true, none),
+            button(second, false, none),
+        ],
+        none,
+    );
+}
+
+fn check_batched_double_click(initially_occupied: bool) {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    if initially_occupied {
+        assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(STEP_VELOCITY)));
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    frame(&ctx, &mut studio, vec![], none);
+    let pos = studio.step_ui.geometry.cell_center(0, 0);
+    let original = notes(&studio, clip);
+    two_step_clicks_in_one_frame(&ctx, &mut studio, pos, pos);
+    observe(&mut studio);
+    assert_eq!(
+        notes(&studio, clip),
+        original,
+        "twice toggles back (initially occupied: {initially_occupied})"
+    );
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "two completed strokes, not one net-zero frame"
+    );
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).is_empty(), initially_occupied);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).is_empty(), initially_occupied);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(notes(&studio, clip), original);
+}
+
+#[test]
+fn batched_double_click_toggles_empty_step_twice() {
+    check_batched_double_click(false);
+}
+
+#[test]
+fn batched_double_click_toggles_occupied_step_twice() {
+    check_batched_double_click(true);
+}
+
+#[test]
+fn batched_distinct_step_clicks_each_have_an_undo_boundary() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    studio.history = ProjectHistory::new(&studio.project);
+    frame(&ctx, &mut studio, vec![], none);
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 0),
+        geometry.cell_center(0, 1),
+    );
+    observe(&mut studio);
+    assert_eq!(notes(&studio, clip).len(), 2);
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "one entry for each press/release"
+    );
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    let remaining = notes(&studio, clip);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].start, MusicalTime::ZERO);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert!(notes(&studio, clip).is_empty());
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), remaining);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(notes(&studio, clip).len(), 2);
+}
+
+fn check_batched_step_clicks_keep_independent_gesture_open(tap: bool) {
+    let (mut studio, ctx, track, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    if tap {
+        // Future-dated taps keep the real burst alive on a busy runner.
+        let now = Instant::now() + Duration::from_secs(3600);
+        studio.tap_tempo(now - Duration::from_millis(600));
+        assert!(studio.tap_tempo(now));
+        assert!(studio.tap.burst_active(Instant::now()));
+    } else {
+        // Model a pending text edit on the same track, as the full
+        // frame history observer does while keyboard focus is held.
+        studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .name
+            .push_str(" editing");
+    }
+    let selection = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(studio.history.pending.is_some());
+    let unrelated = studio.project.clone();
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 0),
+        geometry.cell_center(0, 1),
+    );
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(
+        studio.history.pending.is_some(),
+        "STEP must not finalize the other gesture"
+    );
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "only the two STEP strokes are committed while TAP/text is active"
+    );
+    assert_eq!(notes(&studio, clip).len(), 2);
+    assert_eq!(studio.project.tempo_map, unrelated.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        unrelated
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap()
+            .name
+    );
+    studio.tap.taps.clear();
+    observe(&mut studio);
+    assert_eq!(
+        studio.history.undo_len(),
+        3,
+        "ending the other gesture adds its own entry"
+    );
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project.tempo_map, original.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        original.tracks.iter().find(|t| t.id == track).unwrap().name
+    );
+    assert_eq!(
+        notes(&studio, clip).len(),
+        2,
+        "Undo TAP/text keeps completed STEP notes"
+    );
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 1);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 1);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 2);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project.tempo_map, unrelated.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        unrelated
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap()
+            .name
+    );
+    assert_eq!(notes(&studio, clip).len(), 2);
+}
+
+#[test]
+fn batched_step_clicks_keep_tap_gesture_open() {
+    check_batched_step_clicks_keep_independent_gesture_open(true);
+}
+
+#[test]
+fn batched_step_clicks_keep_text_gesture_open() {
+    check_batched_step_clicks_keep_independent_gesture_open(false);
+}

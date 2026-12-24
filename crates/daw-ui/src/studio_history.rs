@@ -143,6 +143,61 @@ impl ProjectHistory {
         }
     }
 
+    /// Record a completed STEP paint independently of another held gesture.
+    /// Project only the changed clip's MIDI notes onto the pending baseline,
+    /// as for disjoint MIDI-mapped writes; leave unrelated tempo/text/controls
+    /// pending. If another gesture already owns these notes, keep coalescing
+    /// through the ordinary history observer instead of overwriting it.
+    pub(super) fn finish_step_note_stroke(
+        &mut self,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        stroke_start: &ProjectSnapshot,
+        selection_before: EditorSelection,
+        selection: EditorSelection,
+    ) {
+        fn notes(snapshot: &ProjectSnapshot, track_id: u64, clip_id: u64) -> Option<&[MidiNote]> {
+            let track = snapshot.tracks().find(|track| track.id == track_id)?;
+            let clip = track.all_clips().find(|clip| clip.id == clip_id)?;
+            let ClipKind::Midi(midi) = &clip.kind else {
+                return None;
+            };
+            Some(&midi.notes)
+        }
+        self.sync(project);
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let Some(before_notes) = notes(stroke_start, track_id, clip_id) else {
+            return;
+        };
+        let Some(after_notes) = notes(&self.last, track_id, clip_id) else {
+            return;
+        };
+        if before_notes == after_notes
+            || notes(&pending.project, track_id, clip_id) != Some(before_notes)
+        {
+            return;
+        }
+        let mut projected = pending.project.clone();
+        let Some(track) = projected.track_mut(track_id) else {
+            return;
+        };
+        let Some(clip) = track.all_clips_mut().find(|clip| clip.id == clip_id) else {
+            return;
+        };
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return;
+        };
+        midi.notes = after_notes.to_vec();
+        let mut before = pending.clone();
+        before.selection = selection_before;
+        pending.project = projected.clone();
+        self.record_edit(before, Some(&projected));
+        self.observe(project, selection, true);
+    }
+
     pub(super) fn commit(&mut self) {
         self.gesture_faders.clear();
         let Some(before) = self.pending.take() else {
