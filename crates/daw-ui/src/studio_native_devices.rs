@@ -8,7 +8,7 @@
 // and numbered page keys. Parameter edits go straight to the device's
 // lock-free store, so knobs are heard while dragging with no graph rebuild.
 
-use daw_engine::{NativeKind as BuiltinKind, NativeParamStore};
+use super::*;
 
 const NATIVE_INK: Color32 = EG_CHASSIS_INK;
 const NATIVE_DIM: Color32 = Color32::from_rgb(111, 108, 102);
@@ -17,14 +17,13 @@ const NATIVE_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
 /// Saved values for `kind`, falling back to the stored preset name and then
 /// to the first factory preset. Always returns exactly one value per
 /// parameter.
-fn native_values_for(instrument: &BuiltinInstrument, kind: BuiltinKind) -> Vec<f32> {
+pub(super) fn native_values_for(instrument: &BuiltinInstrument, kind: BuiltinKind) -> Vec<f32> {
     match instrument.native_params.as_deref() {
         Some(values) => kind.sanitize(values),
-        None => kind
-            .preset_index(&instrument.preset)
-            .map_or_else(|| kind.default_values(), |index| {
-                kind.presets()[index].values.to_vec()
-            }),
+        None => kind.preset_index(&instrument.preset).map_or_else(
+            || kind.default_values(),
+            |index| kind.presets()[index].values.to_vec(),
+        ),
     }
 }
 
@@ -45,15 +44,18 @@ fn lcd_text(text: &str, max: usize) -> String {
 
 /// Display state for one device panel, kept per track.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct NativePanelState {
-    page: usize,
+pub(super) struct NativePanelState {
+    pub(super) page: usize,
     /// Parameter last touched, shown large on the LCD.
-    focus: Option<usize>,
+    pub(super) focus: Option<usize>,
 }
 
 impl Studio {
     /// The Rusty native device on `track_id`, if any.
-    fn native_device_of(&self, track_id: u64) -> Option<(BuiltinKind, Vec<f32>, String)> {
+    pub(super) fn native_device_of(
+        &self,
+        track_id: u64,
+    ) -> Option<(BuiltinKind, Vec<f32>, String)> {
         let instrument = self
             .project
             .tracks
@@ -62,12 +64,16 @@ impl Studio {
             .instrument
             .as_ref()?;
         let kind = BuiltinKind::from_bank(&instrument.bank)?;
-        Some((kind, native_values_for(instrument, kind), instrument.preset.clone()))
+        Some((
+            kind,
+            native_values_for(instrument, kind),
+            instrument.preset.clone(),
+        ))
     }
 
     /// Put `kind` with factory preset `preset` on the selected MIDI track, or
     /// on a new MIDI track when none is selected.
-    fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
+    pub(super) fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before changing instruments".into();
             return;
@@ -81,7 +87,9 @@ impl Studio {
             Some(id) => id,
             None => {
                 self.add_midi_track();
-                let Some(id) = self.selected_track else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
                 id
             }
         };
@@ -97,7 +105,8 @@ impl Studio {
                 values.clone(),
             ));
         }
-        self.native_panels.insert(track_id, NativePanelState::default());
+        self.native_panels
+            .insert(track_id, NativePanelState::default());
         self.soundfont_rebuild_pending = true;
         self.dirty = true;
         self.device_tab = DeviceTab::Native;
@@ -111,9 +120,18 @@ impl Studio {
 
     /// Store new values for the device on `track_id` and send them to the
     /// running instrument. `preset` renames the starting preset.
-    fn set_native_values(&mut self, track_id: u64, values: &[f32], preset: Option<&str>) {
-        let Some(track) = self.project.track_mut(track_id) else { return };
-        let Some(instrument) = track.instrument.as_mut() else { return };
+    pub(super) fn set_native_values(
+        &mut self,
+        track_id: u64,
+        values: &[f32],
+        preset: Option<&str>,
+    ) {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        let Some(instrument) = track.instrument.as_mut() else {
+            return;
+        };
         instrument.native_params = Some(values.to_vec());
         if let Some(name) = preset {
             instrument.preset = name.to_string();
@@ -131,7 +149,7 @@ impl Studio {
     /// Library rows for the native devices. Clicking a row or preset auditions
     /// its generated preview; dragging carries the device onto a track.
     #[allow(clippy::too_many_arguments)]
-    fn native_instrument_browser(
+    pub(super) fn native_instrument_browser(
         &self,
         ui: &mut egui::Ui,
         query: &str,
@@ -144,7 +162,9 @@ impl Studio {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
         for kind in BuiltinKind::ALL {
-            let Some(device) = daw_core::native_device(kind.bank()) else { continue };
+            let Some(device) = daw_core::native_device(kind.bank()) else {
+                continue;
+            };
             let device_id = format!("native-device:{}", kind.bank());
             let device_matches = self.library_text_matches(
                 &device_id,
@@ -182,7 +202,10 @@ impl Studio {
             .on_disabled_hover_text("finish the active take to change instruments.");
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             paint_row_marks(ui, &row, &self.library.marks, &device_id);
-            row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &device_id, true, mark); });
+            row.context_menu(|ui| {
+                eg_menu_body(ui);
+                mark_menu(ui, &self.library.marks, &device_id, true, mark);
+            });
             if selected == Some(device_id.as_str()) && self.library.scroll_to_selected {
                 row.scroll_to_me(Some(egui::Align::Center));
             }
@@ -192,24 +215,34 @@ impl Studio {
                 *preview = Some((kind, 0));
             }
             // Searching opens the preset list so matching patches show.
-            let force_open = (!query.is_empty() || self.library.filter.marks_only()).then_some(true);
+            let force_open =
+                (!query.is_empty() || self.library.filter.marks_only()).then_some(true);
             let fold = egui::Id::new(("native_presets", kind.bank()));
             if eg_disclosure_row(ui, fold, "presets", presets.len(), force_open) {
                 for (index, name) in presets {
                     let preset_id = format!("native-preset:{}:{name}", kind.bank());
-                    let preset = eg_row(ui, EgRow {
-                        glyph: EgGlyph::Dots,
-                        name: &marked_name(&self.library.marks, &preset_id, name),
-                        tag: "",
-                        selected: selected == Some(preset_id.as_str()),
-                        enabled: idle,
-                        nested: true,
-                        progress: None,
-                    })
-                    .on_hover_text(format!("preview {} {name}; drag onto a midi track to load it", device.name));
+                    let preset = eg_row(
+                        ui,
+                        EgRow {
+                            glyph: EgGlyph::Dots,
+                            name: &marked_name(&self.library.marks, &preset_id, name),
+                            tag: "",
+                            selected: selected == Some(preset_id.as_str()),
+                            enabled: idle,
+                            nested: true,
+                            progress: None,
+                        },
+                    )
+                    .on_hover_text(format!(
+                        "preview {} {name}; drag onto a midi track to load it",
+                        device.name
+                    ));
                     preset.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     paint_row_marks(ui, &preset, &self.library.marks, &preset_id);
-                    preset.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
+                    preset.context_menu(|ui| {
+                        eg_menu_body(ui);
+                        mark_menu(ui, &self.library.marks, &preset_id, true, mark);
+                    });
                     if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {
                         preset.scroll_to_me(Some(egui::Align::Center));
                     }
@@ -224,7 +257,7 @@ impl Studio {
     }
 
     /// The Built-in device tab.
-    fn draw_native_device(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_native_device(&mut self, ui: &mut egui::Ui) {
         let Some(track_id) = self.selected_track else {
             ui.weak("select a midi track, or pick an instrument below to make one.");
             self.draw_native_picker(ui);
@@ -235,11 +268,20 @@ impl Studio {
             self.draw_native_picker(ui);
             return;
         };
-        let mut state = self.native_panels.get(&track_id).copied().unwrap_or_default();
+        let mut state = self
+            .native_panels
+            .get(&track_id)
+            .copied()
+            .unwrap_or_default();
         state.page = state.page.min(kind.pages().len() - 1);
         let preset_index = kind.preset_index(&preset_name);
-        let edited = preset_index
-            .is_some_and(|index| kind.presets()[index].values.iter().zip(&values).any(|(a, b)| (a - b).abs() > 1.0e-4));
+        let edited = preset_index.is_some_and(|index| {
+            kind.presets()[index]
+                .values
+                .iter()
+                .zip(&values)
+                .any(|(a, b)| (a - b).abs() > 1.0e-4)
+        });
         let mut changed = false;
         let values_before = values.clone();
         let mut load_preset = None;
@@ -253,7 +295,11 @@ impl Studio {
                 ui.horizontal(|ui| {
                     let (led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     eg_led(ui.painter(), led.center(), true, EG_EMBER);
-                    ui.label(egui::RichText::new(kind.code()).font(eg_display(15.0)).color(NATIVE_INK));
+                    ui.label(
+                        egui::RichText::new(kind.code())
+                            .font(eg_display(15.0))
+                            .color(NATIVE_INK),
+                    );
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!(
@@ -267,9 +313,12 @@ impl Studio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(upstream) = credit.upstream {
                             ui.label(
-                                egui::RichText::new(format!("after {upstream} · {}", credit.licence))
-                                    .font(eg_mono(9.0))
-                                    .color(NATIVE_DIM),
+                                egui::RichText::new(format!(
+                                    "after {upstream} · {}",
+                                    credit.licence
+                                ))
+                                .font(eg_mono(9.0))
+                                .color(NATIVE_DIM),
                             )
                             .on_hover_text(format!(
                                 "rust port of {upstream} by {}, {} licence. see help > licences.",
@@ -279,15 +328,8 @@ impl Studio {
                     });
                 });
                 ui.add_space(6.0);
-                let lcd_response = draw_native_lcd(
-                    ui,
-                    kind,
-                    &values,
-                    preset_index,
-                    &preset_name,
-                    edited,
-                    state,
-                );
+                let lcd_response =
+                    draw_native_lcd(ui, kind, &values, preset_index, &preset_name, edited, state);
                 if let Some(step) = lcd_response {
                     let count = kind.presets().len();
                     let current = preset_index.unwrap_or(0);
@@ -297,10 +339,16 @@ impl Studio {
                 ui.horizontal(|ui| {
                     for (index, page) in kind.pages().iter().enumerate() {
                         let label = format!("{} {}", index + 1, page.label);
-                        if eg_key(ui, ("native_page", index), Vec2::new(78.0, 26.0), &label,
-                            state.page == index, EgKeyStyle::Toggle)
-                            .on_hover_text(format!("show the {} controls", page.label))
-                            .clicked()
+                        if eg_key(
+                            ui,
+                            ("native_page", index),
+                            Vec2::new(78.0, 26.0),
+                            &label,
+                            state.page == index,
+                            EgKeyStyle::Toggle,
+                        )
+                        .on_hover_text(format!("show the {} controls", page.label))
+                        .clicked()
                         {
                             state.page = index;
                         }
@@ -309,7 +357,8 @@ impl Studio {
                     egui::ComboBox::from_id_salt(("native_preset_menu", track_id))
                         .width(170.0)
                         .selected_text(preset_name.as_str())
-                        .show_ui(ui, |ui| { eg_menu_body(ui);
+                        .show_ui(ui, |ui| {
+                            eg_menu_body(ui);
                             for (index, preset) in kind.presets().iter().enumerate() {
                                 if ui
                                     .selectable_label(preset_index == Some(index), preset.name)
@@ -320,17 +369,18 @@ impl Studio {
                             }
                         })
                         .response
-                        .on_hover_text("factory presets. loading one replaces the current settings");
+                        .on_hover_text(
+                            "factory presets. loading one replaces the current settings",
+                        );
                 });
                 ui.add_space(8.0);
                 let page = kind.pages()[state.page];
                 ui.horizontal(|ui| {
                     for (slot, &param) in page.params.iter().enumerate() {
                         let spec = kind.specs()[param];
-                        let reset = preset_index
-                            .map_or(kind.presets()[0].values[param], |index| {
-                                kind.presets()[index].values[param]
-                            });
+                        let reset = preset_index.map_or(kind.presets()[0].values[param], |index| {
+                            kind.presets()[index].values[param]
+                        });
                         ui.allocate_ui_with_layout(
                             Vec2::new(64.0, 92.0),
                             egui::Layout::top_down(egui::Align::Center),
@@ -355,16 +405,18 @@ impl Studio {
         } else if changed {
             self.set_native_values(track_id, &values, None);
             // A moved device knob is a confirmed gesture: write its lane.
-            let instrument = self.project.tracks.iter()
+            let instrument = self
+                .project
+                .tracks
+                .iter()
                 .find(|track| track.id == track_id)
                 .and_then(|track| track.instrument.as_ref())
                 .cloned();
             if let Some(instrument) = instrument {
                 for (param, (before, after)) in values_before.iter().zip(&values).enumerate() {
                     if before != after
-                        && let Some(info) = daw_core::params::instrument_param_info(
-                            &instrument, param as u16,
-                        )
+                        && let Some(info) =
+                            daw_core::params::instrument_param_info(&instrument, param as u16)
                     {
                         let target = AutomationTarget::DeviceParam {
                             device_uid: instrument.uid,
@@ -384,21 +436,53 @@ impl Studio {
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             for kind in BuiltinKind::ALL {
-                let Some(device) = daw_core::native_device(kind.bank()) else { continue };
+                let Some(device) = daw_core::native_device(kind.bank()) else {
+                    continue;
+                };
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(160.0, 84.0), Sense::click());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 6.0, EG_CHASSIS);
-                painter.rect_stroke(rect, 6.0,
-                    Stroke::new(1.0_f32, if response.hovered() { EG_EMBER } else { NATIVE_EDGE }),
-                    egui::StrokeKind::Inside);
-                eg_led(&painter, rect.left_top() + Vec2::new(12.0, 14.0), response.hovered(), EG_EMBER);
-                painter.text(rect.left_top() + Vec2::new(22.0, 6.0), egui::Align2::LEFT_TOP,
-                    device.name, eg_display(14.0), NATIVE_INK);
-                painter.text(rect.left_top() + Vec2::new(12.0, 30.0), egui::Align2::LEFT_TOP,
-                    kind.role().to_uppercase(), eg_mono(9.0), NATIVE_DIM);
-                painter.text(rect.left_bottom() + Vec2::new(12.0, -10.0), egui::Align2::LEFT_BOTTOM,
-                    format!("{} PRESETS", kind.presets().len()), eg_mono(9.0), NATIVE_DIM);
+                painter.rect_stroke(
+                    rect,
+                    6.0,
+                    Stroke::new(
+                        1.0_f32,
+                        if response.hovered() {
+                            EG_EMBER
+                        } else {
+                            NATIVE_EDGE
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                eg_led(
+                    &painter,
+                    rect.left_top() + Vec2::new(12.0, 14.0),
+                    response.hovered(),
+                    EG_EMBER,
+                );
+                painter.text(
+                    rect.left_top() + Vec2::new(22.0, 6.0),
+                    egui::Align2::LEFT_TOP,
+                    device.name,
+                    eg_display(14.0),
+                    NATIVE_INK,
+                );
+                painter.text(
+                    rect.left_top() + Vec2::new(12.0, 30.0),
+                    egui::Align2::LEFT_TOP,
+                    kind.role().to_uppercase(),
+                    eg_mono(9.0),
+                    NATIVE_DIM,
+                );
+                painter.text(
+                    rect.left_bottom() + Vec2::new(12.0, -10.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{} PRESETS", kind.presets().len()),
+                    eg_mono(9.0),
+                    NATIVE_DIM,
+                );
                 if response.on_hover_text(device.summary).clicked() {
                     chosen = Some(kind);
                 }
@@ -429,23 +513,45 @@ fn draw_native_lcd(
     let pitch = 2.6;
     let number = preset_index.map_or_else(|| "--".to_string(), |index| format!("{:02}", index + 1));
     let title = format!("{number} {}", lcd_text(preset_name, 20));
-    eg_dot_matrix(&painter, rect.left_top() + Vec2::new(36.0, 12.0), title.trim_end(), pitch, EG_EMBER, true);
+    eg_dot_matrix(
+        &painter,
+        rect.left_top() + Vec2::new(36.0, 12.0),
+        title.trim_end(),
+        pitch,
+        EG_EMBER,
+        true,
+    );
     if edited {
-        painter.text(rect.right_top() + Vec2::new(-36.0, 40.0), egui::Align2::RIGHT_TOP,
-            "EDITED", eg_mono(10.0), EG_AMBER);
+        painter.text(
+            rect.right_top() + Vec2::new(-36.0, 40.0),
+            egui::Align2::RIGHT_TOP,
+            "EDITED",
+            eg_mono(10.0),
+            EG_AMBER,
+        );
     }
 
     let page = kind.pages()[state.page];
     let focus = state.focus.filter(|param| page.params.contains(param));
     let (label, value) = focus.map_or_else(
-        || (page.label.to_uppercase(), format!("{} PRESETS", kind.presets().len())),
+        || {
+            (
+                page.label.to_uppercase(),
+                format!("{} PRESETS", kind.presets().len()),
+            )
+        },
         |param| {
             let spec = kind.specs()[param];
             (spec.short.to_string(), (spec.format)(values[param]))
         },
     );
-    painter.text(rect.left_top() + Vec2::new(36.0, 40.0), egui::Align2::LEFT_TOP,
-        format!("{label}  {value}"), eg_mono(11.0), EG_BONE);
+    painter.text(
+        rect.left_top() + Vec2::new(36.0, 40.0),
+        egui::Align2::LEFT_TOP,
+        format!("{label}  {value}"),
+        eg_mono(11.0),
+        EG_BONE,
+    );
 
     // Bars for the page's parameters.
     let bars = Rect::from_min_max(
@@ -455,23 +561,50 @@ fn draw_native_lcd(
     let slot = bars.width() / page.params.len().max(1) as f32;
     for (index, &param) in page.params.iter().enumerate() {
         let x = bars.left() + slot * index as f32 + slot * 0.2;
-        let full = Rect::from_min_max(Pos2::new(x, bars.top()), Pos2::new(x + slot * 0.6, bars.bottom()));
+        let full = Rect::from_min_max(
+            Pos2::new(x, bars.top()),
+            Pos2::new(x + slot * 0.6, bars.bottom()),
+        );
         painter.rect_filled(full, 1.0, EG_CARBON);
         let height = full.height() * values[param].clamp(0.0, 1.0);
         let lit = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - height), full.max);
-        let colour = if Some(param) == focus { EG_EMBER } else { EG_ASH };
+        let colour = if Some(param) == focus {
+            EG_EMBER
+        } else {
+            EG_ASH
+        };
         painter.rect_filled(lit, 1.0, colour);
     }
     eg_scanlines(&painter, rect);
 
     let mut step = None;
     for (offset, glyph, delta) in [(10.0, "‹", -1_isize), (width - 26.0, "›", 1)] {
-        let arrow = Rect::from_min_size(rect.left_top() + Vec2::new(offset, 8.0), Vec2::new(18.0, 22.0));
+        let arrow = Rect::from_min_size(
+            rect.left_top() + Vec2::new(offset, 8.0),
+            Vec2::new(18.0, 22.0),
+        );
         let response = ui
-            .interact(arrow, ui.id().with(("native_lcd_arrow", delta)), Sense::click())
-            .on_hover_text(if delta < 0 { "previous preset" } else { "next preset" });
-        painter.text(arrow.center(), egui::Align2::CENTER_CENTER, glyph, eg_ui(18.0),
-            if response.hovered() { EG_EMBER_HI } else { EG_ASH });
+            .interact(
+                arrow,
+                ui.id().with(("native_lcd_arrow", delta)),
+                Sense::click(),
+            )
+            .on_hover_text(if delta < 0 {
+                "previous preset"
+            } else {
+                "next preset"
+            });
+        painter.text(
+            arrow.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            eg_ui(18.0),
+            if response.hovered() {
+                EG_EMBER_HI
+            } else {
+                EG_ASH
+            },
+        );
         if response.clicked() {
             step = Some(delta);
         }
@@ -491,7 +624,9 @@ fn draw_native_knob(
     let before = *value;
     let mut normal = before;
     let response = ui
-        .push_id(("native-knob", slot, spec.name), |ui| eg_knob_wired(ui, &mut normal, 48.0, true, eg_control_color(slot)))
+        .push_id(("native-knob", slot, spec.name), |ui| {
+            eg_knob_wired(ui, &mut normal, 48.0, true, eg_control_color(slot))
+        })
         .inner
         .on_hover_text(format!(
             "{}: {}. drag up or down; shift drags finely; double-click resets.",
@@ -507,8 +642,16 @@ fn draw_native_knob(
         *value = (before + delta).clamp(0.0, 1.0);
         changed = true;
     }
-    ui.label(egui::RichText::new((spec.format)(*value)).font(eg_mono(10.0)).color(NATIVE_INK));
-    ui.label(egui::RichText::new(spec.short).font(eg_mono(8.5)).color(NATIVE_DIM));
+    ui.label(
+        egui::RichText::new((spec.format)(*value))
+            .font(eg_mono(10.0))
+            .color(NATIVE_INK),
+    );
+    ui.label(
+        egui::RichText::new(spec.short)
+            .font(eg_mono(8.5))
+            .color(NATIVE_DIM),
+    );
     changed
 }
 
@@ -547,10 +690,20 @@ mod native_device_tests {
         let mut values = studio.native_device_of(id).unwrap().1;
         values[4] = 0.111;
         studio.set_native_values(id, &values, None);
-        assert!((studio.native_handles[&studio.instrument_key(id).unwrap()].get(4) - 0.111).abs() < 1.0e-6);
+        assert!(
+            (studio.native_handles[&studio.instrument_key(id).unwrap()].get(4) - 0.111).abs()
+                < 1.0e-6
+        );
         let json = serde_json::to_string(&studio.project).unwrap();
         let project: Project = serde_json::from_str(&json).unwrap();
-        let instrument = project.tracks.iter().find(|t| t.id == id).unwrap().instrument.clone().unwrap();
+        let instrument = project
+            .tracks
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .instrument
+            .clone()
+            .unwrap();
         assert_eq!(native_values_for(&instrument, BuiltinKind::Piano)[4], 0.111);
     }
 
@@ -558,7 +711,10 @@ mod native_device_tests {
     fn old_assignments_without_values_use_their_preset() {
         let instrument = BuiltinInstrument::new(BuiltinKind::Fm.bank(), "Harpsichord");
         let index = BuiltinKind::Fm.preset_index("Harpsichord").unwrap();
-        assert_eq!(native_values_for(&instrument, BuiltinKind::Fm), BuiltinKind::Fm.presets()[index].values);
+        assert_eq!(
+            native_values_for(&instrument, BuiltinKind::Fm),
+            BuiltinKind::Fm.presets()[index].values
+        );
     }
 
     #[test]
@@ -572,14 +728,26 @@ mod native_device_tests {
         let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
-        for kind in [None, Some(BuiltinKind::Piano), Some(BuiltinKind::EPiano), Some(BuiltinKind::Poly), Some(BuiltinKind::Fm)] {
+        for kind in [
+            None,
+            Some(BuiltinKind::Piano),
+            Some(BuiltinKind::EPiano),
+            Some(BuiltinKind::Poly),
+            Some(BuiltinKind::Fm),
+        ] {
             if let Some(kind) = kind {
                 studio.selected_track = None;
                 studio.assign_native_device(kind, 1);
             }
             for page in 0..3 {
                 if let Some(id) = studio.selected_track {
-                    studio.native_panels.insert(id, NativePanelState { page, focus: Some(0) });
+                    studio.native_panels.insert(
+                        id,
+                        NativePanelState {
+                            page,
+                            focus: Some(0),
+                        },
+                    );
                 }
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| studio.draw_native_device(ui));

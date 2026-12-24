@@ -5,21 +5,27 @@
 // A pause longer than TAP_RESET starts a new burst. While a burst is live
 // the history treats it as one gesture, so one burst is one undo step.
 
+use super::*;
+
 /// Idle time after which the next tap starts a new burst.
 const TAP_RESET: Duration = Duration::from_secs(2);
 /// Taps averaged into the tempo.
 const TAP_COUNT: usize = 4;
 
 #[derive(Default)]
-struct TapTempo {
+pub(super) struct TapTempo {
     /// Newest last; at most TAP_COUNT entries.
-    taps: Vec<Instant>,
+    pub(super) taps: Vec<Instant>,
 }
 
 impl TapTempo {
     /// Register a tap. Returns the tempo once the burst has two taps.
-    fn tap(&mut self, now: Instant) -> Option<f64> {
-        if self.taps.last().is_some_and(|last| now.saturating_duration_since(*last) > TAP_RESET) {
+    pub(super) fn tap(&mut self, now: Instant) -> Option<f64> {
+        if self
+            .taps
+            .last()
+            .is_some_and(|last| now.saturating_duration_since(*last) > TAP_RESET)
+        {
             self.taps.clear();
         }
         self.taps.push(now);
@@ -36,12 +42,14 @@ impl TapTempo {
     }
 
     /// A burst is live until TAP_RESET after its last tap.
-    fn burst_active(&self, now: Instant) -> bool {
-        self.taps.last().is_some_and(|last| now.saturating_duration_since(*last) <= TAP_RESET)
+    pub(super) fn burst_active(&self, now: Instant) -> bool {
+        self.taps
+            .last()
+            .is_some_and(|last| now.saturating_duration_since(*last) <= TAP_RESET)
     }
 
     /// Time until the live burst ends, for a repaint that commits it.
-    fn burst_remaining(&self, now: Instant) -> Option<Duration> {
+    pub(super) fn burst_remaining(&self, now: Instant) -> Option<Duration> {
         let last = self.taps.last()?;
         TAP_RESET.checked_sub(now.saturating_duration_since(*last))
     }
@@ -49,17 +57,23 @@ impl TapTempo {
 
 impl Studio {
     /// TAP key: set the project tempo from the tap burst.
-    fn tap_tempo(&mut self, now: Instant) -> bool {
+    pub(super) fn tap_tempo(&mut self, now: Instant) -> bool {
         let Some(bpm) = self.tap.tap(now) else {
             self.status = "tap • keep tapping on the beat".into();
             return false;
         };
-        let current = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
+        let current = self
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .map_or(120.0, |t| t.bpm());
         self.status = format!("TAP • {bpm:.1} BPM");
         if (current - bpm).abs() < 1e-6 {
             return false;
         }
-        let Ok(tempo) = Tempo::from_bpm(bpm) else { return false };
+        let Ok(tempo) = Tempo::from_bpm(bpm) else {
+            return false;
+        };
         let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
         self.dirty = true;
         self.note_recording_plan_changed();
@@ -111,15 +125,33 @@ mod tap_tempo_tests {
         for (ms, expect) in [(0, 120.0), (600, 100.0), (1200, 100.0), (1700, 105.9)] {
             let now = at(base, ms);
             studio.tap_tempo(now);
-            let bpm = studio.project.tempo_map.tempo_at(MusicalTime::ZERO).unwrap().bpm();
+            let bpm = studio
+                .project
+                .tempo_map
+                .tempo_at(MusicalTime::ZERO)
+                .unwrap()
+                .bpm();
             assert!((bpm - expect).abs() < 1e-9, "{ms}: {bpm}");
-            history.observe(&mut studio.project, selection.clone(), studio.tap.burst_active(now));
+            history.observe(
+                &mut studio.project,
+                selection.clone(),
+                studio.tap.burst_active(now),
+            );
         }
         // Burst over: the next check commits exactly one entry.
-        history.observe(&mut studio.project, selection.clone(), studio.tap.burst_active(at(base, 3800)));
+        history.observe(
+            &mut studio.project,
+            selection.clone(),
+            studio.tap.burst_active(at(base, 3800)),
+        );
         assert_eq!(history.undo_len(), 1);
         history.undo(&mut studio.project, selection);
-        let bpm = studio.project.tempo_map.tempo_at(MusicalTime::ZERO).unwrap().bpm();
+        let bpm = studio
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .unwrap()
+            .bpm();
         assert!((bpm - 120.0).abs() < 1e-9);
     }
 }

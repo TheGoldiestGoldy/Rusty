@@ -1,23 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Metadata is supplied by the existing isolated host, never by loading a library in egui.
+
+use super::*;
+
 #[derive(Clone, Debug, PartialEq)]
-struct PluginClass {
-    id: String,
-    name: String,
-    vendor: String,
-    version: String,
-    category: String,
+pub(super) struct PluginClass {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) vendor: String,
+    pub(super) version: String,
+    pub(super) category: String,
 }
 
 impl PluginClass {
-    fn explicit_effect(&self) -> bool {
-        self.category.split([',', '|']).map(str::trim)
+    pub(super) fn explicit_effect(&self) -> bool {
+        self.category
+            .split([',', '|'])
+            .map(str::trim)
             .any(|tag| tag.eq_ignore_ascii_case("audio-effect") || tag.eq_ignore_ascii_case("fx"))
     }
 
     // Unknown categories remain selectable in the track's legacy role.
-    fn supports_track(&self, midi: bool) -> bool {
-        let instrument = self.category.split([',', '|']).map(str::trim)
+    pub(super) fn supports_track(&self, midi: bool) -> bool {
+        let instrument = self
+            .category
+            .split([',', '|'])
+            .map(str::trim)
             .any(|tag| tag.eq_ignore_ascii_case("instrument"));
         if midi {
             instrument || !self.explicit_effect()
@@ -26,7 +34,7 @@ impl PluginClass {
         }
     }
 
-    fn parse(line: &str) -> Option<Self> {
+    pub(super) fn parse(line: &str) -> Option<Self> {
         let fields: HashMap<_, _> = line
             .split('\t')
             .filter_map(|field| field.split_once('='))
@@ -56,19 +64,26 @@ impl PluginClass {
     }
 }
 
-struct PluginScanFailure {
-    reason: String,
+pub(super) struct PluginScanFailure {
+    pub(super) reason: String,
     worker_failed: bool,
 }
 
 impl PluginScanFailure {
-    fn error(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), worker_failed: false }
+    pub(super) fn error(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            worker_failed: false,
+        }
     }
 
-    fn exit(status: std::process::ExitStatus, stderr: &[u8]) -> Self {
+    pub(super) fn exit(status: std::process::ExitStatus, stderr: &[u8]) -> Self {
         use std::os::unix::process::ExitStatusExt;
-        let reason = String::from_utf8_lossy(stderr).trim().chars().take(400).collect::<String>();
+        let reason = String::from_utf8_lossy(stderr)
+            .trim()
+            .chars()
+            .take(400)
+            .collect::<String>();
         Self {
             reason: format!("inspection failed ({status}). {reason}"),
             // GNU timeout reports a deadline as 124 and a child signal as
@@ -81,7 +96,7 @@ impl PluginScanFailure {
 }
 
 impl Studio {
-    fn select_plugin_bundle(&mut self, path: PathBuf) {
+    pub(super) fn select_plugin_bundle(&mut self, path: PathBuf) {
         if self.plugin_selected.as_ref() != Some(&path) {
             self.plugin_windows.pending_insert = None;
             self.plugin_windows.class_choice = None;
@@ -91,7 +106,7 @@ impl Studio {
         }
     }
 
-    fn inspect_plugin_bundle(&mut self) {
+    pub(super) fn inspect_plugin_bundle(&mut self) {
         self.plugin_classes.clear();
         self.selected_class_id = None;
         self.plugin_scan_error = None;
@@ -119,7 +134,11 @@ impl Studio {
         let worker = match crate::plugin_worker_path() {
             Ok(worker) if worker.is_file() => worker,
             Ok(_) => {
-                self.record_plugin_scan_failure(&path, PluginScanFailure::error("the plug-in inspection helper is missing."), true);
+                self.record_plugin_scan_failure(
+                    &path,
+                    PluginScanFailure::error("the plug-in inspection helper is missing."),
+                    true,
+                );
                 return;
             }
             Err(error) => {
@@ -136,7 +155,11 @@ impl Studio {
                 .arg(command)
                 .arg(path)
                 .output()
-                .map_err(|error| PluginScanFailure::error(format!("could not start plug-in inspection ({error})")))
+                .map_err(|error| {
+                    PluginScanFailure::error(format!(
+                        "could not start plug-in inspection ({error})"
+                    ))
+                })
                 .and_then(|output| {
                     if !output.status.success() {
                         return Err(PluginScanFailure::exit(output.status, &output.stderr));
@@ -146,7 +169,9 @@ impl Studio {
                         .filter_map(PluginClass::parse)
                         .collect::<Vec<_>>();
                     if classes.is_empty() {
-                        Err(PluginScanFailure::error("the host reported no usable classes."))
+                        Err(PluginScanFailure::error(
+                            "the host reported no usable classes.",
+                        ))
                     } else {
                         Ok(classes)
                     }
@@ -155,14 +180,18 @@ impl Studio {
         });
         match start {
             Ok(_) => self.plugin_scan_job = Some((scan_path, rx)),
-            Err(error) => self.record_plugin_scan_failure(&scan_path, PluginScanFailure::error(format!("could not start inspection: {error}")), true),
+            Err(error) => self.record_plugin_scan_failure(
+                &scan_path,
+                PluginScanFailure::error(format!("could not start inspection: {error}")),
+                true,
+            ),
         }
     }
 
     /// Keep a freshly inspected plug-in actionable instead of leaving its
     /// assign button disabled only because the previously selected track has
     /// the opposite role (instrument versus effect).
-    fn select_compatible_track_for_plugin(&mut self) {
+    pub(super) fn select_compatible_track_for_plugin(&mut self) {
         let Some(class) = self
             .plugin_classes
             .iter()
@@ -197,10 +226,17 @@ impl Studio {
         }
     }
 
-    fn record_plugin_scan_failure(&mut self, path: &Path, error: PluginScanFailure, is_current: bool) {
+    pub(super) fn record_plugin_scan_failure(
+        &mut self,
+        path: &Path,
+        error: PluginScanFailure,
+        is_current: bool,
+    ) {
         let key = PluginManager::key(path);
         self.plugin_manager.scanned_classes.remove(&key);
-        self.plugin_manager.scan_errors.insert(key, error.reason.clone());
+        self.plugin_manager
+            .scan_errors
+            .insert(key, error.reason.clone());
         if error.worker_failed && self.plugin_manager.record_crash(path, &error.reason, true) {
             self.save_plugin_policy();
         }
@@ -213,14 +249,16 @@ impl Studio {
         }
     }
 
-    fn poll_plugin_scan(&mut self) {
+    pub(super) fn poll_plugin_scan(&mut self) {
         let Some((path, job)) = &self.plugin_scan_job else {
             return;
         };
         let result = match job.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(PluginScanFailure::error("plug-in inspection stopped.")),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(PluginScanFailure::error("plug-in inspection stopped."))
+            }
         };
         let path = path.clone();
         let is_current = self.plugin_selected.as_ref() == Some(&path);
@@ -229,7 +267,9 @@ impl Studio {
             Ok(classes) => {
                 let key = PluginManager::key(&path);
                 self.plugin_manager.scan_errors.remove(&key);
-                self.plugin_manager.scanned_classes.insert(key, classes.clone());
+                self.plugin_manager
+                    .scanned_classes
+                    .insert(key, classes.clone());
                 if is_current {
                     self.selected_class_id = classes.first().map(|class| class.id.clone());
                     self.plugin_classes = classes;
@@ -264,7 +304,9 @@ mod plugin_discovery_tests {
 
         studio.select_plugin_bundle(next.clone());
         assert!(studio.plugin_scan_job.is_some());
-        sender.send(Err(PluginScanFailure::error("Previous plug-in failed"))).unwrap();
+        sender
+            .send(Err(PluginScanFailure::error("Previous plug-in failed")))
+            .unwrap();
         studio.poll_plugin_scan();
 
         assert_eq!(studio.plugin_selected, Some(next));
@@ -300,7 +342,10 @@ mod plugin_discovery_tests {
             "format=lv2\tid=urn:test:reverb\tname=Room\tvendor=LV2 Dev\tclass=audio-effect",
         )
         .unwrap();
-        assert_eq!((lv2.id.as_str(), lv2.category.as_str()), ("urn:test:reverb", "audio-effect"));
+        assert_eq!(
+            (lv2.id.as_str(), lv2.category.as_str()),
+            ("urn:test:reverb", "audio-effect")
+        );
         assert!(lv2.supports_track(false));
         assert!(!lv2.supports_track(true));
         assert!(PluginClass::parse("format=clap\tid=\tname=bad").is_none());
@@ -324,7 +369,13 @@ mod plugin_discovery_tests {
         studio.select_compatible_track_for_plugin();
         let midi_id = studio.selected_track.unwrap();
         assert_ne!(midi_id, audio_id);
-        assert!(studio.project.tracks.iter().any(|track| track.id == midi_id && track.kind == TrackKind::Midi));
+        assert!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == midi_id && track.kind == TrackKind::Midi)
+        );
 
         studio.plugin_classes = vec![PluginClass {
             id: "effect".into(),
@@ -335,7 +386,11 @@ mod plugin_discovery_tests {
         }];
         studio.selected_class_id = Some("effect".into());
         studio.select_compatible_track_for_plugin();
-        assert_eq!(studio.selected_track, Some(midi_id), "MIDI accepts effects after its instrument");
+        assert_eq!(
+            studio.selected_track,
+            Some(midi_id),
+            "MIDI accepts effects after its instrument"
+        );
         studio.selected_track = Some(audio_id);
         studio.select_compatible_track_for_plugin();
         assert_eq!(studio.selected_track, Some(audio_id));

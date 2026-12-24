@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Beats warp voices for Arrangement clips (brief 240 slice 7).
 
+use super::*;
+
 /// The Beats voice for a resident Arrangement clip, or `None` when the clip is
 /// not a renderable Beats clip on a resident source. Transients and the slice
 /// table are computed here, on the control thread, before the graph is
 /// published. Export fails on a bad Beats clip; playback reports it in
 /// `error` and plays the clip unwarped.
 #[allow(clippy::too_many_arguments)]
-fn beats_lane_clip(
+pub(super) fn beats_lane_clip(
     project: &Project,
     sample_rate: u32,
     clip: &Clip,
@@ -70,7 +72,10 @@ mod beats_tests {
     fn beats_follow_tempo_clip_lands_clicks_on_the_grid_and_export_matches_playback() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
-        studio.project.tracks.retain(|track| track.kind != TrackKind::Midi);
+        studio
+            .project
+            .tracks
+            .retain(|track| track.kind != TrackKind::Midi);
         studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
         let dir = std::env::temp_dir().join(format!("rusty-beats-parity-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -86,7 +91,11 @@ mod beats_tests {
         for i in 0..256_000_u32 {
             let phase = i % 32_000;
             let bed = 0.01 * (std::f32::consts::TAU * 110.0 * i as f32 / 48_000.0).sin();
-            let click = if phase < 48 { 0.8 * (1.0 - phase as f32 / 64.0) } else { 0.0 };
+            let click = if phase < 48 {
+                0.8 * (1.0 - phase as f32 / 64.0)
+            } else {
+                0.0
+            };
             writer.write_sample(bed + click).unwrap();
         }
         writer.finalize().unwrap();
@@ -118,19 +127,33 @@ mod beats_tests {
         });
         studio.project.tracks.push(track);
         studio.next_id = 1_000;
-        assert!(!warp_unavailable(&studio.media, match &studio.project.tracks.last().unwrap().clips[0].kind {
-            ClipKind::Audio(audio) => audio,
-            ClipKind::Midi(_) => unreachable!(),
-        }));
+        assert!(!warp_unavailable(
+            &studio.media,
+            match &studio.project.tracks.last().unwrap().clips[0].kind {
+                ClipKind::Audio(audio) => audio,
+                ClipKind::Midi(_) => unreachable!(),
+            }
+        ));
         // Eight beats at 120 BPM.
         let frames: u64 = 192_000;
         let schedule = studio.compiled_arrangement_schedule();
         let compiled = studio.compiled_plugin_export_graph().unwrap();
         let rendered = dir.join("beats-mix.wav");
-        render_mix_to_wav_compensated(compiled.graph, &schedule, frames, compiled.latency_frames,
-            &rendered, 48_000, compiled.runtimes).unwrap();
-        let exported = hound::WavReader::open(rendered).unwrap().into_samples::<f32>()
-            .collect::<Result<Vec<_>, _>>().unwrap();
+        render_mix_to_wav_compensated(
+            compiled.graph,
+            &schedule,
+            frames,
+            compiled.latency_frames,
+            &rendered,
+            48_000,
+            compiled.runtimes,
+        )
+        .unwrap();
+        let exported = hound::WavReader::open(rendered)
+            .unwrap()
+            .into_samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let mut worst = 0_u64;
         for beat in 1..8_u64 {
             let target = beat * 24_000;
@@ -142,15 +165,25 @@ mod beats_tests {
             let between = (target + 2_000..target + 20_000)
                 .map(|frame| exported[frame as usize * 2].abs())
                 .fold(0.0_f32, f32::max);
-            assert!(between < 0.1, "stray click between beats after {beat}: {between}");
+            assert!(
+                between < 0.1,
+                "stray click between beats after {beat}: {between}"
+            );
         }
-        println!("BEATS_FOLLOW_TEMPO source_bpm=90 project_bpm=120 worst_click_error_frames={worst}");
+        println!(
+            "BEATS_FOLLOW_TEMPO source_bpm=90 project_bpm=120 worst_click_error_frames={worst}"
+        );
         assert!(worst <= 96, "click off the grid by {worst} frames");
 
         let mut graph = studio.compiled_graph_with_live(false).unwrap();
         graph.set_sequencer(ArrangementSequencer::new(&schedule));
         let (mut controller, mut engine) = daw_engine::create_engine(graph);
-        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller
+            .immediate(EngineCommand::SetGain {
+                node: METRONOME_ID,
+                gain: 0.0,
+            })
+            .unwrap();
         controller.seek_arrangement(0, 1).unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
         let mut played = Vec::new();

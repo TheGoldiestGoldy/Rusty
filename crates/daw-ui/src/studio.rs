@@ -9,11 +9,36 @@ use std::{
     time::Duration,
 };
 
+use crate::file_window::{Answer, FileWindow};
+use daw_core::ClipEnvelope;
+use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
+use daw_core::device_rack::{
+    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
+};
+use daw_core::device_rack::{MAX_RACK_CHAINS, MacroMapping, RackChain};
+use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank, DrumLayer, DrumLayerMode, DrumLayers};
+use daw_core::library_index::{self as index, FileKind, Index, Length, Marks, Query};
+use daw_core::mastering::{RecipeDestination, destination_label};
 use daw_core::midi_map::{
     MidiControl, MidiLearnMode, MidiMapping, MidiMappingState, MidiOutRoute, MidiTakeover,
     MidiTarget, TransportAction,
 };
+use daw_core::model::ClapLiveInsert;
+use daw_core::model::RecordInputChannels;
 use daw_core::model::{AudioInputTap, TrackTapStage};
+use daw_core::note_tools::{
+    self, ChordKind, EuclideanNotePattern, duplicate_offset, note_end, ticks_for_ms,
+};
+use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
+use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
+use daw_core::session::{LaunchGrid, MAX_SCENES};
+use daw_core::session_capture::{
+    CapturedMixerAction, CapturedMixerChannel, CapturedSessionMix, CapturedSessionMixerEvent,
+    MAX_MIXER_EVENTS,
+};
+use daw_core::session_capture::{CapturedSessionClip, CapturedSessionCue};
+use daw_core::spatial_fx::{FactoryIr, FdnVoice, ImpulseResponse, SpectrumSettings};
+use daw_core::{AppliedRecipe, DevicePreset, MasteringRecipe, RecipeTarget};
 use daw_core::{
     ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
     COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
@@ -24,6 +49,36 @@ use daw_core::{
     SamplerState, SamplerZone, ScaleDefinition, ScaleMode, StrumDirection, Tempo, TimeSignature,
     Track, TrackEffectRef, TrackEffectSlot, TrackKind, load_project_bytes, resolve_preset,
 };
+use daw_core::{ArrangementLoop, AutomationLane, AutomationSegment, AutomationTarget};
+use daw_core::{AutomationPoint, thinned_envelope_points};
+use daw_core::{ClipGroove, GroovePlan, GrooveSettings, GrooveTemplate, PitchGrooves};
+use daw_core::{FollowAction, FollowAfter, FollowStep, LaunchMode, LaunchQuantize, RepeatRate};
+use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use daw_engine::analysis::{AnalysisReader, Pitch};
+use daw_engine::dither::DitherMode;
+use daw_engine::engine::{CountIn, EngineTelemetry};
+use daw_engine::live_plugin::{
+    LIVE_BLOCK, LIVE_MIDI_COUNT_BYTES, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES,
+    LiveMidiMessage, LivePluginEffect, PluginTiming, live_plugin_pair, validate_worker_ready_magic,
+    validate_worker_ready_version,
+};
+use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
+use daw_engine::midi_capture::{CapturePosition, CaptureTarget, CapturedMidi, MidiCaptureHistory};
+use daw_engine::multisample::{
+    LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
+    load_multisample,
+};
+use daw_engine::plugin_editor::{
+    EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL, OPCODE_SIDECHAIN,
+    STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL, STATUS_NOTICES, notice, read_notices,
+};
+use daw_engine::session::SessionEnvelope;
+use daw_engine::session::{SessionLaunch, TrackLaunch};
+use daw_engine::session::{SessionMixerTrace, SessionMixerTransition};
+use daw_engine::session::{
+    SessionReplayCue, SessionTraceReader, SessionTransition, SessionTransitionKind,
+};
+use daw_engine::track_capture::{TrackCapture, TrackCaptureStatus};
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
     DrumRackInstrument, DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK,
@@ -37,8 +92,434 @@ use daw_engine::{
     media::{AudioAsset, FinalizedRecording, MediaLoader, MediaTransport, Peak},
     monitor::RecordingMonitor,
 };
+use daw_engine::{AutomationCurve, AutomationParam};
+use daw_engine::{LiveMidiSender, TimedLiveMidi, live_clock_ns};
+use daw_engine::{NativeKind as BuiltinKind, NativeParamStore};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use midir::{MidiInputConnection, MidiOutputConnection};
+use pulseaudio::protocol::{self as pulse, stream::StreamFlags};
+use rubato::Resampler as _;
+use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
+use std::io::Write;
+use std::io::{self, Read};
+use std::io::{BufReader as ExportReader, BufWriter as ExportWriter};
+use std::io::{Seek, SeekFrom};
+use std::num::NonZeroU64;
+use std::os::fd::AsRawFd;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::mpsc as autosave_mpsc;
+use std::sync::mpsc;
+use std::sync::mpsc as export_mpsc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
+
+#[path = "ember_grid.rs"]
+mod ember_grid;
+use ember_grid::*;
+
+#[path = "theme.rs"]
+mod theme;
+use theme::*;
+
+#[path = "studio_track_management.rs"]
+mod studio_track_management;
+use studio_track_management::*;
+
+#[path = "studio_clip_management.rs"]
+mod studio_clip_management;
+use studio_clip_management::*;
+
+#[path = "studio_clip_tools.rs"]
+mod studio_clip_tools;
+use studio_clip_tools::*;
+
+#[path = "studio_history.rs"]
+mod studio_history;
+use studio_history::*;
+
+#[path = "studio_live_edit.rs"]
+mod studio_live_edit;
+use studio_live_edit::*;
+
+#[path = "studio_live_params.rs"]
+mod studio_live_params;
+use studio_live_params::*;
+
+#[path = "studio_device_racks.rs"]
+mod studio_device_racks;
+use studio_device_racks::*;
+
+#[path = "studio_rack_editor.rs"]
+mod studio_rack_editor;
+use studio_rack_editor::*;
+
+#[path = "studio_rack_plugins.rs"]
+mod studio_rack_plugins;
+use studio_rack_plugins::*;
+
+#[cfg(test)]
+#[path = "studio_durability_tests.rs"]
+mod durability_tests;
+
+#[cfg(test)]
+#[path = "studio_backup_tests.rs"]
+mod backup_tests;
+
+#[cfg(test)]
+#[path = "studio_first_song_tests.rs"]
+mod first_song_tests;
+
+#[path = "studio_audio_health.rs"]
+mod studio_audio_health;
+use studio_audio_health::*;
+
+#[path = "studio_persistence.rs"]
+mod studio_persistence;
+use studio_persistence::*;
+
+#[path = "studio_missing_media.rs"]
+mod studio_missing_media;
+use studio_missing_media::*;
+
+#[path = "studio_file_windows.rs"]
+mod studio_file_windows;
+use studio_file_windows::*;
+
+#[path = "studio_views.rs"]
+mod studio_views;
+use studio_views::*;
+
+#[path = "studio_oled.rs"]
+mod studio_oled;
+use studio_oled::*;
+
+#[path = "studio_browser.rs"]
+mod studio_browser;
+use studio_browser::*;
+
+#[path = "studio_library_index.rs"]
+mod studio_library_index;
+use studio_library_index::*;
+
+#[path = "studio_piano.rs"]
+mod studio_piano;
+use studio_piano::*;
+
+#[path = "studio_piano_tools.rs"]
+mod studio_piano_tools;
+use studio_piano_tools::*;
+
+#[path = "studio_midi_lanes.rs"]
+mod studio_midi_lanes;
+use studio_midi_lanes::*;
+
+#[path = "studio_midi_files.rs"]
+mod studio_midi_files;
+use studio_midi_files::*;
+
+#[path = "studio_session.rs"]
+mod studio_session;
+
+#[path = "studio_session_recording.rs"]
+mod studio_session_recording;
+use studio_session_recording::*;
+
+#[path = "studio_session_performance.rs"]
+mod studio_session_performance;
+use studio_session_performance::*;
+
+#[path = "studio_session_mix.rs"]
+mod studio_session_mix;
+use studio_session_mix::*;
+
+#[path = "studio_hover_help.rs"]
+mod studio_hover_help;
+use studio_hover_help::*;
+
+#[path = "studio_recording.rs"]
+mod studio_recording;
+pub(crate) use studio_recording::*;
+
+#[path = "studio_input_calibration.rs"]
+mod studio_input_calibration;
+use studio_input_calibration::*;
+
+#[path = "studio_record_timing.rs"]
+mod studio_record_timing;
+use studio_record_timing::*;
+
+#[path = "studio_midi_input.rs"]
+mod studio_midi_input;
+use studio_midi_input::*;
+
+#[path = "studio_external_clock.rs"]
+mod studio_external_clock;
+use studio_external_clock::*;
+
+#[path = "studio_midi_recording.rs"]
+mod studio_midi_recording;
+use studio_midi_recording::*;
+
+#[path = "studio_midi_map.rs"]
+mod studio_midi_map;
+use studio_midi_map::*;
+
+#[path = "studio_midi_capture.rs"]
+mod studio_midi_capture;
+
+#[path = "studio_devices.rs"]
+mod studio_devices;
+use studio_devices::*;
+
+#[path = "studio_dynamics.rs"]
+mod studio_dynamics;
+use studio_dynamics::*;
+
+#[path = "studio_spatial_devices.rs"]
+mod studio_spatial_devices;
+use studio_spatial_devices::*;
+
+#[path = "studio_presets.rs"]
+mod studio_presets;
+use studio_presets::*;
+
+#[path = "studio_midi_fx_editor.rs"]
+mod studio_midi_fx_editor;
+use studio_midi_fx_editor::*;
+
+#[path = "studio_midi_fx_preview.rs"]
+mod studio_midi_fx_preview;
+use studio_midi_fx_preview::*;
+
+#[path = "studio_beat_fx.rs"]
+mod studio_beat_fx;
+use studio_beat_fx::*;
+
+#[path = "studio_audio_editor.rs"]
+mod studio_audio_editor;
+
+#[path = "studio_warp_markers.rs"]
+mod studio_warp_markers;
+use studio_warp_markers::*;
+
+#[path = "studio_plugin_discovery.rs"]
+mod studio_plugin_discovery;
+use studio_plugin_discovery::*;
+
+#[path = "studio_plugin_manager.rs"]
+mod studio_plugin_manager;
+use studio_plugin_manager::*;
+
+#[path = "studio_plugin_render.rs"]
+mod studio_plugin_render;
+
+#[path = "studio_live_plugins.rs"]
+mod studio_live_plugins;
+pub(crate) use studio_live_plugins::*;
+
+#[path = "studio_export.rs"]
+mod studio_export;
+use studio_export::*;
+
+#[path = "studio_track_print.rs"]
+mod studio_track_print;
+use studio_track_print::*;
+
+#[path = "studio_export_dialog.rs"]
+mod studio_export_dialog;
+use studio_export_dialog::*;
+
+#[path = "studio_export_formats.rs"]
+mod studio_export_formats;
+use studio_export_formats::*;
+
+#[path = "studio_export_lame.rs"]
+mod studio_export_lame;
+use studio_export_lame::*;
+
+#[path = "studio_instruments.rs"]
+mod studio_instruments;
+pub(crate) use studio_instruments::*;
+
+#[path = "studio_lnf1.rs"]
+mod studio_lnf1;
+
+#[path = "studio_instrument_sources.rs"]
+mod studio_instrument_sources;
+use studio_instrument_sources::*;
+
+#[path = "studio_native_devices.rs"]
+mod studio_native_devices;
+use studio_native_devices::*;
+
+#[path = "studio_drum_rack.rs"]
+mod studio_drum_rack;
+use studio_drum_rack::*;
+
+#[path = "studio_sampler.rs"]
+mod studio_sampler;
+use studio_sampler::*;
+
+#[path = "studio_output.rs"]
+mod studio_output;
+use studio_output::*;
+
+#[path = "studio_meters.rs"]
+mod studio_meters;
+use studio_meters::*;
+
+#[path = "studio_automation.rs"]
+mod studio_automation;
+use studio_automation::*;
+
+#[path = "studio_clip_envelopes.rs"]
+mod studio_clip_envelopes;
+
+#[path = "studio_automation_gestures.rs"]
+mod studio_automation_gestures;
+use studio_automation_gestures::*;
+
+#[path = "studio_plugin_params.rs"]
+mod studio_plugin_params;
+#[cfg(test)]
+use studio_plugin_params::*;
+
+#[path = "studio_plugin_editors.rs"]
+mod studio_plugin_editors;
+use studio_plugin_editors::*;
+
+#[path = "studio_editing.rs"]
+mod studio_editing;
+use studio_editing::*;
+
+#[path = "studio_library_dnd.rs"]
+mod studio_library_dnd;
+use studio_library_dnd::*;
+
+#[path = "studio_sidechain.rs"]
+mod studio_sidechain;
+use studio_sidechain::*;
+
+#[path = "studio_boot.rs"]
+mod studio_boot;
+pub(crate) use studio_boot::*;
+
+#[path = "studio_groove.rs"]
+mod studio_groove;
+use studio_groove::*;
+
+#[path = "studio_factory.rs"]
+mod studio_factory;
+use studio_factory::*;
+
+#[cfg(test)]
+#[path = "studio_track_node_tests.rs"]
+mod studio_track_node_tests;
+
+#[path = "studio_input_picker.rs"]
+mod studio_input_picker;
+use studio_input_picker::*;
+
+#[path = "studio_input_monitor.rs"]
+mod studio_input_monitor;
+use studio_input_monitor::*;
+
+#[path = "studio_loss_notice.rs"]
+mod studio_loss_notice;
+use studio_loss_notice::*;
+
+#[path = "studio_hardware_output.rs"]
+mod studio_hardware_output;
+use studio_hardware_output::*;
+
+#[path = "studio_plugins_menu.rs"]
+mod studio_plugins_menu;
+use studio_plugins_menu::*;
+
+#[path = "studio_channel.rs"]
+mod studio_channel;
+use studio_channel::*;
+
+#[cfg(test)]
+#[path = "studio_stress_tests.rs"]
+mod studio_stress_tests;
+
+#[path = "studio_channel_clipboard.rs"]
+mod studio_channel_clipboard;
+use studio_channel_clipboard::*;
+
+#[path = "studio_settings.rs"]
+mod studio_settings;
+use studio_settings::*;
+
+#[path = "studio_media.rs"]
+mod studio_media;
+use studio_media::*;
+
+#[cfg(test)]
+#[path = "studio_media_tests.rs"]
+mod media_budget_tests;
+
+#[path = "studio_tap_tempo.rs"]
+mod studio_tap_tempo;
+use studio_tap_tempo::*;
+
+#[path = "studio_beats.rs"]
+mod studio_beats;
+use studio_beats::*;
+
+#[path = "studio_steps.rs"]
+mod studio_steps;
+use studio_steps::*;
+
+#[path = "studio_sends.rs"]
+mod studio_sends;
+use studio_sends::*;
+
+#[path = "studio_mastering.rs"]
+mod studio_mastering;
+use studio_mastering::*;
+
+#[path = "studio_take_lanes.rs"]
+mod studio_take_lanes;
+use studio_take_lanes::*;
+
+#[cfg(test)]
+#[path = "studio_streaming_tests.rs"]
+mod arrangement_streaming_tests;
+
+#[path = "studio_transport_layout.rs"]
+mod studio_transport_layout;
+use studio_transport_layout::*;
+
+#[cfg(test)]
+#[path = "studio_transport_tests.rs"]
+mod transport_layout_tests;
+
+#[path = "studio_markers.rs"]
+mod studio_markers;
+use studio_markers::*;
+
+#[cfg(test)]
+#[path = "studio_marker_tests.rs"]
+mod marker_strip_tests;
+
+#[path = "studio_midi_lane_clips.rs"]
+mod studio_midi_lane_clips;
+use studio_midi_lane_clips::*;
+
+#[cfg(test)]
+#[path = "studio_midi_lane_clip_tests.rs"]
+mod midi_lane_clip_tests;
+
+#[path = "studio_effect_faces.rs"]
+mod studio_effect_faces;
+use studio_effect_faces::*;
 
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
@@ -5793,9 +6274,12 @@ impl Studio {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 self.audio_health_footer(ui);
+                if self.file_window.is_some() {
+                    ui.label(FILE_WINDOW_OPEN);
+                }
                 if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
-                } else {
+                } else if self.file_window.is_none() {
                     ui.label(egui::RichText::new(&self.status).weak());
                 }
                 ui.separator();
@@ -6562,101 +7046,12 @@ pub fn smoke_audio() {
     );
 }
 
-include!("ember_grid.rs");
-include!("theme.rs");
-include!("studio_track_management.rs");
-include!("studio_clip_management.rs");
-include!("studio_clip_tools.rs");
-include!("studio_history.rs");
-include!("studio_live_edit.rs");
-include!("studio_live_params.rs");
-include!("studio_device_racks.rs");
-include!("studio_rack_editor.rs");
-include!("studio_rack_plugins.rs");
-include!("studio_durability_tests.rs");
-include!("studio_backup_tests.rs");
-include!("studio_first_song_tests.rs");
-include!("studio_audio_health.rs");
-include!("studio_persistence.rs");
-include!("studio_missing_media.rs");
-include!("studio_file_windows.rs");
-include!("studio_views.rs");
-include!("studio_oled.rs");
-include!("studio_browser.rs");
-include!("studio_library_index.rs");
-include!("studio_piano.rs");
-include!("studio_piano_tools.rs");
-include!("studio_midi_lanes.rs");
-include!("studio_midi_files.rs");
-include!("studio_session.rs");
-include!("studio_session_recording.rs");
-include!("studio_session_performance.rs");
-include!("studio_session_mix.rs");
-include!("studio_hover_help.rs");
-include!("studio_recording.rs");
-include!("studio_input_calibration.rs");
-include!("studio_record_timing.rs");
-include!("studio_midi_input.rs");
-include!("studio_external_clock.rs");
-include!("studio_midi_recording.rs");
-include!("studio_midi_map.rs");
-include!("studio_midi_capture.rs");
-include!("studio_devices.rs");
-include!("studio_dynamics.rs");
-include!("studio_spatial_devices.rs");
-include!("studio_presets.rs");
-include!("studio_midi_fx_editor.rs");
-include!("studio_midi_fx_preview.rs");
-include!("studio_beat_fx.rs");
-include!("studio_audio_editor.rs");
-include!("studio_warp_markers.rs");
-include!("studio_plugin_discovery.rs");
-include!("studio_plugin_manager.rs");
-include!("studio_plugin_render.rs");
-include!("studio_live_plugins.rs");
-include!("studio_export.rs");
-include!("studio_track_print.rs");
-include!("studio_export_dialog.rs");
-include!("studio_export_formats.rs");
-include!("studio_export_lame.rs");
-include!("studio_instruments.rs");
-include!("studio_lnf1.rs");
-include!("studio_instrument_sources.rs");
-include!("studio_native_devices.rs");
-include!("studio_drum_rack.rs");
-include!("studio_sampler.rs");
-include!("studio_output.rs");
-include!("studio_meters.rs");
-include!("studio_automation.rs");
-include!("studio_clip_envelopes.rs");
-include!("studio_automation_gestures.rs");
-include!("studio_plugin_params.rs");
-include!("studio_plugin_editors.rs");
-include!("studio_editing.rs");
-include!("studio_library_dnd.rs");
-include!("studio_sidechain.rs");
-include!("studio_boot.rs");
-include!("studio_groove.rs");
-include!("studio_factory.rs");
-
-include!("studio_track_node_tests.rs");
-include!("studio_input_picker.rs");
-include!("studio_input_monitor.rs");
-include!("studio_loss_notice.rs");
-include!("studio_hardware_output.rs");
-include!("studio_plugins_menu.rs");
-include!("studio_channel.rs");
-include!("studio_stress_tests.rs");
-include!("studio_channel_clipboard.rs");
-include!("studio_settings.rs");
-include!("studio_media.rs");
-include!("studio_media_tests.rs");
-include!("studio_tap_tempo.rs");
-include!("studio_beats.rs");
-include!("studio_steps.rs");
-include!("studio_sends.rs");
-include!("studio_mastering.rs");
-include!("studio_take_lanes.rs");
+/// The full name of a test, for tests that run themselves in a child process.
+#[cfg(test)]
+fn own_test(module: &str, name: &str) -> String {
+    let (_crate, module) = module.split_once("::").expect("a test is inside a module");
+    format!("{module}::{name}")
+}
 
 #[cfg(test)]
 mod sample_rate_selection_tests {
@@ -6717,5 +7112,3 @@ mod sample_rate_selection_tests {
         );
     }
 }
-
-include!("studio_streaming_tests.rs");

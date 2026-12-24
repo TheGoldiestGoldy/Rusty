@@ -2,6 +2,8 @@
 // UX19-01: contiguous COUNT/AUTO/PUNCH/CLICK (and Session Loop) transport block.
 // Included by studio_views.rs so it shares Studio's Ember/Grid painters and tokens.
 
+use super::*;
+
 /// Shared height of each of the two key rows. Two rows make the 40 px group,
 /// matching the transport keys beside it.
 const TRANSPORT_KEY_ROW_H: f32 = 20.0;
@@ -9,7 +11,7 @@ const TRANSPORT_KEY_ROW_H: f32 = 20.0;
 const TRANSPORT_KEY_PAD_X: f32 = 11.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransportKeyId {
+pub(super) enum TransportKeyId {
     Count,
     Auto,
     Punch,
@@ -18,7 +20,7 @@ enum TransportKeyId {
 }
 
 impl TransportKeyId {
-    fn slug(self) -> &'static str {
+    pub(super) fn slug(self) -> &'static str {
         match self {
             Self::Count => "count",
             Self::Auto => "auto",
@@ -34,27 +36,27 @@ impl TransportKeyId {
 /// the upper and lower rows; Session has three upper cells and distributes the
 /// two lower keys across the same outer width.
 #[derive(Clone, Debug, PartialEq)]
-struct TransportBlockPlan {
-    width: f32,
-    row_height: f32,
+pub(super) struct TransportBlockPlan {
+    pub(super) width: f32,
+    pub(super) row_height: f32,
     top_widths: [f32; 3],
     bottom_widths: [f32; 2],
     has_loop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct TransportBlockLayout {
-    outer: Rect,
-    row_height: f32,
-    count: Rect,
-    auto: Rect,
-    punch: Rect,
-    click: Rect,
-    loop_key: Option<Rect>,
+pub(super) struct TransportBlockLayout {
+    pub(super) outer: Rect,
+    pub(super) row_height: f32,
+    pub(super) count: Rect,
+    pub(super) auto: Rect,
+    pub(super) punch: Rect,
+    pub(super) click: Rect,
+    pub(super) loop_key: Option<Rect>,
 }
 
 impl TransportBlockLayout {
-    fn rect(&self, id: TransportKeyId) -> Rect {
+    pub(super) fn rect(&self, id: TransportKeyId) -> Rect {
         match id {
             TransportKeyId::Count => self.count,
             TransportKeyId::Auto => self.auto,
@@ -65,7 +67,7 @@ impl TransportBlockLayout {
     }
 
     #[cfg(test)]
-    fn cells(&self) -> Vec<(TransportKeyId, Rect)> {
+    pub(super) fn cells(&self) -> Vec<(TransportKeyId, Rect)> {
         let mut cells = vec![
             (TransportKeyId::Count, self.count),
             (TransportKeyId::Auto, self.auto),
@@ -78,14 +80,14 @@ impl TransportBlockLayout {
         cells
     }
 
-    fn top_row(&self) -> Rect {
+    pub(super) fn top_row(&self) -> Rect {
         Rect::from_min_max(
             self.outer.min,
             Pos2::new(self.outer.right(), self.outer.top() + self.row_height),
         )
     }
 
-    fn bottom_row(&self) -> Rect {
+    pub(super) fn bottom_row(&self) -> Rect {
         Rect::from_min_max(
             Pos2::new(self.outer.left(), self.outer.top() + self.row_height),
             self.outer.max,
@@ -94,20 +96,24 @@ impl TransportBlockLayout {
 }
 
 impl TransportBlockPlan {
-    fn height(&self) -> f32 {
+    pub(super) fn height(&self) -> f32 {
         self.row_height * 2.0
     }
 
-    fn size(&self) -> Vec2 {
+    pub(super) fn size(&self) -> Vec2 {
         Vec2::new(self.width, self.height())
     }
 
-    fn layout(&self, outer: Rect) -> TransportBlockLayout {
+    pub(super) fn layout(&self, outer: Rect) -> TransportBlockLayout {
         let top = outer.top();
         let mid = top + self.row_height;
         let bottom = outer.bottom();
         let has_two_top = !self.has_loop;
-        let top_slice = if has_two_top { &self.top_widths[..2] } else { &self.top_widths[..3] };
+        let top_slice = if has_two_top {
+            &self.top_widths[..2]
+        } else {
+            &self.top_widths[..3]
+        };
         let top_edges = transport_column_edges(outer.left(), outer.right(), top_slice);
         // Arrangement shares exactly the same two column edges on both rows.
         let bottom_edges = if has_two_top {
@@ -159,7 +165,10 @@ fn transport_column_edges(left: f32, right: f32, widths: &[f32]) -> Vec<f32> {
 }
 
 fn transport_legend_width(ui: &egui::Ui, label: &str) -> f32 {
-    let font = eg_key_legend_font(label, Vec2::new(TRANSPORT_KEY_ROW_H * 4.0, TRANSPORT_KEY_ROW_H));
+    let font = eg_key_legend_font(
+        label,
+        Vec2::new(TRANSPORT_KEY_ROW_H * 4.0, TRANSPORT_KEY_ROW_H),
+    );
     ui.painter()
         .layout_no_wrap(label.to_owned(), font, EG_BONE)
         .size()
@@ -171,7 +180,11 @@ fn transport_min_key_width(ui: &egui::Ui, label: &str) -> f32 {
     transport_legend_width(ui, label) + 2.0 * TRANSPORT_KEY_PAD_X
 }
 
-fn plan_transport_block(ui: &egui::Ui, metrics: &TopBarMetrics, view: View) -> TransportBlockPlan {
+pub(super) fn plan_transport_block(
+    ui: &egui::Ui,
+    metrics: &TopBarMetrics,
+    view: View,
+) -> TransportBlockPlan {
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::new("ux19_01_transport_metrics"), *metrics);
@@ -228,25 +241,25 @@ fn plan_transport_block(ui: &egui::Ui, metrics: &TopBarMetrics, view: View) -> T
     }
 }
 
-struct TransportBlockKeySpec {
-    id: TransportKeyId,
-    label: String,
-    on: bool,
-    style: EgKeyStyle,
-    enabled: bool,
+pub(super) struct TransportBlockKeySpec {
+    pub(super) id: TransportKeyId,
+    pub(super) label: String,
+    pub(super) on: bool,
+    pub(super) style: EgKeyStyle,
+    pub(super) enabled: bool,
 }
 
-struct TransportBlockResponses {
-    count: egui::Response,
-    auto: egui::Response,
-    punch: egui::Response,
-    click: egui::Response,
-    loop_key: Option<egui::Response>,
+pub(super) struct TransportBlockResponses {
+    pub(super) count: egui::Response,
+    pub(super) auto: egui::Response,
+    pub(super) punch: egui::Response,
+    pub(super) click: egui::Response,
+    pub(super) loop_key: Option<egui::Response>,
 }
 
-struct TransportKeyClick {
-    rect: Rect,
-    id: egui::Id,
+pub(super) struct TransportKeyClick {
+    pub(super) rect: Rect,
+    pub(super) id: egui::Id,
 }
 
 impl egui::Widget for TransportKeyClick {
@@ -256,7 +269,10 @@ impl egui::Widget for TransportKeyClick {
     }
 }
 
-fn transport_cell_corner_radius(layout: &TransportBlockLayout, id: TransportKeyId) -> egui::CornerRadius {
+fn transport_cell_corner_radius(
+    layout: &TransportBlockLayout,
+    id: TransportKeyId,
+) -> egui::CornerRadius {
     let r = EG_KEY_RADIUS;
     let mut radius = egui::CornerRadius::ZERO;
     match id {
@@ -270,7 +286,11 @@ fn transport_cell_corner_radius(layout: &TransportBlockLayout, id: TransportKeyI
     radius
 }
 
-fn transport_key_palette(style: EgKeyStyle, on: bool, hovered: bool) -> (Color32, Color32, Color32) {
+fn transport_key_palette(
+    style: EgKeyStyle,
+    on: bool,
+    hovered: bool,
+) -> (Color32, Color32, Color32) {
     match (style, on) {
         (EgKeyStyle::Primary, true) => (EG_EMBER, EG_EMBER_HI, EG_VOID),
         (EgKeyStyle::Primary, false) if hovered => (EG_COBALT_LO, EG_COBALT, EG_EMBER),
@@ -278,12 +298,20 @@ fn transport_key_palette(style: EgKeyStyle, on: bool, hovered: bool) -> (Color32
         (EgKeyStyle::Record, true) => (Color32::from_rgb(52, 8, 8), EG_REC, EG_BONE),
         (EgKeyStyle::Loop, true) => (
             EG_AMBER.gamma_multiply(0.13),
-            if hovered { EG_COBALT } else { EG_AMBER.gamma_multiply(0.75) },
+            if hovered {
+                EG_COBALT
+            } else {
+                EG_AMBER.gamma_multiply(0.75)
+            },
             EG_AMBER,
         ),
         (_, true) => (
             EG_EMBER_LO,
-            if hovered { EG_COBALT } else { EG_EMBER.gamma_multiply(0.75) },
+            if hovered {
+                EG_COBALT
+            } else {
+                EG_EMBER.gamma_multiply(0.75)
+            },
             EG_BONE,
         ),
         _ if hovered => (EG_COBALT_LO, EG_COBALT, EG_BONE),
@@ -404,7 +432,7 @@ fn paint_transport_block(
     }
 }
 
-fn transport_block_ui(
+pub(super) fn transport_block_ui(
     ui: &mut egui::Ui,
     layout: &TransportBlockLayout,
     specs: &[TransportBlockKeySpec],
@@ -477,7 +505,13 @@ fn transport_block_ui(
         let click = interact(TransportKeyId::Click);
         (count, auto, punch, click, None)
     };
-    let responses = TransportBlockResponses { count, auto, punch, click, loop_key };
+    let responses = TransportBlockResponses {
+        count,
+        auto,
+        punch,
+        click,
+        loop_key,
+    };
     paint_transport_block(ui, layout, specs, &responses);
     responses
 }

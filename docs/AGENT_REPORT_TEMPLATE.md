@@ -1,7 +1,7 @@
 # Rustie Agent Report: <date> / <short task>
 
 > **Status:** Implemented / Partial / Blocked. This report describes the actual result of this agent's work, with no inferred success.
-> **Workspace:** `~/Projects/rust-daw`
+> **Workspace:** `<worktree path>`
 > **Agent and date:** <identifier and UTC date>
 
 ## 1. What I implemented
@@ -48,6 +48,6 @@ P0 / P1 / P2 with reproducible steps and acceptance criteria. Avoid vague phrase
 
 ## 7. Next-agent handoff
 
-What the next agent must read, how to reproduce remaining issues, other-agent collision warnings, and what to attempt first. Update `AGENTS.md`, `README.md` and relevant docs where the observed state changed.
+What the next agent must read, how to reproduce remaining issues, other-agent collision warnings, and what to attempt first. Update `README.md` and relevant docs where the observed state changed. Change `AGENTS.md` only when a rule changes; dated results belong in this report.
 
 **Required:** Save this report under `docs/agent-reports/YYYY-MM-DD-short-task-report.md` (unique filename), then summarize the same information in the final chat response.

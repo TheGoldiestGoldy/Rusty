@@ -12,15 +12,17 @@
 // The smallest hovered widget wins. Everything runs on the UI thread and only
 // allocates for the one hovered widget.
 
+use super::*;
+
 const HOVER_HELP_MIN_W: f32 = 168.0;
-const HOVER_HELP_MAX_W: f32 = 320.0;
+pub(super) const HOVER_HELP_MAX_W: f32 = 320.0;
 const HOVER_HELP_H: f32 = 40.0;
 const HOVER_HELP_HINT: &str = "point at anything for help.";
 /// Delay before a floating tooltip appears in BOTH mode, like egui's own.
 const HOVER_HELP_TOOLTIP_DELAY: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum HoverHelpMode {
+pub(super) enum HoverHelpMode {
     /// Readout only; floating tooltips appear only when the text does not fit.
     #[default]
     Readout,
@@ -31,9 +33,9 @@ enum HoverHelpMode {
 }
 
 impl HoverHelpMode {
-    const ALL: [Self; 3] = [Self::Readout, Self::Tooltips, Self::Both];
+    pub(super) const ALL: [Self; 3] = [Self::Readout, Self::Tooltips, Self::Both];
 
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
             Self::Readout => "readout",
             Self::Tooltips => "tooltips",
@@ -41,7 +43,7 @@ impl HoverHelpMode {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Readout => "readout",
             Self::Tooltips => "tooltips",
@@ -49,51 +51,57 @@ impl HoverHelpMode {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.key() == text.trim())
     }
 
-    fn shows_readout(self) -> bool {
+    pub(super) fn shows_readout(self) -> bool {
         self != Self::Tooltips
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct HelpText {
-    title: String,
-    body: String,
+pub(super) struct HelpText {
+    pub(super) title: String,
+    pub(super) body: String,
 }
 
 /// One candidate offered during a pass. `area` ranks specificity.
 #[derive(Clone, Debug)]
-struct HelpCandidate {
-    text: HelpText,
-    area: f32,
+pub(super) struct HelpCandidate {
+    pub(super) text: HelpText,
+    pub(super) area: f32,
 }
 
 /// Per-pass scratch in egui temp memory, so any `Response` can offer help
 /// without a handle to the Studio.
 #[derive(Clone, Debug, Default)]
-struct HoverHelpPass {
-    explicit: Option<HelpCandidate>,
-    region: Option<(&'static str, f32)>,
+pub(super) struct HoverHelpPass {
+    pub(super) explicit: Option<HelpCandidate>,
+    pub(super) region: Option<(&'static str, f32)>,
 }
 
-fn hover_help_pass_id() -> egui::Id {
+pub(super) fn hover_help_pass_id() -> egui::Id {
     egui::Id::new("rusty_hover_help_pass")
 }
 
 /// Keep the smaller (more specific) candidate; on a tie the later one wins,
 /// because later widgets paint on top.
 fn hover_help_offer(slot: &mut Option<HelpCandidate>, candidate: HelpCandidate) {
-    if slot.as_ref().is_none_or(|current| candidate.area <= current.area) {
+    if slot
+        .as_ref()
+        .is_none_or(|current| candidate.area <= current.area)
+    {
         *slot = Some(candidate);
     }
 }
 
-fn hover_help_record(ctx: &egui::Context, title: &str, body: &str, rect: Rect) {
+pub(super) fn hover_help_record(ctx: &egui::Context, title: &str, body: &str, rect: Rect) {
     let candidate = HelpCandidate {
-        text: HelpText { title: title.to_uppercase(), body: body.to_owned() },
+        text: HelpText {
+            title: title.to_uppercase(),
+            body: body.to_owned(),
+        },
         area: rect.area().max(1.0),
     };
     ctx.data_mut(|data| {
@@ -102,7 +110,7 @@ fn hover_help_record(ctx: &egui::Context, title: &str, body: &str, rect: Rect) {
     });
 }
 
-trait HoverHelpExt {
+pub(super) trait HoverHelpExt {
     /// Tooltip plus readout text. `title` is a short uppercase name, `body`
     /// one or two plain sentences.
     fn help(self, title: &str, body: impl AsRef<str>) -> Self;
@@ -120,7 +128,7 @@ impl HoverHelpExt for egui::Response {
 
 /// Readout text for a painted region that is not its own widget (parts of a
 /// canvas, ruler bands, clip bodies). No floating tooltip.
-fn help_at(ui: &egui::Ui, rect: Rect, title: &str, body: impl AsRef<str>) {
+pub(super) fn help_at(ui: &egui::Ui, rect: Rect, title: &str, body: impl AsRef<str>) {
     if ui.rect_contains_pointer(rect) {
         hover_help_record(ui.ctx(), title, body.as_ref(), rect);
     }
@@ -128,10 +136,14 @@ fn help_at(ui: &egui::Ui, rect: Rect, title: &str, body: impl AsRef<str>) {
 
 /// Names the panel under the pointer. Plain tooltips inside it use this as
 /// their readout title.
-fn help_region(ui: &egui::Ui, rect: Rect, title: &'static str) {
+pub(super) fn help_region(ui: &egui::Ui, rect: Rect, title: &'static str) {
     // Plain geometry: a popup or tooltip over the panel still belongs to it.
     let rect = ui.clip_rect().intersect(rect);
-    if !ui.ctx().pointer_hover_pos().is_some_and(|pos| rect.contains(pos)) {
+    if !ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| rect.contains(pos))
+    {
         return;
     }
     let area = rect.area();
@@ -152,9 +164,18 @@ fn hover_help_tooltip_layers(ctx: &egui::Context) -> Vec<(egui::LayerId, f32)> {
             .widget_tooltips
             .iter()
             .flat_map(|(owner, state)| {
-                let area = pass.widgets.get(*owner).map_or(f32::MAX, |widget| widget.rect.area().max(1.0));
+                let area = pass
+                    .widgets
+                    .get(*owner)
+                    .map_or(f32::MAX, |widget| widget.rect.area().max(1.0));
                 (0..state.tooltip_count).map(move |index| {
-                    (egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::tooltip_id(*owner, index)), area)
+                    (
+                        egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            egui::Tooltip::tooltip_id(*owner, index),
+                        ),
+                        area,
+                    )
                 })
             })
             .collect()
@@ -180,7 +201,8 @@ fn hover_help_layer_text(ctx: &egui::Context, layer: egui::LayerId) -> String {
     let mut out = String::new();
     ctx.graphics(|graphics| {
         if let Some(list) = graphics.get(layer) {
-            list.all_entries().for_each(|clipped| collect(&clipped.shape, &mut out));
+            list.all_entries()
+                .for_each(|clipped| collect(&clipped.shape, &mut out));
         }
     });
     out
@@ -206,13 +228,17 @@ fn hover_help_widget_label(ctx: &egui::Context) -> Option<(String, f32)> {
             .hovered
             .iter()
             .filter_map(|id| viewport.this_pass.widgets.get(*id))
-            .filter(|widget| widget.enabled && widget.sense.senses_click() && widget.rect.area() < 24_000.0)
+            .filter(|widget| {
+                widget.enabled && widget.sense.senses_click() && widget.rect.area() < 24_000.0
+            })
             .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
             .map(|widget| (widget.layer_id, widget.rect))
     })?;
     let mut label = String::new();
     ctx.graphics(|graphics| {
-        let Some(list) = graphics.get(layer) else { return };
+        let Some(list) = graphics.get(layer) else {
+            return;
+        };
         for clipped in list.all_entries() {
             if let egui::Shape::Text(text) = &clipped.shape
                 && rect.expand(1.0).contains_rect(text.visual_bounding_rect())
@@ -243,20 +269,20 @@ fn hover_help_hover_key(ctx: &egui::Context) -> u64 {
 
 /// What the readout shows, held steady between passes.
 #[derive(Clone, Debug, Default)]
-struct HoverHelp {
-    mode: HoverHelpMode,
-    current: Option<HelpText>,
+pub(super) struct HoverHelp {
+    pub(super) mode: HoverHelpMode,
+    pub(super) current: Option<HelpText>,
     /// Hover fingerprint when `current` was captured.
-    key: u64,
-    misses: u8,
+    pub(super) key: u64,
+    pub(super) misses: u8,
     /// When `current` last changed (input time, seconds).
     changed_at: f64,
     /// The last painted body did not fit in two lines.
     elided: bool,
     /// Where the readout sits this pass (layer of the top bar, rect).
-    slot: Option<(egui::LayerId, Rect)>,
+    pub(super) slot: Option<(egui::LayerId, Rect)>,
     style_applied: Option<HoverHelpMode>,
-    loaded: bool,
+    pub(super) loaded: bool,
 }
 
 impl HoverHelp {
@@ -266,7 +292,13 @@ impl HoverHelp {
     /// and clears on the second empty pass, so moving between widgets never
     /// flashes the hint for a single frame. Returns true when one more pass
     /// is needed to settle.
-    fn resolve(&mut self, candidate: Option<HelpText>, key: u64, holding: bool, now: f64) -> bool {
+    pub(super) fn resolve(
+        &mut self,
+        candidate: Option<HelpText>,
+        key: u64,
+        holding: bool,
+        now: f64,
+    ) -> bool {
         if let Some(text) = candidate {
             if self.current.as_ref() != Some(&text) {
                 self.current = Some(text);
@@ -298,7 +330,7 @@ impl HoverHelp {
             .join(".config/rustie/hover-help")
     }
 
-    fn set_mode(&mut self, mode: HoverHelpMode) {
+    pub(super) fn set_mode(&mut self, mode: HoverHelpMode) {
         if self.mode == mode {
             return;
         }
@@ -369,7 +401,12 @@ fn paint_hover_help(painter: &egui::Painter, rect: Rect, text: Option<&HelpText>
     let top = rect.center().y - galley.size().y * 0.5;
     let elided = galley.elided;
     painter.galley(Pos2::new(inner.left(), top), galley, EG_BONE);
-    eg_led(painter, Pos2::new(rect.right() - 7.0, rect.top() + 7.0), text.is_some(), EG_EMBER);
+    eg_led(
+        painter,
+        Pos2::new(rect.right() - 7.0, rect.top() + 7.0),
+        text.is_some(),
+        EG_EMBER,
+    );
     eg_scanlines(painter, rect);
     elided
 }
@@ -377,7 +414,7 @@ fn paint_hover_help(painter: &egui::Painter, rect: Rect, text: Option<&HelpText>
 impl Studio {
     /// Start of every pass: clear the scratch, apply the tooltip style for
     /// the mode once.
-    fn begin_hover_help(&mut self, ctx: &egui::Context) {
+    pub(super) fn begin_hover_help(&mut self, ctx: &egui::Context) {
         if !self.hover_help.loaded {
             self.hover_help.loaded = true;
             if !cfg!(test)
@@ -403,26 +440,38 @@ impl Studio {
     }
 
     /// Reserve the readout in the top bar's right-to-left run.
-    fn hover_help_slot(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn hover_help_slot(&mut self, ui: &mut egui::Ui) {
         if !self.hover_help.mode.shows_readout() {
             return;
         }
-        let Some(width) = hover_help_width(ui.available_width() - ui.spacing().item_spacing.x) else {
+        let Some(width) = hover_help_width(ui.available_width() - ui.spacing().item_spacing.x)
+        else {
             return;
         };
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, HOVER_HELP_H), Sense::click());
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(width, HOVER_HELP_H), Sense::click());
         self.hover_help.slot = Some((ui.layer_id(), rect));
-        let response = response.help("HOVER HELP",
-            "explains what the pointer is over. right-click: mode.");
-        response.context_menu(|ui| { eg_menu_body(ui);
+        let response = response.help(
+            "HOVER HELP",
+            "explains what the pointer is over. right-click: mode.",
+        );
+        response.context_menu(|ui| {
+            eg_menu_body(ui);
             self.hover_help_mode_menu(ui);
         });
     }
 
-    fn hover_help_mode_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("hover help").font(eg_mono(9.5)).color(EG_ASH));
+    pub(super) fn hover_help_mode_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("hover help")
+                .font(eg_mono(9.5))
+                .color(EG_ASH),
+        );
         for mode in HoverHelpMode::ALL {
-            if ui.radio(self.hover_help.mode == mode, mode.label()).clicked() {
+            if ui
+                .radio(self.hover_help.mode == mode, mode.label())
+                .clicked()
+            {
                 self.hover_help.set_mode(mode);
                 ui.close();
             }
@@ -431,8 +480,9 @@ impl Studio {
 
     /// End of every pass: pick the most specific help, paint the readout and
     /// decide whether floating tooltips stay visible.
-    fn finish_hover_help(&mut self, ctx: &egui::Context) {
-        let pass = ctx.data_mut(|data| data.remove_temp::<HoverHelpPass>(hover_help_pass_id()))
+    pub(super) fn finish_hover_help(&mut self, ctx: &egui::Context) {
+        let pass = ctx
+            .data_mut(|data| data.remove_temp::<HoverHelpPass>(hover_help_pass_id()))
             .unwrap_or_default();
         if self.hover_help.mode == HoverHelpMode::Tooltips {
             // Classic tooltips: egui shows them; nothing to read or paint.
@@ -458,18 +508,28 @@ impl Studio {
         }
         if let Some((body, area)) = generic {
             let title = pass.region.map_or("INFO", |(title, _)| title).to_owned();
-            hover_help_offer(&mut best, HelpCandidate { text: HelpText { title, body }, area });
+            hover_help_offer(
+                &mut best,
+                HelpCandidate {
+                    text: HelpText { title, body },
+                    area,
+                },
+            );
         }
         let now = ctx.input(|input| input.time);
         let holding = ctx.dragged_id().is_some() || ctx.input(|input| input.pointer.any_down());
         let key = hover_help_hover_key(ctx);
-        if self.hover_help.resolve(best.map(|best| best.text), key, holding, now) {
+        if self
+            .hover_help
+            .resolve(best.map(|best| best.text), key, holding, now)
+        {
             ctx.request_repaint();
         }
         let mode = self.hover_help.mode;
         if let Some((layer, rect)) = self.hover_help.slot {
             let painter = ctx.layer_painter(layer).with_clip_rect(rect.expand(1.0));
-            self.hover_help.elided = paint_hover_help(&painter, rect, self.hover_help.current.as_ref());
+            self.hover_help.elided =
+                paint_hover_help(&painter, rect, self.hover_help.current.as_ref());
         }
         // Floating tooltips. Readout mode keeps one only when the readout
         // cannot show the whole text (or is hidden for width); BOTH always
@@ -494,203 +554,5 @@ impl Studio {
 }
 
 #[cfg(test)]
-mod hover_help_tests {
-    use super::*;
-
-    fn text(title: &str, body: &str) -> HelpText {
-        HelpText { title: title.into(), body: body.into() }
-    }
-
-    #[test]
-    fn store_keeps_latest_hovered_text_and_clears_when_nothing_is_hovered() {
-        let mut help = HoverHelp::default();
-        assert!(!help.resolve(Some(text("PLAY", "Start playback.")), 1, false, 0.0));
-        assert_eq!(help.current, Some(text("PLAY", "Start playback.")));
-        // A newer widget replaces it in the same pass it is offered.
-        help.resolve(Some(text("STOP", "Stop playback.")), 2, false, 0.1);
-        assert_eq!(help.current, Some(text("STOP", "Stop playback.")));
-        // Same widget still hovered (egui hid its tooltip after a click): hold.
-        help.resolve(None, 2, false, 0.2);
-        assert_eq!(help.current, Some(text("STOP", "Stop playback.")));
-        // Dragging: hold even though the hover set is empty.
-        help.resolve(None, 0, true, 0.3);
-        assert_eq!(help.current, Some(text("STOP", "Stop playback.")));
-        // Nothing hovered: one settling pass, then cleared.
-        assert!(help.resolve(None, 0, false, 0.4));
-        assert!(help.current.is_some());
-        assert!(!help.resolve(None, 0, false, 0.5));
-        assert_eq!(help.current, None);
-        assert_eq!(help.changed_at, 0.5);
-    }
-
-    #[test]
-    fn the_smallest_hovered_widget_wins_and_ties_go_to_the_later_one() {
-        let mut slot = None;
-        hover_help_offer(&mut slot, HelpCandidate { text: text("LANE", "Lane."), area: 5000.0 });
-        hover_help_offer(&mut slot, HelpCandidate { text: text("CLIP", "Clip."), area: 800.0 });
-        hover_help_offer(&mut slot, HelpCandidate { text: text("PANEL", "Panel."), area: 90_000.0 });
-        assert_eq!(slot.as_ref().map(|c| c.text.title.as_str()), Some("CLIP"));
-        hover_help_offer(&mut slot, HelpCandidate { text: text("EDGE", "Edge."), area: 800.0 });
-        assert_eq!(slot.map(|c| c.text.title), Some("EDGE".to_owned()));
-    }
-
-    #[test]
-    fn mode_round_trips_through_its_config_text() {
-        for mode in HoverHelpMode::ALL {
-            assert_eq!(HoverHelpMode::parse(&format!("{}\n", mode.key())), Some(mode));
-        }
-        assert_eq!(HoverHelpMode::parse("loud"), None);
-        assert_eq!(hover_help_width(500.0), Some(HOVER_HELP_MAX_W));
-        assert_eq!(hover_help_width(200.4), Some(200.0));
-        assert_eq!(hover_help_width(HOVER_HELP_MIN_W - 1.0), None);
-    }
-
-    /// One frame of a small panel: a plain tooltip button, a `.help` button,
-    /// a button with neither, and the readout slot. Returns the text left in
-    /// floating tooltip layers and the three button rects.
-    fn help_frame(ctx: &egui::Context, studio: &mut Studio, pointer: Option<Pos2>) -> (String, [Rect; 3]) {
-        let events = pointer.map(egui::Event::PointerMoved).into_iter().collect();
-        let mut floating = String::new();
-        let mut rects = [Rect::NOTHING; 3];
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 300.0))),
-            events,
-            ..Default::default()
-        }, |ctx| {
-            studio.begin_hover_help(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| {
-                help_region(ui, ui.max_rect(), "DEVICE");
-                rects[0] = ui.button("Plain").on_hover_text("A plain tooltip sentence.").rect;
-                rects[1] = ui.button("Titled").help("titled", "Explicit help.").rect;
-                rects[2] = ui.button("Bare label").rect;
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, HOVER_HELP_H), Sense::hover());
-                studio.hover_help.slot = Some((ui.layer_id(), rect));
-            });
-            studio.finish_hover_help(ctx);
-            for (layer, _) in hover_help_tooltip_layers(ctx) {
-                floating.push_str(&hover_help_layer_text(ctx, layer));
-            }
-        });
-        (floating, rects)
-    }
-
-    /// Plain `.on_hover_text` widgets, `.help` widgets and bare buttons all
-    /// reach the readout, and the floating copy is removed in readout mode.
-    #[test]
-    fn plain_tooltips_help_and_labels_reach_the_readout() {
-        let ctx = eg_test_context();
-        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut studio = Studio::new(&creation, None);
-        let (_, [plain, titled, bare]) = help_frame(&ctx, &mut studio, None);
-        assert_eq!(studio.hover_help.current, None);
-        // Two passes: egui lays out a brand-new tooltip area invisibly first.
-        help_frame(&ctx, &mut studio, Some(plain.center()));
-        let (floating, _) = help_frame(&ctx, &mut studio, Some(plain.center()));
-        assert_eq!(studio.hover_help.current, Some(text("DEVICE", "A plain tooltip sentence.")));
-        assert!(floating.is_empty(), "readout mode removes the floating tooltip: {floating}");
-        // The previous widget's (hidden) tooltip area can cover the next
-        // widget for one pass; the readout holds its text through it and
-        // asks for the extra pass.
-        help_frame(&ctx, &mut studio, Some(titled.center()));
-        assert!(studio.hover_help.current.is_some());
-        help_frame(&ctx, &mut studio, Some(titled.center()));
-        assert_eq!(studio.hover_help.current, Some(text("TITLED", "Explicit help.")));
-        help_frame(&ctx, &mut studio, Some(bare.center()));
-        help_frame(&ctx, &mut studio, Some(bare.center()));
-        assert_eq!(studio.hover_help.current, Some(text("DEVICE", "Bare label")));
-        // Off every widget: cleared within two passes.
-        help_frame(&ctx, &mut studio, Some(Pos2::new(700.0, 250.0)));
-        help_frame(&ctx, &mut studio, Some(Pos2::new(700.0, 250.0)));
-        assert_eq!(studio.hover_help.current, None);
-        // Classic tooltip mode keeps egui's floating tooltip.
-        studio.hover_help.set_mode(HoverHelpMode::Tooltips);
-        for _ in 0..3 {
-            help_frame(&ctx, &mut studio, Some(plain.center()));
-        }
-        assert!(studio.hover_help.slot.is_none() || !studio.hover_help.mode.shows_readout());
-    }
-
-    /// The readout sits between the tempo LCD and the scope, never overlaps
-    /// either, keeps the scope's height, and gives way before anything else.
-    #[test]
-    fn readout_fits_the_top_bar_from_1280_px_up_and_hides_when_too_narrow() {
-        let ctx = eg_test_context();
-        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut studio = Studio::new(&creation, None);
-        let mut widths = Vec::new();
-        for width in [1280.0, 1366.0, 1540.0, 1920.0, 1100.0, 1499.0, 1500.0] {
-            for _ in 0..2 {
-                let _ = ctx.run(egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
-                    ..Default::default()
-                }, |ctx| {
-                    studio.begin_hover_help(ctx);
-                    studio.studio_transport(ctx);
-                    studio.finish_hover_help(ctx);
-                });
-            }
-            let scope = studio.top_bar_scope_rect;
-            assert!(scope.right() <= width, "{width}: scope {scope:?} off screen");
-            assert!(studio.top_bar_left_end < scope.left(), "{width}: left controls run into the scope");
-            match studio.hover_help.slot {
-                Some((_, readout)) => {
-                    assert!(readout.left() >= studio.top_bar_left_end, "{width}: readout {readout:?} overlaps the LCDs");
-                    assert!(readout.right() < scope.left(), "{width}: readout {readout:?} overlaps the scope {scope:?}");
-                    assert_eq!(readout.height(), scope.height());
-                    assert!((readout.center().y - scope.center().y).abs() < 0.5);
-                    assert!((HOVER_HELP_MIN_W..=HOVER_HELP_MAX_W).contains(&readout.width()));
-                    widths.push((width, readout.width()));
-                }
-                None => widths.push((width, 0.0)),
-            }
-        }
-        // Shown at 1280 and wider; it grows with the window up to its cap.
-        assert!(widths.iter().filter(|(w, _)| *w >= 1280.0).all(|(_, r)| *r >= HOVER_HELP_MIN_W), "{widths:?}");
-        assert!(widths[2].1 >= 230.0, "readout at 1540 px is only {:?}", widths[2]);
-        assert_eq!(widths[3].1, HOVER_HELP_MAX_W);
-        // Too narrow for a useful readout: hidden, and nothing overlaps.
-        assert_eq!(widths[4].1, 0.0, "{widths:?}");
-    }
-
-    /// The top bar's output meter is two ladders, labelled L and R, and its
-    /// help names both channels.
-    #[test]
-    fn top_bar_meter_shows_left_and_right() {
-        let ctx = eg_test_context();
-        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut studio = Studio::new(&creation, None);
-        let frame = |studio: &mut Studio, pointer: Option<Pos2>| ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
-            events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
-            ..Default::default()
-        }, |ctx| {
-            studio.begin_hover_help(ctx);
-            studio.studio_transport(ctx);
-            studio.finish_hover_help(ctx);
-        });
-        frame(&mut studio, None);
-        let output = frame(&mut studio, None);
-        let meter = studio.top_bar_meter_rect;
-        assert!(meter.is_positive(), "meter shown at 1280 px");
-        assert!(meter.left() >= studio.top_bar_scope_rect.right(), "meter sits right of the scope");
-        let letters: Vec<String> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if meter.expand(2.0).contains(text.pos) => Some(text.galley.text().to_owned()),
-            _ => None,
-        }).filter(|text| text == "L" || text == "R").collect();
-        assert_eq!(letters, ["L", "R"]);
-        for _ in 0..3 {
-            frame(&mut studio, Some(meter.center()));
-        }
-        assert_eq!(studio.hover_help.current,
-            Some(text("OUTPUT PEAK", "master output peak, left and right: silent.")));
-        assert_eq!(master_peak_help(0.5, 0.25),
-            "master output peak, left and right: l -6.0 dBFS, r -12.0 dBFS.");
-        assert_eq!(master_peak_help(0.5, 0.0),
-            "master output peak, left and right: l -6.0 dBFS, r silent.");
-        // Without a driver both meters stay idle and the scope is flat.
-        assert!(studio.master_meters_idle());
-        assert!(studio.scope_samples.is_empty());
-        studio.master_meter_right.update(0.7, 0.016);
-        assert_eq!(studio.master_meter_mono(), studio.master_meter_right);
-    }
-}
+#[path = "studio_hover_help_tests.rs"]
+mod hover_help_tests;

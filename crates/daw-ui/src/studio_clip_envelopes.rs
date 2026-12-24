@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use daw_core::ClipEnvelope;
-use daw_engine::session::SessionEnvelope;
+
+use super::*;
 
 impl Studio {
-    fn automation_edit_lane_mut(
+    pub(super) fn automation_edit_lane_mut(
         &mut self,
         owner: u64,
         index: usize,
@@ -21,7 +21,11 @@ impl Studio {
         self.automation_lanes_mut(owner)?.get_mut(index)
     }
 
-    fn session_clip_envelopes(&self, track: &Track, clip: &Clip) -> Vec<SessionEnvelope> {
+    pub(super) fn session_clip_envelopes(
+        &self,
+        track: &Track,
+        clip: &Clip,
+    ) -> Vec<SessionEnvelope> {
         clip.envelopes
             .iter()
             .filter_map(|envelope| {
@@ -38,13 +42,14 @@ impl Studio {
     /// The endpoints are the same track/device/return ownership used for
     /// arrangement lanes. Slot instruments and their effects use the Session
     /// instance, while Audio insert tracks still use the common insert bus.
-    fn session_envelope_target(
+    pub(super) fn session_envelope_target(
         &self,
         track: &Track,
         target: AutomationTarget,
     ) -> Option<(u32, AutomationParam, f32)> {
         let session_node = || match track.kind {
-            TrackKind::Midi => Self::session_midi_node(track.id).ok()
+            TrackKind::Midi => Self::session_midi_node(track.id)
+                .ok()
                 .map(|node| Self::rack_midi_fader_node(track, node)),
             TrackKind::Audio if Self::audio_uses_insert_bus(track) => {
                 Self::live_audio_bus_node(track.id).ok()
@@ -69,7 +74,13 @@ impl Studio {
                 Some((
                     from,
                     AutomationParam::Send { to },
-                    Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, from),
+                    Self::send_route_gain(
+                        &self.project,
+                        &self.input_monitors,
+                        track,
+                        return_id,
+                        from,
+                    ),
                 ))
             }
             AutomationTarget::MasterVolume => Some((
@@ -101,7 +112,10 @@ impl Studio {
                 if let Some(value) = Self::rack_control_value(track, device_uid, param) {
                     return Some((
                         Self::rack_control_node(track, device_uid, param, true)?,
-                        AutomationParam::NativeEffect { device: device_uid, param },
+                        AutomationParam::NativeEffect {
+                            device: device_uid,
+                            param,
+                        },
                         value,
                     ));
                 }
@@ -130,7 +144,11 @@ impl Studio {
                 Some((
                     if track.kind == TrackKind::Midi && Self::instrument_rack(track).is_some() {
                         let node = Self::session_midi_node(track.id).ok()?;
-                        if track.midi_effects.iter().any(|effect| effect.uid == device_uid) {
+                        if track
+                            .midi_effects
+                            .iter()
+                            .any(|effect| effect.uid == device_uid)
+                        {
                             node
                         } else {
                             GraphBuilder::rack_insert_node(node, device_uid)
@@ -168,7 +186,7 @@ impl Studio {
         }
     }
 
-    fn session_envelope_clip_mut(&mut self, owner: u64) -> Option<&mut Clip> {
+    pub(super) fn session_envelope_clip_mut(&mut self, owner: u64) -> Option<&mut Clip> {
         if self.view != View::Session
             || !self.show_clip_envelopes
             || self.detail != Detail::Clip
@@ -184,7 +202,11 @@ impl Studio {
         })
     }
 
-    fn selected_envelope(&self, owner: u64, index: usize) -> Option<(&Clip, &ClipEnvelope)> {
+    pub(super) fn selected_envelope(
+        &self,
+        owner: u64,
+        index: usize,
+    ) -> Option<(&Clip, &ClipEnvelope)> {
         if self.view != View::Session || !self.show_clip_envelopes || self.detail != Detail::Clip {
             return None;
         }
@@ -192,7 +214,7 @@ impl Studio {
         (clip.id == owner).then_some((clip, clip.envelopes.get(index)?))
     }
 
-    fn session_envelope_phase(&self, clip: &Clip, envelope: &ClipEnvelope) -> i64 {
+    pub(super) fn session_envelope_phase(&self, clip: &Clip, envelope: &ClipEnvelope) -> i64 {
         let Some(meter) = self.session_meters.get(&clip.id) else {
             return 0;
         };
@@ -209,7 +231,12 @@ impl Studio {
             .rem_euclid(envelope.length(clip.duration.ticks()))
     }
 
-    fn session_envelope_editor(&mut self, ui: &mut egui::Ui, track_id: u64, clip: &Clip) {
+    pub(super) fn session_envelope_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        clip: &Clip,
+    ) {
         let returns = self
             .project
             .returns()
@@ -227,7 +254,8 @@ impl Studio {
                     self.plugin_control(track_id, index)
                 });
             }
-            ui.menu_button("master", |ui| { eg_menu_body(ui);
+            ui.menu_button("master", |ui| {
+                eg_menu_body(ui);
                 if ui.button("volume").clicked() {
                     add = Some(AutomationTarget::MasterVolume);
                     ui.close();
@@ -351,7 +379,7 @@ impl Studio {
         }
     }
 
-    fn session_envelope_changed(&mut self, clip: u64) {
+    pub(super) fn session_envelope_changed(&mut self, clip: u64) {
         self.dirty = true;
         if self.playing && self.playback_view == View::Session {
             self.session_uncompiled_clips.insert(clip);

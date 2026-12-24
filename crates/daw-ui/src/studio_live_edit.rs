@@ -15,21 +15,23 @@
 // carry their state, but Session edits still take the full restart until a
 // rebuilt lane can resume in phase with queued launches kept.
 
-struct LiveReplacement {
-    graph: daw_engine::AudioGraph,
-    schedule: ArrangementSchedule,
-    loop_frames: Option<(u64, u64)>,
+use super::*;
+
+pub(super) struct LiveReplacement {
+    pub(super) graph: daw_engine::AudioGraph,
+    pub(super) schedule: ArrangementSchedule,
+    pub(super) loop_frames: Option<(u64, u64)>,
 }
 
 #[cfg(test)]
 thread_local! {
-    static TEST_REJECT_LIVE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TEST_REJECT_HANDOVER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TEST_HANDOVER_ACK_TIMEOUT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(2_000) };
-    static TEST_PUBLICATION_CLOCK_RACE: std::cell::RefCell<Option<(u32, daw_core::TempoMap)>> =
+    pub(super) static TEST_REJECT_LIVE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_REJECT_HANDOVER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_HANDOVER_ACK_TIMEOUT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(2_000) };
+    pub(super) static TEST_PUBLICATION_CLOCK_RACE: std::cell::RefCell<Option<(u32, daw_core::TempoMap)>> =
         const { std::cell::RefCell::new(None) };
     static TEST_FAIL_PUBLICATION_SPAWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static TEST_FORCED_DRIVER_RATE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_FORCED_DRIVER_RATE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -43,7 +45,7 @@ fn handover_ack_timeout() -> Duration {
 }
 
 #[cfg(test)]
-fn fail_next_publication_spawns(count: u32) -> u32 {
+pub(super) fn fail_next_publication_spawns(count: u32) -> u32 {
     TEST_FAIL_PUBLICATION_SPAWNS.with(|remaining| remaining.replace(count))
 }
 
@@ -68,7 +70,7 @@ fn take_publication_spawn_failure() -> Option<std::io::Error> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublicationRebuildPurpose {
+pub(super) enum PublicationRebuildPurpose {
     LiveRefresh,
     QueuedMedia,
     FullRestart,
@@ -76,21 +78,21 @@ enum PublicationRebuildPurpose {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublicationApplyOutcome {
+pub(super) enum PublicationApplyOutcome {
     Done,
     FullRestartDeferred,
     ClockDeferred,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublicationSpawnOutcome {
+pub(super) enum PublicationSpawnOutcome {
     Prepared,
     Deferred,
     Failed,
 }
 
 impl PublicationSpawnOutcome {
-    fn is_prepared(self) -> bool {
+    pub(super) fn is_prepared(self) -> bool {
         matches!(self, Self::Prepared)
     }
 }
@@ -99,14 +101,14 @@ impl PublicationSpawnOutcome {
 /// in. Each destination rate/map resolves it exactly once instead of treating
 /// a raw frame number as portable across sample rates.
 #[derive(Clone, Debug, PartialEq)]
-struct RestartOrigin {
-    frame: u64,
-    sample_rate: u32,
-    tempo_map: daw_core::TempoMap,
+pub(super) struct RestartOrigin {
+    pub(super) frame: u64,
+    pub(super) sample_rate: u32,
+    pub(super) tempo_map: daw_core::TempoMap,
 }
 
 impl RestartOrigin {
-    fn new(frame: u64, sample_rate: u32, tempo_map: &daw_core::TempoMap) -> Self {
+    pub(super) fn new(frame: u64, sample_rate: u32, tempo_map: &daw_core::TempoMap) -> Self {
         Self {
             frame,
             sample_rate: sample_rate.max(1),
@@ -114,7 +116,7 @@ impl RestartOrigin {
         }
     }
 
-    fn resolve(&self, tempo_map: &daw_core::TempoMap, sample_rate: u32) -> u64 {
+    pub(super) fn resolve(&self, tempo_map: &daw_core::TempoMap, sample_rate: u32) -> u64 {
         let sample_rate = sample_rate.max(1);
         if &self.tempo_map == tempo_map {
             if self.sample_rate == sample_rate {
@@ -137,64 +139,64 @@ impl RestartOrigin {
 /// A background live-media preparation for publication while playback runs.
 /// The UI validates the project/media/transport/tempo generation before
 /// applying the prepared demotions, streamed voices and warped voices.
-struct PublicationRebuildJob {
-    receiver: std::sync::mpsc::Receiver<Result<PreparedLiveMediaWork, String>>,
-    expected_project: Project,
-    expected_media: Vec<(PathBuf, AssetId)>,
-    expected_transport: Option<(u32, usize)>,
-    expected_sample_rate: u32,
-    expected_budget_mb: usize,
-    expected_streaming: bool,
-    expected_playback_view: View,
-    expected_view: View,
-    expected_playhead: u64,
-    expected_destination: Option<(u64, u64)>,
-    expected_restart_origin: Option<RestartOrigin>,
-    expected_playback_instance: Option<u64>,
-    expected_transport_revision: Option<u64>,
-    expected_external_clock_revision: Option<u64>,
-    expected_tempo_map: daw_core::TempoMap,
-    tempo_map_is_playback: bool,
-    expected_tempo_revision: Option<u64>,
-    expected_queued_origin: Option<u64>,
-    purpose: PublicationRebuildPurpose,
-    warning: Option<String>,
-    preserve_error: Option<String>,
-    preserve_status: Option<String>,
+pub(super) struct PublicationRebuildJob {
+    pub(super) receiver: std::sync::mpsc::Receiver<Result<PreparedLiveMediaWork, String>>,
+    pub(super) expected_project: Project,
+    pub(super) expected_media: Vec<(PathBuf, AssetId)>,
+    pub(super) expected_transport: Option<(u32, usize)>,
+    pub(super) expected_sample_rate: u32,
+    pub(super) expected_budget_mb: usize,
+    pub(super) expected_streaming: bool,
+    pub(super) expected_playback_view: View,
+    pub(super) expected_view: View,
+    pub(super) expected_playhead: u64,
+    pub(super) expected_destination: Option<(u64, u64)>,
+    pub(super) expected_restart_origin: Option<RestartOrigin>,
+    pub(super) expected_playback_instance: Option<u64>,
+    pub(super) expected_transport_revision: Option<u64>,
+    pub(super) expected_external_clock_revision: Option<u64>,
+    pub(super) expected_tempo_map: daw_core::TempoMap,
+    pub(super) tempo_map_is_playback: bool,
+    pub(super) expected_tempo_revision: Option<u64>,
+    pub(super) expected_queued_origin: Option<u64>,
+    pub(super) purpose: PublicationRebuildPurpose,
+    pub(super) warning: Option<String>,
+    pub(super) preserve_error: Option<String>,
+    pub(super) preserve_status: Option<String>,
     /// Bounds active preparation and retirement ownership together.
-    ownership: MediaOwnershipPermit,
+    pub(super) ownership: MediaOwnershipPermit,
 }
 
 /// A checked renderer stop in flight before a full-restart handover. The
 /// restart origin and worker preparation wait for `stop_ack` rather than
 /// freezing a delay-compensated UI cursor or transferring the driver early.
-struct PendingDriverHandover {
-    ticket: u32,
-    telemetry: Arc<daw_engine::engine::EngineTelemetry>,
-    playback_instance: u64,
-    transport_revision: u64,
-    sample_rate: u32,
+pub(super) struct PendingDriverHandover {
+    pub(super) ticket: u32,
+    pub(super) telemetry: Arc<daw_engine::engine::EngineTelemetry>,
+    pub(super) playback_instance: u64,
+    pub(super) transport_revision: u64,
+    pub(super) sample_rate: u32,
     /// Tempo map the source renderer used when it produced the acknowledged
     /// frame. The frame is meaningless in another map without this.
-    source_tempo_map: daw_core::TempoMap,
-    started_at: Instant,
-    warning: Option<String>,
-    preserve_error: Option<String>,
-    preserve_status: Option<String>,
+    pub(super) source_tempo_map: daw_core::TempoMap,
+    pub(super) started_at: Instant,
+    pub(super) warning: Option<String>,
+    pub(super) preserve_error: Option<String>,
+    pub(super) preserve_status: Option<String>,
 }
 
-fn publication_retirement_job(job: PublicationRebuildJob) -> RetirementJob {
+pub(super) fn publication_retirement_job(job: PublicationRebuildJob) -> RetirementJob {
     // Transfer the receiver, ownership permit and any already-buffered result
     // as one owner to the retirement executor.
     Box::new(move || drop(job))
 }
 
 #[cfg(test)]
-fn retire_publication_job(job: PublicationRebuildJob) -> Result<(), RetirementJob> {
+pub(super) fn retire_publication_job(job: PublicationRebuildJob) -> Result<(), RetirementJob> {
     retire_off_ui_job(publication_retirement_job(job))
 }
 
-fn discard_publication_job(
+pub(super) fn discard_publication_job(
     job: PublicationRebuildJob,
     result: Result<PreparedLiveMediaWork, String>,
 ) -> RetirementJob {
@@ -211,27 +213,37 @@ fn discard_publication_job(
 }
 
 impl Studio {
-    fn arrangement_convolution_workload_bound(&self) -> u64 {
+    pub(super) fn arrangement_convolution_workload_bound(&self) -> u64 {
         let bound = |effects: &[BuiltinEffect]| {
             EffectRack::convolution_workload_bound(effects, self.sample_rate)
         };
-        let tracks: u64 = self.project.tracks.iter().map(|track| {
-            let racks = match track.kind {
-                TrackKind::Group | TrackKind::Return => 1,
-                TrackKind::Audio | TrackKind::Midi if track.frozen.is_some() => 0,
-                // Native, noninterleaved audio racks run independently on
-                // the input monitor and the Arrangement clip lane.
-                TrackKind::Audio if !track.has_interleaved_effects()
-                    && !rack_uses_expanded_graph(track) => 2,
-                TrackKind::Audio | TrackKind::Midi => 1,
-                TrackKind::Master => 0,
-            };
-            let mut frames = bound(&track.effects);
-            for rack in &track.racks {
-                rack.visit_audio_effects(&mut |effect| frames += bound(std::slice::from_ref(effect)));
-            }
-            frames * racks
-        }).sum();
+        let tracks: u64 = self
+            .project
+            .tracks
+            .iter()
+            .map(|track| {
+                let racks = match track.kind {
+                    TrackKind::Group | TrackKind::Return => 1,
+                    TrackKind::Audio | TrackKind::Midi if track.frozen.is_some() => 0,
+                    // Native, noninterleaved audio racks run independently on
+                    // the input monitor and the Arrangement clip lane.
+                    TrackKind::Audio
+                        if !track.has_interleaved_effects() && !rack_uses_expanded_graph(track) =>
+                    {
+                        2
+                    }
+                    TrackKind::Audio | TrackKind::Midi => 1,
+                    TrackKind::Master => 0,
+                };
+                let mut frames = bound(&track.effects);
+                for rack in &track.racks {
+                    rack.visit_audio_effects(&mut |effect| {
+                        frames += bound(std::slice::from_ref(effect))
+                    });
+                }
+                frames * racks
+            })
+            .sum();
         tracks + bound(&self.project.master.effects)
     }
 
@@ -254,7 +266,7 @@ impl Studio {
     /// Compile the graph, Arrangement schedule and loop bracket for a live
     /// replacement against the followed playback tempo map when one is
     /// active. Saved project and export compilation stay on the project map.
-    fn compile_live_replacement(&mut self) -> Result<LiveReplacement, String> {
+    pub(super) fn compile_live_replacement(&mut self) -> Result<LiveReplacement, String> {
         let visible = self.view;
         self.view = self.playback_view;
         let (compiled, schedule, loop_frames) = self.with_playback_tempo_map(|studio| {
@@ -273,7 +285,7 @@ impl Studio {
 
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
-    fn live_rebuild(&mut self) -> bool {
+    pub(super) fn live_rebuild(&mut self) -> bool {
         self.observe_clock_adoption();
         self.live_rebuild_after_clock_observed()
     }
@@ -296,7 +308,9 @@ impl Studio {
             self.fx_rebuild_pending = true;
             return true;
         }
-        let Some(driver) = self.driver.as_ref() else { return false };
+        let Some(driver) = self.driver.as_ref() else {
+            return false;
+        };
         let frames = driver.spatial_buffer_frames();
         // Compiling can transfer live plug-in workers and publish new mixer
         // routes. Decide whether to defer before preparing a replacement.
@@ -338,7 +352,7 @@ impl Studio {
         true
     }
 
-    fn live_media_signature(&self) -> Vec<(PathBuf, AssetId)> {
+    pub(super) fn live_media_signature(&self) -> Vec<(PathBuf, AssetId)> {
         let mut signature: Vec<_> = self
             .media
             .iter()
@@ -348,7 +362,7 @@ impl Studio {
         signature
     }
 
-    fn live_media_transport_identity(&self) -> Option<(u32, usize)> {
+    pub(super) fn live_media_transport_identity(&self) -> Option<(u32, usize)> {
         self.media_transport
             .as_ref()
             .map(|(rate, transport)| (*rate, Arc::as_ptr(transport) as usize))
@@ -358,7 +372,7 @@ impl Studio {
     /// the UI thread. Snapshot the cheap placement inputs now and let a worker
     /// do the blocking preparation; polling applies it only if the generation
     /// still matches.
-    fn merge_publication_warning(&mut self, warning: Option<String>) {
+    pub(super) fn merge_publication_warning(&mut self, warning: Option<String>) {
         if let Some(warning) = warning {
             self.error = Some(match self.error.take() {
                 Some(existing) if existing.contains(&warning) => existing,
@@ -368,7 +382,7 @@ impl Studio {
         }
     }
 
-    fn clear_publication_failure(&mut self) {
+    pub(super) fn clear_publication_failure(&mut self) {
         if let Some(failure) = self.publication_failure.take()
             && self.error.as_deref() == Some(failure.message.as_str())
         {
@@ -396,8 +410,7 @@ impl Studio {
         // clear reason instead of remaining stranded.
         let queued_canceled = self.pending_queued_resume.take().is_some();
         if queued_canceled {
-            self.recording_context_generation =
-                self.recording_context_generation.wrapping_add(1);
+            self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
             self.error = Some(format!("{message} queued recording canceled."));
             self.status = "queued recording canceled".into();
         } else {
@@ -492,7 +505,7 @@ impl Studio {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_publication_rebuild(
+    pub(super) fn spawn_publication_rebuild(
         &mut self,
         session: bool,
         tempo_map: daw_core::TempoMap,
@@ -515,7 +528,7 @@ impl Studio {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_publication_rebuild_inner(
+    pub(super) fn spawn_publication_rebuild_inner(
         &mut self,
         session: bool,
         tempo_map: daw_core::TempoMap,
@@ -526,7 +539,8 @@ impl Studio {
         preserve_status: Option<String>,
         handover_origin: Option<RestartOrigin>,
     ) -> PublicationSpawnOutcome {
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some() {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        {
             return PublicationSpawnOutcome::Failed;
         }
         if matches!(purpose, PublicationRebuildPurpose::FullRestart)
@@ -621,19 +635,23 @@ impl Studio {
                 {
                     self.playhead_frame = resolved;
                 }
-                Some(if origin.sample_rate == self.sample_rate
-                    && origin.tempo_map == self.project.tempo_map
-                {
-                    origin
-                } else {
-                    RestartOrigin::new(resolved, self.sample_rate, &self.project.tempo_map)
-                })
+                Some(
+                    if origin.sample_rate == self.sample_rate
+                        && origin.tempo_map == self.project.tempo_map
+                    {
+                        origin
+                    } else {
+                        RestartOrigin::new(resolved, self.sample_rate, &self.project.tempo_map)
+                    },
+                )
             }
-            PublicationRebuildPurpose::LiveRefresh if !tempo_map_is_playback => Some(RestartOrigin::new(
-                self.recording_cursor_on_saved_map(self.playhead_frame),
-                self.sample_rate,
-                &self.project.tempo_map,
-            )),
+            PublicationRebuildPurpose::LiveRefresh if !tempo_map_is_playback => {
+                Some(RestartOrigin::new(
+                    self.recording_cursor_on_saved_map(self.playhead_frame),
+                    self.sample_rate,
+                    &self.project.tempo_map,
+                ))
+            }
             _ => None,
         };
         // Bound active preparation and retirement ownership together. When
@@ -677,8 +695,7 @@ impl Studio {
             }
         };
         let expected_project = self.project.clone();
-        let expected_tempo_revision = tempo_map_is_playback
-            .then_some(self.external_clock.revision);
+        let expected_tempo_revision = tempo_map_is_playback.then_some(self.external_clock.revision);
         let expected_media = self.live_media_signature();
         let expected_transport = self.live_media_transport_identity();
         let expected_sample_rate = self.sample_rate;
@@ -687,8 +704,9 @@ impl Studio {
         let expected_playback_view = self.playback_view;
         let expected_view = self.view;
         let expected_playhead = snapshot_playhead;
-        let expected_playback_instance = (!matches!(purpose, PublicationRebuildPurpose::QueuedMedia))
-            .then_some(self.playback_instance);
+        let expected_playback_instance =
+            (!matches!(purpose, PublicationRebuildPurpose::QueuedMedia))
+                .then_some(self.playback_instance);
         let expected_transport_revision = (expected_restart_origin.is_some()
             || matches!(purpose, PublicationRebuildPurpose::LiveRefresh))
         .then_some(self.transport_context_revision);
@@ -836,7 +854,10 @@ impl Studio {
             && self.playback_instance == pending.playback_instance;
         if ack != pending.ticket {
             if !driver_matches {
-                let pending = self.pending_driver_handover.take().expect("handover exists");
+                let pending = self
+                    .pending_driver_handover
+                    .take()
+                    .expect("handover exists");
                 self.restore_publication_presentation(
                     pending.preserve_error,
                     pending.warning,
@@ -848,7 +869,10 @@ impl Studio {
             if pending.telemetry.stop_ack_rejected.load(Ordering::Acquire) == pending.ticket
                 || pending.started_at.elapsed() >= handover_ack_timeout()
             {
-                let pending = self.pending_driver_handover.take().expect("handover exists");
+                let pending = self
+                    .pending_driver_handover
+                    .take()
+                    .expect("handover exists");
                 self.drop_all_drivers();
                 self.note_publication_failure(
                     PublicationRebuildPurpose::FullRestart,
@@ -861,7 +885,10 @@ impl Studio {
             }
             return false;
         }
-        let pending = self.pending_driver_handover.take().expect("handover exists");
+        let pending = self
+            .pending_driver_handover
+            .take()
+            .expect("handover exists");
         let stopped_frame = pending.telemetry.stop_ack_frame.load(Ordering::Relaxed);
         if !driver_matches {
             self.restore_publication_presentation(
@@ -872,7 +899,8 @@ impl Studio {
             self.schedule_deferred_publication_refresh();
             return true;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some() {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        {
             // Defensive ownership revalidation: never park a stream or start a
             // restart while a take owns the transport, even if a synthetic test
             // bypassed the recording admission guard.
@@ -950,7 +978,7 @@ impl Studio {
         true
     }
 
-    fn schedule_publication_live_rebuild(&mut self, warning: Option<String>) {
+    pub(super) fn schedule_publication_live_rebuild(&mut self, warning: Option<String>) {
         if self.publication_failure.is_some()
             || !self.playing
             || self.current_audio_driver().is_none()
@@ -1001,7 +1029,7 @@ impl Studio {
         );
     }
 
-    fn schedule_publication_monitor_refresh_preserving(
+    pub(super) fn schedule_publication_monitor_refresh_preserving(
         &mut self,
         preserve_error: Option<String>,
         preserve_status: Option<String>,
@@ -1078,8 +1106,7 @@ impl Studio {
                         self.deferred_publication_refresh = None;
                     }
                 } else {
-                    self.deferred_publication_refresh =
-                        Some(DeferredPublicationRefresh::Monitor);
+                    self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
                     self.schedule_deferred_publication_refresh();
                 }
             }
@@ -1172,12 +1199,11 @@ impl Studio {
     fn queued_recording_plan_valid(&self) -> bool {
         self.pending_queued_resume.as_ref().is_none_or(|intent| {
             intent.plan_revision == self.recording_plan_revision
-                && intent.plan
-                    == self.recording_plan_for_saved_cursor(intent.resolved_cursor_frame)
+                && intent.plan == self.recording_plan_for_saved_cursor(intent.resolved_cursor_frame)
         })
     }
 
-    fn schedule_queued_media_preparation(&mut self) -> bool {
+    pub(super) fn schedule_queued_media_preparation(&mut self) -> bool {
         if self.publication_failure.is_some()
             || self.recorder.is_some()
             || self.midi_take.is_some()
@@ -1241,7 +1267,7 @@ impl Studio {
         }
     }
 
-    fn schedule_publication_full_restart(
+    pub(super) fn schedule_publication_full_restart(
         &mut self,
         warning: Option<String>,
         preserve_error: Option<String>,
@@ -1346,7 +1372,7 @@ impl Studio {
         }
     }
 
-    fn apply_full_restart_with_rate(
+    pub(super) fn apply_full_restart_with_rate(
         &mut self,
         expected_rate: u32,
         origin: Option<RestartOrigin>,
@@ -1402,7 +1428,7 @@ impl Studio {
         true
     }
 
-    fn poll_publication_live_rebuild(&mut self) {
+    pub(super) fn poll_publication_live_rebuild(&mut self) {
         self.flush_deferred_retirements();
         self.observe_clock_adoption();
         if !self.poll_driver_handover() {
@@ -1489,11 +1515,9 @@ impl Studio {
         {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if self
-                    .publication_rebuild_job
-                    .as_ref()
-                    .is_some_and(|job| matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia))
-                    && self.pending_queued_resume.is_some()
+                if self.publication_rebuild_job.as_ref().is_some_and(|job| {
+                    matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)
+                }) && self.pending_queued_resume.is_some()
                     && !self.queued_recording_plan_valid()
                 {
                     self.cancel_pending_queued_recording(Some(
@@ -1610,14 +1634,13 @@ impl Studio {
             ));
         }
         let queued_origin_valid = match (job.purpose, job.expected_queued_origin) {
-            (PublicationRebuildPurpose::QueuedMedia, Some(expected)) => self
-                .pending_queued_resume
-                .as_ref()
-                .is_some_and(|intent| {
+            (PublicationRebuildPurpose::QueuedMedia, Some(expected)) => {
+                self.pending_queued_resume.as_ref().is_some_and(|intent| {
                     intent.plan.play_from == expected
                         && intent.plan
                             == self.recording_plan_for_saved_cursor(intent.resolved_cursor_frame)
-                }),
+                })
+            }
             (PublicationRebuildPurpose::QueuedMedia, None) => false,
             _ => true,
         };
@@ -1695,10 +1718,8 @@ impl Studio {
             // The restart coordinate is the only trustworthy position across
             // a rate or tempo-map change. Convert it once, and only while this
             // job still owns the transport: a newer Stop or seek wins.
-            let origin_owned = playback_instance_valid
-                && transport_valid
-                && destination_valid
-                && view_valid;
+            let origin_owned =
+                playback_instance_valid && transport_valid && destination_valid && view_valid;
             if transport_replaced {
                 self.pending_restart_origin = None;
             } else if origin_owned
@@ -1863,10 +1884,8 @@ impl Studio {
             match purpose {
                 PublicationRebuildPurpose::FullRestart => {
                     if self.playing
-                        && !self.apply_full_restart_with_rate(
-                            job.expected_sample_rate,
-                            restart_origin,
-                        )
+                        && !self
+                            .apply_full_restart_with_rate(job.expected_sample_rate, restart_origin)
                     {
                         deferred_full_restart = true;
                     }
@@ -2039,7 +2058,10 @@ mod live_edit_tests {
         studio.project.tracks.push(audio);
         let graph = studio.compiled_graph().unwrap();
         assert_eq!(studio.arrangement_convolution_workload_bound(), 3 * 69_600);
-        assert_eq!(studio.arrangement_convolution_workload_bound(), graph.spatial_workload_frames());
+        assert_eq!(
+            studio.arrangement_convolution_workload_bound(),
+            graph.spatial_workload_frames()
+        );
         assert!(!studio.defer_spatial_live_edit(32));
         studio.live_swap_pending = true;
         let compile_count = studio.graph_compiles;
@@ -2049,7 +2071,9 @@ mod live_edit_tests {
 
     #[test]
     fn pending_swap_defers_spatial_edit_without_replacing_live_graph() {
-        let Some(mut studio) = playing_studio() else { return };
+        let Some(mut studio) = playing_studio() else {
+            return;
+        };
         studio.add_midi_track();
         assert!(studio.live_swap_pending);
         let compile_count = studio.graph_compiles;
@@ -2078,7 +2102,11 @@ mod live_edit_tests {
         // RUSTIE_REQUIRE_AUDIO=1 (for example with a PulseAudio null sink)
         // to make a missing device a failure instead of a skip.
         if studio.driver.is_none() {
-            assert!(std::env::var_os("RUSTIE_REQUIRE_AUDIO").is_none(), "{:?}", studio.error);
+            assert!(
+                std::env::var_os("RUSTIE_REQUIRE_AUDIO").is_none(),
+                "{:?}",
+                studio.error
+            );
             return None;
         }
         Some(studio)
@@ -2086,8 +2114,16 @@ mod live_edit_tests {
 
     #[test]
     fn edits_while_playing_swap_live_and_never_stop_the_transport() {
-        let Some(mut studio) = playing_studio() else { return };
-        let frame_before = studio.driver.as_ref().unwrap().telemetry().project_frame.load(Ordering::Relaxed);
+        let Some(mut studio) = playing_studio() else {
+            return;
+        };
+        let frame_before = studio
+            .driver
+            .as_ref()
+            .unwrap()
+            .telemetry()
+            .project_frame
+            .load(Ordering::Relaxed);
         studio.add_midi_track();
         assert!(studio.playing, "adding a track keeps playing");
         assert!(studio.live_swap_pending);
@@ -2095,8 +2131,17 @@ mod live_edit_tests {
         studio.selected_track = Some(track);
         studio.add_builtin_effect(BuiltinEffectKind::Eq3);
         assert!(studio.playing, "adding an effect keeps playing");
-        let frame_after = studio.driver.as_ref().unwrap().telemetry().project_frame.load(Ordering::Relaxed);
-        assert!(frame_after >= frame_before, "the engine clock never goes back");
+        let frame_after = studio
+            .driver
+            .as_ref()
+            .unwrap()
+            .telemetry()
+            .project_frame
+            .load(Ordering::Relaxed);
+        assert!(
+            frame_after >= frame_before,
+            "the engine clock never goes back"
+        );
     }
 
     #[test]
@@ -2111,9 +2156,14 @@ mod live_edit_tests {
 
     #[test]
     fn automation_edits_while_playing_replace_only_the_sequencer() {
-        let Some(mut studio) = playing_studio() else { return };
+        let Some(mut studio) = playing_studio() else {
+            return;
+        };
         assert!(studio.playback_view == View::Arrangement);
-        assert_eq!(studio.sequencer_revision, 1, "playback attached a sequencer");
+        assert_eq!(
+            studio.sequencer_revision, 1,
+            "playback attached a sequencer"
+        );
         let telemetry = std::sync::Arc::clone(studio.driver.as_ref().unwrap().telemetry());
         std::thread::sleep(Duration::from_millis(50));
         let swaps = telemetry.graph_swaps.load(Ordering::Relaxed);
@@ -2121,15 +2171,25 @@ mod live_edit_tests {
             .project
             .tracks
             .iter()
-            .find(|t| matches!(t.kind, TrackKind::Midi | TrackKind::Audio) && studio.project.track_audible(t))
+            .find(|t| {
+                matches!(t.kind, TrackKind::Midi | TrackKind::Audio)
+                    && studio.project.track_audible(t)
+            })
             .expect("demo project has an audible track")
             .id;
         studio.add_automation_lane(track, AutomationTarget::Volume);
-        assert_eq!(studio.sequencer_revision, 2, "the new schedule went to the engine");
+        assert_eq!(
+            studio.sequencer_revision, 2,
+            "the new schedule went to the engine"
+        );
         assert!(!studio.live_swap_pending, "no graph rebuild");
         assert!(studio.playing);
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(telemetry.graph_swaps.load(Ordering::Relaxed), swaps, "the graph stayed");
+        assert_eq!(
+            telemetry.graph_swaps.load(Ordering::Relaxed),
+            swaps,
+            "the graph stayed"
+        );
         // Re-applying the same schedule sends nothing.
         studio.refresh_arrangement_schedule();
         assert_eq!(studio.sequencer_revision, 2);
@@ -2142,7 +2202,11 @@ mod live_edit_tests {
         assert_eq!(fold(150, 0, Some((100, 200))), 150);
         assert_eq!(fold(200, 0, Some((100, 200))), 100);
         assert_eq!(fold(450, 0, Some((100, 200))), 150);
-        assert_eq!(fold(450, 250, Some((100, 200))), 450, "started past the loop");
+        assert_eq!(
+            fold(450, 250, Some((100, 200))),
+            450,
+            "started past the loop"
+        );
     }
 
     #[test]
