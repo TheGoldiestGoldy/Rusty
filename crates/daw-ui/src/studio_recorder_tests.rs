@@ -10012,6 +10012,10 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         saved_origin
     );
     assert_ne!(followed_cursor, saved_origin);
+    const CLIP_TICKS: i64 = 120 * PPQ;
+    let clip_end = saved_map
+        .sample_frame_at(MusicalTime::from_ticks(CLIP_TICKS), rate)
+        .unwrap();
     for followed_case in [false, true] {
         let tag = if followed_case {
             "warp-deferred-followed"
@@ -10021,14 +10025,18 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         let (mut studio, dir, _devices) = two_armed_audio_studio(rate, tag);
         studio.project.tempo_map = saved_map.clone();
         studio.history = ProjectHistory::new(&studio.project);
+        // The null output is not paced: the transport runs as fast as the
+        // machine renders, and further the longer the test is kept waiting. A
+        // 4-second clip ends before the handover on a busy computer (seen at
+        // 27 seconds), so this one lasts a minute.
         let source = add_streamed_test_clip(
             &mut studio,
             &dir.dir,
             rate,
             &format!("{tag}.wav"),
-            260_000,
+            50 * rate as usize,
             0,
-            8 * PPQ,
+            CLIP_TICKS,
             Some(test_warp_ratio_settings()),
         );
         studio.settings.media_budget_mb = 512;
@@ -10163,6 +10171,10 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         assert!(
             handover_frame > saved_origin,
             "{tag}: handover origin did not advance past the initial snapshot"
+        );
+        assert!(
+            handover_frame < clip_end,
+            "{tag}: the transport ran past the clip before the handover: {handover_frame}"
         );
         assert!(matches!(
             job.purpose,
