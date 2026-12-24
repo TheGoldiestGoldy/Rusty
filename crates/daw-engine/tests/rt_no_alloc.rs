@@ -2269,10 +2269,6 @@ fn a_soundfont_carried_across_a_live_swap_is_allocation_free() {
         .unwrap();
     let mut output = [0.0_f32; 1024];
     assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
-    // A preset still queued on the old handle is taken before it is left.
-    old_handle
-        .replace(build_synth(&bank, 48_000, 0, 0).unwrap(), 0)
-        .unwrap();
     let (next, mut handle) = graph();
     assert!(controller.replace_graph_live(next, 1).is_ok());
     assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
@@ -2280,9 +2276,17 @@ fn a_soundfont_carried_across_a_live_swap_is_allocation_free() {
         .replace(build_synth(&bank, 48_000, 0, 1).unwrap(), 0)
         .unwrap();
     assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    // A synth replaced through its handle is left behind, queued or not.
+    let (third, mut third_handle) = graph();
+    handle
+        .replace(build_synth(&bank, 48_000, 0, 0).unwrap(), 0)
+        .unwrap();
+    assert!(controller.replace_graph_live(third, 2).is_ok());
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
     controller.collect_retired();
     old_handle.reclaim_retired();
     handle.reclaim_retired();
+    third_handle.reclaim_retired();
 }
 
 #[test]

@@ -401,6 +401,7 @@ impl InstrumentSources<'_> {
         ) {
             Ok(synth) => {
                 let (instrument, handle) = SoundFontInstrument::with_synth(synth, preset.channel);
+                let instrument = instrument.built_with(tone);
                 if enable_live {
                     self.soundfont_handles.insert(node_id, handle);
                 }

@@ -2,8 +2,7 @@
 
 ## 24 December 2026 · Held SoundFont notes survive edits
 
-- Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A track whose controllers, pedal or pitch wheel have moved since playback started still starts fresh.
-- A SoundFont preset change made after such an edit now reaches SoundFont instruments in racks. Before, it could be ignored until playback restarted.
+- Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A SoundFont still starts fresh if its controllers, pedal or pitch wheel sit away from their starting values, or if its preset or tone was changed during playback without a rebuild. This also applies to SoundFonts in racks, which before kept playing regardless.
 
 ## 24 December 2026 · Buffer selection and recording offsets
 

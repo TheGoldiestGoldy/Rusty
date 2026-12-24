@@ -512,3 +512,121 @@ fn a_sequenced_soundfont_note_holds_through_an_edit_until_it_is_deleted() {
     }
     assert!(peak(&playing.render()) < 0.001, "the deleted note is stuck");
 }
+
+/// The same instrument as `soundfont_studio`, inside an instrument rack.
+fn soundfont_rack_studio() -> Studio {
+    use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+    let mut studio = soundfont_studio();
+    let track = &mut studio.project.tracks[0];
+    let device = track.instrument.take().unwrap();
+    let mut chain = RackChain::new(3);
+    chain.instrument = Some(RackInstrument::Native(Box::new(device)));
+    track.racks.push(DeviceRack {
+        uid: 2,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![chain],
+        macros: Default::default(),
+    });
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument_rack: Some(2),
+        ..Default::default()
+    });
+    studio
+}
+
+#[test]
+fn a_held_soundfont_note_survives_an_edit_after_play_and_after_a_seek() {
+    for (name, rack) in [("rack", true), ("flat", false)] {
+        for seek_while_playing in [false, true] {
+            let mut studio = if rack {
+                soundfont_rack_studio()
+            } else {
+                soundfont_studio()
+            };
+            let mut playing = Playing::holding_a_note(&mut studio);
+            // Play sends a seek and then starts, as the transport bar does.
+            playing.control.seek_arrangement(0, 1).unwrap();
+            playing.send(EngineCommand::Play);
+            playing.render();
+            if seek_while_playing {
+                playing.control.seek_arrangement(48_000, 2).unwrap();
+                playing.render();
+            }
+            playing.send(EngineCommand::NoteOn {
+                node: playing.node,
+                note: 60,
+                velocity: 127,
+            });
+            assert!(peak(&playing.render()) > 0.001);
+            studio.project.tracks[0].name = "Renamed".into();
+            let next = studio.compiled_graph_with_live(true).unwrap();
+            assert!(playing.control.replace_graph_live(next, 3).is_ok());
+            assert!(
+                peak(&playing.render()) > 0.001,
+                "{name}, seek while playing: {seek_while_playing}"
+            );
+        }
+    }
+}
+
+/// Loudness of a new note after an edit.
+fn new_note_level(playing: &mut Playing) -> f32 {
+    playing.send(EngineCommand::NoteOn {
+        node: playing.node,
+        note: 60,
+        velocity: 127,
+    });
+    playing.render();
+    let out = playing.render();
+    out.iter().map(|sample| sample.abs()).sum::<f32>() / out.len() as f32
+}
+
+#[test]
+fn undoing_a_preset_change_does_not_keep_the_replaced_soundfont() {
+    let mut studio = soundfont_studio();
+    let mut reference = Playing::holding_a_note(&mut studio);
+    reference.send(EngineCommand::NoteOff {
+        node: reference.node,
+        note: 60,
+    });
+    for _ in 0..30 {
+        reference.render();
+    }
+    let expected = new_note_level(&mut reference);
+
+    for drained in [false, true] {
+        let mut studio = soundfont_studio();
+        let mut playing = Playing::holding_a_note(&mut studio);
+        let preset = studio.project.tracks[0]
+            .instrument
+            .as_ref()
+            .unwrap()
+            .resolve();
+        let synth = daw_engine::instruments::build_synth(
+            &studio.soundfonts[BANK],
+            48_000,
+            preset.channel,
+            1,
+        )
+        .unwrap();
+        // The preset knob swaps the synth without a rebuild.
+        studio
+            .soundfont_handles
+            .get_mut(&playing.node)
+            .unwrap()
+            .replace(synth, preset.channel)
+            .unwrap();
+        if drained {
+            playing.render();
+        }
+        // Undo: the project names the first preset again, so the key matches.
+        playing.swap(&mut studio);
+        playing.render();
+        let level = new_note_level(&mut playing);
+        assert!(
+            (level - expected).abs() < expected * 0.05,
+            "drained: {drained}, {level} is not {expected}"
+        );
+    }
+}

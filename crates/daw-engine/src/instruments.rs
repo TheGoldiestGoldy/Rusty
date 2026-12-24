@@ -712,10 +712,20 @@ pub struct SoundFontInstrument {
     channel: u8,
     updates: Consumer<SynthUpdate>,
     retired: Producer<rustysynth::Synthesizer>,
-    /// A controller, bend or program moved this synth away from how it was
-    /// built. A replacement schedule without that lane would never undo it.
-    controls_moved: bool,
+    /// The tone this synth was built with.
+    built: SoundFontTone,
+    /// One bit per control that now differs from how the synth was built. A
+    /// replacement schedule without that lane would never put it back.
+    moved: u16,
+    /// The handle replaced the synth, so the node's state key, taken at
+    /// build, no longer describes what is sounding.
+    replaced: bool,
 }
+
+/// Bits of `SoundFontInstrument::moved`.
+const MOVED_BEND: u16 = 1;
+const MOVED_PROGRAM: u16 = 2;
+const MOVED_OTHER: u16 = 4;
 
 impl fmt::Debug for SoundFontInstrument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -835,7 +845,9 @@ impl SoundFontInstrument {
                 channel,
                 updates: consumer,
                 retired: retire,
-                controls_moved: false,
+                built: SoundFontTone::default(),
+                moved: 0,
+                replaced: false,
             },
             SoundFontHandle {
                 producer,
@@ -844,10 +856,39 @@ impl SoundFontInstrument {
         )
     }
 
+    /// Name the tone already applied to the synth given to [`Self::with_synth`].
+    pub fn built_with(mut self, tone: SoundFontTone) -> Self {
+        self.built = tone;
+        self
+    }
+
+    /// Record a controller value. Only controllers that change how the synth
+    /// sounds count, and returning to the built value clears the mark. RPN
+    /// selection and data entry carry the bend range, which is in the key.
+    fn note_control(&mut self, controller: u8, value: u8) {
+        let built = self.built;
+        let (bit, moved) = match controller {
+            1 => (3, value != built.modulation),
+            7 => (4, value != built.volume),
+            10 => (5, value != built.pan),
+            11 => (6, value != 127),
+            64 => (7, (value >= 64) != (built.sustain >= 64)),
+            91 => (8, value != built.reverb),
+            93 => (9, value != built.chorus),
+            33 => (10, value != 0),
+            39 => (11, value != 0),
+            42 => (12, value != 0),
+            43 => (13, value != 0),
+            // Bank select and reset-all change state this cannot follow.
+            0 | 121 => (MOVED_OTHER.trailing_zeros(), true),
+            _ => return,
+        };
+        self.moved = (self.moved & !(1 << bit)) | (u16::from(moved) << bit);
+    }
+
     /// Keep this running synth, but answer to the handle that was made with
     /// `fresh`. Audio thread: exchanges ring ends, nothing is freed.
     pub(crate) fn take_control_from(&mut self, fresh: &mut Self) {
-        self.drain_updates();
         std::mem::swap(&mut self.updates, &mut fresh.updates);
         std::mem::swap(&mut self.retired, &mut fresh.retired);
     }
@@ -859,7 +900,7 @@ impl SoundFontInstrument {
             };
             let previous = std::mem::replace(&mut self.synth, update.synth);
             self.channel = update.channel;
-            self.controls_moved = false;
+            self.replaced = true;
             // This callback is the only producer and the consumer can only
             // add space, so the push cannot fail. If it ever did, leak the
             // old synth rather than panic or free on the audio thread.
@@ -895,7 +936,7 @@ impl Instrument for SoundFontInstrument {
     fn pitch_bend(&mut self, value: u16) {
         self.drain_updates();
         let value = value.clamp(0, 16_383);
-        self.controls_moved |= value != 8_192;
+        self.moved = (self.moved & !MOVED_BEND) | (u16::from(value != 8_192) * MOVED_BEND);
         let lsb = (value & 0x7F) as i32;
         let msb = ((value >> 7) & 0x7F) as i32;
         self.synth
@@ -904,9 +945,7 @@ impl Instrument for SoundFontInstrument {
 
     fn control_change(&mut self, controller: u8, value: u8) {
         self.drain_updates();
-        // RPN selection and data entry carry the bend range set at build,
-        // which is part of the node's state key.
-        self.controls_moved |= !matches!(controller & 0x7F, 6 | 38 | 96..=101);
+        self.note_control(controller & 0x7F, value & 0x7F);
         self.synth.process_midi_message(
             i32::from(self.channel),
             0xB0,
@@ -917,7 +956,7 @@ impl Instrument for SoundFontInstrument {
 
     fn program_change(&mut self, program: u8) {
         self.drain_updates();
-        self.controls_moved = true;
+        self.moved |= MOVED_PROGRAM;
         self.synth.process_midi_message(
             i32::from(self.channel),
             0xC0,
@@ -935,11 +974,12 @@ impl Instrument for SoundFontInstrument {
 
     fn reset(&mut self) {
         self.synth.reset();
-        self.controls_moved = false;
+        // Back to the first program and default tone, not as built.
+        self.moved |= MOVED_OTHER;
     }
 
     fn carries_over(&self) -> bool {
-        !self.controls_moved
+        !self.replaced && self.updates.is_empty() && self.moved == 0
     }
 
     fn as_soundfont(&mut self) -> Option<&mut SoundFontInstrument> {
