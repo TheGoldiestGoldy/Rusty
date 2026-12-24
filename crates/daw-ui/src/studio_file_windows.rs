@@ -428,7 +428,10 @@ mod file_window_tests {
         let root = std::env::temp_dir().join(format!("rusty-media-cancel-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        for (index, script) in ["exit 1", "exit 5", "exit 0", "sleep 30"].iter().enumerate() {
+        for (index, script) in ["exit 1", "exit 5", "exit 0", "sleep 30"]
+            .iter()
+            .enumerate()
+        {
             let path = root.join(format!("project-{index}.rusty"));
             let mut studio = Studio::with_sample_rate(48_000);
             studio.pending_after_save = Some(NewProjectTarget::Blank);
