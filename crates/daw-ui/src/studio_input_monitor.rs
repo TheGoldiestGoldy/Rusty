@@ -104,7 +104,7 @@ impl Studio {
             }
         }
         let tapped = self.input_is_tapped(track_id);
-        if tapped && self.recorder.is_some() {
+        if tapped && self.monitor_edges_locked() {
             self.status = "stop the take before changing its source monitoring".into();
             return;
         }
@@ -125,7 +125,8 @@ impl Studio {
             self.status = format!("{name} • live input on");
         }
         self.push_input_monitors();
-        if tapped { self.restart_for_edit(); }
+        self.tap_edges_stale |= tapped;
+        self.refresh_tapped_monitors();
         self.ensure_input_monitoring();
     }
 
@@ -135,17 +136,52 @@ impl Studio {
         self.push_mixer_routes();
     }
 
+    /// A take or performance is running, so the graph cannot be rebuilt.
+    fn monitor_edges_locked(&self) -> bool {
+        self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+    }
+
+    /// Silence tracks whose MON just went off. A track that taps one of them
+    /// carries its live signal through a graph edge, not a gain, so the graph
+    /// must be rebuilt. While it cannot be, the tapping tracks go silent too.
+    fn silence_dropped_monitors(&mut self, dropped: &[u64]) {
+        if dropped.iter().any(|&id| self.input_is_tapped(id)) {
+            self.tap_edges_stale = true;
+            if self.monitor_edges_locked() {
+                let mut sources = dropped.to_vec();
+                while let Some(id) = sources.pop() {
+                    for track in &self.project.tracks {
+                        if matches!(track.input_tap, Some(AudioInputTap::Track { track_id, .. }) if track_id == id)
+                            && self.input_monitors.0.remove(&track.id).is_some()
+                        {
+                            sources.push(track.id);
+                        }
+                    }
+                }
+            }
+        }
+        self.push_input_monitors();
+    }
+
+    /// Rebuild once a tapped track's MON changed. Waits for a running take.
+    fn refresh_tapped_monitors(&mut self) {
+        if !self.tap_edges_stale || self.monitor_edges_locked() { return; }
+        self.tap_edges_stale = false;
+        // Without an open output the next graph is compiled fresh anyway.
+        if self.driver.is_some() { self.restart_for_edit(); }
+    }
+
     /// Turn live returns off without asking: lost audio, another project,
     /// another driver. Only the user turns them on again.
     fn clear_input_monitors(&mut self) {
         if self.input_monitors.0.is_empty() { return; }
-        self.input_monitors.0.clear();
-        self.push_input_monitors();
+        let dropped: Vec<_> = self.input_monitors.0.drain().map(|(id, _)| id).collect();
+        self.silence_dropped_monitors(&dropped);
     }
 
     fn clear_input_monitor(&mut self, track_id: u64) {
         if self.input_monitors.0.remove(&track_id).is_some() {
-            self.push_input_monitors();
+            self.silence_dropped_monitors(&[track_id]);
         }
     }
 
@@ -200,8 +236,8 @@ impl Studio {
             if let Some(input) = self.input_monitors.0.get_mut(&id) { input.device = Some(device); }
         }
         if dropped.is_empty() { return; }
-        for id in dropped { self.input_monitors.0.remove(&id); }
-        self.push_input_monitors();
+        for id in &dropped { self.input_monitors.0.remove(id); }
+        self.silence_dropped_monitors(&dropped);
         if !reasons.is_empty() {
             let message = format!("{} press mon to hear it again.", reasons.join(" "));
             // Never cover a loss or save error with the milder news.
@@ -342,6 +378,97 @@ mod input_monitor_tests {
             assert!((live_return(&mut studio) - 2.0 * LIVE).abs() < 1e-3, "{stage:?}: itself and its tap");
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A running output whose graph already carries track 1 into track 2.
+    fn running_tap(tag: &str) -> (Studio, PathBuf, std::sync::mpsc::Sender<Result<Vec<CaptureSource>, String>>) {
+        let (mut studio, dir, discovery) = studio(tag);
+        let mut listener = Track::new(2, "Listener", TrackKind::Audio);
+        listener.input_tap = Some(AudioInputTap::Track { track_id: 1, stage: TrackTapStage::PreFx });
+        studio.project.tracks.push(listener);
+        studio.toggle_input_monitor(1);
+        studio.toggle_input_monitor(2);
+        studio.backend = Backend::Alsa;
+        studio.start_playback();
+        assert!(studio.playing && studio.driver.is_some(), "{:?}", studio.error);
+        (studio, dir, discovery)
+    }
+
+    /// Changes whenever a new graph replaces the running one.
+    fn graph_revision(studio: &Studio) -> (u64, u64) {
+        (studio.arrangement_seek_revision, studio.playback_instance)
+    }
+
+    #[test]
+    fn i2_mon_going_off_on_a_tapped_track_rebuilds_the_running_graph() {
+        let (mut studio, dir, _discovery) = running_tap("tap-route");
+        let before = graph_revision(&studio);
+        studio.apply_track_input(1, InputChoice::Source {
+            id: "alsa_input.usb-AIR_192_6".into(), label: "AIR 192|6".into(), channels: InputChannelMap::Mono(1),
+        });
+        assert!(!studio.input_monitored(1));
+        assert_ne!(graph_revision(&studio), before, "the listener still carries the old live edge");
+        assert_eq!(live_return(&mut studio), 0.0);
+        studio.stop_playback();
+        fs::remove_dir_all(dir).unwrap();
+
+        // The same when the input disappears by itself.
+        let (mut studio, dir, _discovery) = running_tap("tap-lost");
+        let before = graph_revision(&studio);
+        studio.capture_devices = Some((Instant::now(), Ok(Vec::new())));
+        studio.retire_failed_input_monitors();
+        studio.refresh_tapped_monitors();
+        assert!(!studio.input_monitored(1));
+        assert_ne!(graph_revision(&studio), before, "the listener still carries the old live edge");
+        studio.stop_playback();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn i2_a_tapped_monitor_waits_for_midi_takes_and_performances() {
+        let (mut studio, dir, _discovery) = studio("tap-take");
+        let mut listener = Track::new(2, "Listener", TrackKind::Audio);
+        listener.input_tap = Some(AudioInputTap::Track { track_id: 1, stage: TrackTapStage::PreFx });
+        studio.project.tracks.push(listener);
+        studio.project.tracks.push(Track::new(3, "Keys", TrackKind::Midi));
+        studio.toggle_input_monitor(1);
+        studio.toggle_input_monitor(2);
+        studio.midi_take = Some(MidiTake::new(3, 0, RATE, daw_core::TempoMap::default()));
+        studio.toggle_input_monitor(1);
+        assert!(studio.input_monitored(1), "MON must not show off while the graph still plays it");
+        // An input lost now cannot rebuild the graph, so the listener goes silent too.
+        studio.capture_devices = Some((Instant::now(), Ok(Vec::new())));
+        studio.retire_failed_input_monitors();
+        assert!(!studio.input_monitored(1) && !studio.input_monitored(2));
+        studio.refresh_tapped_monitors();
+        assert!(studio.tap_edges_stale, "the rebuild waits for the take");
+        studio.midi_take = None;
+        studio.refresh_tapped_monitors();
+        assert!(!studio.tap_edges_stale);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn i2_a_recorded_session_performance_never_moves_the_monitor() {
+        use daw_core::session_capture::{CapturedMixerAction, CapturedMixerChannel, CapturedSessionMix, CapturedSessionMixerEvent};
+        let (mut studio, dir, _discovery) = studio("performance");
+        studio.project.tracks[0].clips[0].session_capture = Some(daw_core::session_capture::CapturedSessionClip {
+            loop_ticks: std::num::NonZeroU64::new(PPQ as u64).unwrap(), phase_ticks: 0, launch_age_ticks: 0,
+            start_offset_ns: 0, end_offset_ns: 0, cue: daw_core::session_capture::CapturedSessionCue::Initial, follow_stop: false,
+            source_clip: 10, opening_audio: None,
+        });
+        let event = |channel, gain| CapturedSessionMixerEvent {
+            tick: MusicalTime::ZERO, offset_ns: 0, channel, action: CapturedMixerAction::Volume { gain, ramp_ns: 0 },
+        };
+        // A song saved before MON existed can hold monitor gains.
+        studio.project.session_mixes.push(CapturedSessionMix { clips: vec![10], events: vec![
+            event(CapturedMixerChannel::Monitor(1), 1.0), event(CapturedMixerChannel::Track(1), 0.5),
+        ] });
+        let commands = studio.performance_mixer_commands(&[]);
+        let monitor = Studio::monitor_node(1).unwrap();
+        assert_eq!(commands.len(), 1, "only the clip fader replays: {commands:?}");
+        assert!(!commands.iter().any(|(_, command)| matches!(command, EngineCommand::SetGain { node, .. } if *node == monitor)));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

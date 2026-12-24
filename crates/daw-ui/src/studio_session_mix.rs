@@ -56,10 +56,19 @@ impl Studio {
                     (Self::track_midi_node(track.id), Channel::Track(track.id)),
                     (Self::session_midi_node(track.id), Channel::SessionMidi(track.id)),
                 ],
-                TrackKind::Audio => [
-                    (Self::track_audio_node(track.id), Channel::Track(track.id)),
-                    (Self::monitor_node(track.id), Channel::Monitor(track.id)),
-                ],
+                // MON belongs to the open session, so a performance never
+                // records the live return.
+                TrackKind::Audio => {
+                    if let Ok(node) = Self::track_audio_node(track.id) {
+                        channels.insert(node, Channel::Track(track.id));
+                    }
+                    if Self::audio_uses_insert_bus(track)
+                        && let Ok(node) = Self::live_audio_bus_node(track.id)
+                    {
+                        channels.insert(node, Channel::AudioInsert(track.id));
+                    }
+                    continue;
+                }
                 TrackKind::Group => {
                     if let Ok(node) = Self::group_node(track.id) {
                         channels.insert(node, Channel::Group(track.id));
@@ -78,11 +87,6 @@ impl Studio {
                 if let Ok(id) = id {
                     channels.insert(id, channel);
                 }
-            }
-            if track.kind == TrackKind::Audio && Self::audio_uses_insert_bus(track)
-                && let Ok(node) = Self::live_audio_bus_node(track.id)
-            {
-                channels.insert(node, Channel::AudioInsert(track.id));
             }
         }
         Some(SessionMixCapture { reader, channels, routes, events: Vec::new() })
@@ -165,7 +169,8 @@ impl Studio {
             (Channel::Track(id), TrackKind::Midi) => Self::track_midi_node(id).ok(),
             (Channel::Track(id), TrackKind::Audio) => Self::track_audio_node(id).ok(),
             (Channel::SessionMidi(id), TrackKind::Midi) => Self::session_midi_node(id).ok(),
-            (Channel::Monitor(id), TrackKind::Audio) => Self::monitor_node(id).ok(),
+            // Saved by older versions. Only MON may open or close a live return.
+            (Channel::Monitor(_), _) => None,
             (Channel::AudioInsert(id), TrackKind::Audio) => Self::live_audio_bus_node(id).ok(),
             (Channel::Group(id), TrackKind::Group) => Self::group_node(id).ok(),
             (Channel::Return(id), TrackKind::Return) => Self::return_node(id).ok(),

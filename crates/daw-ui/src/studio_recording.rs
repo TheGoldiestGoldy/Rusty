@@ -3876,6 +3876,7 @@ impl Studio {
             return;
         }
         self.retire_failed_input_monitors();
+        self.refresh_tapped_monitors();
         let recording_tracks = self.recording_lane_track_ids();
         let wanted = self.wanted_input_tracks();
         #[cfg(feature = "native-pipewire")]

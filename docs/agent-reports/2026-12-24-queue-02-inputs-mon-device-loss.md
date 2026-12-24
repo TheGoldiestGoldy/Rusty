@@ -53,3 +53,15 @@ The owner tested build 9fc60c5 with a microphone on input 2 of the AIR 192|6. In
 He found one defect: with two tracks armed, the second track showed no growing take until Stop. The audio was recorded. Only the first lane's preview was drawn; the others were dropped at the start of the take. Every lane now keeps and draws its own preview, in Arrangement and Session. The regression in `i2_takes_are_identical_with_mon_off_on_or_switched_and_inputs_stay_locked` failed with the other lanes left out and passes with them.
 
 Still open: MON switched during a take by ear, save and reopen on the owner's machine, and a retest of the live waveform.
+
+## Independent review, 24 December 2026
+
+A read-only reviewer requested changes on `1e4a71d` (main `1a590d4` merged in). Fixed, each with a test that failed first:
+
+1. When a track taps another track, turning the source's MON off by changing its input, or because its device went away, left the live signal in the listener's running graph. The graph is now rebuilt, or the listener is silenced until a running take ends.
+2. A recorded Session performance stored and replayed monitor gains, so it could mute a live return or bring one back. Monitor events are no longer captured, and saved ones are ignored.
+3. MON on a tapped track could show off during a MIDI take or a performance while still sounding. It now waits for Stop, as during an audio take.
+
+Known limits, now in KNOWN_LIMITATIONS: one input owner per interface on direct ALSA, and sidechain LISTEN.
+
+The verification table above predates the merge of main. Results for the final head are in pull request #276.

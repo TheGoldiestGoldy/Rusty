@@ -421,6 +421,8 @@ pub struct Studio {
     auto_inputs: HashMap<u64, (cpal::DeviceId, String)>,
     /// Live returns the user turned on this session; never saved.
     input_monitors: InputMonitors,
+    /// A tapped track changed MON since the running graph was compiled.
+    tap_edges_stale: bool,
     /// An Add Audio still waiting for discovery or for the user's input choice.
     pending_audio_add: Option<PendingAudioAdd>,
     hardware_outputs: HardwareOutputRouting,
@@ -1503,6 +1505,7 @@ impl Studio {
             auto_inputs: HashMap::new(),
             pending_audio_add: None,
             input_monitors: InputMonitors::default(),
+            tap_edges_stale: false,
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             schedule_refresh_pending: false,
