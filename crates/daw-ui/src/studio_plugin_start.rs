@@ -10,8 +10,9 @@
 //!
 //! What holds:
 //! - A request captures the state of running plug-ins when it is made.
-//! - A worker is never started again because automation moved a running
-//!   plug-in after that.
+//! - Moving a parameter by automation alone does not restart a worker. If a
+//!   plug-in announces a state change during automation, that notice is still
+//!   captured and may restart the worker.
 //! - A value set by hand that no saved state holds yet goes to the started
 //!   worker before it plays, and into the project once it does. See
 //!   `studio_plugin_hand_set.rs`.
@@ -600,6 +601,9 @@ impl Studio {
 
     /// Forget every request and stop the workers started for it.
     pub(super) fn cancel_plugin_starts(&mut self) {
+        if self.cancel_waiting_take() {
+            self.error = Some("recording not started: playback was stopped while plug-ins started.".into());
+        }
         self.finish_waiting();
         self.plugin_starts.refresh_owed = false;
         self.plugin_starts.clear_slots();
