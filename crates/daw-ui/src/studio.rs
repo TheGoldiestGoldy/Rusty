@@ -804,10 +804,11 @@ pub struct Studio {
     automation_selected: Vec<(u64, usize, usize)>,
     /// Copied automation points, anchored to their earliest tick.
     automation_clipboard: Option<AutomationClipboard>,
-    /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
-    /// whether an idle engine may start to load a card's parameters (the app
-    /// does; headless tests do not), and the inserts already tried.
-    param_search: String,
+    /// Plug-in parameter cards (studio_plugin_params.rs): each device's own
+    /// search by (track id, insert uid), whether an idle engine may start to
+    /// load a card's parameters (the app does; headless tests do not), and
+    /// the inserts already tried. Session state, never saved.
+    param_search: HashMap<(u64, u64), ParamSearch>,
     /// "AUTOMATED" key of the parameter cards: list only automated ones.
     param_automated_only: bool,
     plugin_autoload: bool,
@@ -1768,7 +1769,7 @@ impl Studio {
             automation_reenable: BTreeSet::new(),
             automation_selected: Vec::new(),
             automation_clipboard: None,
-            param_search: String::new(),
+            param_search: HashMap::new(),
             param_automated_only: false,
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
@@ -5257,6 +5258,7 @@ impl Studio {
         }
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
+        self.param_search.clear();
         self.stop_playback_inner(false);
         // Controller values belong to the replaced performance; the session
         // MPE opt-in itself remains as the Devices help text says.
