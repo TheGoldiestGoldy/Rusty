@@ -107,8 +107,8 @@ def main():
     if packages == ["--workspace"] and not filters:
         if subprocess.run(["cargo", "test", "--locked", "--doc", "--workspace", "-q"], cwd=ROOT, env=ENV).returncode:
             broken.append("documentation tests")
-    check_storage()
     print(f"{passed} passed, {len(broken)} failed", *broken, sep="\n  ")
+    check_storage()
     sys.exit(bool(broken))
 
 

@@ -40,7 +40,7 @@ impl InputMonitors {
 /// The MON key. Returns true when pressed.
 pub(super) fn input_monitor_key(
     ui: &mut egui::Ui,
-    salt: &'static str,
+    place: &'static str,
     track: &Track,
     on: bool,
     size: Vec2,
@@ -52,7 +52,7 @@ pub(super) fn input_monitor_key(
     } else {
         "hear this input through the track. it never changes what is recorded. use headphones near a mic."
     };
-    eg_key(ui, (salt, track.id), size, "MON", on, EgKeyStyle::Toggle)
+    eg_key(ui, (place, track.id), size, "MON", on, EgKeyStyle::Toggle)
         .help("MONITOR", help)
         .clicked()
 }
