@@ -56,7 +56,7 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
 }
 
 impl Studio {
-    fn plugin_render_start(&mut self) {
+    pub(super) fn plugin_render_start(&mut self) {
         if self.plugin_job.is_some() {
             self.status = "a plugin render is already running".into();
             return;
@@ -230,6 +230,7 @@ impl Studio {
                 Err(error) => Err(error),
                 Ok(()) => {
                     let mut command = std::process::Command::new("timeout");
+                    limit_plugin_worker(&mut command);
                     command
                         .arg("-k")
                         .arg("3s")

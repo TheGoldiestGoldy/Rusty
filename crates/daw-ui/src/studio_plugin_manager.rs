@@ -73,12 +73,13 @@ pub(super) struct PluginManager {
     crash_counts: HashMap<PathBuf, u8>,
     pub(super) scan_errors: BTreeMap<PathBuf, String>,
     pub(super) scanned_classes: BTreeMap<PathBuf, Vec<PluginClass>>,
-    rebuild_pending: bool,
+    pub(super) rebuild_pending: bool,
     persist_pending: bool,
 }
 
 impl PluginManager {
     pub(super) fn load(config_dir: Option<&Path>) -> Self {
+        load_plugin_limits(config_dir);
         Self::load_for(config_dir, home_directory().as_deref())
     }
 
@@ -206,6 +207,9 @@ impl PluginManager {
     }
 
     pub(super) fn blocked_reason(&self, path: &Path) -> Option<&str> {
+        if let Some(reason) = plugin_limits_problem() {
+            return Some(reason);
+        }
         if self.needs_permission(path) {
             return Some(PLUGIN_NOT_ALLOWED);
         }
@@ -507,6 +511,8 @@ impl Studio {
             .default_width(630.0)
             .open(&mut open)
             .show(ctx, |ui| {
+                self.plugin_limits_row(ui);
+                ui.separator();
                 let bundles = self.plugin_manager_bundles();
                 if bundles.is_empty() {
                     ui.weak("no plug-in bundles found. use plug-ins > rescan plug-ins to search again.");
@@ -579,7 +585,7 @@ impl Studio {
                         let waiting = self.plugin_manager.needs_permission(bundle);
                         if (waiting || self.plugin_manager.allowed.contains(selected))
                             && ui.add_enabled(editable, egui::Button::new(if waiting { "allow" } else { "stop allowing" }))
-                                .help("ALLOW", "this bundle is outside your plug-in folders. a plug-in runs with full access to your files, so allow it only if you trust where it came from.")
+                                .help("ALLOW", "this bundle is outside your plug-in folders. a plug-in can reach your files, also with limits on, so allow it only if you trust where it came from.")
                                 .clicked()
                         {
                             set_allowed = Some((bundle.clone(), waiting));

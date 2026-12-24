@@ -398,6 +398,7 @@ pub(crate) fn live_adoption_key(
         u64::from(node_id),
         u64::from(instrument),
         u64::from(rate),
+        u64::from(plugin_limits_on()),
     ] {
         for byte in value.to_le_bytes() {
             hash ^= u64::from(byte);
@@ -424,6 +425,7 @@ pub(super) fn rack_live_adoption_key(
         node,
         rate,
         instrument,
+        plugin_limits_on(),
     )
         .hash(&mut hash);
     hash.finish()
@@ -779,6 +781,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
             let mut command = Command::new(host);
+            limit_plugin_worker(&mut command);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_lv2 {
                 command

@@ -149,7 +149,9 @@ impl Studio {
         let (tx, rx) = mpsc::channel();
         let scan_path = path.clone();
         let start = std::thread::Builder::new().spawn(move || {
-            let result = Command::new("timeout")
+            let mut inspection = Command::new("timeout");
+            limit_plugin_worker(&mut inspection);
+            let result = inspection
                 .args(["-k", "2s", "15s"])
                 .arg(worker)
                 .arg(command)

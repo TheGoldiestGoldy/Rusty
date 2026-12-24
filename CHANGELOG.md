@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Optional limits on plug-ins
+
+- Plug-ins > manager has a new choice, “limit plug-ins”. It is off by default. When on, a plug-in cannot read common places for keys, passwords and browser data, change your projects or documents, or open ordinary TCP connections. It keeps its existing settings folders. This contains mistakes and nosy plug-ins, not a hostile one.
+- With limits on, online activation fails and a plug-in cannot make its first settings folder. Turn limits off, set the plug-in up once, then turn them on again. Commercial plug-ins and Windows plug-ins through yabridge are not tested with limits.
+- Limits need Linux 6.7 or newer with Landlock. Elsewhere Rusty says so and the choice cannot be turned on. A project or preset cannot change it.
+
 ## 24 December 2026 · Audio loads in the background
 
 - Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.

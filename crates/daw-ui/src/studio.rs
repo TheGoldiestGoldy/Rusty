@@ -318,6 +318,9 @@ use studio_plugin_discovery::*;
 #[path = "studio_plugin_manager.rs"]
 mod studio_plugin_manager;
 use studio_plugin_manager::*;
+#[path = "studio_plugin_limits.rs"]
+mod studio_plugin_limits;
+use studio_plugin_limits::*;
 
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;

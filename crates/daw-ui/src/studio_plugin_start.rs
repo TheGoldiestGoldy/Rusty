@@ -250,6 +250,7 @@ pub(super) fn plugin_identity(
         &insert.class_id,
         instrument,
         rate,
+        plugin_limits_on(),
     )
         .hash(&mut hash);
     hash.finish()
