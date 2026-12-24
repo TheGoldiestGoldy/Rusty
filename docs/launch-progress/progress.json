@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 02:01  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; mixed export scoped complete.",
+  "asof": "24 DEC 2026 13:20  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open.",
   "groups": [
     [
       "First session",
@@ -40,12 +40,28 @@
             [
               8,
               25
+            ],
+            [
+              18,
+              25
+            ],
+            [
+              20,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 20:37 UTC: local 577c739 scoped I1 candidate passed 19 input picker, track and group tests, including ten fake-device cases; first/second mono, ask/cancel/share, stable identity and saved choice. Physical disconnect and replug, I2/I3, device-loss clarity and owner acceptance remain open.",
+          "evidence": "24 Dec 05:25 UTC: #283 merged at 7929428 after exact integrated Rust and DevSkim checks passed for c465f94. Test-first regressions reproduced and fixed both previously open #276 review findings: same-poll AUTO MON rebinding isolates the replacement ring from the fading graph; successful missing route retires idle probe while failed discovery preserves it. Existing capture ownership and second Record confirmation preserved. Integrated 1631 UI tests passed, including both focused regressions and #267 confirmation. #276 previously delivered input assignment, session-only MON, per-track previews and recovery wording; earlier owner AIR tests and simulated multi-track drawing were on older revisions. Matched installed app/worker, final physical input/device loss/reconnection and 092-0 clarity remain open. Prior I1 test evidence retained.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/276",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496702245",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496702234",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/276#pullrequestreview-6489931499",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/283",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581097",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581051",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581097/job/159200546121"
           ]
         },
         {
@@ -235,8 +251,19 @@
           "id": "13",
           "desc": "Fix only outstanding drum step gestures",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              19,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 03:45 UTC: #281 draft aab8db4 passed hosted Rust checks and DevSkim; Gitar approved. The scoped candidate confines captured drum-step painting to visible rows, finishes the gesture on a hidden release, and adds a regression for scrolling, hidden row isolation, reopen, exactly one Undo and restoration. Agent reports 27 focused Step tests passed. Double-click batching, independent final integration, merge, actual installed gesture and playback acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/281",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51497116327",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51497116487"
+          ]
         },
         {
           "id": "14",
@@ -276,12 +303,19 @@
             [
               9,
               25
+            ],
+            [
+              21,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open.",
+          "evidence": "24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/280",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719606",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600"
           ]
         },
         {
@@ -1444,6 +1478,26 @@
       "24 DEC 01:59 · OWNER ACCEPTED",
       "#83c5af",
       "2026-12-24T01:59:00+00:00"
+    ],
+    [
+      "24 DEC 03:30 · INPUT/MON",
+      "#829dba",
+      "2026-12-24T03:30:12+00:00"
+    ],
+    [
+      "24 DEC 03:45 · DRUM STEPS",
+      "#8aa9a4",
+      "2026-12-24T03:45:00+00:00"
+    ],
+    [
+      "24 DEC 05:25 · MON ROUTES",
+      "#91a8d1",
+      "2026-12-24T05:25:28+00:00"
+    ],
+    [
+      "24 DEC 13:20 · SFZ MERGE",
+      "#6fa3be",
+      "2026-12-24T13:20:52+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1461,16 +1515,17 @@
     "#9e81cb",
     "#8798d1",
     "#8d9abf",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17",
-    "#ff8739"
+    "#8da5a2",
+    "#7391ba",
+    "#9ab887",
+    "#83c5af",
+    "#829dba",
+    "#8aa9a4",
+    "#91a8d1",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    14,
-    15,
-    16,
-    17
+    21
   ],
-  "rendered_at": "2026-12-24T02:01:41.387701+00:00"
+  "rendered_at": "2026-12-24T13:22:36.995800+00:00"
 }
