@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Safer multi-core audio
+
+- An internal failure in one instrument or effect no longer freezes audio or crashes Rusty when several CPU cores render. Audio goes silent and **restart audio** is offered. An export in progress stops with an error instead of running forever.
+
 ## 23 December 2026 · Drop where you release, swap from the device
 
 - Files dragged from the desktop land on what is under the pointer: a drum pad, a sampler, an audio track, a mixer strip, an empty Session slot, or the Library for folders. The target is outlined while the file hovers. Empty space makes a new audio track, and several files fill Session slots from the pointer down.
