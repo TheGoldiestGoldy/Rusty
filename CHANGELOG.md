@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Steadier monitoring in the PipeWire build
+
+- In the opt-in PipeWire build, when Rusty falls back to another audio driver, a monitored input now follows the input device's clock. Before, a long session could slowly add delay or drop short gaps. The standard build already did this.
+
 ## 24 December 2026 · SFZ file limits
 
 - An SFZ instrument, or a file it includes, larger than 8 MiB (16 MiB together), or one that is a device or pipe, is now refused with a message instead of being read without limit.

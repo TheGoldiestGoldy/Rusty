@@ -904,7 +904,7 @@ fn private_app_driver() {
                 channels: Some(daw_core::RecordInputChannels::Stereo),
                 cursor: ring.next_index(),
                 fallback: Default::default(),
-                fallback_cursor: 0,
+                fallback_cursor: Default::default(),
             },
         ))
         .add_node(NodeSpec::master(2));
