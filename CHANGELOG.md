@@ -5,6 +5,10 @@
 - Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off.
 - Several plug-ins start side by side, so ones that fail no longer add their waits together.
 
+## 24 December 2026 · `--check-project` judges files as the app does
+
+- `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.
+
 ## 24 December 2026 · Damaged files and a crash log
 
 - Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.

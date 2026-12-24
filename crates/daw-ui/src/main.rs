@@ -46,17 +46,26 @@ fn is_native_project_path(path: &std::path::Path) -> bool {
         .is_some_and(|extension| extension == "rusty")
 }
 
-/// Headless preflight: validates the model and decodes its referenced audio.
-/// Does not connect to any sound device.
-fn check_project_file(path: &std::path::Path) -> Result<(), String> {
-    use daw_core::{ClipKind, Project};
-    use std::collections::HashSet;
+/// The app's loading step, without writing anything: the same upgrade and
+/// refusal rules as `load_project_bytes`, then the same relative media paths.
+fn load_checked_project(path: &std::path::Path) -> Result<daw_core::Project, String> {
     if !is_native_project_path(path) {
         return Err("Check a Rusty project with the .rusty extension.".into());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut project: Project =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project JSON: {e}"))?;
+    let mut project = daw_core::load_project_bytes(&bytes)?.project;
+    let absolute =
+        std::path::absolute(path).map_err(|e| format!("Cannot resolve {}: {e}", path.display()))?;
+    project_media::resolve_opened_paths(&mut project, &absolute)?;
+    Ok(project)
+}
+
+/// Headless preflight: validates the model and decodes its referenced audio.
+/// Does not connect to any sound device.
+fn check_project_file(path: &std::path::Path) -> Result<(), String> {
+    use daw_core::ClipKind;
+    use std::collections::HashSet;
+    let mut project = load_checked_project(path)?;
     project
         .validate_groups()
         .map_err(|e| format!("Invalid project routing: {e}"))?;
@@ -757,5 +766,71 @@ mod display_backend_tests {
         assert!(!chosen(wayland, Some(""), None, true));
         assert!(!chosen(wayland, None, None, true));
         assert!(!chosen(None, Some(":0"), None, true), "winit picks X11");
+    }
+}
+
+#[cfg(test)]
+mod check_project_tests {
+    use super::{check_project_file, load_checked_project};
+    use std::path::{Path, PathBuf};
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../daw-core/tests/fixtures/projects")
+    }
+
+    /// A private copy under a `.rusty` name, so no test touches a real project.
+    fn copy_as_rusty(name: &str, bytes: &[u8]) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rusty-check-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test folder");
+        let path = dir.join(format!("{name}.rusty"));
+        std::fs::write(&path, bytes).expect("write test copy");
+        path
+    }
+
+    #[test]
+    fn every_historical_fixture_passes_the_app_loading_step() {
+        let mut seen = 0;
+        for entry in std::fs::read_dir(fixtures()).expect("fixture folder") {
+            let path = entry.expect("fixture entry").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".slate.json") {
+                continue;
+            }
+            seen += 1;
+            let copy = copy_as_rusty(&name, &std::fs::read(&path).expect("read fixture"));
+            load_checked_project(&copy).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        assert!(seen >= 5, "expected the historical fixtures, found {seen}");
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_and_its_bytes_are_kept() {
+        let mut bytes = std::fs::read(fixtures().join("v21-current.slate.json")).expect("fixture");
+        let gain = b"\"gain\": 0.6000000238418579,";
+        let at = bytes
+            .windows(gain.len())
+            .position(|window| window == gain)
+            .expect("gain in fixture");
+        bytes.splice(at..at + gain.len(), b"\"gain\": 1e39,".iter().copied());
+        let path = copy_as_rusty("damaged", &bytes);
+        assert!(load_checked_project(&path).is_err(), "out-of-range number");
+        assert!(
+            check_project_file(&path).is_err(),
+            "check must refuse it too"
+        );
+        assert_eq!(std::fs::read(&path).expect("reread"), bytes);
+    }
+
+    #[test]
+    fn checking_an_old_file_never_rewrites_it() {
+        let original = std::fs::read(fixtures().join("v1-current.slate.json")).expect("fixture");
+        let path = copy_as_rusty("old", &original);
+        load_checked_project(&path).expect("old file loads");
+        let _ = check_project_file(&path);
+        assert_eq!(std::fs::read(&path).expect("reread"), original);
     }
 }

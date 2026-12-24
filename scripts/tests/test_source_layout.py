@@ -31,6 +31,8 @@ class SourceLayoutTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         for name in layout.LONG_FILES:
             self.write(name, "")
+        for name, count in layout.UNSAFE_UNDOCUMENTED.items():
+            self.write(name, "unsafe { f() }\n" * count)
 
     def write(self, name, text):
         path = self.root / name
@@ -134,6 +136,77 @@ class PortTests(unittest.TestCase):
             self.git("commit", "-qm", "blind")
         self.git("merge", "--abort")
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+
+class UnsafeCommentTests(unittest.TestCase):
+    """Every unsafe block or impl needs a SAFETY comment nearby; the allowance is exact."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for name in layout.LONG_FILES:
+            self.write(name, "")
+        for name, count in layout.UNSAFE_UNDOCUMENTED.items():
+            self.write(name, "unsafe { f() }\n" * count)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_accepts_documented_blocks_and_ignores_comments_and_fns(self):
+        self.write(
+            "crates/daw-ui/src/ok.rs",
+            "// SAFETY: the pointer is live.\nunsafe { f() }\n"
+            "// SAFETY: owned by this value.\nunsafe impl Send for X {}\n"
+            "unsafe fn g() {}\nunsafe extern \"C\" fn h() {}\n"
+            "let s = \"unsafe { }\"; // unsafe { in a comment\n",
+        )
+        self.write("scripts/not_checked.rs", "unsafe { f() }\n")
+        self.assertEqual(layout.problems(self.root), [])
+
+    def test_reports_an_undocumented_block_and_impl(self):
+        self.write("crates/daw-ui/src/bad.rs", "fn f() {\n    unsafe { g() }\n}\nunsafe impl Send for X {}\n")
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("crates/daw-ui/src/bad.rs", found[0])
+        self.assertIn("line 2, 4", found[0])
+
+    def test_the_word_outside_a_comment_does_not_count(self):
+        self.write("crates/daw-ui/src/bad.rs", 'let s = "SAFETY";\nunsafe { f() }\n')
+        self.assertEqual(len(layout.problems(self.root)), 1)
+
+    def test_comment_counts_only_within_the_window(self):
+        window = layout.SAFETY_WINDOW
+        self.write("crates/daw-ui/src/near.rs", "// SAFETY: ok.\n" + "\n" * (window - 1) + "unsafe { f() }\n")
+        self.write("crates/daw-ui/src/far.rs", "// SAFETY: ok.\n" + "\n" * window + "unsafe { f() }\n")
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("far.rs", found[0])
+
+    def test_allowance_is_exact_in_both_directions(self):
+        name = next(iter(layout.UNSAFE_UNDOCUMENTED))
+        count = layout.UNSAFE_UNDOCUMENTED[name]
+        self.write(name, "unsafe { f() }\n" * (count + 1))
+        self.assertIn(name, layout.problems(self.root)[0])
+        self.write(name, "unsafe { f() }\n" * (count - 1))
+        self.assertIn("Lower its count", layout.problems(self.root)[0])
+
+    def test_documenting_a_block_must_lower_its_count(self):
+        name = next(iter(layout.UNSAFE_UNDOCUMENTED))
+        count = layout.UNSAFE_UNDOCUMENTED[name]
+        self.write(name, "// SAFETY: documented.\nunsafe { f() }\n" + "unsafe { f() }\n" * (count - 1))
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("Lower its count", found[0])
+
+    def test_reports_an_allowed_file_that_is_gone(self):
+        name = next(iter(layout.UNSAFE_UNDOCUMENTED))
+        (self.root / name).unlink()
+        self.assertIn("is gone", layout.problems(self.root)[0])
+
+    def test_the_real_tree_matches_its_allowance(self):
+        self.assertEqual(layout.problems(ROOT), [])
 
 
 if __name__ == "__main__":

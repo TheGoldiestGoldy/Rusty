@@ -804,6 +804,8 @@ mod native {
         }
         /// Last callback quantum, or zero while waiting.
         pub fn quantum(&self) -> u64 {
+            // SAFETY: the callback data is boxed and leaked in open_inner() and freed only in NativeDuplex::drop,
+            // after pw_filter_destroy has stopped the callbacks. self keeps it alive, and quantum is an atomic.
             unsafe { (*self.data).quantum.load(Ordering::Relaxed) }
         }
         /// Synchronizes first-callback timing and clock status for startup polling.
@@ -817,6 +819,7 @@ mod native {
         }
         /// True when PipeWire reports an asynchronous filter startup error.
         pub fn startup_error(&self) -> bool {
+            // SAFETY: same owner and lifetime as quantum above. startup_error is an atomic.
             unsafe { (*self.data).startup_error.load(Ordering::Acquire) != 0 }
         }
         /// A mapped output was invalid. The control thread should close the filter.
