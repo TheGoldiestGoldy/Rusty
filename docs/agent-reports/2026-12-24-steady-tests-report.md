@@ -22,7 +22,7 @@ Tests that failed on a busy computer now measure what they are about.
 | `scripts/test-local.py` | `xvfb-run` cleanup failure counted as a test failure | the program's own exit code decides; no code noted, or success without a `test result:` line, is a failure |
 
 `crates/daw-engine/src/driver.rs` changes only inside `#[cfg(feature = "test-gates")]`.
-No product bug was found.
+No product bug was found, but one is not ruled out: in an unexplained failure of the warped restart test the playhead stayed at 71975 while the engine advanced. Do not treat that test's failures as noise.
 
 Pull request 296 reached main first and added a separate 5 s wall-clock limit to the five drop tests. The merge keeps the 400/500 ms limits on `BlockingClock` and removes the 5 s one: every wait that the 5 s limit counted is counted by the 400/500 ms limit, which is far tighter. The one difference is time spent queued for a processor, which is not the code's doing.
 
@@ -87,7 +87,7 @@ With a 200 ms sleep added before the Play command, the handover test failed 4/4 
 - The capture tests still run an unpaced output up to the restart, so they keep their deadlines.
 - The handover test must stay inside its 20 s clip.
 - After the review, storage was near its 70 GB limit, so only `daw-ui` and `daw-engine` were built; the chord test program was compiled with `rustc` into scratch space.
-- Processor time does not see a thread that waits. It is used only where the code under test does not wait, or a blocked worker proves that separately.
+- Processor time does not see a thread that waits. It is used only where the code under test does not wait.
 
 ## 5. What remains: next priorities
 
