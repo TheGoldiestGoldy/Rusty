@@ -101,6 +101,7 @@ const PRIVATE_APPS: &[&str] = &[
     "1Password",
     "Bitwarden",
     "keepassxc",
+    "fish",
     "keyrings",
     "kwalletd",
     "pki",
