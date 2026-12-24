@@ -110,12 +110,30 @@ pub(super) fn calibration_key_for_output(
     if buffer == 0 {
         return None;
     }
-    // Keep the original six-field preference key. The route qualifier
-    // disambiguates JACK servers and, for newly raised 44.1 kHz Pulse
-    // periods, separates old offsets from measurements at the new latency.
-    // Use the stable request, since actual Pulse callback lengths vary.
+    // Keep the original six-field preference key. A legacy ALSA key
+    // records only the request, so even an exact current period cannot
+    // prove the old measurement was exact. Qualify every known period.
+    // Native PipeWire also follows its live quantum/mode. JACK follows
+    // its server; Pulse uses the stable request as callbacks vary.
     let route_qualifier = match info.backend.as_str() {
         "Jack" => Some(std::env::var("JACK_DEFAULT_SERVER").unwrap_or_default()),
+        "Alsa" => info
+            .negotiated_buffer_frames
+            .filter(|&period| period > 0)
+            .map(|period| format!("alsa-period:{period}")),
+        "PipeWire" => {
+            // The live graph quantum can change after the stream opens.
+            // Do not identify an offset from the saved preference alone.
+            let quantum = (observed_buffer > 0)
+                .then_some(observed_buffer)
+                .or(info.negotiated_buffer_frames.filter(|&period| period > 0))?;
+            let mode = if info.requested_fixed_buffer_frames.is_some() {
+                "fixed"
+            } else {
+                "server"
+            };
+            Some(format!("pipewire-{mode}:{quantum}"))
+        }
         "PulseAudio" if info.sample_rate == 44_100 => info
             .requested_fixed_buffer_frames
             .filter(|&requested| requested > buffer)
@@ -712,6 +730,9 @@ impl Studio {
                     .get(&key)
                     .copied()
                     .unwrap_or_default();
+                if entry.offset().is_none() {
+                    ui.label("no saved offset for this route and buffer; measure or enter a manual offset.");
+                }
                 let display = |offset: i64| {
                     format!(
                         "{offset} frames ({:.2} ms)",
@@ -758,6 +779,8 @@ impl Studio {
                         }
                     });
                 });
+            } else {
+                ui.label("the recording offset is unavailable until the output route and buffer are identified.");
             }
             let armed = self.any_audio_input_wanted();
             let idle =

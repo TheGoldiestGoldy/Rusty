@@ -5,6 +5,12 @@
 - Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A track whose controllers, pedal or pitch wheel have moved since playback started still starts fresh.
 - A SoundFont preset change made after such an edit now reaches SoundFont instruments in racks. Before, it could be ignored until playback restarted.
 
+## 24 December 2026 · Buffer selection and recording offsets
+
+- If Rusty cannot save a new buffer setting, it keeps the old setting and open audio stream. A stopped output requests a fresh warm-up with the new buffer, and the status distinguishes the request from an actual reported period.
+- Opening the audio settings no longer switches native PipeWire from server-managed to fixed mode. Choosing a fixed size explicitly, even the current saved size, still works.
+- A known changed ALSA period or native PipeWire quantum/mode no longer inherits an ambiguous old recording offset. Older measurements remain saved; measure or enter a manual offset for the identified route.
+
 ## 24 December 2026 · Audio loads in the background
 
 - Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.
@@ -77,6 +83,10 @@
 ## 24 December 2026 · Scroll to adjust the opening tempo
 
 - Hover over TEMPO and scroll to preview the opening tempo by 1 BPM per notch; hold Shift for 0.1 BPM. The preview applies once scrolling stops, without changing recording clocks mid-gesture.
+
+## 24 December 2026 · Keep parallel tracks audible through Flanger mode changes
+
+- Switching an existing Flanger in or out of Through Zero now retains the compensation history of competing audio routes instead of briefly dropping unaffected tracks at 48 or 96 kHz.
 
 ## 23 December 2026 · Drop where you release, swap from the device
 
