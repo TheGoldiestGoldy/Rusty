@@ -60,15 +60,13 @@ MAY_WAIT = {
 SAFETY_WINDOW = 5
 UNSAFE_UNDOCUMENTED = {
     "crates/daw-engine/tests/pipewire_duplex.rs": 4,
-    "crates/daw-plugin-host/src/clap_stream.rs": 2,
     "crates/daw-plugin-host/tests/fixtures/rusty-test-clap/src/lib.rs": 33,
     "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs": 14,
-    "crates/daw-stretch/src/lib.rs": 1,
     "crates/daw-ui/src/studio_factory_tests.rs": 1,
     "crates/daw-ui/src/studio_live_plugins.rs": 4,
 }
 UNSAFE_BLOCK = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
-SAFETY = re.compile(r"\bSAFETY\b")
+SAFETY = re.compile(r"//.*\bSAFETY\b")
 PASTED = re.compile(r"\binclude!\s*[(\[{]")
 GENERATED = re.compile(r"include!\s*\(\s*concat!\s*\(\s*env!\(\"OUT_DIR\"\)")
 WAITS = re.compile(r"\.(?:output|status|wait_with_output)\(\)|\bcommand_output_within\(")

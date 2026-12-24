@@ -302,6 +302,7 @@ pub mod probe {
 
     /// One deliberate allocation, to prove the counter can see allocations.
     pub fn allocate_once() {
+        // SAFETY: the shim allocates and frees through a pointer of this thread only.
         unsafe { ss_probe_allocate_once() }
     }
 }

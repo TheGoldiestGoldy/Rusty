@@ -172,6 +172,10 @@ class UnsafeCommentTests(unittest.TestCase):
         self.assertIn("crates/daw-ui/src/bad.rs", found[0])
         self.assertIn("line 2, 4", found[0])
 
+    def test_the_word_outside_a_comment_does_not_count(self):
+        self.write("crates/daw-ui/src/bad.rs", 'let s = "SAFETY";\nunsafe { f() }\n')
+        self.assertEqual(len(layout.problems(self.root)), 1)
+
     def test_comment_counts_only_within_the_window(self):
         window = layout.SAFETY_WINDOW
         self.write("crates/daw-ui/src/near.rs", "// SAFETY: ok.\n" + "\n" * (window - 1) + "unsafe { f() }\n")

@@ -1828,6 +1828,8 @@ pub fn save_state(
     if !(8_000..=192_000).contains(&rate) {
         return Err(format!("Unsupported live CLAP rate: {rate}"));
     }
+    // SAFETY: user-provided third-party plugin code is loaded ONLY inside the
+    // supervised child executable, not the real-time DAW process.
     let entry = unsafe { PluginEntry::load(path.as_os_str()) }
         .map_err(|e| format!("Load live CLAP {}: {e}", path.display()))?;
     let factory = entry
@@ -1906,6 +1908,8 @@ pub fn save_state_instrument(
     if !(8_000..=192_000).contains(&rate) {
         return Err(format!("Unsupported live CLAP instrument rate: {rate}"));
     }
+    // SAFETY: user-provided third-party plugin code is loaded ONLY inside the
+    // supervised child executable, not the real-time DAW process.
     let entry = unsafe { PluginEntry::load(path.as_os_str()) }
         .map_err(|e| format!("Load live CLAP {}: {e}", path.display()))?;
     let factory = entry

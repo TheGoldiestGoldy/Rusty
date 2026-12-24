@@ -804,7 +804,7 @@ mod native {
         }
         /// Last callback quantum, or zero while waiting.
         pub fn quantum(&self) -> u64 {
-            // SAFETY: the callback data is boxed in new() and freed only in NativeDuplex::drop,
+            // SAFETY: the callback data is boxed and leaked in open_inner() and freed only in NativeDuplex::drop,
             // after pw_filter_destroy has stopped the callbacks. self keeps it alive, and quantum is an atomic.
             unsafe { (*self.data).quantum.load(Ordering::Relaxed) }
         }
