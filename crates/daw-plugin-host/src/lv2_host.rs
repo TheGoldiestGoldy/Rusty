@@ -322,6 +322,8 @@ unsafe extern "C" fn respond_work(
 // C log shim
 // ---------------------------------------------------------------------------
 
+// SAFETY: these follow the C shims `lv2_worker_shim.c` and `lv2_log_shim.c`.
+// Rust only stores the addresses of the two log functions and never calls them.
 unsafe extern "C" {
     fn rusty_lv2_worker_work(
         interface: *const c_void,

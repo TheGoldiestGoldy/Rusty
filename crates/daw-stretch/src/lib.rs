@@ -31,6 +31,7 @@ struct Raw {
     _private: [u8; 0],
 }
 
+// SAFETY: these match the signatures in `shim.cpp`, built by `build.rs`.
 unsafe extern "C" {
     fn ss_create(channels: i32, sample_rate: i32, preset: i32, seed: u32) -> *mut Raw;
     fn ss_destroy(handle: *mut Raw);
@@ -286,6 +287,7 @@ impl Stretcher {
 /// Test-only allocation counter (feature `alloc-probe`).
 #[cfg(feature = "alloc-probe")]
 pub mod probe {
+    // SAFETY: these match the signatures in `shim.cpp`, built with the same feature.
     unsafe extern "C" {
         fn ss_probe_begin();
         fn ss_probe_end() -> std::os::raw::c_ulong;
