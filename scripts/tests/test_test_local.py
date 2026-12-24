@@ -35,7 +35,8 @@ class ExitCodeTests(unittest.TestCase):
     CLEANUP_FAILS = 'shift; "$@"; echo "kill: No such process" >&2; exit 1'
 
     def test_a_failed_cleanup_does_not_fail_a_passing_program(self):
-        code, output = self.run_program('printf "[%s]" "$@"', self.CLEANUP_FAILS)
+        program = 'printf "[%s]" "$@"; printf "\\ntest result: ok."'
+        code, output = self.run_program(program, self.CLEANUP_FAILS)
         self.assertEqual(code, 0, output)
         self.assertIn("[one two][three]", output)
         self.assertIn("No such process", output)
@@ -47,6 +48,10 @@ class ExitCodeTests(unittest.TestCase):
     def test_a_crash_is_still_a_failure(self):
         code, output = self.run_program("kill -SEGV $$", 'shift; "$@"; exit 0')
         self.assertEqual(code, 128 + 11, output)
+
+    def test_success_without_a_test_result_is_a_failure(self):
+        code, output = self.run_program('echo "running 3 tests"', self.WORKS)
+        self.assertNotEqual(code, 0, output)
 
     def test_a_program_that_never_ran_is_a_failure(self):
         for wrapper in ("exit 3", "exit 0"):
