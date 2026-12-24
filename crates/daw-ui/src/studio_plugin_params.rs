@@ -46,6 +46,27 @@ fn wheel_param_gesture_id() -> egui::Id {
     egui::Id::new("plugin-param-wheel-gesture")
 }
 
+/// One device's parameter search. Session state, never saved.
+#[derive(Debug, Default)]
+pub(super) struct ParamSearch {
+    text: String,
+    /// The field had keyboard focus when it was last drawn.
+    focused: bool,
+    /// The egui pass that last drew the field.
+    shown_pass: u64,
+}
+
+/// The search field of one device. Insert uids are unique only within a
+/// track, so the track id is part of it; the chain position never is.
+fn param_search_id(track_id: u64, uid: u64) -> egui::Id {
+    egui::Id::new(("plugin-param-search", track_id, uid))
+}
+
+/// The parameter list of one device, keyed like its search field.
+fn param_list_id(track_id: u64, uid: u64) -> egui::Id {
+    egui::Id::new(("plugin-param-list", track_id, uid))
+}
+
 impl Studio {
     /// The worker that runs this insert of the track's own chain.
     pub(super) fn running_flat_insert(
@@ -68,6 +89,34 @@ impl Studio {
             track,
             insert,
         )
+    }
+
+    /// The nonzero uid of insert `index`, unique within its track. Hand-built
+    /// inserts without one get it here.
+    fn param_search_uid(&mut self, track_id: u64, index: usize) -> Option<u64> {
+        let at = self
+            .project
+            .tracks
+            .iter()
+            .position(|track| track.id == track_id)?;
+        let inserts = &self.project.tracks[at].live_inserts;
+        let uid = inserts.get(index)?.uid;
+        // Don't allocate identity sets across the whole song on every card repaint.
+        if uid != 0 && inserts.iter().filter(|insert| insert.uid == uid).count() == 1 {
+            return Some(uid);
+        }
+        self.dirty |= self.project.ensure_insert_uids();
+        Some(self.project.tracks[at].live_inserts[index].uid)
+    }
+
+    /// Forget the searches of devices that left the project.
+    fn prune_param_searches(&mut self) {
+        let tracks = &self.project.tracks;
+        self.param_search.retain(|&(track_id, uid), _| {
+            tracks.iter().any(|track| {
+                track.id == track_id && track.live_inserts.iter().any(|insert| insert.uid == uid)
+            })
+        });
     }
 
     /// The control handle of a running insert whose worker is alive.
@@ -95,6 +144,7 @@ impl Studio {
     /// Poll the worker of each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     pub(super) fn poll_native_plugin_edits(&mut self) {
+        self.prune_param_searches();
         let mut touches = Vec::new();
         for track in &self.project.tracks {
             let running = |insert: &ClapLiveInsert| {
@@ -230,7 +280,15 @@ impl Studio {
             }
             return;
         };
-        let search = self.param_search.to_lowercase();
+        let Some(uid) = self.param_search_uid(track_id, index) else {
+            return;
+        };
+        let search_key = (track_id, uid);
+        let search = self
+            .param_search
+            .get(&search_key)
+            .map(|search| search.text.to_lowercase())
+            .unwrap_or_default();
         let automated = self.automated_params(track_id, index);
         let automated_only = self.param_automated_only;
         let Some((loaded, total, rows)) = control.with_params(|table| {
@@ -258,17 +316,40 @@ impl Studio {
             ui.weak("this plug-in shows no parameters.");
             return;
         }
+        let search_id = param_search_id(track_id, uid);
+        let new_device = !self.param_search.contains_key(&search_key);
+        if new_device {
+            // egui may still hold undo text and focus from another project's
+            // device with the same ids.
+            egui::text_edit::TextEditState::default().store(&ctx, search_id);
+            ctx.memory_mut(|memory| memory.surrender_focus(search_id));
+        }
+        let pass = ctx.cumulative_pass_nr();
+        let field = self.param_search.entry(search_key).or_default();
+        // egui drops the focus of a field it does not draw: a closed card, or
+        // one waiting for its worker after a reorder. Give it back unless
+        // something else took the keyboard meanwhile.
+        if field.focused
+            && field.shown_pass.saturating_add(1) < pass
+            && ctx.memory(|memory| memory.focused().is_none())
+        {
+            ctx.memory_mut(|memory| memory.request_focus(search_id));
+        }
+        let mut focused = false;
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.param_search)
-                    .text_color(EG_BONE)
-                    .hint_text("search parameters")
-                    .desired_width(170.0),
-            )
-            .help(
-                "SEARCH",
-                "show only parameters whose name contains this text.",
-            );
+            focused = ui
+                .add(
+                    egui::TextEdit::singleline(&mut field.text)
+                        .id(search_id)
+                        .text_color(EG_BONE)
+                        .hint_text("search parameters")
+                        .desired_width(170.0),
+                )
+                .help(
+                    "SEARCH",
+                    "show only parameters whose name contains this text.",
+                )
+                .has_focus();
             if eg_key(
                 ui,
                 ("plugin-automated-only", track_id, index),
@@ -291,29 +372,49 @@ impl Studio {
                     .color(EG_ASH),
             );
         });
+        if focused {
+            // Only the last field typed in may take the keyboard back.
+            for other in self.param_search.values_mut() {
+                other.focused = false;
+            }
+        }
+        if let Some(field) = self.param_search.get_mut(&search_key) {
+            field.focused = focused;
+            field.shown_pass = pass;
+        }
         // Values the plug-in moves itself show up within a frame or two.
         control.request_param_refresh();
         ui.ctx().request_repaint_after(Duration::from_millis(30));
         let mut gesture = None;
-        egui::ScrollArea::vertical()
-            .id_salt(("plugin-params", track_id, index))
-            .max_height(PARAM_LIST_H)
-            .auto_shrink([false, true])
-            .show_rows(ui, PARAM_ROW_H, rows.len(), |ui, range| {
-                let visible: Vec<daw_engine::plugin_params::PluginParam> = control
-                    .with_params(|table| {
-                        rows[range]
-                            .iter()
-                            .filter_map(|at| table.params.get(*at).cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for param in &visible {
-                    if let Some(next) = plugin_param_row(ui, track_id, index, param) {
-                        gesture = Some(next);
+        // The list lives under its own absolute id: an instrument card's id
+        // holds its chain position, which must not reach the scroll state.
+        let list = egui::UiBuilder::new().id(param_list_id(track_id, uid));
+        ui.scope_builder(list, |ui| {
+            let scroll_salt = egui::Id::new("rows");
+            if new_device {
+                egui::scroll_area::State::default()
+                    .store(ui.ctx(), ui.make_persistent_id(scroll_salt));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("rows")
+                .max_height(PARAM_LIST_H)
+                .auto_shrink([false, true])
+                .show_rows(ui, PARAM_ROW_H, rows.len(), |ui, range| {
+                    let visible: Vec<daw_engine::plugin_params::PluginParam> = control
+                        .with_params(|table| {
+                            rows[range]
+                                .iter()
+                                .filter_map(|at| table.params.get(*at).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for param in &visible {
+                        if let Some(next) = plugin_param_row(ui, track_id, index, param) {
+                            gesture = Some(next);
+                        }
                     }
-                }
-            });
+                });
+        });
         if let Some(gesture) = gesture {
             self.apply_param_gesture(&ctx, track_id, index, &control, gesture);
         }
