@@ -205,7 +205,9 @@ fn wait_test_prep_gate(
         return;
     }
     waiting.store(true, std::sync::atomic::Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The test opens the gate. This limit only ends a forgotten wait, so it is
+    // far above the time a busy computer needs to reach that point.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !state.1 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

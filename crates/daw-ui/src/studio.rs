@@ -163,6 +163,10 @@ mod studio_rack_plugins;
 use studio_rack_plugins::*;
 
 #[cfg(test)]
+#[path = "studio_test_cpu.rs"]
+mod test_cpu;
+
+#[cfg(test)]
 #[path = "studio_durability_tests.rs"]
 mod durability_tests;
 

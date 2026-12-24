@@ -113,6 +113,7 @@ pub(crate) fn maybe_block_read_ahead() {
 }
 
 pub struct OutputState {
+    from_play: bool,
     /// Total warp underruns after each captured block, with its end sample.
     pub(crate) underruns: Mutex<Vec<(usize, u32)>>,
     pub(crate) samples: Mutex<Vec<f32>>,
@@ -209,7 +210,19 @@ impl Drop for OutputCaptureGuard {
 /// Arm output capture for the next driver stream or graph replacement.
 /// Only that newly installed playback path records samples.
 pub fn arm_next_restart_output_capture(max_samples: usize) -> OutputCaptureGuard {
+    arm_capture(max_samples, false)
+}
+
+/// Like [`arm_next_restart_output_capture`], but records nothing until the
+/// engine plays. A new stream renders silence until the Play command arrives,
+/// and on a busy computer an unpaced output renders any amount of it.
+pub fn arm_next_restart_playing_capture(max_samples: usize) -> OutputCaptureGuard {
+    arm_capture(max_samples, true)
+}
+
+fn arm_capture(max_samples: usize, from_play: bool) -> OutputCaptureGuard {
     let state = Arc::new(OutputState {
+        from_play,
         underruns: Mutex::new(Vec::new()),
         samples: Mutex::new(Vec::with_capacity(max_samples)),
         ready: Condvar::new(),
@@ -237,7 +250,11 @@ pub(crate) fn install_pending_output_capture(telemetry: &Arc<crate::engine::Engi
         .unwrap_or_else(|error| error.into_inner()) = Some(state);
 }
 
-pub(crate) fn maybe_capture_output(telemetry: &crate::engine::EngineTelemetry, data: &[f32]) {
+pub(crate) fn maybe_capture_output(
+    telemetry: &crate::engine::EngineTelemetry,
+    data: &[f32],
+    playing: bool,
+) {
     let state = telemetry
         .test_output_capture
         .lock()
@@ -250,6 +267,9 @@ pub(crate) fn maybe_capture_output(telemetry: &crate::engine::EngineTelemetry, d
         .samples
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    if state.from_play && !playing && samples.is_empty() {
+        return;
+    }
     let remaining = state.capacity.saturating_sub(samples.len());
     let take = data.len().min(remaining);
     if take > 0 {
