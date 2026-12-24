@@ -658,13 +658,15 @@ mod plugin_manager_tests {
 
         let mut studio = Studio::with_sample_rate(48_000);
         studio.settings.config_dir = None;
+        studio.refresh_trusted_plugin_folders();
         assert!(studio.load_project_path(path), "{:?}", studio.error);
         let notice = studio.error.clone().unwrap();
         assert!(notice.contains("Payload"), "{notice}");
         studio.compiled_graph_with_plugins(PluginGraphMode::Realtime, false).unwrap();
         assert!(studio.live_plugin_runtimes.is_empty());
         assert!(studio.live_plugin_errors.is_empty(), "the worker must not have been tried");
-        assert!(studio.compiled_graph_with_plugins(PluginGraphMode::Offline, false).is_err());
+        studio.compiled_graph_with_plugins(PluginGraphMode::Offline, false).unwrap();
+        assert!(studio.live_plugin_runtimes.is_empty(), "nor an export worker");
 
         // Allowing it reaches the worker, which rejects this fixture.
         studio.allow_plugin_bundle(&bundle, true);

@@ -1779,7 +1779,11 @@ impl Studio {
             mastering: MasteringUi::default(),
             dirty: false,
         };
-        studio.refresh_trusted_plugin_folders();
+        // Tests name plug-ins that are not in any plug-in folder; those about
+        // permission call this themselves.
+        if !cfg!(test) {
+            studio.refresh_trusted_plugin_folders();
+        }
         if studio.view == View::Session {
             studio.selected_clip = studio
                 .project

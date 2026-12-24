@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Plug-ins from shared projects ask first
+
+- A project or preset can name a plug-in file anywhere on the computer. Rusty now starts a plug-in only from the folders it scans, including the ones you add in Settings. Anything else stays off, and opening the project tells you its name.
+- If you trust it, press **allow** in Plug-ins → manager. Rusty remembers the choice until you press **stop allowing**. The project keeps the plug-in and its settings either way.
+- Saving a project now also syncs its folder, so a power cut right after a save cannot bring back the older file.
+
 ## 23 December 2026 · Drop where you release, swap from the device
 
 - Files dragged from the desktop land on what is under the pointer: a drum pad, a sampler, an audio track, a mixer strip, an empty Session slot, or the Library for folders. The target is outlined while the file hovers. Empty space makes a new audio track, and several files fill Session slots from the pointer down.
