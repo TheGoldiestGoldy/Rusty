@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Damaged audio files
+
+- A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
+- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+
 ## 24 December 2026 · `--check-project` judges files as the app does
 
 - `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.

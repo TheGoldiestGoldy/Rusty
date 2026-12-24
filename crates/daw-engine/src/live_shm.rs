@@ -940,6 +940,10 @@ impl Drop for BlockJob<'_> {
 }
 
 #[cfg(test)]
+#[path = "live_shm_hostile_tests.rs"]
+mod hostile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::live_plugin::{LIVE_MIDI_EVENT_BYTES, LiveAudioBlock};

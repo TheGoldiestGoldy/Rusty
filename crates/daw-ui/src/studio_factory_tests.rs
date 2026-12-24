@@ -3508,3 +3508,49 @@ fn production_per_channel_stems_are_isolated_from_an_active_cue() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The fallback preview reader takes WAV files the main decoder rejects.
+/// Whatever is in one, only finite audio may reach the audition player.
+#[test]
+fn a_plain_wav_preview_with_nan_and_infinity_is_finite() {
+    let mut data = Vec::new();
+    for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5] {
+        data.extend_from_slice(&sample.to_le_bytes());
+    }
+    let mut bytes = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    for field in [3_u16, 1] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [48_000_u32, 192_000] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [4_u16, 32] {
+        bytes.extend_from_slice(&field.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&data);
+    let path = std::env::temp_dir().join(format!("rusty-preview-nan-{}.wav", std::process::id()));
+    fs::write(&path, bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut heard = Vec::new();
+    decode_plain_wav_preview(
+        file,
+        48_000,
+        &PreviewAtomicBool::new(false),
+        &mut |frames| {
+            heard.extend_from_slice(frames);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let _ = fs::remove_file(&path);
+    assert_eq!(heard.len(), 4);
+    assert!(
+        heard
+            .iter()
+            .all(|f| f.left.is_finite() && f.right.is_finite())
+    );
+    assert_eq!(heard[3].left, 0.5);
+}
