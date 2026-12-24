@@ -46,8 +46,6 @@ impl Studio {
             _ => {
                 // Arrangement lane and Session lane share this node id.
                 nodes.extend(Self::track_audio_node(track.id).ok());
-                // A live input that is being returned is part of the level.
-                nodes.extend(Self::monitor_node(track.id).ok());
             }
         }
         nodes
