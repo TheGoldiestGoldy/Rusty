@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Damaged audio files
+
+- A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
+- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+
 ## 24 December 2026 · Drum step drags stay in view
 
 - Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.

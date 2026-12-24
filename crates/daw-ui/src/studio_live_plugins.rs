@@ -49,6 +49,19 @@ fn write_live_block(input: &mut std::process::ChildStdin, bytes: &[u8], timeout:
     true
 }
 
+/// The audio of a worker's reply. A broken or hostile plug-in never hands
+/// NaN or infinity to the mix.
+fn decode_reply_audio(bytes: &[u8], frames: &mut [StereoFrame; LIVE_BLOCK]) {
+    let sample = |bytes: &[u8]| {
+        let value = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
+        if value.is_finite() { value } else { 0.0 }
+    };
+    for (frame, encoded) in frames.iter_mut().zip(bytes.chunks_exact(8)) {
+        frame.left = sample(&encoded[..4]);
+        frame.right = sample(&encoded[4..]);
+    }
+}
+
 /// Read an entire audio block with one absolute deadline. A plugin might
 /// write only some bytes and freeze: poll+read_exact would wait forever.
 /// The stdout pipe must be nonblocking before calling this function.
@@ -122,8 +135,8 @@ fn read_live_worker_ready<R: Read + AsRawFd>(
 }
 
 /// A timing trailer belongs to the audio block immediately before it.
-fn read_plugin_timing(
-    output: &mut std::process::ChildStdout,
+fn read_plugin_timing<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
     timing: &mut PluginTiming,
@@ -138,8 +151,8 @@ fn read_plugin_timing(
 }
 
 /// Read a `len:u32` + payload message from the worker, bounded by `limit`.
-fn read_sized_message(
-    output: &mut std::process::ChildStdout,
+fn read_sized_message<R: Read + AsRawFd>(
+    output: &mut R,
     limit: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
@@ -165,8 +178,8 @@ fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -
     pending.is_some()
 }
 
-fn read_param_replacement(
-    output: &mut std::process::ChildStdout,
+fn read_param_replacement<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
 ) -> bool {
@@ -181,8 +194,8 @@ fn read_param_replacement(
 
 /// Read what follows a reply's status (and audio): a state answer, a value
 /// report and notices, in that order. False when the worker broke framing.
-fn read_reply_trailers(
-    output: &mut std::process::ChildStdout,
+fn read_reply_trailers<R: Read + AsRawFd>(
+    output: &mut R,
     status: u8,
     control: &LivePluginControl,
     timeout: Duration,
@@ -235,8 +248,8 @@ fn read_reply_trailers(
     status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout, &report)
 }
 
-fn read_editor_notices(
-    output: &mut std::process::ChildStdout,
+fn read_editor_notices<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
     report: &[daw_engine::plugin_params::PluginParamValue],
@@ -550,8 +563,8 @@ fn decode_state_for_insert(
 
 /// Deliver a state reply. A broken frame ends the stream, since later
 /// messages cannot be safely distinguished from the rest of that frame.
-fn deliver_shm_state(
-    output: &mut std::process::ChildStdout,
+fn deliver_shm_state<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     pending_state: &mut Option<u64>,
 ) -> bool {
@@ -1115,17 +1128,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                 first_block = false;
                 last_exchange = std::time::Instant::now();
                 let mut processed = block;
-                for (i, frame) in processed.frames.iter_mut().enumerate() {
-                    let at = i * 8;
-                    frame.left = f32::from_le_bytes(encoded[at..at + 4].try_into().unwrap());
-                    frame.right = f32::from_le_bytes(encoded[at + 4..at + 8].try_into().unwrap());
-                    if !frame.left.is_finite() {
-                        frame.left = 0.0;
-                    }
-                    if !frame.right.is_finite() {
-                        frame.right = 0.0;
-                    }
-                }
+                decode_reply_audio(&encoded[..AUDIO_BYTES], &mut processed.frames);
                 if status[0] & PluginTiming::STATUS != 0
                     && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
                 {
@@ -1415,6 +1418,10 @@ pub(crate) fn probe_live_clap_instrument(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "studio_live_plugins_hostile_tests.rs"]
+mod hostile_tests;
 
 #[cfg(test)]
 mod live_worker_pipe_safety_tests {

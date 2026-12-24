@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+#[path = "../tests/support/hostile.rs"]
+mod hostile;
+use hostile::{damage_bytes, survive_every};
+
 struct Folder(PathBuf);
 
 impl Folder {
@@ -268,4 +272,51 @@ fn marks_filter_and_tags_are_searchable() {
     assert_eq!(find(&index, &marks, &green), ["two"]);
     assert_eq!(find(&index, &marks, &text("dusty")), ["two"]);
     assert!(search(&index, &marks, FileKind::Sample, &green, &|| true).is_none());
+}
+
+/// The library reads the header of every audio file in the user's folders.
+#[test]
+fn damaged_audio_headers_give_no_impossible_facts() {
+    let chunk = |out: &mut Vec<u8>, id: &[u8], size: [u8; 4], body: &[u8]| {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&size);
+        out.extend_from_slice(body);
+    };
+    let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+    let fmt = [1, 0, 2, 0, 0x44, 0xAC, 0, 0, 0x10, 0xB1, 2, 0, 4, 0, 16, 0];
+    chunk(&mut wav, b"fmt ", 16_u32.to_le_bytes(), &fmt);
+    chunk(&mut wav, b"data", 400_u32.to_le_bytes(), &[0; 8]);
+    let mut aiff = b"FORM\0\0\0\0AIFF".to_vec();
+    let comm = [
+        0, 2, 0, 0, 1, 0, 0, 16, 0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0,
+    ];
+    chunk(&mut aiff, b"COMM", 18_u32.to_be_bytes(), &comm);
+    let mut flac = b"fLaC\0\0\0\x22".to_vec();
+    flac.extend_from_slice(&[0; 10]);
+    flac.extend_from_slice(&((44_100_u64 << 44) | (1 << 41) | 4_410).to_be_bytes());
+    flac.extend_from_slice(&[0; 16]);
+
+    let folder = Folder::new("hostile");
+    for base in [wav, aiff, flac] {
+        let path = folder.file("sound", &base);
+        assert_eq!(probe_audio(&path).unwrap().channels, 2);
+        survive_every(
+            4,
+            "library header",
+            |rng| {
+                let mut bytes = base.clone();
+                damage_bytes(&mut bytes, rng);
+                bytes
+            },
+            |bytes| {
+                fs::write(&path, bytes).unwrap();
+                if let Some(audio) = probe_audio(&path) {
+                    assert!(audio.channels > 0 && audio.rate > 0);
+                    if let Some(seconds) = audio.seconds {
+                        assert!(seconds.is_finite() && seconds >= 0.0);
+                    }
+                }
+            },
+        );
+    }
 }
