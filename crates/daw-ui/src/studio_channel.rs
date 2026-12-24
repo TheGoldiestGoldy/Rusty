@@ -474,13 +474,27 @@ impl Studio {
             ui.horizontal(|ui| {
                 eg_heading(ui, "INPUT", eg_display(13.0), EG_PHOSPHOR);
                 self.track_input_dropdown(ui, track_id);
-                let armed = self
-                    .project
-                    .tracks
-                    .iter()
-                    .any(|track| track.id == track_id && track.armed);
+                let mut toggle_monitor = false;
+                let mut armed = false;
+                let mut monitored = false;
+                if let Some(track) = self.project.tracks.iter()
+                    .find(|track| track.id == track_id && track.kind == TrackKind::Audio)
+                {
+                    armed = track.armed;
+                    monitored = self.input_monitors.live(track);
+                    toggle_monitor = input_monitor_key(
+                        ui, "channel-monitor", track, monitored, Vec2::new(34.0, 20.0));
+                }
+                if toggle_monitor {
+                    self.toggle_input_monitor(track_id);
+                }
                 ui.label(
-                    egui::RichText::new(if armed { "ARMED · MONITORING" } else { "arm the track to hear it" })
+                    egui::RichText::new(match (armed, monitored) {
+                        (true, true) => "ARMED · LIVE",
+                        (true, false) => "ARMED · LIVE OFF",
+                        (false, true) => "LIVE · NOT ARMED",
+                        (false, false) => "arm to record · mon to hear",
+                    })
                         .font(eg_mono(9.0))
                         .color(if armed { RECORDING_RED } else { EG_ASH }),
                 );

@@ -1049,7 +1049,7 @@ impl Studio {
                     return;
                 }
                 if !self.midi_monitor_connections_present()
-                    && !self.any_audio_armed()
+                    && !self.any_audio_input_wanted()
                     && self.plugin_editors.is_empty()
                 {
                     self.deferred_publication_refresh = None;
@@ -1329,7 +1329,7 @@ impl Studio {
                     self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
                 } else if !self.playing
                     && (self.midi_monitor_connections_present()
-                        || self.any_audio_armed()
+                        || self.any_audio_input_wanted()
                         || !self.plugin_editors.is_empty())
                 {
                     let _ = self.schedule_publication_monitor_refresh_preserving(

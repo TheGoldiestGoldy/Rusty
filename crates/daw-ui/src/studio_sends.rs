@@ -46,14 +46,14 @@ impl LiveRoute {
         })
     }
 
-    fn send_audible(self, project: &Project) -> bool {
+    fn send_audible(self, project: &Project, monitors: &InputMonitors) -> bool {
         if !self.pre_fader {
             return true;
         }
         let Some((track_id, _)) = self.send else { return true };
         project.tracks.iter().find(|track| track.id == track_id).is_some_and(|track| {
             project.pre_fader_send_audible(track)
-                && (track.kind != TrackKind::Audio || track.armed
+                && (track.kind != TrackKind::Audio || monitors.live(track)
                     || Studio::monitor_node(track_id).ok() != Some(self.from))
         })
     }
@@ -132,15 +132,15 @@ impl Studio {
 
     /// Gain of the graph route from `node` (one of `track`'s nodes) to the
     /// node of return `return_id`.
-    fn send_route_gain(project: &Project, track: &Track, return_id: u64, node: u32) -> f32 {
+    fn send_route_gain(project: &Project, monitors: &InputMonitors, track: &Track, return_id: u64, node: u32) -> f32 {
         let Some(send) = track.sends.iter().find(|send| send.return_id == return_id) else {
             return 0.0;
         };
-        // An audio track's input monitor is gated by arm at its fader. A
-        // pre-fader send taps before that, so the arm gate applies here.
+        // An audio track's input monitor is gated by MON at its fader. A
+        // pre-fader send taps before that, so the MON gate applies here.
         if send.pre_fader
             && track.kind == TrackKind::Audio
-            && !track.armed
+            && !monitors.live(track)
             && Self::monitor_node(track.id).ok() == Some(node)
         {
             return 0.0;
@@ -185,7 +185,7 @@ impl Studio {
         }
         for route in &mut self.live_routes {
             if self.playing && self.playback_view == View::Session && route.send.is_some() && route.pre_fader {
-                let audible = route.send_audible(&self.project);
+                let audible = route.send_audible(&self.project, &self.input_monitors);
                 if route.session_audible != Some(audible) {
                     commands.push(EngineCommand::SetSessionSendAudible { from: route.from, to: route.to, audible });
                     route.session_audible = Some(audible);
@@ -196,7 +196,7 @@ impl Studio {
                     curve.node == route.from && curve.param == AutomationParam::Send { to: route.to }
                 })
             {
-                let audible = route.send_audible(&self.project);
+                let audible = route.send_audible(&self.project, &self.input_monitors);
                 if route.pre_fader && route.automation_audible != Some(audible) {
                     commands.push(EngineCommand::GateRoute {
                         from: route.from, to: route.to, audible,
@@ -212,7 +212,7 @@ impl Studio {
                     .iter()
                     .find(|track| track.id == track_id)
                     .map_or(0.0, |track| {
-                        Self::send_route_gain(&self.project, track, return_id, route.from)
+                        Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, route.from)
                     }),
                 None if cut => 0.0,
                 None => 1.0,

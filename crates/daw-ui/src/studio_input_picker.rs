@@ -480,7 +480,7 @@ fn input_dropdown(
                                 for stage in [TrackTapStage::PreFx, TrackTapStage::PostFx, TrackTapStage::PostMixer] {
                                     let tap = AudioInputTap::Track { track_id: *id, stage };
                                     if ui.selectable_label(current.tap == Some(tap), tap_stage_label(stage))
-                                        .help("TRACK INPUT", "record this stereo signal and hear it through this track when armed.")
+                                        .help("TRACK INPUT", "record this stereo signal and hear it through this track with mon on.")
                                         .clicked() {
                                         picked = Some(InputChoice::Tap(tap));
                                         ui.close();
@@ -494,14 +494,14 @@ fn input_dropdown(
             let mut tip: String = if let Some(tap) = current.tap {
                 match (tap, tap_label.as_deref()) {
                     (AudioInputTap::Master, _) => "master · records the mix. it is already audible through master.".into(),
-                    (_, Some(label)) => format!("{label} · stereo. arm to monitor."),
+                    (_, Some(label)) => format!("{label} · stereo. press mon to hear it."),
                     (_, None) => "saved track input is unavailable. pick another input.".into(),
                 }
             } else if missing {
                 format!("reconnect {}, or pick another input here. nothing is recorded from other hardware.",
                     current.label.as_deref().unwrap_or("the saved input"))
             } else if current.auto {
-                "records and monitors the first physical input. click to pick one.".to_owned()
+                "records the first physical input. click to pick one.".to_owned()
             } else {
                 format!(
                     "{} · {}. click to pick another input.",
@@ -582,6 +582,7 @@ impl Studio {
         self.dirty = true;
         // The open input (if any) reopens on the new source at the next poll.
         self.input_probes.remove(&track_id);
+        self.clear_input_monitor(track_id);
         self.clear_track_capture_recovery(track_id);
         #[cfg(feature = "native-pipewire")]
         let routing_changed = routing_changed || self.backend == Backend::PipeWire;

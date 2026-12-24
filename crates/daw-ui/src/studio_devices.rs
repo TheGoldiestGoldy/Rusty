@@ -447,7 +447,8 @@ impl Studio {
             ui.weak("select an audio track to choose its input. arm it in its header, then press rec.");
         }
 
-        ui.weak("arming a track is all it takes to hear its input through the channel.");
+        if changed && let Some(id) = target_track { self.clear_input_monitor(id); }
+        ui.weak("arm a track to record its input. press mon to hear it through the channel.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
                 RECORDING_RED,

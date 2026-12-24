@@ -573,7 +573,7 @@ impl Studio {
         }
         if track.has_interleaved_effects() {
             Self::live_audio_bus_node(owner).ok()
-        } else if track.armed && track.input_tap != Some(AudioInputTap::Master) {
+        } else if (track.armed || self.input_monitors.live(track)) && track.input_tap != Some(AudioInputTap::Master) {
             Self::monitor_node(owner).ok()
         } else {
             Self::track_audio_node(owner).ok()

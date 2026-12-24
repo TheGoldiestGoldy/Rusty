@@ -3680,15 +3680,16 @@ impl Studio {
         }
     }
 
-    /// Audio tracks whose input should be open: every armed one (to be heard)
-    /// and the selected one (for its input meter).
+    /// Audio tracks whose input should be open: every armed one (to be ready),
+    /// every monitored one (to be heard) and the selected one (for its meter).
     fn wanted_input_tracks(&self) -> Vec<u64> {
         self.project
             .tracks
             .iter()
             .filter(|track| {
                 track.kind == TrackKind::Audio && track.input_tap.is_none()
-                    && (track.armed || self.selected_track == Some(track.id))
+                    && (track.armed || self.selected_track == Some(track.id)
+                        || self.input_monitors.live(track))
             })
             .map(|track| track.id)
             .collect()
@@ -3861,6 +3862,7 @@ impl Studio {
         if self.settings.calibration_job.is_some() {
             return;
         }
+        self.retire_failed_input_monitors();
         let recording_tracks = self.recording_lane_track_ids();
         let wanted = self.wanted_input_tracks();
         #[cfg(feature = "native-pipewire")]
@@ -3952,9 +3954,8 @@ impl Studio {
         }
     }
 
-    /// Arm or disarm a track. Arming an audio track means you hear its input
-    /// through its channel right away: the monitor node is already in the
-    /// graph, so this is a gain ramp, with no restart of playback.
+    /// Arm or disarm a track. Arming chooses what Record captures; hearing the
+    /// input is the separate MON switch.
     fn toggle_arm(&mut self, track_id: u64) {
         if self.view == View::Arrangement
             && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some())
@@ -3970,19 +3971,15 @@ impl Studio {
             self.error = Some(format!("waiting for playback output {} before recording", lost.label));
             return;
         }
-        let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
-            matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
-        });
-        if changes_tapped_monitor && self.recorder.is_some() {
-            self.status = "stop the take before changing its source monitoring".into();
+        if self.recorder.is_some()
+            && self.project.tracks.iter().any(|track| track.id == track_id && track.kind == TrackKind::Audio)
+        {
+            self.status = "stop to change input".into();
             return;
         }
         toggle_track_arm(&mut self.project.tracks, track_id);
         self.dirty = true;
         self.volume_changed(track_id);
-        if changes_tapped_monitor {
-            self.restart_for_edit();
-        }
         self.ensure_input_monitoring();
     }
 
@@ -4002,20 +3999,14 @@ impl Studio {
         self.ensure_input_monitoring();
     }
 
-    fn any_audio_armed(&self) -> bool {
-        self.project
-            .tracks
-            .iter()
-            .any(|track| track.kind == TrackKind::Audio && track.armed)
-    }
-
-    /// With the transport stopped, keep an output stream running so armed
-    /// inputs are audible. Playback already renders the monitor nodes.
+    /// With the transport stopped, keep an output stream running so monitored
+    /// inputs are audible and armed ones start at once. Playback already
+    /// renders the monitor nodes.
     fn ensure_input_monitoring(&mut self) {
         if self.settings.calibration_job.is_some() {
             return;
         }
-        if self.playing || !self.any_audio_armed() {
+        if self.playing || !self.any_audio_input_wanted() {
             return;
         }
         if let Some(driver) = self.driver.as_mut() {
@@ -7438,6 +7429,8 @@ impl Studio {
             if let Some(recording) = self.recorder.as_ref() {
                 recording.clock.note_capture_stall();
             }
+            self.note_input_loss();
+            self.clear_input_monitors();
             self.finish_recording();
             let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
             self.error = Some(format!("native capture stopped delivering audio. {outcome}"));
@@ -7454,6 +7447,7 @@ impl Studio {
         self.audio_health.missing_jack_capture = self.recorder.as_ref()
             .and_then(|recording| recording.input_stream.as_ref()?.jack_route());
         self.audio_health.probed_at = None;
+        self.note_input_loss();
         self.stop_after_stream_failure();
         self.error = Some(match self.interrupted_take_outcome() {
             Some(outcome) => format!("{message}. {outcome}"),
@@ -14918,6 +14912,8 @@ mod recorder_tests {
         let project_before = studio.project.clone();
 
         let fanout = FakeFanoutGuard::enable().enable_transport();
+        studio.toggle_input_monitor(1);
+        assert!(studio.input_monitored(1));
         studio.toggle_recording();
         assert!(studio.recorder.is_some(), "{:?}", studio.error);
         let paths = active_paths(&studio);
@@ -14969,6 +14965,9 @@ mod recorder_tests {
         assert!(!studio.playing, "transport kept rolling after the input loss");
         assert!(!studio.recorder_has_queued_intent());
         assert_eq!(studio.status, "recording stopped: capture interrupted");
+        assert!(!studio.any_input_monitored(), "the loss must turn MON off");
+        let shown = studio.loss_notice_text().unwrap();
+        assert_eq!(shown[1], "saving what was recorded…");
         settle(&mut studio, "input loss");
 
         let error = studio.error.clone().expect("input loss must stay visible");
@@ -15050,6 +15049,17 @@ mod recorder_tests {
             ));
         }
 
+        // What the user reads: which input, what stopped, what was kept,
+        // what to do. The technical error stays for queued recording.
+        studio.update_loss_notice();
+        assert!(studio.loss_notice_covers_error());
+        assert_eq!(studio.error.as_ref(), Some(&error));
+        let shown = |studio: &Studio| studio.loss_notice_text().unwrap().join(" ");
+        // The list naming only the other interface was made after the loss.
+        studio.capture_devices.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(shown(&studio), "Q01 Interface is disconnected. recording stopped. \
+            kept: 0.1 s on Rhythm, Lead. next: reconnect Q01 Interface, then press record for a new take.");
+
         // Record while the interface is still missing is refused instead of
         // capturing from the other one.
         let project_recovered = studio.project.clone();
@@ -15068,10 +15078,21 @@ mod recorder_tests {
 
         // The interface returns. One explicit Record starts a separate clean
         // pass on the original routes.
+        studio.capture_devices = Some((Instant::now(), Ok(vec![
+            fake_capture_source("pulse-q01", "Q01 Interface", 1),
+        ])));
+        assert!(shown(&studio).contains("no longer has every input"), "{}", shown(&studio));
         studio.capture_devices = Some((Instant::now(), Ok(devices)));
+        assert_eq!(shown(&studio), "Q01 Interface is available again. nothing restarted by itself. \
+            kept: 0.1 s on Rhythm, Lead. next: press record for a new take. mon stays off until you press it.");
+        studio.retire_failed_input_monitors();
+        assert!(!studio.any_input_monitored() && !studio.playing && studio.recorder.is_none());
         studio.toggle_recording();
         assert!(studio.recorder.is_some(), "{:?}", studio.error);
         assert!(studio.error.is_none(), "{:?}", studio.error);
+        studio.update_loss_notice();
+        assert!(studio.audio_health.loss.is_none(), "an explicit Record ends the notice");
+        assert!(!studio.any_input_monitored());
         assert_eq!(fanout.transport_starts(), 2);
         let restart_paths = active_paths(&studio);
         assert!(restart_paths.iter().all(|path| !expected_files.contains(path)));
@@ -15103,6 +15124,83 @@ mod recorder_tests {
         assert_eq!(studio.history.undo_len(), 2);
         drop(studio);
         drop(fanout);
+    }
+
+    #[test]
+    fn i2_takes_are_identical_with_mon_off_on_or_switched_and_inputs_stay_locked() {
+        let rate = 48_000_u32;
+        let frames = 4096_usize;
+        let (left, right, bytes) = fixture_bytes(rate, 1, frames);
+        for (before, during) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "mon-dry");
+            let fanout = FakeFanoutGuard::enable().enable_transport();
+            if before { studio.toggle_input_monitor(1); }
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "{:?}", studio.error);
+            let recording = studio.recorder.as_ref().unwrap();
+            let paths: Vec<_> = std::iter::once(recording.path.clone())
+                .chain(recording.preview.secondary_paths()).collect();
+            let mut sink = take_fake_fanout_sink();
+            let (first, rest) = bytes.split_at(bytes.len() / 2);
+            feed_fake_sink_with_backpressure(&mut sink, first, 8);
+
+            // Arm and route wait for Stop; MON does not.
+            let routes = studio.project.clone();
+            for track in [1, 2] {
+                studio.toggle_arm(track);
+                assert_eq!(studio.status, "stop to change input");
+                studio.apply_track_input(track, InputChoice::Auto);
+                assert_eq!(studio.status, "stop to change input");
+            }
+            assert_eq!(studio.project, routes);
+            if during {
+                studio.toggle_input_monitor(1);
+                assert!(studio.audio_capture_active(), "MON must not touch the take");
+            }
+            let monitored = before != during;
+            assert_eq!(studio.input_monitored(1), monitored);
+
+            feed_fake_sink_with_backpressure(&mut sink, rest, 8);
+            drop(sink);
+            studio.stop_playback();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.recorder.is_some() {
+                studio.poll_recording_input();
+                assert!(Instant::now() < deadline, "finalization timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert_lane_bits(&read_mono_bits(&paths[0], rate), &left);
+            assert_lane_bits(&read_mono_bits(&paths[1], rate), &right);
+            assert_eq!(studio.input_monitored(1), monitored, "MON keeps its state through Stop");
+            assert!(!studio.input_monitored(2));
+            drop(studio);
+            drop(fanout);
+        }
+    }
+
+    #[test]
+    fn i3_a_lost_output_is_named_with_what_to_do_until_play() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.note_output_loss("AIR 192|6".into(), false);
+        studio.audio_health.lost_device = Some(LostOutput {
+            id: None, label: "AIR 192|6".into(), backend: Backend::Alsa, jack_route: None,
+        });
+        studio.update_loss_notice();
+        assert_eq!(studio.loss_notice_text().unwrap(), [
+            "AIR 192|6 is disconnected. playback stopped.", "",
+            "next: reconnect AIR 192|6, then press play.",
+        ]);
+        studio.audio_health.lost_device = None;
+        assert_eq!(studio.loss_notice_text().unwrap()[2], "next: press play. mon stays off until you press it.");
+        studio.update_loss_notice();
+        assert!(studio.audio_health.loss.is_some(), "a return alone changes nothing");
+        // A later unrelated error is shown beside the notice.
+        studio.error = Some("export failed".into());
+        assert!(!studio.loss_notice_covers_error());
+        studio.playing = true;
+        studio.update_loss_notice();
+        assert!(studio.audio_health.loss.is_none());
     }
 
     #[test]
@@ -24696,7 +24794,7 @@ mod monitoring_tests {
     }
 
     #[test]
-    fn arming_monitors_through_the_channel_without_touching_the_transport() {
+    fn mon_returns_the_input_through_the_channel_and_arming_stays_silent() {
         let mut studio = studio();
         studio.add_audio_track();
         let first = studio.selected_track.unwrap();
@@ -24704,28 +24802,38 @@ mod monitoring_tests {
         let second = studio.selected_track.unwrap();
         let playing = studio.playing;
         let playhead = studio.playhead_frame;
+        let both_fed = [(first, 0.2), (second, 0.1)];
 
-        // Disarmed: the monitor nodes exist but are silent.
-        assert_eq!(stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]), 0.0);
-
+        // The monitor nodes exist but are silent, armed or not.
+        assert_eq!(stopped_peak(&mut studio, &both_fed), 0.0);
         studio.toggle_arm(first);
-        assert_eq!(studio.playing, playing, "arming never starts or stops playback");
-        assert_eq!(studio.playhead_frame, playhead, "arming never moves the playhead");
-        let one = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]);
-        assert!((one - 0.2).abs() < 0.01, "armed input heard at unity: {one}");
-
         studio.toggle_arm(second);
-        let both = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]);
-        assert!((both - 0.3).abs() < 0.01, "two armed inputs heard at once: {both}");
+        assert_eq!(stopped_peak(&mut studio, &both_fed), 0.0, "arming alone is silent");
+
+        studio.dirty = false;
+        studio.toggle_input_monitor(first);
+        assert!(!studio.dirty, "MON is not a project edit");
+        assert_eq!(studio.playing, playing, "MON never starts or stops playback");
+        assert_eq!(studio.playhead_frame, playhead, "MON never moves the playhead");
+        let one = stopped_peak(&mut studio, &both_fed);
+        assert!((one - 0.2).abs() < 0.01, "monitored input heard at unity: {one}");
+
+        studio.toggle_input_monitor(second);
+        let both = stopped_peak(&mut studio, &both_fed);
+        assert!((both - 0.3).abs() < 0.01, "two monitored inputs heard at once: {both}");
 
         // The channel's fader applies to what you monitor.
         studio.project.track_mut(first).unwrap().volume = 0.5;
         let faded = stopped_peak(&mut studio, &[(first, 0.2), (second, 0.0)]);
         assert!((faded - 0.1).abs() < 0.01, "monitor follows the fader: {faded}");
 
+        // Disarming changes neither MON switch.
         studio.toggle_arm(first);
         studio.toggle_arm(second);
-        assert_eq!(stopped_peak(&mut studio, &[(first, 0.2), (second, 0.1)]), 0.0);
+        assert!(stopped_peak(&mut studio, &both_fed) > 0.15);
+        studio.toggle_input_monitor(first);
+        studio.toggle_input_monitor(second);
+        assert_eq!(stopped_peak(&mut studio, &both_fed), 0.0);
     }
 
     #[test]

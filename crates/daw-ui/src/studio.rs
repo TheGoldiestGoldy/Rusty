@@ -419,6 +419,8 @@ pub struct Studio {
     session_input_channels: HashMap<u64, InputChannelMap>,
     /// Device and label each armed AUTO track was following when armed.
     auto_inputs: HashMap<u64, (cpal::DeviceId, String)>,
+    /// Live returns the user turned on this session; never saved.
+    input_monitors: InputMonitors,
     /// An Add Audio still waiting for discovery or for the user's input choice.
     pending_audio_add: Option<PendingAudioAdd>,
     hardware_outputs: HardwareOutputRouting,
@@ -1477,6 +1479,7 @@ impl Studio {
             session_input_channels: HashMap::new(),
             auto_inputs: HashMap::new(),
             pending_audio_add: None,
+            input_monitors: InputMonitors::default(),
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             schedule_refresh_pending: false,
@@ -2263,10 +2266,10 @@ impl Studio {
             .ok_or("input monitor id out of range".into())
     }
 
-    /// Fader gain of an armed, audible audio track's input monitor; silent
-    /// when disarmed. Monitoring never needs a setting: arm means listen.
+    /// Fader gain of a monitored, audible audio track's live input; silent
+    /// with MON off. Arming never changes it.
     fn monitor_gain(&self, track: &Track) -> f32 {
-        if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
+        if !self.input_monitors.live(track) {
             return 0.0;
         }
         if Self::audio_uses_insert_bus(track) {
@@ -3293,9 +3296,9 @@ impl Studio {
                         send_nodes.insert(track.id, vec![node_id]);
                         plugin_key_nodes.entry(track.id).or_default().push(node_id);
                     }
-                    // Input monitoring: always present, gated by arm. The
+                    // Input monitoring: always present, gated by MON. The
                     // node runs the track's own effects, fader, pan and group,
-                    // so an armed track is heard exactly like its clips.
+                    // so a live input is heard exactly like the clips.
                     let monitor_id = Self::monitor_node(track.id)?;
                     let mut node = if track.input_tap.is_some() {
                         NodeSpec::returns(monitor_id)
@@ -3704,7 +3707,7 @@ impl Studio {
             } else {
                 &key_nodes
             };
-            let inactive_monitor = (source.kind == TrackKind::Audio && !source.armed)
+            let inactive_monitor = (source.kind == TrackKind::Audio && !self.input_monitors.live(source))
                 .then(|| Self::monitor_node(source.id))
                 .transpose()?;
             for &node in nodes.get(&source.id).into_iter().flatten() {
@@ -3751,7 +3754,7 @@ impl Studio {
                     send_nodes.get(&track.id)
                 };
                 for &source in sources.into_iter().flatten() {
-                    let gain = Self::send_route_gain(&self.project, track, return_id, source);
+                    let gain = Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, source);
                     live_routes.push(LiveRoute {
                         from: source,
                         to: destination,
@@ -3878,7 +3881,7 @@ impl Studio {
         if session {
             for route in &mut live_routes {
                 if route.send.is_some() && route.pre_fader {
-                    let audible = route.send_audible(&self.project);
+                    let audible = route.send_audible(&self.project, &self.input_monitors);
                     graph.set_session_send_audible(route.from, route.to, audible);
                     route.session_audible = Some(audible);
                 }
@@ -3887,7 +3890,7 @@ impl Studio {
         if self.view == View::Arrangement {
             for route in &mut live_routes {
                 if route.send_lane(&self.project).is_some() {
-                    let audible = route.send_audible(&self.project);
+                    let audible = route.send_audible(&self.project, &self.input_monitors);
                     graph.gate_route(route.from, route.to, audible);
                     route.automation_audible = Some(audible);
                 }
@@ -4563,7 +4566,7 @@ impl Studio {
                 self.publication_refresh_pending = None;
             }
         } else if self.midi_monitor_connections_present()
-            || self.any_audio_armed()
+            || self.any_audio_input_wanted()
             || !self.plugin_editors.is_empty()
         {
             // Stopped with an active monitor or editor: rebuild its graph so
@@ -4711,14 +4714,14 @@ impl Studio {
             let pan = automated_pan.unwrap_or(track.pan);
             let session = self.playback_view == View::Session;
             let ids = Self::track_mix_nodes(track, session);
-            // An audio track's input monitor follows the fader while
-            // armed and ramps to silence when disarmed (no rebuild).
+            // An audio track's live input follows the fader while MON is
+            // on and ramps to silence when it goes off (no rebuild).
             let monitor = (track.kind == TrackKind::Audio && (session || track.frozen.is_none()))
                 .then(|| Self::monitor_node(track.id).ok())
                 .flatten()
                 .map(|node| {
                     let monitor_gain =
-                        if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
+                        if !self.input_monitors.live(track) {
                             0.0
                         } else if Self::audio_uses_insert_bus(track) {
                             1.0
@@ -5283,6 +5286,8 @@ impl Studio {
         self.session_input_channels.clear();
         self.auto_inputs.clear();
         self.pending_audio_add = None;
+        self.input_monitors.0.clear();
+        self.audio_health.loss = None;
         self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
@@ -5637,7 +5642,7 @@ impl Studio {
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("empty audio track")
                                     .font(eg_display(EG_DISPLAY_MIN_DOT_SIZE)));
-                                ui.label("pick this track's input, arm it to hear it, then record or import audio.");
+                                ui.label("pick this track's input, arm it to record, press mon to hear it, or import audio.");
                                 ui.horizontal(|ui| {
                                     ui.add_space((ui.available_width() / 2.0 - 40.0).max(0.0));
                                     ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
@@ -5669,10 +5674,15 @@ impl Studio {
     }
 
     fn footer(&mut self, ctx: &egui::Context) {
+        self.status_bar(ctx);
+        self.loss_notice_panel(ctx);
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 self.audio_health_footer(ui);
-                if let Some(error) = &self.error {
+                if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
                 } else {
                     ui.label(egui::RichText::new(&self.status).weak());
@@ -6516,6 +6526,8 @@ include!("studio_factory.rs");
 
 include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
+include!("studio_input_monitor.rs");
+include!("studio_loss_notice.rs");
 include!("studio_hardware_output.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");

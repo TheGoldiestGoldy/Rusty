@@ -440,6 +440,8 @@ struct LostOutput {
 /// UI-side audio health state.
 #[derive(Default)]
 struct AudioHealthState {
+    /// What the user still has to read about a lost device. Display only.
+    loss: Option<LossNotice>,
     jack_destination: Option<String>,
     /// The JACK graph has no playback ports because PulseAudio holds the cards.
     jack_without_cards: bool,
@@ -981,6 +983,7 @@ impl Studio {
             };
             let lost = LostOutput { id, label: info.device.clone(), backend, jack_route: info.jack_route.clone() };
             let had_take = self.recorder.is_some() || self.session_performance.is_some();
+            self.note_output_loss(lost.label.clone(), had_take);
             self.stop_after_stream_failure();
             let outcome = if had_take { self.interrupted_take_outcome().unwrap_or_default() } else { String::new() };
             if backend == self.backend && backend != Backend::PulseAudio {
@@ -1037,6 +1040,8 @@ impl Studio {
         }
         self.drop_all_drivers();
         self.input_probes.clear();
+        // A device that comes back never brings a live return with it.
+        self.clear_input_monitors();
         self.playing = false;
         self.playback_instance = self.playback_instance.wrapping_add(1);
         self.publication_refresh_pending = None;
@@ -1068,7 +1073,7 @@ impl Studio {
         self.error = None;
         self.clear_publication_failure();
         self.drop_all_drivers();
-        self.output_warm_attempted = self.playing || self.any_audio_armed() || !self.midi_connections.is_empty();
+        self.output_warm_attempted = self.playing || self.any_audio_input_wanted() || !self.midi_connections.is_empty();
         self.restart_for_edit();
         if self.error.is_none() {
             self.status = "audio restart requested".into();
@@ -1093,7 +1098,7 @@ impl Studio {
         // A parked stream alone does not need polling. While its routes are
         // visible, update them on the slower device-discovery interval.
         let monitoring = self.playing || self.recorder.is_some()
-            || self.any_audio_armed() || !self.midi_connections.is_empty();
+            || self.any_audio_input_wanted() || !self.midi_connections.is_empty();
         let routes_visible = self.settings.open || self.show_devices;
         let (jack_output, jack_inputs) = if monitoring || routes_visible {
             let output = self.current_audio_driver().filter(|driver| driver.info().backend == "Jack")

@@ -518,7 +518,7 @@ fn paint_input_meter(
     let state = meter.map_or("select track to meter", |meter| meter.label);
     let color = meter.map_or(STUDIO_DIM, |meter| meter.color);
     let meter_width = rect.width() * 0.44;
-    let stacked = rect.width() < 148.0;
+    let stacked = rect.width() < 170.0;
     let bar = if stacked {
         Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 6.0), Vec2::new(rect.width(), 6.0))
     } else {
@@ -1942,6 +1942,7 @@ impl Studio {
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
         let mut arm_toggle: Option<u64> = None;
+        let mut monitor_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
         let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
         let mut row_spans: Vec<(u64, f32, f32)> = Vec::new();
@@ -2467,8 +2468,8 @@ impl Studio {
                             Vec2::splat(22.0), "●", armed,
                             if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
                             .help("ARM", match (armed, track.kind) {
-                                (true, TrackKind::Audio) => "armed: you hear this input, and rec records it. click to disarm.",
-                                (false, TrackKind::Audio) => "arm to hear this track's input through its channel and record it with rec.",
+                                (true, TrackKind::Audio) => "armed: rec records this input. click to disarm. mon is the switch for hearing it.",
+                                (false, TrackKind::Audio) => "arm this track so rec records its input. mon is the switch for hearing it.",
                                 (true, _) => "armed: rec records into this track. click to disarm.",
                                 (false, _) => "arm this track so rec records into it.",
                             }).clicked() {
@@ -2575,7 +2576,15 @@ impl Studio {
                     let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(TRACK_HEADER_W - 26.0, 17.0));
+                            Vec2::new(TRACK_HEADER_W - 62.0, 17.0));
+                        let monitor_rect = Rect::from_min_size(
+                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(32.0, 17.0));
+                        let on = self.input_monitors.live(track);
+                        if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
+                            input_monitor_key(ui, "arrange-monitor", track, on, monitor_rect.size())
+                        }).inner {
+                            monitor_toggle = Some(track.id);
+                        }
                         paint_input_meter(
                             ui,
                             meter_rect,
@@ -3949,7 +3958,7 @@ impl Studio {
             self.arrange_gesture = None; // released outside, or Escape
         }
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
-            self.status = "stop the current take before changing the armed track".into();
+            self.status = "stop to change input".into();
         } else if let Some(track) = arm_toggle {
             self.toggle_arm(track);
             let armed = self.project.tracks.iter().find(|t| t.id == track)
@@ -3959,6 +3968,9 @@ impl Studio {
         }
         if let Some((track, choice)) = input_pick {
             self.apply_track_input(track, choice);
+        }
+        if let Some(track) = monitor_toggle {
+            self.toggle_input_monitor(track);
         }
         if let Some((id, additive)) = solo_click {
             if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {

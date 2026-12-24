@@ -526,7 +526,7 @@ impl Studio {
         if self.playing
             || self.recorder.is_some()
             || self.midi_take.is_some()
-            || self.any_audio_armed()
+            || self.any_audio_input_wanted()
             || self.settings.calibration_job.is_some()
         {
             return;
@@ -732,11 +732,11 @@ impl Studio {
                     });
                 });
             }
-            let armed = self.any_audio_armed();
+            let armed = self.any_audio_input_wanted();
             let idle =
                 !self.playing && self.recorder.is_none() && self.midi_take.is_none() && !armed;
             if armed {
-                ui.label("disarm the audio tracks for the loopback test.");
+                ui.label("disarm the audio tracks and turn mon off for the loopback test.");
             } else {
                 ui.label("connect a line output to the selected input at a safe level, then measure while stopped.");
             }

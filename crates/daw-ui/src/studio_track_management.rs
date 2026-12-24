@@ -476,6 +476,7 @@ impl Studio {
         let mut gesture_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut arm_click = None;
+        let mut monitor_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
         let rms_meters = self.track_rms_meters.clone();
@@ -616,10 +617,16 @@ impl Studio {
                                         if let Some(&channels) = self.session_input_channels.get(&track.id) {
                                             view.channels = channels;
                                         }
-                                        if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
-                                            &view, input_devices.as_ref(), &tap_sources, input_editable) {
-                                            input_pick = Some((id, choice));
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
+                                                &view, input_devices.as_ref(), &tap_sources, input_editable) {
+                                                input_pick = Some((id, choice));
+                                            }
+                                            let on = self.input_monitors.live(track);
+                                            if input_monitor_key(ui, "mixer-monitor", track, on, Vec2::new(32.0, 18.0)) {
+                                                monitor_click = Some(id);
+                                            }
+                                        });
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
                                             .map(|(_, elapsed)| elapsed.as_str());
@@ -876,9 +883,10 @@ impl Studio {
         if clip_reset.is_some() || master_clip_reset {
             self.reset_clip_meters();
         }
+        if let Some(id) = monitor_click { self.toggle_input_monitor(id); }
         if let Some(id) = arm_click {
             if self.recorder.is_some() || self.midi_take.is_some() {
-                self.status = "stop the current take before changing the armed track".into();
+                self.status = "stop to change input".into();
             } else {
                 self.toggle_arm(id);
                 let armed = self.project.tracks.iter().find(|t| t.id == id)
