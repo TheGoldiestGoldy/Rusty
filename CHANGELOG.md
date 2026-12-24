@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · Buffer selection and recording offsets
+
+- If Rusty cannot save a new buffer setting, it keeps the old setting and open audio stream. A stopped output requests a fresh warm-up with the new buffer, and the status distinguishes the request from an actual reported period.
+- Opening the audio settings no longer switches native PipeWire from server-managed to fixed mode. Choosing a fixed size explicitly, even the current saved size, still works.
+- A known changed ALSA period or native PipeWire quantum/mode no longer inherits an ambiguous old recording offset. Older measurements remain saved; measure or enter a manual offset for the identified route.
+
 ## 24 December 2026 · Audio loads in the background
 
 - Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.
