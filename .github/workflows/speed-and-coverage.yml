@@ -1,0 +1,153 @@
+# Neither job is a required check. `ci.yml` stays the gate.
+name: Speed and coverage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "third_party/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/compare-speed.py"
+      - ".github/workflows/speed-and-coverage.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "third_party/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/compare-speed.py"
+      - ".github/workflows/speed-and-coverage.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: speed-and-coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  speed:
+    name: Speed against the base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The first parent is the base of a pull request, or the previous main.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential libasound2-dev libjack-jackd2-dev libpulse-dev
+      - name: Install Rust 1.97.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.0
+      - name: Build the benchmarks from this commit and from its base
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/base"
+          git worktree add --detach "$base" HEAD^1
+          mkdir -p "$RUNNER_TEMP/bench/base" "$RUNNER_TEMP/bench/head"
+          for bench in daw-engine:render_bench daw-core:project_bench; do
+            package=${bench%:*}
+            name=${bench#*:}
+            source="crates/$package/examples/$name.rs"
+            build=(cargo build --release --locked -p "$package" --example "$name")
+            "${build[@]}"
+            cp "target/release/examples/$name" "$RUNNER_TEMP/bench/head/"
+            # Both sides run this commit's workload. Where it does not build
+            # against the base, the base's own copy is used, if it has one.
+            mkdir -p "$base/$(dirname "$source")"
+            cp "$source" "$base/$source"
+            if ! (cd "$base" && "${build[@]}"); then
+              if ! { git -C "$base" checkout -- "$source" && (cd "$base" && "${build[@]}"); }; then
+                echo "::warning::$name does not build against the base."
+                continue
+              fi
+            fi
+            cp "$base/target/release/examples/$name" "$RUNNER_TEMP/bench/base/"
+          done
+      - name: Compare on this machine
+        run: |
+          set -o pipefail
+          python3 scripts/compare-speed.py "$RUNNER_TEMP/bench/base" "$RUNNER_TEMP/bench/head" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    name: Test coverage (information only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential libasound2-dev libjack-jackd2-dev \
+            libpulse-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \
+            pulseaudio pulseaudio-utils \
+            xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev
+      - name: Install Rust 1.97.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.0
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov 0.9.4
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-llvm-cov.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+          printf "%s  %s\n" bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267 "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-llvm-cov
+      - name: Run the tests with coverage
+        env:
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        # A failed test is noted in the summary; `ci.yml` is what fails for it.
+        run: |
+          set -o pipefail
+          xvfb-run -a -e /dev/stderr cargo llvm-cov --workspace --locked --ignore-run-fail \
+            --summary-only 2>&1 | tee "$RUNNER_TEMP/coverage.log"
+      - name: Write the report
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --summary-only > "$RUNNER_TEMP/coverage.txt"
+          cargo llvm-cov report --html --output-dir "$RUNNER_TEMP/coverage"
+          cp "$RUNNER_TEMP/coverage.txt" "$RUNNER_TEMP/coverage/"
+          {
+            echo '## Test coverage (information only, no threshold)'
+            echo '```'
+            head -n 2 "$RUNNER_TEMP/coverage.txt"
+            grep '^TOTAL' "$RUNNER_TEMP/coverage.txt"
+            echo '```'
+            echo '<details><summary>Every file</summary>'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/coverage.txt"
+            echo '```'
+            echo '</details>'
+            if grep -qE '^test .* FAILED$|^error: ' "$RUNNER_TEMP/coverage.log"; then
+              echo
+              echo 'Some tests failed in this run, so their code may be missing from the numbers:'
+              echo '```'
+              grep -E '^test .* FAILED$|^error: ' "$RUNNER_TEMP/coverage.log" | head -n 50
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/coverage/
