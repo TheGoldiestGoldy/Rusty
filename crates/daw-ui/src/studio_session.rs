@@ -1031,10 +1031,10 @@ impl Studio {
         // screens beyond usable control sizes. Overflow remains scrollable.
         let track_w = ((ui.available_width() - scene_w - 6.0) / count).clamp(192.0, 410.0);
         let input_meter = self.visible_input_meter();
-        let take = self.recording_track_display();
+        let takes = self.recording_track_displays();
         let has_audio_tracks = self.project.tracks.iter().any(|track| track.kind == TrackKind::Audio);
         let header_h = 88.0 + if has_audio_tracks { 20.0 } else { 0.0 }
-            + if take.is_some() { 22.0 } else { 0.0 };
+            + if !takes.is_empty() { 22.0 } else { 0.0 };
         let row_h = 65.0;
         let scene_ids = &self.project.session.as_ref().unwrap().scenes;
         let tempo_map = &self.project.tempo_map;
@@ -1179,7 +1179,7 @@ impl Studio {
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
                             });
-                        let active_take = take.as_ref().filter(|take| take.track_id == track.id);
+                        let active_take = takes.iter().find(|take| take.track_id == track.id);
                         let meter_rect = Rect::from_min_size(header.min + Vec2::new(12.0, 77.0),
                             Vec2::new(header.width() - 64.0, 17.0));
                         let monitor_rect = Rect::from_min_size(

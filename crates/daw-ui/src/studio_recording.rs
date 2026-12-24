@@ -116,6 +116,8 @@ struct SecondaryTake {
     track_id: u64,
     worker: Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>,
     dropped: Arc<AtomicU64>,
+    /// This lane's growing waveform, drawn on its own track.
+    preview: Arc<CapturePreview>,
     calibration: Option<CalibratedTake>,
     output_delay_frames: u64,
     arm_frame: u64,
@@ -1051,6 +1053,17 @@ impl CapturePreview {
             .secondary
             .iter()
             .map(|lane| lane.track_id)
+            .collect()
+    }
+
+    /// The growing waveform of every other lane of a multi-track take.
+    fn secondary_previews(&self) -> Vec<(u64, Arc<CapturePreview>)> {
+        self.control
+            .lock()
+            .unwrap()
+            .secondary
+            .iter()
+            .map(|lane| (lane.track_id, Arc::clone(&lane.preview)))
             .collect()
     }
 
@@ -4500,6 +4513,7 @@ impl Studio {
                 track_id: lane.track_id,
                 worker: Some(lane.worker),
                 dropped: lane.dropped,
+                preview: lane.preview,
                 calibration,
                 output_delay_frames,
                 arm_frame,
@@ -9384,7 +9398,7 @@ mod recorder_tests {
             let primary_worker = workers.next().unwrap();
             let primary_preview = previews.next().unwrap();
             let mut secondary = Vec::new();
-            for (((worker, _preview), path), (drop, track_id)) in workers
+            for (((worker, preview), path), (drop, track_id)) in workers
                 .zip(previews)
                 .zip(paths)
                 .zip(dropped.zip(track_ids))
@@ -9394,6 +9408,7 @@ mod recorder_tests {
                     track_id,
                     worker: Some(worker),
                     dropped: drop,
+                    preview,
                     calibration: None,
                     output_delay_frames: 0,
                     arm_frame: start_frame,
@@ -12604,6 +12619,7 @@ mod recorder_tests {
                 track_id,
                 worker: Some(worker),
                 dropped: Arc::new(AtomicU64::new(0)),
+                preview: Arc::new(CapturePreview::new()),
                 calibration: None,
                 output_delay_frames: 0,
                 arm_frame: 0,
@@ -15159,6 +15175,21 @@ mod recorder_tests {
             }
             let monitored = before != during;
             assert_eq!(studio.input_monitored(1), monitored);
+
+            // Every armed track draws its own growing take, not only the first.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let takes = loop {
+                studio.poll_recording_input();
+                let takes = studio.recording_track_displays();
+                if takes.len() == 2 && takes.iter().all(|take| !take.peaks.is_empty() && take.frames > 0) { break takes; }
+                assert!(Instant::now() < deadline, "no live waveform on: {:?}", [1, 2].iter()
+                    .filter(|id| !takes.iter().any(|take| take.track_id == **id && !take.peaks.is_empty()))
+                    .collect::<Vec<_>>());
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!([takes[0].track_id, takes[1].track_id], [1, 2]);
+            assert_eq!((takes[0].start_frame, takes[0].frames), (takes[1].start_frame, takes[1].frames));
+            assert_ne!(takes[0].peaks, takes[1].peaks, "each track draws its own input");
 
             feed_fake_sink_with_backpressure(&mut sink, rest, 8);
             drop(sink);
@@ -22517,6 +22548,7 @@ mod recorder_tests {
             track_id: 2,
             worker: Some(secondary_writer),
             dropped: Arc::new(AtomicU64::new(0)),
+            preview: Arc::new(CapturePreview::new()),
             calibration: None,
             output_delay_frames: 0,
             arm_frame: 0,

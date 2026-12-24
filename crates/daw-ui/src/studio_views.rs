@@ -706,25 +706,31 @@ impl Studio {
             .collect()
     }
 
-    fn recording_track_display(&self) -> Option<RecordingTrackDisplay> {
-        let take = self.recorder.as_ref()?;
-        let (frames_per_bin, mut peaks) = take.preview.snapshot();
+    /// One growing take per recording track: the first armed track, then the
+    /// other lanes of a multi-track take. They share a start and a length.
+    fn recording_track_displays(&self) -> Vec<RecordingTrackDisplay> {
+        let Some(take) = self.recorder.as_ref() else { return Vec::new() };
         // A loop take shows only the pass being written over the loop.
-        let mut frames = take.progress_frames;
-        if let Some(passes) = &take.passes {
-            let done = frames / passes.length * passes.length;
-            frames -= done;
-            let skip = (done / frames_per_bin.max(1)) as usize;
-            peaks.drain(..skip.min(peaks.len()));
-        }
-        Some(RecordingTrackDisplay {
-            track_id: take.track_id,
-            start_frame: take.start_frame,
-            frames,
-            elapsed: recording_elapsed(take.progress_frames, self.sample_rate),
-            frames_per_bin,
-            peaks,
-        })
+        let (done, frames) = take.passes.as_ref().map_or((0, take.progress_frames), |passes| {
+            let done = take.progress_frames / passes.length * passes.length;
+            (done, take.progress_frames - done)
+        });
+        std::iter::once((take.track_id, Arc::clone(&take.preview)))
+            .chain(take.preview.secondary_previews())
+            .map(|(track_id, preview)| {
+                let (frames_per_bin, mut peaks) = preview.snapshot();
+                let skip = (done / frames_per_bin.max(1)) as usize;
+                peaks.drain(..skip.min(peaks.len()));
+                RecordingTrackDisplay {
+                    track_id,
+                    start_frame: take.start_frame,
+                    frames,
+                    elapsed: recording_elapsed(take.progress_frames, self.sample_rate),
+                    frames_per_bin,
+                    peaks,
+                }
+            })
+            .collect()
     }
 
     /// Apply the metronome on/off and volume to the running engine.
@@ -1748,8 +1754,8 @@ impl Studio {
             .map_or(120.0, |t| t.bpm());
         let seconds_per_beat = 60.0 / tempo;
         let input_meters = self.visible_input_meters();
-        let take = self.recording_track_display();
-        let recording_end = take.as_ref().map_or(0.0, |take| {
+        let takes = self.recording_track_displays();
+        let recording_end = takes.first().map_or(0.0, |take| {
             take.start_frame.saturating_add(take.frames) as f64 / f64::from(self.sample_rate)
         });
         let end_seconds = self.max_project_seconds().max(recording_end).max(32.0);
@@ -2576,7 +2582,7 @@ impl Studio {
                             }
                         });
                     }
-                    let active_take = take.as_ref().filter(|take| take.track_id == track.id);
+                    let active_take = takes.iter().find(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
                             Vec2::new(TRACK_HEADER_W - 66.0, 17.0));
