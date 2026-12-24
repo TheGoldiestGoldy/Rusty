@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 23 DEC 2026 23:06 · LISBON.
+Snapshot: 24 DEC 2026 00:10 · LISBON.
 
-Q06: pointer-targeted drops and native card hot-swap merged; desktop listening, master-strip drop behavior and remaining swap variants open.
+Q10: MIDI delivery rejection and restart integrity merged; paired install, physical clock/MPE/controller and listening acceptance remain open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -26,7 +26,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
 | 09 | Verify transport on the paired build | 100% | Verified the installed app and worker at bfafd287f82a. All 56 layouts passed and 112 transport crops matched the candidate. Tested press, release and live MIDI count-in on paced ALSA null. Physical listening remains separate. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213), [#251](https://github.com/TheGoldiestGoldy/Rusty/pull/251) |
-| 10 | Finish worker capacity and expression qualification | 75% | Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243) |
+| 10 | Finish worker capacity and expression qualification | 85% | 24 Dec 00:10 UTC: #246 merged at c2223d5 after Rust checks and DevSkim succeeded on 7a9b123. Regressions cover grouped MIDI admission and rejection, bounded journal recovery, preserving accepted expression and held notes, release obligations and restart rebasing after tempo/rate changes. Prior draft review and MIDI reconciliation repairs are merged; earlier worker-capacity and expression fixture evidence retained. Exact installed pair, real MIDI/MPE/clock, punch and listening qualification remain open; Link deferred. [#246](https://github.com/TheGoldiestGoldy/Rusty/pull/246), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51354348328), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240) |
 | 11 | Verify plug-in lifecycle under load | — |   |
 | 12 | Keep plug-in parameter searches local | 25% | 22 Dec 22:20 UTC: local 08736ca passed 20 enabled parameter and automation cases; four external plug-in cases ignored. Search, focus and scroll follow the device instance across reorder and reopen without filtering another card. Final-base review and installed real plug-in checks remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12) |
 | 13 | Fix only outstanding drum step gestures | — |   |
