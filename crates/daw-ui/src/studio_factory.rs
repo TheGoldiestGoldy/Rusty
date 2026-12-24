@@ -2337,9 +2337,7 @@ pub(super) fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)
 /// as 16-bit, so its file size is the decoded size; compressed formats expand).
 fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let parsed = daw_engine::sfz_file::parse_sfz_file(path)?;
     let mut names: Vec<&str> = parsed
         .regions
         .iter()

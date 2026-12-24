@@ -27,9 +27,9 @@ class CompareSpeedTests(unittest.TestCase):
     def rows(self, side, name="bench", **times):
         self.program(side, "\n".join(f"echo '| {row} | {ms} ms | 1.0% |'" for row, ms in times.items()), name)
 
-    def compare(self):
+    def compare(self, *flags):
         done = subprocess.run(
-            [sys.executable, SCRIPT, self.root / "base", self.root / "head"],
+            [sys.executable, SCRIPT, *flags, self.root / "base", self.root / "head"],
             capture_output=True, text=True,
         )
         return done.returncode, done.stdout + done.stderr
@@ -78,9 +78,31 @@ class CompareSpeedTests(unittest.TestCase):
     def test_skips_a_base_program_that_crashes(self):
         self.program("base", "exit 3")
         self.rows("head", mix=100)
+        self.rows("base", "other", save=100)
+        self.rows("head", "other", save=100)
         code, text = self.compare()
         self.assertEqual(code, 0, text)
         self.assertIn("::warning::", text)
+
+    def test_fails_when_every_base_program_crashes(self):
+        self.program("base", "exit 3")
+        self.rows("head", mix=100)
+        code, text = self.compare()
+        self.assertEqual(code, 1, text)
+        self.assertIn("Nothing was compared", text)
+
+    def test_fails_when_no_base_benchmark_was_built(self):
+        self.rows("head", mix=100)
+        code, text = self.compare("--base-has-benchmarks")
+        self.assertEqual(code, 1, text)
+        self.assertIn("Nothing was compared", text)
+
+    def test_passes_with_the_flag_when_something_was_compared(self):
+        self.rows("base", mix=100)
+        self.rows("head", mix=100)
+        self.rows("head", "added", save=100)
+        code, text = self.compare("--base-has-benchmarks")
+        self.assertEqual(code, 0, text)
 
     def test_fails_when_a_head_program_crashes(self):
         self.rows("base", mix=100)
