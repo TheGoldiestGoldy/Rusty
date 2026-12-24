@@ -222,6 +222,7 @@ impl Studio {
         );
         self.error = None;
         let selected_clap_class = self.selected_class_id.clone();
+        let limited = plugin_limits_on();
         std::thread::spawn(move || {
             let prepared = prepared_audio
                 .as_ref()
@@ -230,7 +231,7 @@ impl Studio {
                 Err(error) => Err(error),
                 Ok(()) => {
                     let mut command = std::process::Command::new("timeout");
-                    limit_plugin_worker(&mut command);
+                    limit_plugin_worker(&mut command, limited);
                     command
                         .arg("-k")
                         .arg("3s")

@@ -15,9 +15,11 @@
 
 `blocked_reason` also refuses every plug-in while limits are on and the kernel cannot apply them. Changing the choice replaces running workers.
 
+A plug-in that crashes with limits on is blocked for as long as the choice stays, and that block is not saved. Changing the choice clears it. Blocks from crashes without limits stay.
+
 **With limits on, a plug-in cannot**
 
-- read `.ssh`, `.gnupg`, browser profiles, keyrings and the other places listed as `PRIVATE`;
+- read `.ssh`, `.gnupg`, browser profiles, keyrings and the other places listed as `PRIVATE` and `PRIVATE_APPS`, the latter in the configuration, data and cache folders alike;
 - change files, except in `/tmp`, `/var/tmp`, `TMPDIR`, `/dev`, `/proc/self`, existing app folders in `~/.config`, `~/.local/share` and `~/.cache` that are not listed as `GUARDED`, `.u-he`, `.Surge XT` and `Documents/Surge XT`, plus the one output file of a render;
 - connect or listen with ordinary TCP.
 
@@ -29,7 +31,8 @@
 - File names, sizes, permissions and times. A plug-in can list a private folder and change a file's permissions.
 - A private file reached by a second mount or a hard link.
 - Signals to the user's other processes.
-- Private or startup places missing from the two lists.
+- Private places, and folders whose content runs as a program, that are missing from the lists. The lists cannot be complete.
+- A `TMPDIR` or XDG variable that names a broad folder makes that folder writable.
 
 **Why it is off by default:** online activation needs TCP. A plug-in cannot create its first folder directly in `~/.config` or the home folder, because Landlock has no exceptions below an allowed folder. Neither can be shown harmless for commercial plug-ins.
 
@@ -44,9 +47,10 @@ This computer: Linux 7.3.9, Landlock version 11.
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Tests first | New worker tests before `main.rs` used the limits | 6 failed for the expected reason |
-| Worker suite | `test-local.py -p daw-plugin-host` | 82 passed, 0 failed |
-| Same suite, limits on | `RUSTY_PLUGIN_LIMITS=1` before the same command | 82 passed, 0 failed |
-| Interface | `test-local.py -p daw-ui -- plugin` | 127 passed, 0 failed |
+| Review fixes first | New probes and the crash test before the fixes | 3 tests failed; all pass now |
+| Worker suite | `test-local.py -p daw-plugin-host` | 83 passed, 0 failed |
+| Same suite, limits on | `RUSTY_PLUGIN_LIMITS=1` before the same command | 83 passed, 0 failed. `editor_opens_and_closes_twenty_times_without_a_late_audio_block`, a timing test, failed under load once and passed alone |
+| Interface and engine | `test-local.py -p daw-ui -- plugin`, `-p daw-engine -- plugin` | 127 and 54 passed, 0 failed |
 | Test is sensitive | Removed the choice from the render start | The start test failed; restored |
 | VST3 fixture, limits on | `vst3_editor_playback.py`, pipe and `--shared` | Both finished |
 | Real plug-in | LSP CLAP, 20 of 198 classes, limits off and on | 18 ready and 20 rendered both times |

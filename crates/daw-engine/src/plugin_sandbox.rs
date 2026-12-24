@@ -4,7 +4,8 @@
 //! neither it nor a program it starts can lift them again.
 //!
 //! With limits on, a plug-in cannot:
-//! - read the private places in `PRIVATE`, such as keys and browser profiles;
+//! - read the private places in `PRIVATE` and `PRIVATE_APPS`, such as keys and
+//!   browser profiles;
 //! - create, change or delete files, except in temporary folders, `/dev`, the
 //!   existing app folders under `~/.config`, `~/.local/share` and `~/.cache`
 //!   that are not in `GUARDED`, and the folders in `PLUGIN_DATA`;
@@ -19,6 +20,10 @@
 //!   can list folders and change a file's permissions.
 //! - A private file is still readable through a second mount or a hard link.
 //! - It can signal the user's other processes.
+//! - The lists of private and guarded places cannot be complete. An app folder
+//!   that is not listed stays writable, also if its content runs as a program.
+//! - `TMPDIR` and the XDG variables are believed. One that names a broad folder,
+//!   such as a whole disk, makes that folder writable.
 //!
 //! Landlock only adds rights to a folder and everything below it. An exception
 //! is made by giving rights to each neighbour instead, as they exist when the
@@ -40,76 +45,141 @@ pub const LIMITS_ENV: &str = "RUSTY_PLUGIN_LIMITS";
 /// a part, so they count as unsupported.
 const NEEDED_VERSION: i64 = 4;
 
+// No list below can be complete. Each name also covers its variants, such as
+// `google-chrome-beta`, as they exist when the worker starts.
+
 /// Not readable, relative to the home folder.
 const PRIVATE: &[&str] = &[
     ".ssh",
     ".gnupg",
+    ".pki",
     ".password-store",
     ".netrc",
     ".git-credentials",
+    ".npmrc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
     ".aws",
     ".azure",
     ".kube",
     ".docker",
+    ".claude",
+    ".claude.json",
+    ".codex",
     ".mozilla",
     ".thunderbird",
     ".librewolf",
+    ".waterfox",
+    ".zen",
     ".var",
     ".bash_history",
     ".zsh_history",
 ];
-/// Not readable, relative to the configuration folder.
-const PRIVATE_CONFIG: &[&str] = &[
-    "gh",
-    "gcloud",
+/// Not readable, in any of the three app folders.
+const PRIVATE_APPS: &[&str] = &[
+    "mozilla",
+    "firefox",
+    "librewolf",
+    "waterfox",
+    "zen",
+    "torbrowser",
     "google-chrome",
     "chromium",
     "BraveSoftware",
     "microsoft-edge",
     "vivaldi",
     "opera",
-    "mozilla",
-    "librewolf",
+    "epiphany",
+    "falkon",
+    "qutebrowser",
+    "thunderbird",
+    "evolution",
+    "gh",
+    "gcloud",
     "Signal",
+    "Signal Beta",
     "1Password",
     "Bitwarden",
     "keepassxc",
+    "keyrings",
+    "kwalletd",
+    "pki",
 ];
-/// Not readable, relative to the data folder.
-const PRIVATE_DATA: &[&str] = &["keyrings", "kwalletd", "fish"];
 
-/// Readable but never writable, below any of the three app folders: Rusty's
-/// own settings and files, and common places whose content runs as a program.
+/// Readable but never writable, in any of the three app folders: Rusty's own
+/// settings and files, and common places whose content runs as a program.
 const GUARDED: &[&str] = &[
     "rusty",
     "rustie",
+    // Started with the desktop or by it.
     "autostart",
     "systemd",
     "environment.d",
     "applications",
     "dbus-1",
-    "flatpak",
-    "fish",
-    "zsh",
-    "nushell",
-    "git",
-    "nvim",
-    "vim",
-    "emacs",
-    "Code",
-    "VSCodium",
-    "zed",
+    "gnome-shell",
+    "cinnamon",
+    "plasma",
+    "plasmashell",
+    "kwin",
+    "kio",
+    "kservices5",
+    "nautilus",
+    "nautilus-python",
+    "nemo",
+    "nemo-python",
+    "caja-python",
+    "Thunar",
     "hypr",
     "sway",
     "i3",
     "niri",
+    "river",
+    "labwc",
+    "openbox",
+    "awesome",
+    "bspwm",
+    "sxhkd",
+    "qtile",
     "waybar",
-    "plasma-workspace",
+    "polybar",
+    "rofi",
+    // Programs and their packages.
+    "flatpak",
+    "containers",
+    "Steam",
+    "pnpm",
+    "npm",
+    "yarn",
+    "pip",
+    "pipx",
+    "uv",
+    "mise",
+    // Shells, terminals and editors.
+    "fish",
+    "zsh",
+    "nushell",
+    "powershell",
+    "tmux",
     "kitty",
     "alacritty",
     "ghostty",
     "wezterm",
     "foot",
+    "git",
+    "nvim",
+    "vim",
+    "emacs",
+    "helix",
+    "micro",
+    "Code",
+    "Code - OSS",
+    "Code - Insiders",
+    "VSCodium",
+    "Cursor",
+    "zed",
+    "sublime-text",
+    "JetBrains",
 ];
 
 /// Plug-in data kept outside the app folders, relative to the home folder.
@@ -277,14 +347,42 @@ fn resolved(path: &Path) -> PathBuf {
     })
 }
 
-/// An app folder from its XDG variable, or its usual place in the home folder.
-fn app_folder(variable: &str, home: &Path, usual: &str) -> PathBuf {
-    let chosen = std::env::var_os(variable).map(PathBuf::from);
-    resolved(
-        &chosen
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| home.join(usual)),
-    )
+/// The usual place of an app folder, and the one its XDG variable names. Both
+/// count: Rusty and older programs do not follow the variable.
+fn app_folders(home: &Path) -> BTreeSet<PathBuf> {
+    [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ]
+    .into_iter()
+    .flat_map(|(variable, usual)| {
+        let chosen = std::env::var_os(variable).map(PathBuf::from);
+        [Some(home.join(usual)), chosen]
+    })
+    .flatten()
+    .filter(|folder| folder.is_absolute())
+    .map(|folder| resolved(&folder))
+    .collect()
+}
+
+/// `names` in `folder`, whether they exist or not, and existing variants of
+/// them such as `name-beta`.
+fn named(folder: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let variants = entries.filter(|entry| {
+        let entry = entry.file_name();
+        names.iter().any(|name| {
+            let rest = entry.to_str().and_then(|entry| entry.strip_prefix(name));
+            rest.is_some_and(|rest| rest.starts_with('-'))
+        })
+    });
+    names
+        .iter()
+        .map(|name| folder.join(name))
+        .chain(variants.map(|entry| entry.path()))
+        .map(|path| resolved(&path))
+        .collect()
 }
 
 /// Limit this process, and every program it starts, for good. Call it before
@@ -312,30 +410,17 @@ pub fn limit_this_process(output: Option<&Path>) -> Result<(), String> {
 }
 
 fn apply(home: &Path, output: Option<&Path>) -> io::Result<()> {
-    let config = app_folder("XDG_CONFIG_HOME", home, ".config");
-    let data = app_folder("XDG_DATA_HOME", home, ".local/share");
-    let cache = app_folder("XDG_CACHE_HOME", home, ".cache");
-    // Rusty keeps its settings here whatever XDG_CONFIG_HOME says.
-    let usual_config = resolved(&home.join(".config"));
-
-    let mut private = Vec::new();
-    for (folder, names) in [
-        (home, PRIVATE),
-        (&config, PRIVATE_CONFIG),
-        (&usual_config, PRIVATE_CONFIG),
-        (&data, PRIVATE_DATA),
-    ] {
-        private.extend(names.iter().map(|name| resolved(&folder.join(name))));
+    let app_folders = app_folders(home);
+    let mut private = named(home, PRIVATE);
+    for folder in &app_folders {
+        private.extend(named(folder, PRIVATE_APPS));
     }
     let mut guarded = private.clone();
-    let app_folders = [&config, &usual_config, &data, &cache];
-    for folder in app_folders {
-        guarded.extend(GUARDED.iter().map(|name| resolved(&folder.join(name))));
-        // Loose files here belong to the desktop. This also covers Rusty's
-        // other folders, such as `rusty-build`.
+    for folder in &app_folders {
+        guarded.extend(named(folder, GUARDED));
+        // Loose files here belong to the desktop.
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !is_folder || entry.file_name().to_string_lossy().starts_with("rust") {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 guarded.push(entry.path());
             }
         }
@@ -351,11 +436,7 @@ fn apply(home: &Path, output: Option<&Path>) -> io::Result<()> {
         PathBuf::from("/proc/self"),
     ];
     let own = PLUGIN_DATA.iter().map(|name| home.join(name));
-    for folder in shared
-        .into_iter()
-        .chain(app_folders.into_iter().cloned())
-        .chain(own)
-    {
+    for folder in shared.into_iter().chain(app_folders).chain(own) {
         let Ok(folder) = folder.canonicalize() else {
             continue;
         };

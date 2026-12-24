@@ -54,6 +54,17 @@ impl Home {
             ".config/Vendor/licence",
             ".config/autostart/entry",
             ".config/loose",
+            ".config/google-chrome-beta/cookies",
+            ".config/Code - OSS/settings",
+            ".cache/mozilla/page",
+            ".cache/chromium/page",
+            ".cache/Vendor/page",
+            ".local/share/torbrowser/state",
+            ".local/share/gnome-shell/extension",
+            ".local/share/Steam/steam.sh",
+            ".cargo/credentials.toml",
+            ".cargo/config.toml",
+            ".npmrc",
             ".local/share/Vendor/preset",
             ".local/share/keyrings/login",
             ".u-he/preset",
@@ -208,6 +219,16 @@ fn a_plugin_reaches_its_own_files_but_not_private_ones_or_projects() {
         ("child", at(".ssh/id_test"), REFUSED),
         ("read", at(".config/chromium/cookies"), REFUSED),
         ("read", at(".local/share/keyrings/login"), REFUSED),
+        ("read", at(".config/google-chrome-beta/cookies"), REFUSED),
+        ("read", at(".cache/mozilla/page"), REFUSED),
+        ("write", at(".cache/mozilla/page"), REFUSED),
+        ("read", at(".cache/chromium/page"), REFUSED),
+        ("read", at(".local/share/torbrowser/state"), REFUSED),
+        ("read", at(".cargo/credentials.toml"), REFUSED),
+        ("read", at(".npmrc"), REFUSED),
+        ("write", at(".config/Code - OSS/settings"), REFUSED),
+        ("write", at(".local/share/gnome-shell/extension"), REFUSED),
+        ("write", at(".local/share/Steam/steam.sh"), REFUSED),
         ("write", at("Documents/song.rusty"), REFUSED),
         ("write", at("Documents/new"), REFUSED),
         ("write", at(".bashrc"), REFUSED),
@@ -222,6 +243,8 @@ fn a_plugin_reaches_its_own_files_but_not_private_ones_or_projects() {
         ("child", at("Samples/kick.wav"), "ok"),
         ("read", at("Documents/song.rusty"), "ok"),
         ("read", "/etc/passwd".into(), "ok"),
+        ("read", at(".cargo/config.toml"), "ok"),
+        ("write", at(".cache/Vendor/page"), "ok"),
         ("write", at(".config/Vendor/licence"), "ok"),
         ("write", at(".local/share/Vendor/new"), "ok"),
         ("write", at(".u-he/preset"), "ok"),
@@ -242,6 +265,26 @@ fn a_plugin_reaches_its_own_files_but_not_private_ones_or_projects() {
     });
     home.compare(&["inspect-clap", &clap], &probes);
     drop(socket);
+}
+
+/// Moving the app folders protects the new places and keeps the usual ones.
+#[test]
+fn private_places_stay_private_when_the_app_folders_move() {
+    let home = Home::new("moved");
+    let clap = fixture_clap().display().to_string();
+    let moved = home.path("moved/keyrings/login");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::write(&moved, b"original").unwrap();
+    let probes = [moved, home.path(".local/share/keyrings/login")]
+        .map(|path| format!("read {}", path.display()));
+    let mut worker = home.worker(&["inspect-clap", &clap]);
+    worker
+        .env(LIMITS_ENV, "1")
+        .env("XDG_DATA_HOME", home.path("moved"));
+    let (output, results) = home.probe(worker, &probes);
+    if supported() {
+        assert_eq!(results, [REFUSED, REFUSED], "{output:?}");
+    }
 }
 
 #[test]

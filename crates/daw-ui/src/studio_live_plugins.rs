@@ -341,6 +341,8 @@ pub(super) struct LivePluginRuntime {
     pub(super) bundle: PathBuf,
     pub(super) failure: Arc<std::sync::OnceLock<String>>,
     pub(super) failure_reported: bool,
+    /// Its worker was started with limits on.
+    pub(super) limited: bool,
     /// Track (or group) the insert lives on, for offline failure reports
     /// and span lookups, plus its chain slot.
     pub(super) track: u64,
@@ -654,7 +656,7 @@ pub(super) fn prepare_live_plugin(
     instrument: bool,
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
-    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false, plugin_limits_on())
         .map_err(|error| error.message)
 }
 
@@ -702,6 +704,7 @@ pub(super) fn prepare_live_plugin_with_transport(
     instrument: bool,
     offline: bool,
     force_pipe: bool,
+    limited: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
     if !insert.enabled {
         return Err(String::from("inactive live clap insert").into());
@@ -781,7 +784,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
             let mut command = Command::new(host);
-            limit_plugin_worker(&mut command);
+            limit_plugin_worker(&mut command, limited);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_lv2 {
                 command
@@ -1255,6 +1258,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         bundle: insert.bundle.clone(),
         failure,
         failure_reported: false,
+        limited,
         track: 0,
         slot: 0,
         rack_uid: None,

@@ -67,6 +67,8 @@ impl PluginClass {
 pub(super) struct PluginScanFailure {
     pub(super) reason: String,
     worker_failed: bool,
+    /// The inspection ran with limits on.
+    limited: bool,
 }
 
 impl PluginScanFailure {
@@ -74,6 +76,7 @@ impl PluginScanFailure {
         Self {
             reason: reason.into(),
             worker_failed: false,
+            limited: false,
         }
     }
 
@@ -91,6 +94,7 @@ impl PluginScanFailure {
             // but neither proves the plug-in crashed.
             worker_failed: status.signal().is_some()
                 || matches!(status.code(), Some(124 | 129..=192)),
+            limited: false,
         }
     }
 }
@@ -148,9 +152,10 @@ impl Studio {
         };
         let (tx, rx) = mpsc::channel();
         let scan_path = path.clone();
+        let limited = plugin_limits_on();
         let start = std::thread::Builder::new().spawn(move || {
             let mut inspection = Command::new("timeout");
-            limit_plugin_worker(&mut inspection);
+            limit_plugin_worker(&mut inspection, limited);
             let result = inspection
                 .args(["-k", "2s", "15s"])
                 .arg(worker)
@@ -178,7 +183,7 @@ impl Studio {
                         Ok(classes)
                     }
                 });
-            let _ = tx.send(result);
+            let _ = tx.send(result.map_err(|error| PluginScanFailure { limited, ..error }));
         });
         match start {
             Ok(_) => self.plugin_scan_job = Some((scan_path, rx)),
@@ -239,7 +244,11 @@ impl Studio {
         self.plugin_manager
             .scan_errors
             .insert(key, error.reason.clone());
-        if error.worker_failed && self.plugin_manager.record_crash(path, &error.reason, true) {
+        if error.worker_failed
+            && self
+                .plugin_manager
+                .record_crash(path, &error.reason, true, error.limited)
+        {
             self.save_plugin_policy();
         }
         if is_current {

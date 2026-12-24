@@ -65,11 +65,14 @@ fn the_choice_reaches_every_worker_start_and_no_project_changes_it() {
     let root = std::env::temp_dir().join(format!("rusty-limits-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join(".clap")).unwrap();
-    fs::write(root.join(".clap/Test.clap"), b"fixture").unwrap();
+    for name in ["Test.clap", "Real.clap", "Late.clap"] {
+        fs::write(root.join(".clap").join(name), b"fixture").unwrap();
+    }
     let worker = root.join("worker.sh");
     fs::write(
         &worker,
-        "#!/bin/sh\necho \"$1 ${RUSTY_PLUGIN_LIMITS-off}\" >> \"$HOME/starts\"\nexit 1\n",
+        "#!/bin/sh\necho \"$1 ${RUSTY_PLUGIN_LIMITS-off}\" >> \"$HOME/starts\"\n\
+         [ -e \"$HOME/crash\" ] && kill -SEGV $$\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
@@ -122,7 +125,6 @@ fn every_worker_start(root: &Path) {
     let starts = root.join("starts");
     let start_all = |studio: &mut Studio| {
         let _ = fs::remove_file(&starts);
-        studio.plugin_manager.blocked.clear();
         studio.plugin_selected = Some(bundle.clone());
         studio.inspect_plugin_bundle();
         let (_, inspection) = studio.plugin_scan_job.take().expect("inspection started");
@@ -175,7 +177,68 @@ fn every_worker_start(root: &Path) {
     PluginManager::load(studio.settings.config_dir.as_deref());
     assert!(plugin_limits_on());
 
-    studio.set_plugin_limits(false);
+    crashes_with_limits_on_end_with_them(&mut studio, root);
+    // Nothing had to be unblocked by hand.
+    assert_eq!(start_all(&mut studio), expect("off"));
     assert!(!saved_plugin_limits(studio.settings.config_dir.as_deref()));
     assert!(!plugin_limits_on());
+}
+
+fn inspect(studio: &mut Studio, bundle: &Path) {
+    studio.plugin_selected = Some(bundle.to_owned());
+    studio.inspect_plugin_bundle();
+}
+
+fn finish_inspection(studio: &mut Studio) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while studio.plugin_scan_job.is_some() {
+        assert!(Instant::now() < deadline, "the inspection never ended");
+        studio.poll_plugin_scan();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Starts with limits on and leaves them off.
+fn crashes_with_limits_on_end_with_them(studio: &mut Studio, root: &Path) {
+    let bundle = |name: &str| root.join(".clap").join(name);
+    let (test, real, late) = (
+        bundle("Test.clap"),
+        bundle("Real.clap"),
+        bundle("Late.clap"),
+    );
+    let config = studio.settings.config_dir.clone();
+    let saved = || PluginManager::load(config.as_deref()).blocked;
+    let blocked =
+        |studio: &Studio, path: &Path| studio.plugin_manager.blocked_reason(path).is_some();
+    fs::write(root.join("crash"), b"").unwrap();
+
+    studio.set_plugin_limits(false);
+    inspect(studio, &real);
+    finish_inspection(studio);
+    assert!(blocked(studio, &real));
+    assert!(saved().contains_key(&PluginManager::key(&real)));
+
+    studio.set_plugin_limits(true);
+    assert!(blocked(studio, &real), "a real crash stays blocked");
+    inspect(studio, &test);
+    finish_inspection(studio);
+    assert!(blocked(studio, &test), "it does not crash again and again");
+    studio.save_plugin_policy();
+    assert_eq!(
+        saved().into_keys().collect::<Vec<_>>(),
+        [PluginManager::key(&real)]
+    );
+
+    // A result that arrives after the change still belongs to the limits.
+    inspect(studio, &late);
+    studio.set_plugin_limits(false);
+    finish_inspection(studio);
+    assert!(!blocked(studio, &late));
+    assert!(!blocked(studio, &test));
+    assert!(blocked(studio, &real));
+    assert_eq!(
+        saved().into_keys().collect::<Vec<_>>(),
+        [PluginManager::key(&real)]
+    );
+    fs::remove_file(root.join("crash")).unwrap();
 }

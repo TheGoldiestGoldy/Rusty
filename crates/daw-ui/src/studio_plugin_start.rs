@@ -382,6 +382,8 @@ impl PluginStarts {
         let running = Arc::clone(&self.running);
         let insert = job.insert.clone();
         let (rate, instrument) = (job.rate, job.instrument);
+        // As in the identity this start was given.
+        let limited = plugin_limits_on();
         #[cfg(test)]
         let host = TEST_HOST.with(|host| host.borrow().clone());
         let spawned = std::thread::Builder::new()
@@ -393,7 +395,7 @@ impl PluginStarts {
                 if !cancelled.load(Ordering::Acquire) {
                     // A cancelled result is dropped here, which stops it.
                     let _ = sender.send(prepare_live_plugin_with_transport(
-                        &insert, rate, instrument, false, false,
+                        &insert, rate, instrument, false, false, limited,
                     ));
                 }
             });

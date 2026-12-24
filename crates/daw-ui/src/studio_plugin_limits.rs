@@ -33,9 +33,10 @@ pub(super) fn load_plugin_limits(config_dir: Option<&Path>) {
 }
 
 /// Tell a plug-in worker whether to limit itself. Every command that starts
-/// one goes through here.
-pub(super) fn limit_plugin_worker(command: &mut Command) {
-    if plugin_limits_on() {
+/// one goes through here. The caller reads the choice before it hands the start
+/// to another thread, so a later change cannot reach a start made for this one.
+pub(super) fn limit_plugin_worker(command: &mut Command, limited: bool) {
+    if limited {
         command.env(plugin_sandbox::LIMITS_ENV, "1");
     } else {
         command.env_remove(plugin_sandbox::LIMITS_ENV);
@@ -71,6 +72,7 @@ impl Studio {
         // Running workers keep the limits they started with, so replace them.
         self.capture_live_plugin_states(None);
         LIMITS_ON.store(on, Ordering::Release);
+        self.plugin_manager.forget_limited_failures();
         self.plugin_manager.rebuild_pending = true;
         self.status = if on {
             "plug-in limits on".into()
@@ -100,7 +102,7 @@ impl Studio {
                 "this system cannot limit plug-ins. it needs linux 6.7 or newer with landlock turned on.",
             );
         } else if plugin_limits_on() {
-            ui.weak("if a plug-in cannot activate, save or start, turn this off, set the plug-in up once, then turn it on again.");
+            ui.weak("if a plug-in cannot activate, save or start, turn this off and set it up once. blocks made while limits were on are then cleared.");
         }
     }
 }
