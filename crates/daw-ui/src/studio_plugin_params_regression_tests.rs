@@ -844,3 +844,155 @@ fn param_search_is_cleared_for_a_project_with_the_same_ids() {
     );
     assert_eq!(cards.text(1, 11), "");
 }
+
+#[test]
+fn param_search_stays_local_with_two_real_worker_cards() {
+    assert!(with_fixture(|clap| {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("two real parameter cards", Tempo::default());
+        studio.project.metronome_enabled = false;
+        let mut track = Track::new(1, "Search", TrackKind::Audio);
+        for uid in [11, 22] {
+            let mut insert = fixture_insert(clap.clone());
+            insert.uid = uid;
+            track.live_inserts.push(insert);
+        }
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let graph = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        let (mut controller, engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _spinner = EngineSpinner::start(engine);
+        let loaded = |studio: &Studio| {
+            (0..2).all(|index| {
+                studio.plugin_control(1, index).is_some_and(|control| {
+                    control
+                        .with_params(|table| table.loaded && table.params.len() == 4)
+                        .unwrap_or(false)
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !loaded(&studio) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(loaded(&studio), "both real worker parameter tables loaded");
+        let pid = |studio: &Studio, uid| {
+            let key = studio.live_plugin_controls[&(1, uid)];
+            studio.live_plugin_runtimes[&key]
+                .pid
+                .load(Ordering::Relaxed)
+        };
+        let pids = [pid(&studio, 11), pid(&studio, 22)];
+        assert!(pids.into_iter().all(|pid| pid != 0));
+        assert_ne!(pids[0], pids[1], "two distinct real child workers");
+
+        let ctx = eg_test_context();
+        let frame = |studio: &mut Studio, visible: &[u64], events| {
+            let cards = channel_cards(&studio.project.tracks[0]);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 1000.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    studio.poll_native_plugin_edits();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for (position, card) in cards.iter().enumerate() {
+                            if let ChannelCard::Plugin(index) = *card {
+                                let uid = studio.project.tracks[0].live_inserts[index].uid;
+                                if visible.contains(&uid) {
+                                    ui.push_id(("card", position), |ui| {
+                                        studio.plugin_param_section(ui, 1, index, true);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => text
+                        .galley
+                        .text()
+                        .strip_suffix(" PARAMS")
+                        .map(str::to_owned),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let both = [11, 22];
+        let focus = |uid| {
+            ctx.memory_mut(|memory| memory.request_focus(param_search_id(1, uid)));
+        };
+        assert_eq!(frame(&mut studio, &both, vec![]), ["4 / 4", "4 / 4"]);
+        focus(11);
+        frame(&mut studio, &both, vec![]);
+        frame(&mut studio, &both, vec![egui::Event::Text("lev".into())]);
+        assert_eq!(frame(&mut studio, &both, vec![]), ["1 / 4", "4 / 4"]);
+        focus(22);
+        frame(&mut studio, &both, vec![]);
+        frame(
+            &mut studio,
+            &both,
+            vec![egui::Event::Text("missing".into())],
+        );
+        assert_eq!(frame(&mut studio, &both, vec![]), ["1 / 4", "0 / 4"]);
+
+        // The channel strip's actual reorder operation, not a replacement of
+        // the synthetic worker registry. Recompile/adopt the graph as playback does.
+        assert!(studio.move_channel_effect(
+            1,
+            TrackEffectRef::Plugin(22),
+            Some(TrackEffectRef::Plugin(11)),
+        ));
+        let graph = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        assert!(controller.replace_graph_live(graph, 1).is_ok());
+        let adopted = || {
+            controller
+                .telemetry()
+                .arrangement_seek_revision
+                .load(Ordering::Acquire)
+                == 1
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !adopted() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(adopted(), "the callback adopted the reordered graph");
+        assert_eq!(frame(&mut studio, &both, vec![]), ["0 / 4", "1 / 4"]);
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(param_search_id(1, 22))
+        );
+        assert_eq!([pid(&studio, 11), pid(&studio, 22)], pids);
+
+        for _ in 0..3 {
+            assert_eq!(frame(&mut studio, &[11], vec![]), ["1 / 4"]);
+        }
+        assert_ne!(
+            ctx.memory(|memory| memory.focused()),
+            Some(param_search_id(1, 22))
+        );
+        assert_eq!(frame(&mut studio, &both, vec![]), ["0 / 4", "1 / 4"]);
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(param_search_id(1, 22))
+        );
+        assert_eq!(studio.param_search[&(1, 11)].text, "lev");
+        assert_eq!(studio.param_search[&(1, 22)].text, "missing");
+        frame(&mut studio, &both, vec![egui::Event::Text("!".into())]);
+        assert_eq!(studio.param_search[&(1, 22)].text, "missing!");
+        assert_eq!(studio.param_search[&(1, 11)].text, "lev");
+        eprintln!("two worker PIDs {pids:?}; independent search, actual reorder, reopen verified");
+    }));
+}
