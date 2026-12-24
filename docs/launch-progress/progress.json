@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 17:29  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open. Q03: latency readout merged; safe buffer apply/rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open.",
+  "asof": "24 DEC 2026 18:04  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open. Q03: latency readout merged; safe buffer apply/rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: opening-BPM wheel merged; cross-control matrix and desktop acceptance open.",
   "groups": [
     [
       "First session",
@@ -307,8 +307,20 @@
           "id": "14",
           "desc": "Make wheel controls and BPM consistent",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              27,
+              50
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/299",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637026048",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637025995",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3435965b679ec2c9d86788c950ca9882f3d660/docs/agent-reports/2026-12-24-queue-14-tempo-wheel-report.md"
+          ]
         },
         {
           "id": "15",
@@ -1561,6 +1573,11 @@
       "24 DEC 17:29 · BATCH MERGE",
       "#84a4c7",
       "2026-12-24T17:29:45+00:00"
+    ],
+    [
+      "24 DEC 18:04 · BPM WHEEL",
+      "#8ca9ce",
+      "2026-12-24T18:04:07+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1587,16 +1604,17 @@
     "#91a8d1",
     "#6fa3be",
     "#91a3bf",
+    "#82a2c6",
     "#ff6a32",
     "#ffab68",
     "#d94f17",
     "#ff8739"
   ],
   "ember_session_indexes": [
-    23,
     24,
     25,
-    26
+    26,
+    27
   ],
-  "rendered_at": "2026-12-24T17:31:19.038814+00:00"
+  "rendered_at": "2026-12-24T18:05:10.750847+00:00"
 }
