@@ -7,8 +7,8 @@
 //
 // Edits change the project at once (so a paint stroke shows as it goes)
 // and reach the sound through `restart_for_edit`, the path piano-roll note
-// edits use, when the pointer lifts. One press-drag-release is one undo
-// step because the history coalesces while a pointer is down.
+// edits use, when the pointer lifts. Each completed grid paint stroke owns
+// its note history boundary, even when two clicks arrive in one UI frame.
 
 use super::*;
 
@@ -55,6 +55,9 @@ pub(super) enum StepOp {
 #[derive(Clone, Debug)]
 pub(super) struct StepPaint {
     pub(super) clip: u64,
+    track: u64,
+    before: ProjectSnapshot,
+    selection_before: EditorSelection,
     op: StepOp,
     visited: BTreeSet<(usize, usize)>,
     last_cell: (usize, usize),
@@ -1447,17 +1450,28 @@ impl Studio {
                             if let Some((row, step)) = geometry.cell_at(pos) {
                                 let pitch = pads[row].0;
                                 let start = step as i64 * step_ticks;
+                                // The painting snapshot belongs to the frame, not
+                                // this press. A previous click may already have
+                                // changed this cell in the same event batch.
+                                let Some(live) = self.piano_clip(clip.id) else { continue };
+                                let ClipKind::Midi(live_midi) = &live.kind else { continue };
                                 let op = if modifiers.shift {
                                     StepOp::Accent
-                                } else if step_cell(&notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
+                                } else if step_cell(&live_midi.notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
                                     StepOp::Set(STEP_VELOCITY)
                                 } else {
                                     StepOp::Clear
                                 };
+                                let selection_before = self.editor_selection();
+                                // Observe without committing any other active
+                                // gesture. Shared snapshot keeps the pre-stroke notes.
+                                self.history.observe(&mut self.project, selection_before.clone(), true);
+                                let before = self.history.last.clone();
                                 self.step_ui.selected_row = row;
                                 let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
                                 self.step_ui.paint = Some(StepPaint {
-                                    clip: clip.id, op, visited: [(row, step)].into_iter().collect(),
+                                    clip: clip.id, track: track_id, before, selection_before,
+                                    op, visited: [(row, step)].into_iter().collect(),
                                     last_cell: (row, step), changed,
                                 });
                             } else if strip.contains(pos) {
@@ -1596,7 +1610,20 @@ impl Studio {
         if let Some(held) = self.step_ui.audition.take() {
             self.stop_audition_note(held);
         }
-        let painted = self.step_ui.paint.take().is_some_and(|paint| paint.changed);
+        let painted = self.step_ui.paint.take().is_some_and(|paint| {
+            if paint.changed {
+                let selection = self.editor_selection();
+                self.history.finish_step_note_stroke(
+                    &mut self.project,
+                    paint.track,
+                    paint.clip,
+                    &paint.before,
+                    paint.selection_before,
+                    selection,
+                );
+            }
+            paint.changed
+        });
         let velocity = self
             .step_ui
             .vel_drag
