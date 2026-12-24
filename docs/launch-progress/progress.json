@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 13:20  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open.",
+  "asof": "24 DEC 2026 15:06  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open.",
   "groups": [
     [
       "First session",
@@ -239,12 +239,20 @@
             [
               10,
               25
+            ],
+            [
+              22,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 22:20 UTC: local 08736ca passed 20 enabled parameter and automation cases; four external plug-in cases ignored. Search, focus and scroll follow the device instance across reorder and reopen without filtering another card. Final-base review and installed real plug-in checks remain open.",
+          "evidence": "24 Dec 15:06 UTC: #278 merged at 5f3e037 after exact integrated head dda707c passed Rust checks and DevSkim and independent review. Per-track, stable device identity preserves search, focus and scroll through reorder and reopen; separate cards remain independent, removed/replaced devices and new projects clear stale state. Eight search regressions, native/filter/wheel and shared CLAP PCM checks passed; hosted UI suite 1644 passed, zero failed, 38 ignored. Earlier local 08736ca passed 20 enabled parameter and automation cases; four external cases ignored. Matched installed mixed LSP/Balance desktop replay and full scoped acceptance remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/278",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51606976381",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51606976447",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3e037d1efa1ab7d64ac27f954013099066d6ec/docs/agent-reports/2026-12-24-queue-12-parameter-search-port-report.md"
           ]
         },
         {
@@ -1498,6 +1506,11 @@
       "24 DEC 13:20 · SFZ MERGE",
       "#6fa3be",
       "2026-12-24T13:20:52+00:00"
+    ],
+    [
+      "24 DEC 15:06 · SEARCH MERGE",
+      "#91a3bf",
+      "2026-12-24T15:06:03+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1522,10 +1535,12 @@
     "#829dba",
     "#8aa9a4",
     "#91a8d1",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    21
+    21,
+    22
   ],
-  "rendered_at": "2026-12-24T13:22:36.995800+00:00"
+  "rendered_at": "2026-12-24T15:07:08.724773+00:00"
 }
