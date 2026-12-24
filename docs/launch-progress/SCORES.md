@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 24 DEC 2026 05:25 · LISBON.
+Snapshot: 24 DEC 2026 13:20 · LISBON.
 
-Q02: discovery and stale MON route regressions passed on merged follow-up. Matched install, physical retest and recovery clarity still open.
+Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -33,7 +33,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 14 | Make wheel controls and BPM consistent | — |   |
 | 15 | Check 96 kHz compensation transitions | — |   |
 | 16 | Check modulation across tempo and meter changes | 75% | Timeline-following modulation merged; integration and listening are open. Queue 15 compensation is separate. [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228) |
-| 17 | Recover supported existing SFZ patches | 25% | 22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17) |
+| 17 | Recover supported existing SFZ patches | 50% | 24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17), [#280](https://github.com/TheGoldiestGoldy/Rusty/pull/280), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719606), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600) |
 | 18 | Verify recorded patches and factory previews | 50% | Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
 | 19 | Close only unmatched desktop and hardening cases | — |   |
 

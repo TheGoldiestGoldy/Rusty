@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 05:25  /  LISBON",
-  "note": "Q02: discovery and stale MON route regressions passed on merged follow-up. Matched install, physical retest and recovery clarity still open.",
+  "asof": "24 DEC 2026 13:20  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open.",
   "groups": [
     [
       "First session",
@@ -303,12 +303,19 @@
             [
               9,
               25
+            ],
+            [
+              21,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open.",
+          "evidence": "24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/280",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719606",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600"
           ]
         },
         {
@@ -1486,6 +1493,11 @@
       "24 DEC 05:25 · MON ROUTES",
       "#91a8d1",
       "2026-12-24T05:25:28+00:00"
+    ],
+    [
+      "24 DEC 13:20 · SFZ MERGE",
+      "#6fa3be",
+      "2026-12-24T13:20:52+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1507,14 +1519,13 @@
     "#7391ba",
     "#9ab887",
     "#83c5af",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17"
+    "#829dba",
+    "#8aa9a4",
+    "#91a8d1",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    18,
-    19,
-    20
+    21
   ],
-  "rendered_at": "2026-12-24T05:26:38.712590+00:00"
+  "rendered_at": "2026-12-24T13:22:36.995800+00:00"
 }
