@@ -42,7 +42,7 @@ int rusty_lv2_log_printf(void* handle, uint32_t type, const char* fmt, ...)
     char buffer[1024];
     va_list ap;
     va_start(ap, fmt);
-    int written = vsnprintf(buffer, sizeof(buffer), fmt, ap);
+    int written = vsnprintf(buffer, sizeof(buffer), fmt, ap); // DevSkim: ignore DS154189 - bounded by sizeof(buffer)
     va_end(ap);
     rusty_lv2_log_emit(buffer);
     return written;
@@ -56,7 +56,7 @@ int rusty_lv2_log_vprintf(void* handle, uint32_t type, const char* fmt, va_list 
         return 0;
     }
     char buffer[1024];
-    int written = vsnprintf(buffer, sizeof(buffer), fmt, ap);
+    int written = vsnprintf(buffer, sizeof(buffer), fmt, ap); // DevSkim: ignore DS154189 - bounded by sizeof(buffer)
     rusty_lv2_log_emit(buffer);
     return written;
 }
