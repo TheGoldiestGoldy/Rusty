@@ -178,12 +178,14 @@
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 00:10 UTC: #246 merged at c2223d5 after Rust checks and DevSkim succeeded on 7a9b123. Regressions cover grouped MIDI admission and rejection, bounded journal recovery, preserving accepted expression and held notes, release obligations and restart rebasing after tempo/rate changes. Earlier matched worker fixture evidence retained. Exact installed pair, real MIDI/MPE/clock, punch and listening qualification remain open; Link deferred.",
+          "evidence": "24 Dec 00:10 UTC: #246 merged at c2223d5 after Rust checks and DevSkim succeeded on 7a9b123. Regressions cover grouped MIDI admission and rejection, bounded journal recovery, preserving accepted expression and held notes, release obligations and restart rebasing after tempo/rate changes. Prior draft review and MIDI reconciliation repairs are merged; earlier worker-capacity and expression fixture evidence retained. Exact installed pair, real MIDI/MPE/clock, punch and listening qualification remain open; Link deferred.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/246",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51354348328",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/243",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/232"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/232",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/223",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/240"
           ]
         },
         {
