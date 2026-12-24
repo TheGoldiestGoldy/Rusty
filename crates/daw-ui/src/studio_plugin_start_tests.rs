@@ -833,7 +833,20 @@ fn set_by_hand_while_waiting(by_hand: ByHand, record: bool) {
                 );
                 studio.wait_for_param_echo(&control);
             }
-            ByHand::PresetInPluginWindow => control.mark_state_dirty(),
+            ByHand::PresetInPluginWindow => {
+                // A knob in the window first, then the preset: only the worker
+                // knows that the preset set the value to 0.9.
+                control.mark_param_touched(
+                    7,
+                    &[daw_engine::plugin_params::PluginParamValue {
+                        id: 7,
+                        value: 0.3,
+                        text: String::new(),
+                    }],
+                );
+                studio.poll_plugin_starts(&egui::Context::default());
+                control.mark_state_dirty();
+            }
         }
         folder.release();
         let ctx = egui::Context::default();
@@ -855,6 +868,11 @@ fn set_by_hand_while_waiting(by_hand: ByHand, record: bool) {
         wait_until("the value set by hand was lost", || {
             (worker_level(&control) - 0.9).abs() < 0.01
         });
+        // An older value would arrive with the next blocks.
+        for _ in 0..30 {
+            automated_frame(&mut studio, &ctx);
+        }
+        assert_level(Some(worker_level(&control)), 0.9, "after a while");
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert_eq!(studio.midi_take.is_some(), record);
         studio.stop_playback();
@@ -1422,4 +1440,130 @@ fn a_knob_turned_after_an_undo_in_a_waiting_take_is_kept() {
 #[test]
 fn a_knob_turned_back_to_the_undone_value_in_a_waiting_take_is_kept() {
     a_knob_turned_after_an_undo_in_a_waiting_take(&[0.3, 0.6]);
+}
+
+fn note_history(studio: &mut Studio) {
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
+}
+
+/// Play, let `edit` make undo steps, then stop. The next start is held, and
+/// already waits when `waiting`.
+fn edit_while_playing(
+    studio: &mut Studio,
+    folder: &Folder,
+    waiting: bool,
+    edit: impl Fn(&mut Studio),
+) {
+    press_play(studio);
+    folder.release();
+    wait_for_plugin_starts(studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    note_history(studio);
+    edit(studio);
+    studio.stop_playback();
+    fs::write(folder.hold(), "").unwrap();
+    if waiting {
+        press_play(studio);
+        assert!(studio.transport_waits_for_plugins());
+    }
+}
+
+/// Play for a while: neither the project nor the plug-in leaves `level`.
+fn plays_at(studio: &mut Studio, folder: &Folder, level: f64) {
+    assert_level(project_level(&studio.project), level, "after the step");
+    if studio.plugin_starts.pending().is_none() {
+        press_play(studio);
+    }
+    folder.release();
+    frames_until(studio, "playback never started", |studio| studio.playing);
+    let ctx = egui::Context::default();
+    for _ in 0..30 {
+        automated_frame(studio, &ctx);
+    }
+    assert_level(project_level(&studio.project), level, "the project");
+    let control = &studio.live_plugin_runtimes.values().next().unwrap().control;
+    assert_level(Some(worker_level(control)), level, "the worker");
+}
+
+fn each_place_and_wait(test: impl Fn(&mut Studio, &Folder, Place, bool)) {
+    for place in [Place::Channel, Place::Rack] {
+        for waiting in [false, true] {
+            with_stopped(place, |studio, folder| test(studio, folder, place, waiting));
+        }
+    }
+}
+
+#[test]
+fn undo_wins_over_a_knob_turned_before_it() {
+    each_place_and_wait(|studio, folder, place, waiting| {
+        edit_while_playing(studio, folder, waiting, |studio| {
+            turn_knob(studio, place, &[0.9]);
+            assert_level(project_level(&studio.project), 0.9, "captured");
+            note_history(studio);
+        });
+        turn_knob(studio, place, &[0.6]);
+        studio.history_step(false);
+        plays_at(studio, folder, 0.2);
+        note_history(studio);
+        studio.stop_playback();
+        studio.history_step(true);
+        assert_level(project_level(&studio.project), 0.9, "redo was lost");
+    });
+}
+
+#[test]
+fn undo_of_only_the_last_touched_mark_takes_the_knob_back() {
+    for waiting in [false, true] {
+        with_stopped(Place::Channel, |studio, folder| {
+            note_history(studio);
+            if waiting {
+                press_play(studio);
+            }
+            turn_knob(studio, Place::Channel, &[0.6]);
+            studio.poll_plugin_starts(&egui::Context::default());
+            assert_level(project_level(&studio.project), 0.2, "not captured");
+            studio.history_step(false);
+            assert_eq!(studio.project.tracks[0].live_inserts[0].last_touched, None);
+            plays_at(studio, folder, 0.2);
+        });
+    }
+}
+
+#[test]
+fn an_unrelated_undo_keeps_a_turned_knob() {
+    each_place_and_wait(|studio, folder, place, waiting| {
+        edit_while_playing(studio, folder, waiting, |studio| {
+            turn_knob(studio, place, &[0.5]);
+            note_history(studio);
+            studio.project.tracks[0].name = "Renamed".into();
+            note_history(studio);
+        });
+        turn_knob(studio, place, &[0.9]);
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].name, "Audio");
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn redo_wins_over_a_knob_turned_before_it() {
+    each_place_and_wait(|studio, folder, place, waiting| {
+        edit_while_playing(studio, folder, waiting, |studio| {
+            for level in [0.5, 0.9] {
+                turn_knob(studio, place, &[level]);
+                assert_level(project_level(&studio.project), level, "captured");
+                note_history(studio);
+            }
+        });
+        studio.history_step(false);
+        assert_level(project_level(&studio.project), 0.5, "after undo");
+        turn_knob(studio, place, &[0.6]);
+        note_history(studio);
+        assert_level(project_level(&studio.project), 0.5, "still undone");
+        studio.history_step(true);
+        plays_at(studio, folder, 0.9);
+    });
 }
