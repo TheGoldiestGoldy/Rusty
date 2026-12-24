@@ -207,7 +207,7 @@ pub(super) struct PendingAudioAdd {
     pub(super) group: Option<u64>,
     /// False while the first device discovery is running. Once true, only an
     /// explicit pick creates the track.
-    asking: bool,
+    pub(super) asking: bool,
 }
 
 fn input_channel_members(channels: InputChannelMap) -> std::ops::Range<usize> {
@@ -797,6 +797,10 @@ impl Studio {
 
     /// Create the waiting track if its input is clear, or start asking.
     fn advance_audio_add(&mut self) {
+        // A new track would take the selection an open file window was asked for.
+        if self.file_window.is_some() {
+            return;
+        }
         let Some(pending) = self.pending_audio_add else {
             return;
         };

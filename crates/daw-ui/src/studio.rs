@@ -5462,7 +5462,7 @@ impl Studio {
 
     fn save_project(&mut self, save_as: bool) {
         if self.recorder.is_some() {
-            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
+            self.error = Some(FINISH_TAKE_TO_SAVE.into());
             return;
         }
         if self.save_job.is_some() {
@@ -5518,7 +5518,7 @@ impl Studio {
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
         if self.recorder.is_some() {
-            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
+            self.error = Some(FINISH_TAKE_TO_SAVE.into());
             return;
         }
         if self.save_job.is_some() {
@@ -6274,7 +6274,9 @@ impl Studio {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 self.audio_health_footer(ui);
-                if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
+                if self.file_window.is_some() {
+                    ui.label(FILE_WINDOW_OPEN);
+                } else if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
                 } else {
                     ui.label(egui::RichText::new(&self.status).weak());

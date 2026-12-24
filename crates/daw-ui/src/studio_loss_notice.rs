@@ -5,6 +5,11 @@
 
 use super::*;
 
+pub(super) const FINISH_TAKE_TO_SAVE: &str =
+    "finish the wav take before saving so its finalized file and clip are included in the project.";
+pub(super) const FINISH_TAKE_TO_COLLECT: &str =
+    "finish the wav take before collecting project media.";
+
 #[derive(Debug)]
 pub(super) struct LossNotice {
     pub(super) device: String,
@@ -133,7 +138,11 @@ impl Studio {
                 (seconds > 0.0).then(|| (track.name.clone(), seconds))
             })
             .collect();
-        let detail = self.error.clone();
+        // A refused save is not about the device, so it stays in view.
+        let detail = self
+            .error
+            .clone()
+            .filter(|error| error != FINISH_TAKE_TO_SAVE && error != FINISH_TAKE_TO_COLLECT);
         if let Some(notice) = &mut self.audio_health.loss {
             notice.kept = Some(kept);
             notice.detail = detail;
@@ -276,5 +285,26 @@ impl Studio {
         if dismissed {
             self.audio_health.loss = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod loss_notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_save_stays_visible_after_a_device_loss() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        for refusal in [FINISH_TAKE_TO_SAVE, FINISH_TAKE_TO_COLLECT] {
+            studio.note_output_loss("Interface".into(), true);
+            studio.error = Some(refusal.into());
+            studio.update_loss_notice();
+            assert!(studio.audio_health.loss.as_ref().unwrap().kept.is_some());
+            assert!(!studio.loss_notice_covers_error(), "{refusal}");
+        }
+        studio.note_output_loss("Interface".into(), true);
+        studio.error = Some("the stream stopped".into());
+        studio.update_loss_notice();
+        assert!(studio.loss_notice_covers_error());
     }
 }

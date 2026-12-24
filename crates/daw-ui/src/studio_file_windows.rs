@@ -5,7 +5,8 @@ use super::*;
 
 pub(super) type WindowAnswered = Box<dyn FnOnce(&mut Studio, Answer)>;
 
-const FILE_WINDOW_OPEN: &str = "answer the open file window, or press esc here to cancel it";
+pub(super) const FILE_WINDOW_OPEN: &str =
+    "answer the open file window, or press esc here to cancel it";
 
 /// The one open file window and what to do with its answer.
 pub(super) struct OpenFileWindow {
@@ -315,6 +316,50 @@ mod file_window_tests {
             });
         }
         assert_eq!(studio.status, "chose /music/focused.wav");
+    }
+
+    #[test]
+    fn the_hint_shows_even_when_an_older_message_is_still_there() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.error = Some("a plug-in is off".into());
+        ask(&mut studio, "sleep 30");
+        let shown = |studio: &mut Studio| {
+            let output = ctx.run(egui::RawInput::default(), |ctx| studio.status_bar(ctx));
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                });
+            texts.collect::<Vec<_>>().join("|")
+        };
+        assert!(shown(&mut studio).contains(FILE_WINDOW_OPEN));
+        studio.file_window = None;
+        assert!(shown(&mut studio).contains("a plug-in is off"));
+    }
+
+    #[test]
+    fn a_waiting_track_is_not_added_under_an_open_window() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.capture_devices = None;
+        studio.pending_audio_add = Some(PendingAudioAdd {
+            group: Some(u64::MAX),
+            asking: false,
+        });
+        ask(&mut studio, "sleep 30");
+        let draw = |studio: &mut Studio| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                studio.draw_audio_input_prompt(ctx)
+            });
+        };
+        draw(&mut studio);
+        assert!(studio.pending_audio_add.is_some());
+        studio.file_window = None;
+        draw(&mut studio);
+        assert!(studio.pending_audio_add.is_none(), "its group is gone");
     }
 
     #[test]
