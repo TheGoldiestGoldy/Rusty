@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 24 December 2026 · File windows no longer stop the interface
+
+- While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
+- One file window opens at a time. If another project opens while you are choosing, Rusty does not apply the old answer to it and asks you to choose again.
+- A cancelled folder window returns to the export choices.
+
 ## 24 December 2026 · Plug-ins from shared projects ask first
 
 - A project or preset can name a plug-in file anywhere on the computer. Rusty now starts a plug-in only from the folders it scans, including the ones you add in Settings. Anything else stays off, and opening the project tells you its name.

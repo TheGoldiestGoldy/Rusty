@@ -403,38 +403,52 @@ impl Studio {
     /// One modal choice captures all paths. The selected track remains the
     /// owner of the map throughout the choice, independent of pointer motion.
     fn choose_sampler_zones(&mut self, track_id: u64) {
-        if self.arrangement_frozen_track(track_id) {
-            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+        if self.free_sampler_zones(track_id).is_none() {
             return;
         }
-        let Some(instrument) = self.project.tracks.iter()
+        #[cfg(test)]
+        if let Some(output) = self.sampler_ui.zone_picker_output.take() {
+            self.add_chosen_sampler_zones(track_id, &output);
+            return;
+        }
+        self.open_file_window(
+            &[
+                "--file-selection", "--multiple", "--separator=\u{1f}",
+                "--title=Add sampler zones",
+                "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
+                "--file-filter=All files | *",
+            ],
+            move |studio, answer| match answer {
+                Answer::Confirmed(output) => studio.add_chosen_sampler_zones(track_id, &output),
+                Answer::Cancelled => {}
+                Answer::Failed(error) => studio.error = Some(error),
+            },
+        );
+    }
+
+    /// How many zones the track's sampler can still take, or None with the
+    /// reason in the footer.
+    fn free_sampler_zones(&mut self, track_id: u64) -> Option<usize> {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return None;
+        }
+        let instrument = self.project.tracks.iter()
             .find(|track| track.id == track_id)
             .and_then(|track| track.instrument.as_ref())
-            .filter(|instrument| instrument.bank == SAMPLER_BANK)
-        else { return };
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)?;
         let used = instrument.sampler.as_ref().map_or(0, |state| state.zones.len());
         let remaining = MAX_SAMPLER_ZONES.saturating_sub(used);
         if remaining == 0 {
             self.status = "sampler: zone map full".into();
-            return;
+            return None;
         }
-        #[cfg(test)]
-        let output = self.sampler_ui.zone_picker_output.take().unwrap_or_default();
-        #[cfg(not(test))]
-        let output = match Command::new("zenity").args([
-            "--file-selection", "--multiple", "--separator=\u{1f}",
-            "--title=Add sampler zones",
-            "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
-            "--file-filter=All files | *",
-        ]).output() {
-            Ok(output) if output.status.success() => output.stdout,
-            Ok(output) if output.status.code() == Some(1) => return,
-            _ => {
-                self.error = Some("could not open the sampler file chooser (zenity)".into());
-                return;
-            }
-        };
-        match sampler_zone_paths(&output) {
+        Some(remaining)
+    }
+
+    fn add_chosen_sampler_zones(&mut self, track_id: u64, output: &[u8]) {
+        let Some(remaining) = self.free_sampler_zones(track_id) else { return };
+        match sampler_zone_paths(output) {
             Ok(paths) if paths.is_empty() => {}
             Ok(paths) if paths.len() > remaining => {
                 self.status = format!("sampler: choose at most {remaining} more files");
@@ -1202,8 +1216,8 @@ impl Studio {
         if add_zones {
             self.choose_sampler_zones(track_id);
         }
-        if load && let Some(path) = Self::pick_path(false, true) {
-            self.set_sampler_file(track_id, path);
+        if load {
+            self.choose_audio_file(move |studio, path| studio.set_sampler_file(track_id, path));
         }
     }
 }

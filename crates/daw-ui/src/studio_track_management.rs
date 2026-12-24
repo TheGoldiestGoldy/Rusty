@@ -230,9 +230,7 @@ impl Studio {
             TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
             TrackAction::AddAudio => self.add_audio_track(),
             TrackAction::ImportAudioToTrack(id) => {
-                if let Some(path) = Self::pick_path(false, true) {
-                    self.session_append_audio(id, path);
-                }
+                self.choose_audio_file(move |studio, path| studio.session_append_audio(id, path));
             }
             TrackAction::AddMidiToGroup(group) => {
                 if self.project.tracks.iter().any(|t| t.id == group && t.kind == TrackKind::Group) {

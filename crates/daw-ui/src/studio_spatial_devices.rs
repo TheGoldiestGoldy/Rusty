@@ -581,13 +581,25 @@ impl Studio {
     }
 
     fn start_impulse_load(&mut self, owner: u64, uid: u64) {
-        if self.spatial_ui.load.is_some() {
-            return;
+        if self.impulse_load_project().is_some() {
+            self.choose_audio_file(move |studio, path| studio.load_impulse_from(owner, uid, path));
         }
-        let Some(project) = self.project_path.clone() else {
+    }
+
+    /// The saved project that would own a new impulse response, or None with
+    /// the reason in the footer.
+    fn impulse_load_project(&mut self) -> Option<PathBuf> {
+        if self.spatial_ui.load.is_some() {
+            return None;
+        }
+        if self.project_path.is_none() {
             self.status = "save the project before loading an impulse response".into();
-            return;
-        };
+        }
+        self.project_path.clone()
+    }
+
+    fn load_impulse_from(&mut self, owner: u64, uid: u64, path: PathBuf) {
+        let Some(project) = self.impulse_load_project() else { return };
         let Some(effect) = self
             .effect_chain(owner)
             .and_then(|chain| chain.iter().find(|effect| effect.uid == uid))
@@ -597,9 +609,6 @@ impl Studio {
         let response_before = effect.spatial.response.clone();
         let size_before = effect.spatial.size;
         let trim_before = effect.spatial.trim;
-        let Some(path) = Self::pick_path(false, true) else {
-            return;
-        };
         let (sender, receiver) = std::sync::mpsc::channel();
         let target = project.clone();
         let rate = self.sample_rate;

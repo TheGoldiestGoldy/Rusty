@@ -359,14 +359,20 @@ impl Studio {
         if export && options.format == ExportFormat::Midi {
             self.export_midi_file(options.content != ExportContent::Selected);
         } else if export {
-            match self.start_arrangement_export(options.clone()) {
-                Ok(true) => {}
-                Ok(false) => self.export_dialog = Some(options),
-                Err(error) => {
-                    self.error = Some(error);
-                    self.export_dialog = Some(options);
-                }
+            // Keep the dialog until an export starts, so a cancelled folder
+            // window returns to the same choices.
+            if let Err(error) = self.start_arrangement_export(options.clone(), None) {
+                self.error = Some(error);
+            } else {
+                let options = options.clone();
+                self.choose_folder("Export folder", move |studio, folder| {
+                    match studio.start_arrangement_export(options, Some(folder)) {
+                        Ok(()) => studio.export_dialog = None,
+                        Err(error) => studio.error = Some(error),
+                    }
+                });
             }
+            self.export_dialog = Some(options);
         } else if open {
             self.export_dialog = Some(options);
         }
@@ -396,7 +402,9 @@ impl Studio {
         }))
     }
 
-    fn start_arrangement_export(&mut self, mut options: ExportOptions) -> Result<bool, String> {
+    /// Check the choices and, given a folder, start the export. The project
+    /// may change while the folder window is open, so both calls check.
+    fn start_arrangement_export(&mut self, mut options: ExportOptions, folder: Option<PathBuf>) -> Result<(), String> {
         if self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()
@@ -489,15 +497,7 @@ impl Studio {
         if outputs.is_empty() {
             return Err("select one or more channels to export".into());
         }
-        let folder = Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=Export folder"])
-            .output()
-            .map_err(|error| format!("open folder chooser: {error}"))?;
-        if !folder.status.success() {
-            return Ok(false);
-        }
-        let destination =
-            PathBuf::from(String::from_utf8_lossy(&folder.stdout).trim_end_matches(['\n', '\r']));
+        let Some(destination) = folder else { return Ok(()) };
         if outputs
             .iter()
             .any(|output| destination.join(&output.name).exists())
@@ -530,7 +530,7 @@ impl Studio {
             progress: Arc::new(AtomicU64::new(0)),
             result: None,
         });
-        Ok(true)
+        Ok(())
     }
 
     fn poll_arrangement_export(&mut self) {

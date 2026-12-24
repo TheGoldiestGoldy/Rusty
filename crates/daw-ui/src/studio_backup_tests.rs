@@ -807,9 +807,9 @@ mod backup_tests {
         studio.instantiate_template(&template).unwrap();
         let instance = studio.template_instance.clone().unwrap();
         // No dialog is shown: the first save collects without asking.
-        assert!(studio.wants_media_copy(true));
+        assert!(studio.must_copy_media(true));
         assert!(
-            studio.wants_media_copy(false),
+            studio.must_copy_media(false),
             "later saves collect while the project references the instance"
         );
         // A project path with no readable file proves nothing: the copies stay.
@@ -895,7 +895,7 @@ mod backup_tests {
 
         // First save: collected without a dialog.
         let project_file = root.join("Out/Out.rusty");
-        let collect = studio.wants_media_copy(true);
+        let collect = studio.must_copy_media(true);
         assert!(collect);
         studio.start_save_with_media(project_file.clone(), collect);
         studio.wait_for_save();
@@ -907,7 +907,7 @@ mod backup_tests {
         // paths into the file; it must collect again instead.
         studio.project.tracks[0].volume = 0.5;
         studio.history.observe(&mut studio.project, EditorSelection::default(), false);
-        let collect = studio.wants_media_copy(false);
+        let collect = studio.must_copy_media(false);
         assert!(collect, "the open project still references the instance folder");
         studio.start_save_with_media(project_file.clone(), collect);
         studio.wait_for_save();
@@ -1105,8 +1105,8 @@ mod backup_tests {
         let ClipKind::Audio(clip) = &next.project.tracks[0].clips[0].kind else { panic!() };
         assert_eq!(fs::read(&clip.source).unwrap(), b"abc", "the media is still there");
         // Saving it collects instead of asking, so the sweep can never orphan it.
-        assert!(next.wants_media_copy(true));
-        assert!(next.wants_media_copy(false));
+        assert!(next.must_copy_media(true));
+        assert!(next.must_copy_media(false));
         let _ = autosave;
         // Once the autosave is no longer pending, the folder is swept.
         assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &[]), 1);

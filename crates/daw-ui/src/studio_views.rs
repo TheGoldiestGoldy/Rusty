@@ -1326,11 +1326,11 @@ impl Studio {
             Some("save_template") => self.open_template_save(),
             Some("new_template") => self.open_template_new(),
             Some("audio") => {
-                if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
+                self.choose_audio_file(Self::import_audio);
             }
             Some("midi") => self.add_midi_track_from_ui(),
             Some("import_midi") => {
-                if let Some(path) = Self::pick_midi_path(false, "") { self.import_midi_file(&path, None); }
+                self.choose_midi_file(false, "", |studio, path| studio.import_midi_file(&path, None));
             }
             Some("export_midi_clip") => self.export_midi_file(false),
             Some("export_midi_all") => self.export_midi_file(true),

@@ -287,6 +287,11 @@ pub struct Studio {
     autosaved_revision: u64,
     /// A save running on a background thread.
     save_job: Option<SaveJob>,
+    file_window: Option<OpenFileWindow>,
+    /// Counts project replacements.
+    project_generation: u64,
+    /// The interrupted session that a recovered copy was just saved from.
+    session_saved_as: Option<PathBuf>,
     /// Set when the open file came from a newer Rusty: Save refuses to
     /// overwrite it (Save As still works).
     read_only: Option<String>,
@@ -1413,6 +1418,9 @@ impl Studio {
             history: ProjectHistory::new(&project),
             autosaved_revision: 0,
             save_job: None,
+            file_window: None,
+            project_generation: 0,
+            session_saved_as: None,
             read_only: None,
             recover_list: None,
             last_autosave: Instant::now(),
@@ -1807,36 +1815,6 @@ impl Studio {
                 self.error = Some(err);
                 None
             }
-        }
-    }
-
-    fn pick_path(save: bool, audio: bool) -> Option<PathBuf> {
-        let mut args = vec!["--file-selection", "--title"];
-        let title = if audio {
-            "choose an audio file"
-        } else if save {
-            "save rusty project"
-        } else {
-            "open rusty project"
-        };
-        args.push(title);
-        if audio {
-            args.push("--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff");
-        } else {
-            args.push("--file-filter=rusty projects | *.rusty");
-            if save {
-                args.extend(["--save", "--confirm-overwrite", "--filename=untitled.rusty"]);
-            }
-        }
-        let output = Command::new("zenity").args(&args).output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if name.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(name))
         }
     }
 
@@ -4992,36 +4970,65 @@ impl Studio {
             self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
-        let is_new_project = self.project_path.is_none();
-        let path = if save_as || is_new_project {
-            Self::pick_path(true, false)
-        } else {
-            self.project_path.clone()
-        };
-        let Some(chosen_path) = path else { return };
-        let path = if save_as || is_new_project {
-            match project_folder_target(&chosen_path) {
-                Ok(path) => path,
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
+        match &self.project_path {
+            Some(path) if !save_as => {
+                let path = path.clone();
+                self.save_project_to(path, None);
             }
+            _ => self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
+                Ok(path) => studio.ask_to_copy_media(path),
+                Err(error) => studio.error = Some(error),
+            }),
+        }
+    }
+
+    /// A first save or Save As asks whether to copy the media. Projects that
+    /// use template media always copy it.
+    fn ask_to_copy_media(&mut self, path: PathBuf) {
+        if let Err(error) = self.ensure_safe_save_target(&path) {
+            self.error = Some(error);
+        } else if self.must_copy_media(true) {
+            self.save_project_to(path, Some(true));
         } else {
-            chosen_path
-        };
+            self.open_file_window(
+                &[
+                    "--question",
+                    "--title=save rusty project",
+                    "--text=copy referenced media into this project's media folder?",
+                    "--ok-label=copy media",
+                    "--cancel-label=keep external links",
+                ],
+                |studio, answer| {
+                    studio.save_project_to(path, Some(matches!(answer, Answer::Confirmed(_))));
+                },
+            );
+        }
+    }
+
+    /// Save to `path`. `copy_media` is the answer for a new location, or None
+    /// when saving the current file again. A take or another save may have
+    /// started while a file window was open, so both are checked here.
+    fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.recorder.is_some() {
+            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
+            return;
+        }
+        if self.save_job.is_some() {
+            self.status = "still saving…".into();
+            return;
+        }
         if !crate::is_native_project_path(&path) {
             self.error = Some("save rusty projects with the .rusty extension.".into());
             return;
         }
-        if (save_as || is_new_project)
+        if copy_media.is_some()
             && let Err(error) = self.ensure_safe_save_target(&path)
         {
             self.error = Some(error);
             return;
         }
         self.capture_live_plugin_states(None);
-        let copy_media = self.wants_media_copy(save_as || is_new_project);
+        let copy_media = copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
         self.start_save_with_media(path, copy_media);
     }
 
@@ -5033,9 +5040,9 @@ impl Studio {
             self.error = Some("finish the active take before opening another project.".into());
             return;
         }
-        if let Some(path) = Self::pick_path(false, false) {
-            self.load_project_path(path);
-        }
+        self.choose_project_to_open(|studio, path| {
+            studio.load_project_path(path);
+        });
     }
 
     /// Loading through the File menu and through --project shares one path.
@@ -5342,6 +5349,7 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.project_generation = self.project_generation.wrapping_add(1);
         self.presets.reset_session_state();
         self.mastering = MasteringUi::default();
         self.midi_fx_editor.reset();
@@ -5719,9 +5727,8 @@ impl Studio {
                                     self.track_input_dropdown(ui, id);
                                 });
                                 if ui.button("import wav, flac or mp3…")
-                                    .help("IMPORT", "add an audio file to this track.").clicked()
-                                    && let Some(path) = Self::pick_path(false, true) {
-                                    self.session_append_audio(id, path);
+                                    .help("IMPORT", "add an audio file to this track.").clicked() {
+                                    self.choose_audio_file(move |studio, path| studio.session_append_audio(id, path));
                                 }
                                 let (label, help, enabled) = self.empty_audio_track_record_control(id);
                                 if ui.add_enabled(enabled, egui::Button::new(label))
@@ -6445,6 +6452,9 @@ impl Studio {
         // save completion checks the document revision.
         if !gesture_active {
             self.drain_decoded_pad();
+            self.poll_file_window(ctx);
+        } else if self.file_window.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Apply save results after the visible project's input and history.
         // An edit or Record action delivered on this frame belongs to it.
@@ -6530,6 +6540,7 @@ include!("studio_first_song_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");
+include!("studio_file_windows.rs");
 include!("studio_views.rs");
 include!("studio_oled.rs");
 include!("studio_browser.rs");

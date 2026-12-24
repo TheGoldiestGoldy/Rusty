@@ -748,7 +748,7 @@ impl Studio {
     /// working), so every save that still references that folder collects, and
     /// the first save always does, instead of asking. The saved file therefore
     /// never points into a folder that is not part of the project.
-    fn wants_media_copy(&self, first_save: bool) -> bool {
+    fn must_copy_media(&self, first_save: bool) -> bool {
         if let Some(root) = &self.templates_root {
             // Any template instance folder counts, including one a recovered
             // autosave names: the next start-up sweep may remove it.
@@ -760,7 +760,7 @@ impl Studio {
                 return true;
             }
         }
-        first_save && ask_copy_media_into_project()
+        false
     }
 
     fn refresh_templates(&mut self) {
@@ -916,8 +916,8 @@ impl Studio {
             Some("save") => {
                 self.pending_after_save = self.new_project_prompt.take();
                 self.save_project(false);
-                if self.save_job.is_none() {
-                    // The picker was cancelled or the save was refused.
+                if self.save_job.is_none() && self.file_window.is_none() {
+                    // The save was refused.
                     self.pending_after_save = None;
                 }
             }
@@ -1671,9 +1671,12 @@ impl Studio {
         false
     }
 
-    fn recover_session_and_save_as(&mut self, session: &StaleSession) -> bool {
-        let Some(chosen) = Self::pick_path(true, false) else { return false };
-        self.recover_session_to(session, &chosen)
+    fn recover_session_and_save_as(&mut self, session: StaleSession) {
+        self.choose_project_to_save(move |studio, chosen| {
+            if studio.recover_session_to(&session, &chosen) {
+                studio.session_saved_as = Some(session.dir);
+            }
+        });
     }
 
     fn recover_session_to(&mut self, session: &StaleSession, chosen: &Path) -> bool {
@@ -1717,6 +1720,12 @@ impl Studio {
         let now = unix_now();
         let mut action = None;
         let mut close = false;
+        if let Some(dir) = self.session_saved_as.take()
+            && let Some(saved) = self.pending_sessions.iter().position(|session| session.dir == dir)
+        {
+            index = saved;
+            action = Some("saved_as");
+        }
         let screen = ctx.content_rect().size();
         let width = (screen.x - 60.0).clamp(280.0, 734.0);
         let stacked = width < 610.0;
@@ -1824,7 +1833,11 @@ impl Studio {
             // keep their locks. Cancel and failed opens leave the row intact.
             let opened = match what {
                 "recover" => self.recover_session(&session),
-                "save_as" => self.recover_session_and_save_as(&session),
+                "save_as" => {
+                    self.recover_session_and_save_as(session.clone());
+                    false
+                }
+                "saved_as" => true,
                 "read_only" => self.open_session_read_only(&session),
                 _ => false,
             };
@@ -1973,24 +1986,16 @@ impl Studio {
             self.status = "still saving…".into();
             return;
         }
-        let target = if self.read_only.is_some() || self.project_path.is_none() {
-            let Some(chosen) = Self::pick_path(true, false) else { return };
-            match project_folder_target(&chosen) {
-                Ok(target) => target,
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
+        match &self.project_path {
+            Some(path) if self.read_only.is_none() => {
+                let path = path.clone();
+                self.save_project_to(path, Some(true));
             }
-        } else {
-            self.project_path.clone().expect("checked above")
-        };
-        if let Err(error) = self.ensure_safe_save_target(&target) {
-            self.error = Some(error);
-            return;
+            _ => self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
+                Ok(path) => studio.save_project_to(path, Some(true)),
+                Err(error) => studio.error = Some(error),
+            }),
         }
-        self.capture_live_plugin_states(None);
-        self.start_save_with_media(target, true);
     }
 
     fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
@@ -2034,19 +2039,6 @@ fn project_folder_target(chosen: &Path) -> Result<PathBuf, String> {
         parent.join(stem)
     };
     Ok(directory.join(filename))
-}
-
-fn ask_copy_media_into_project() -> bool {
-    std::process::Command::new("zenity")
-        .args([
-            "--question",
-            "--title=save rusty project",
-            "--text=copy referenced media into this project's media folder?",
-            "--ok-label=copy media",
-            "--cancel-label=keep external links",
-        ])
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]

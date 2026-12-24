@@ -148,9 +148,7 @@ impl Studio {
                 self.status = "media search cancelled".into();
             }
             Some(MissingAction::Locate(missing)) => {
-                if let Some(path) = Self::pick_path(false, true) {
-                    self.relink_missing_media(&missing, path);
-                }
+                self.choose_audio_file(move |studio, path| studio.relink_missing_media(&missing, path));
             }
             Some(MissingAction::Skip(missing)) => self.skip_missing_media(&missing),
             Some(MissingAction::Relink(missing, path)) => {
@@ -165,20 +163,29 @@ impl Studio {
     }
 
     fn search_missing_media(&mut self, missing: PathBuf) {
-        let Some(expected) = self
+        if self.missing_media_checksum(&missing).is_some() {
+            self.choose_folder("search for missing media", move |studio, root| {
+                studio.search_missing_media_in(missing, root);
+            });
+        }
+    }
+
+    fn missing_media_checksum(&mut self, missing: &Path) -> Option<crate::project_media::MediaAsset> {
+        let expected = self
             .missing_media
             .iter()
             .find(|entry| entry.path == missing)
-            .and_then(|entry| entry.expected.clone())
-        else {
+            .and_then(|entry| entry.expected.clone());
+        if expected.is_none() {
             self.error = Some(
                 "no checksum recorded. skip and reimport this file.".into(),
             );
-            return;
-        };
-        let Some(root) = pick_folder("search for missing media") else {
-            return;
-        };
+        }
+        expected
+    }
+
+    fn search_missing_media_in(&mut self, missing: PathBuf, root: PathBuf) {
+        let Some(expected) = self.missing_media_checksum(&missing) else { return };
         self.cancel_media_search();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = std::sync::Arc::clone(&cancel);
