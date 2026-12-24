@@ -2271,7 +2271,7 @@ fn dragging_a_track_header_reorders_tracks() {
         [order[1], order[2], order[0]],
         "first track moved below the third"
     );
-    assert!(studio.arrange_gesture.is_none());
+    assert!(studio.arrange_drag.gesture().is_none());
 }
 
 #[test]

@@ -11873,25 +11873,25 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
         );
     }
     assert!(
-        studio.clip_drag_origin_x.is_some(),
+        studio.arrange_drag.clip_drag_started(),
         "real clip drag captured its origin"
     );
     assert!(
-        studio.clip_drag_preview.is_some(),
+        studio.arrange_drag.move_preview().is_some(),
         "real clip drag has one preview"
     );
-    assert!(studio.clip_gesture_snap.is_some());
+    assert!(studio.arrange_drag.clip_snap().is_some());
     assert_eq!(
         studio.project, before,
         "live drag preview does not mutate the project"
     );
     step(&mut studio, vec![escape()]);
     assert!(
-        studio.clip_drag_preview.is_none(),
+        studio.arrange_drag.move_preview().is_none(),
         "Escape releases the drag preview"
     );
-    assert!(studio.clip_drag_origin_x.is_none());
-    assert!(studio.clip_gesture_snap.is_none());
+    assert!(!studio.arrange_drag.clip_drag_started());
+    assert!(studio.arrange_drag.clip_snap().is_none());
     assert_eq!(studio.project, before);
     assert_eq!(
         studio.history.undo_len(),
@@ -11908,7 +11908,7 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
     let continued = Pos2::new(drag_to.x + 48.0, drag_to.y);
     step(&mut studio, vec![egui::Event::PointerMoved(continued)]);
     assert!(
-        studio.clip_drag_preview.is_none(),
+        studio.arrange_drag.move_preview().is_none(),
         "cancelled drag stays cancelled"
     );
     assert_eq!(studio.project, before);
@@ -11928,7 +11928,7 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
         );
     }
     assert!(
-        studio.clip_drag_preview.is_some(),
+        studio.arrange_drag.move_preview().is_some(),
         "second real drag previews"
     );
     step(&mut studio, vec![button(target, false)]);

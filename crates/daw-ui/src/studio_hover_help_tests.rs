@@ -295,8 +295,8 @@ fn top_bar_meter_shows_left_and_right() {
         "master output peak, left and right: l -6.0 dBFS, r silent."
     );
     // Without a driver both meters stay idle and the scope is flat.
-    assert!(studio.master_meters_idle());
-    assert!(studio.scope_samples.is_empty());
-    studio.master_meter_right.update(0.7, 0.016);
-    assert_eq!(studio.master_meter_mono(), studio.master_meter_right);
+    assert!(studio.meters.master_idle());
+    assert!(studio.meters.scope().is_empty());
+    studio.meters.master_right_mut().update(0.7, 0.016);
+    assert_eq!(studio.meters.master_mono(), studio.meters.master().1);
 }

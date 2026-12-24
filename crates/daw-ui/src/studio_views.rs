@@ -834,14 +834,9 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
     {
         return false;
     }
-    !(studio.arrange_gesture.is_some()
-        || studio.ruler_gesture.is_some()
-        || studio.clip_drag_preview.is_some()
-        || studio.clip_resize_drag.is_some()
-        || studio.clip_gesture_snap.is_some()
+    !(studio.arrange_drag.is_dragging()
         || studio.piano_note_drag.is_some()
         || studio.automation_drag.is_some()
-        || studio.crossfade_drag.is_some()
         || midi_lane_drag_active(ctx))
 }
 
@@ -1284,7 +1279,7 @@ impl Studio {
                         let dt = ui.input(|i| i.stable_dt);
                         let (peak_left, peak_right) = self.update_master_meters(dt);
                         // Motion rule FX-09: no repaints while stopped and silent.
-                        let live = self.playing || !self.master_meters_idle();
+                        let live = self.playing || !self.meters.master_idle();
                         if live {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                         }
@@ -1299,7 +1294,7 @@ impl Studio {
                         // the meter; "out l/r · peak" ran past the window edge.
                         eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
                         let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
-                        for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
+                        for (row, meter, letter) in [(0.0, self.meters.master().0, "L"), (1.0, self.meters.master().1, "R")] {
                             let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
                             eg_segment_meter(&painter, rect, meter, 30, false);
                             painter.text(Pos2::new(meter_rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER,
@@ -1314,7 +1309,7 @@ impl Studio {
                         let painter = ui.painter_at(scope_rect.expand(2.0));
                         // Live master waveform; a flat centre line when stopped and silent.
                         self.refresh_master_scope(scope_rect.width().round() as usize, live);
-                        eg_scope(&painter, scope_rect, &self.scope_samples);
+                        eg_scope(&painter, scope_rect, self.meters.scope());
                         eg_scanlines(&painter, scope_rect);
                         scope_response.help("SCOPE", "master output waveform, live.");
                         self.hover_help_slot(ui);
@@ -2439,7 +2434,7 @@ impl Studio {
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut drop_move = None;
-        let move_preview = self.clip_drag_preview.map_or(0.0, |(id, delta)| {
+        let move_preview = self.arrange_drag.move_preview().map_or(0.0, |(id, delta)| {
             if self.arrangement_clip_selected(id) {
                 self.arrangement_move_delta(delta) as f32 / PPQ as f32 * self.zoom
             } else {
@@ -2465,11 +2460,11 @@ impl Studio {
         let mut fold_toggle = None;
         let mut band_start: Option<Pos2> = None;
         let mut gesture_done: Option<GestureDone> = None;
-        let gesture = self.arrange_gesture.clone();
+        let gesture = self.arrange_drag.gesture().cloned();
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
-        let master_meter = self.master_meter_mono();
+        let master_meter = self.meters.master_mono();
         let lane_labels: Vec<Vec<_>> = self
             .project
             .tracks
@@ -2518,10 +2513,10 @@ impl Studio {
         let live_plugin_controls = &self.live_plugin_controls;
         let live_plugin_runtimes = &self.live_plugin_runtimes;
         let ruler_before = (self.project.arrangement_loop, self.project.punch_range);
-        let ruler_snap = self.ruler_gesture.map_or_else(
-            || self.arrange_gesture_snap(0.0, 0.0),
-            |gesture| gesture.snap,
-        );
+        let ruler_snap = self
+            .arrange_drag
+            .ruler_snap()
+            .unwrap_or_else(|| self.arrange_gesture_snap(0.0, 0.0));
         let ruler_bar_ticks = self.bar_ticks();
         let mut loop_edit = None;
         let mut punch_edit = None;
@@ -2534,16 +2529,9 @@ impl Studio {
         // the lane loop inside the scroll closure.
         let automation_selected_snapshot = self.automation_selected.clone();
         let tempo_map = &self.project.tempo_map;
-        ui.input(|input| {
-            if input.pointer.primary_pressed() {
-                self.arrangement_plain_press = input.modifiers == egui::Modifiers::NONE;
-            }
-            if input.modifiers != egui::Modifiers::NONE || input.pointer.secondary_down() {
-                self.arrangement_plain_press = false;
-            }
-        });
-        let plain_click = self.arrangement_plain_press;
-        let meters = self.track_meters.clone();
+        ui.input(|input| self.arrange_drag.note_pointer(input));
+        let plain_click = self.arrange_drag.plain_press();
+        let meters = &self.meters;
         let mut zoom_result: Option<(f32, f32)> = None;
         let mut follow_scroll: Option<f32> = None;
         let mut last_viewport: Option<(f32, f32)> = None;
@@ -2727,7 +2715,7 @@ impl Studio {
                     if lane_response.drag_started_by(egui::PointerButton::Primary) {
                         self.pending_empty_lane_seek = None;
                         let press = ui.input(|input| input.pointer.press_origin());
-                        let plain_drag = self.arrangement_plain_press
+                        let plain_drag = self.arrange_drag.plain_press()
                             && ui.input(|input| {
                                 !input.modifiers.shift && !input.modifiers.command && !input.modifiers.alt
                             });
@@ -2742,8 +2730,8 @@ impl Studio {
                                 self.selected_clip,
                                 &self.arrangement_selection,
                                 move_preview,
-                                self.clip_resize_preview,
-                                self.clip_resize_drag,
+                                self.arrange_drag.resize_preview(),
+                                self.arrange_drag.resize_edge(),
                             )
                         });
                         if kind == TrackKind::Midi
@@ -2844,8 +2832,8 @@ impl Studio {
                                 self.selected_clip,
                                 &self.arrangement_selection,
                                 move_preview,
-                                self.clip_resize_preview,
-                                self.clip_resize_drag,
+                                self.arrange_drag.resize_preview(),
+                                self.arrange_drag.resize_edge(),
                             );
                             if !over_clip {
                                 clicked_empty_lane = true;
@@ -3091,7 +3079,7 @@ impl Studio {
                         Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
                         Pos2::new(head_rect.right() - 6.0, row_y + row_h - 8.0));
                     eg_segment_meter(&painter, meter_rect,
-                        meters.get(&track.id).copied().unwrap_or_default(), 12, true);
+                        meters.track(track.id), 12, true);
                     help_at(ui, meter_rect.expand2(Vec2::new(3.0, 0.0)), "TRACK METER", "level of this track after its fader.");
                     let picker = Rect::from_min_size(row_rect.min + Vec2::new(12.0, row_h - 21.0), Vec2::new(145.0, 18.0));
                     if !recording {
@@ -3137,10 +3125,7 @@ impl Studio {
                         let full_width = (duration * self.zoom).max(14.0);
                         let is_selected = is_clip_selected(clip.id);
                         let preview_delta = if is_selected { move_preview } else { 0.0 };
-                        let trim_preview = self.clip_resize_preview
-                            .filter(|(id,_)| *id == clip.id)
-                            .zip(self.clip_resize_drag)
-                            .map(|((_, delta), edge)| (edge, delta));
+                        let trim_preview = self.arrange_drag.trim_preview_for(clip.id);
                         let (preview_left, shown_width) = clip_preview_bounds(
                             start_x, full_width, preview_delta, trim_preview, 14.0);
                         let x = preview_left.max(canvas.left() + TRACK_HEADER_W);
@@ -3319,43 +3304,29 @@ impl Studio {
                             if let Some(pos) = pointer {
                                 let delta = response.total_drag_delta().map_or(0.0, |d| d.x);
                                 let press_x = pos.x - delta;
-                                self.clip_drag_origin_x = Some(press_x);
-                                self.clip_gesture_snap = Some(EditGestureSnap {
+                                let snap = EditGestureSnap {
                                     grid: effective_grid, enabled: self.snap, px_per_quarter: self.zoom,
                                     scroll_x: viewport.min.x, time_origin_x: canvas.left() + TRACK_HEADER_W,
-                                });
+                                };
                                 let dl = (press_x - clip_rect.left()).abs();
                                 let dr = (press_x - clip_rect.right()).abs();
-                                self.clip_resize_drag = (dl.min(dr) <= edge_width).then_some({
+                                let edge = (dl.min(dr) <= edge_width).then_some({
                                     if dl <= dr { ClipTrimEdge::Left }
                                     else { ClipTrimEdge::Right }
                                 });
+                                self.arrange_drag.start_clip(press_x, snap, edge);
                             }
                             drag_selection = Some((track.id, clip.id,
-                                self.clip_resize_drag.is_none() && is_selected));
+                                self.arrange_drag.resize_edge().is_none() && is_selected));
                         }
                         if response.dragged_by(egui::PointerButton::Primary) {
                             let delta = response.total_drag_delta().map_or(0.0, |d| d.x);
-                            if self.clip_resize_drag.is_some() {
-                                self.clip_resize_preview = Some((clip.id, delta));
-                            } else {
-                                self.clip_drag_preview = Some((clip.id, delta));
-                            }
+                            self.arrange_drag.drag_clip(clip.id, delta);
                         }
                         if response.drag_stopped_by(egui::PointerButton::Primary) {
-                            let released_delta = pointer.zip(self.clip_drag_origin_x.take())
-                                .map(|(pos, origin)| pos.x - origin);
-                            let resize_preview_for_clip = self.clip_resize_preview
-                                .is_some_and(|(id, _)| id == clip.id);
-                            if let Some(edge) = self.clip_resize_drag
-                                .filter(|_| resize_preview_for_clip)
-                            {
-                                drop_trim = self.clip_resize_preview.take()
-                                    .map(|(id, delta)| (id, edge, released_delta.unwrap_or(delta)));
-                                self.clip_resize_drag = None;
-                            } else {
-                                drop_move = self.clip_drag_preview.take()
-                                    .map(|(id, delta)| (id, released_delta.unwrap_or(delta)));
+                            match self.arrange_drag.release_clip(clip.id, pointer.map(|pos| pos.x)) {
+                                ClipRelease::Trim(trim) => drop_trim = trim,
+                                ClipRelease::Move(moved) => drop_move = moved,
                             }
                         }
                         // The clip itself covers most of the lane. Give it
@@ -3460,7 +3431,7 @@ impl Studio {
                         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
                         .help("CROSSFADE", "drag to set or change the crossfade length. it ends at the overlap's end.");
                     if response.drag_started_by(egui::PointerButton::Primary) {
-                        self.crossfade_drag = Some(*clip_id);
+                        self.arrange_drag.start_crossfade(*clip_id);
                     }
                     if response.dragged_by(egui::PointerButton::Primary)
                         && let Some(pos) = response.interact_pointer_pos() {
@@ -3480,7 +3451,7 @@ impl Studio {
                         }
                     }
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
-                        self.crossfade_drag = None;
+                        self.arrange_drag.end_crossfade();
                         crossfade_commit = true;
                     }
                 }
@@ -4203,19 +4174,14 @@ impl Studio {
                 };
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.arrangement_loop, ruler_rect, lanes_left, ruler_snap.px_per_quarter,
-                    snap_beat, adjacent_beat, &mut self.loop_drag, false, !recording);
+                    snap_beat, adjacent_beat, self.arrange_drag.loop_drag_mut(), false, !recording);
                 loop_edit = next_loop;
                 loop_finished = finished;
                 let punch_ruler = ruler_rect.translate(Vec2::new(0.0, TIMELINE_TOP - LOOP_ZONE_H));
                 (punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.punch_range, punch_ruler, lanes_left, ruler_snap.px_per_quarter,
-                    snap_beat, adjacent_beat, &mut self.punch_drag, true, !recording);
-                // Freeze the snap from the frame a bracket drag begins until it ends.
-                if self.loop_drag.is_some() || self.punch_drag.is_some() {
-                    self.ruler_gesture.get_or_insert(RulerGesture { snap: ruler_snap, before: ruler_before });
-                } else {
-                    self.ruler_gesture = None;
-                }
+                    snap_beat, adjacent_beat, self.arrange_drag.punch_drag_mut(), true, !recording);
+                self.arrange_drag.sync_ruler(RulerGesture { snap: ruler_snap, before: ruler_before });
                 if show_tempo {
                     let lane = Rect::from_min_size(
                         Pos2::new(canvas.left(), ruler_selection_bottom),
@@ -4368,16 +4334,14 @@ impl Studio {
         if run_delete_time {
             self.delete_time_selection();
         }
-        if self.ruler_gesture.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if let Some(gesture) = self.ruler_gesture.take() {
-                let before = (self.project.arrangement_loop, self.project.punch_range);
-                (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
-                if before != (self.project.arrangement_loop, self.project.punch_range) {
-                    self.note_recording_plan_changed();
-                }
+        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && let Some(gesture) = self.arrange_drag.cancel_ruler()
+        {
+            let before = (self.project.arrangement_loop, self.project.punch_range);
+            (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
+            if before != (self.project.arrangement_loop, self.project.punch_range) {
+                self.note_recording_plan_changed();
             }
-            self.loop_drag = None;
-            self.punch_drag = None;
             loop_edit = None;
             punch_edit = None;
             loop_finished = false;
@@ -4456,8 +4420,7 @@ impl Studio {
             data.get_temp::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN))
                 .is_some()
         });
-        let zoom_result = if self.clip_gesture_snap.is_some()
-            || self.ruler_gesture.is_some()
+        let zoom_result = if self.arrange_drag.timing_drag_active()
             || tempo_dragging
             || midi_lane_drag_active(ui.ctx())
         {
@@ -4493,11 +4456,11 @@ impl Studio {
         }
         match gesture_done {
             Some(GestureDone::Move(ids, index)) => {
-                self.arrange_gesture = None;
+                self.arrange_drag.end_gesture();
                 self.finish_track_move(&ids, index);
             }
             Some(GestureDone::Band(tracks, clips)) => {
-                self.arrange_gesture = None;
+                self.arrange_drag.end_gesture();
                 let add = ui.input(|input| input.modifiers.shift || input.modifiers.command);
                 self.finish_band_selection(tracks, clips, add);
             }
@@ -4516,17 +4479,18 @@ impl Studio {
                 vec![id]
             };
             moving.dedup();
-            self.arrange_gesture = Some(ArrangeGesture::MoveTracks(moving));
+            self.arrange_drag
+                .start_gesture(ArrangeGesture::MoveTracks(moving));
         } else if let Some(origin) = band_start
-            && self.clip_drag_preview.is_none()
-            && self.clip_resize_drag.is_none()
+            && !self.arrange_drag.clip_claims_pointer()
         {
-            self.arrange_gesture = Some(ArrangeGesture::Band(origin));
+            self.arrange_drag
+                .start_gesture(ArrangeGesture::Band(origin));
         }
-        if self.arrange_gesture.is_some()
+        if self.arrange_drag.gesture().is_some()
             && !ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released())
         {
-            self.arrange_gesture = None; // released outside, or Escape
+            self.arrange_drag.end_gesture(); // released outside, or Escape
         }
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
             self.status = "stop to change input".into();
@@ -4608,7 +4572,7 @@ impl Studio {
             self.move_arrangement_selection(self.arrangement_move_delta(delta));
         }
         if gesture_done {
-            self.clip_gesture_snap = None;
+            self.arrange_drag.release_clip_snap();
         }
         if let Some(frame) = seek_to {
             self.seek_to_frame(frame);

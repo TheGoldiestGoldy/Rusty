@@ -418,6 +418,10 @@ use studio_plugin_editors::*;
 mod studio_editing;
 use studio_editing::*;
 
+#[path = "studio_arrange_drag.rs"]
+mod studio_arrange_drag;
+use studio_arrange_drag::*;
+
 #[path = "studio_library_dnd.rs"]
 mod studio_library_dnd;
 use studio_library_dnd::*;
@@ -883,27 +887,9 @@ pub struct Studio {
     media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
-    /// Master output meters (left / right), fed by the engine's per-channel
-    /// block peaks.
-    master_meter_left: EgMeter,
-    master_meter_right: EgMeter,
-    /// Per-track meters fed by engine node peaks.
-    track_meters: HashMap<u64, EgMeter>,
-    /// Per-track RMS meters fed by the engine's node RMS.
-    track_rms_meters: HashMap<u64, EgMeter>,
-    /// Tracks whose meter has latched a clip since the LED was clicked.
-    track_clips: HashSet<u64>,
+    meters: studio_meters::MeterState,
     /// Show each mixer strip's input/inserts/output/sends sections.
     mixer_sections_open: bool,
-    /// Master output has latched a clip (sample or true peak at 0 dBFS).
-    master_clip: bool,
-    /// Latest live master loudness and true peak from the engine.
-    master_loudness: daw_engine::MasterLoudness,
-    meters_need_repaint: bool,
-    /// Newest master scope samples read from the engine ring (reused).
-    scope_buffer: Vec<f32>,
-    /// `scope_buffer` resampled to the scope's width (reused).
-    scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
     #[cfg(feature = "native-pipewire")]
@@ -1106,7 +1092,7 @@ pub struct Studio {
     /// A live graph swap was sent and not yet adopted; the playhead display
     /// rebases at its swap point once it is.
     live_swap_pending: bool,
-    arrangement_plain_press: bool,
+    arrange_drag: ArrangeDrag,
     playing: bool,
     watchdog_last_callbacks: u64,
     watchdog_last_change: Instant,
@@ -1127,8 +1113,6 @@ pub struct Studio {
     /// Last rendered horizontal viewport of the Arrangement lane content:
     /// (scroll offset, visible width). The overview strip reads it next frame.
     arrangement_viewport: Option<(f32, f32)>,
-    /// Incoming clip whose crossfade handle is being dragged.
-    crossfade_drag: Option<u64>,
     track_delete: Option<u64>,
     clip_delete: Option<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
@@ -1167,14 +1151,7 @@ pub struct Studio {
     piano_velocity_colors: bool,
     piano_show_ghosts: bool,
     piano_ghost_tracks: Option<BTreeSet<u64>>,
-    piano_lane: PianoLane,
-    piano_lane_height: f32,
-    piano_lane_draw: bool,
-    piano_lane_gesture: Option<(u64, LaneGesture)>,
-    piano_cc_custom: u8,
-    piano_vel_set: u8,
-    piano_vel_random: (u8, u8),
-    piano_vel_seed: u64,
+    piano_lanes: PianoLaneState,
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
@@ -1257,20 +1234,10 @@ pub struct Studio {
     warp_marker_drag: Option<WarpMarkerDrag>,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
     detail_rect: Rect,
-    /// Track move or rubber band in progress on the Arrangement.
-    arrange_gesture: Option<ArrangeGesture>,
     folded_arrangement_groups: HashSet<u64>,
-    clip_drag_preview: Option<(u64, f32)>,
-    clip_drag_origin_x: Option<f32>,
-    /// Snap parameters frozen when the current clip move or trim started.
-    clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
     /// A wheel or key zoom that arrived during a timing drag, applied after it.
     queued_arrange_zoom: Option<(f32, f32)>,
     queued_piano_zoom: Option<(f32, f32)>,
-    /// Loop or punch bracket drag in progress (frozen snap, original brackets).
-    ruler_gesture: Option<RulerGesture>,
-    clip_resize_drag: Option<ClipTrimEdge>,
-    clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
     /// A copied channel (track). Paste always makes a new channel.
     channel_clipboard: Option<ChannelClipboard>,
@@ -1287,9 +1254,6 @@ pub struct Studio {
     /// back into project frames for the playhead.
     play_project_start: u64,
     display_loop: Option<(u64, u64)>,
-    /// Loop bracket drag on the ruler: (anchor beat, current beat).
-    loop_drag: Option<LoopDrag>,
-    punch_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
     /// Global automation ARM (190): armed and playing, knob moves write into
@@ -1966,17 +1930,8 @@ impl Studio {
             media_search_results: Vec::new(),
             driver: None,
             parked_driver: None,
-            master_meter_left: EgMeter::default(),
-            master_meter_right: EgMeter::default(),
-            track_meters: HashMap::new(),
-            track_rms_meters: HashMap::new(),
-            track_clips: HashSet::new(),
+            meters: Default::default(),
             mixer_sections_open: true,
-            master_clip: false,
-            master_loudness: daw_engine::MasterLoudness::default(),
-            meters_need_repaint: false,
-            scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
-            scope_samples: Vec::with_capacity(512),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
@@ -2109,7 +2064,7 @@ impl Studio {
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
-            arrangement_plain_press: false,
+            arrange_drag: ArrangeDrag::default(),
             playing: false,
             watchdog_last_callbacks: 0,
             watchdog_last_change: Instant::now(),
@@ -2132,7 +2087,6 @@ impl Studio {
             time_selection: None,
             follow_playhead: false,
             arrangement_viewport: None,
-            crossfade_drag: None,
             track_delete: None,
             clip_delete: None,
             slice_dialog: None,
@@ -2163,14 +2117,7 @@ impl Studio {
             piano_velocity_colors: false,
             piano_show_ghosts: false,
             piano_ghost_tracks: None,
-            piano_lane: PianoLane::Velocity,
-            piano_lane_height: LANE_HEIGHT_DEFAULT,
-            piano_lane_draw: false,
-            piano_lane_gesture: None,
-            piano_cc_custom: 74,
-            piano_vel_set: 100,
-            piano_vel_random: (60, 120),
-            piano_vel_seed: 1,
+            piano_lanes: PianoLaneState::default(),
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
@@ -2242,16 +2189,9 @@ impl Studio {
             warp_marker_selected: None,
             warp_marker_drag: None,
             detail_rect: Rect::NOTHING,
-            arrange_gesture: None,
             folded_arrangement_groups: HashSet::new(),
-            clip_drag_preview: None,
-            clip_drag_origin_x: None,
-            clip_gesture_snap: None,
             queued_arrange_zoom: None,
             queued_piano_zoom: None,
-            ruler_gesture: None,
-            clip_resize_drag: None,
-            clip_resize_preview: None,
             clip_clipboard: Vec::new(),
             channel_clipboard: None,
             edit_focus: EditFocus::Clips,
@@ -2261,8 +2201,6 @@ impl Studio {
             precision_graph_builds: 0,
             display_loop: None,
             play_project_start: 0,
-            loop_drag: None,
-            punch_drag: None,
             automation_drag: None,
             automation_armed: false,
             automation_record_mode,
@@ -3871,7 +3809,7 @@ impl Studio {
                                 capture: Arc::clone(&self.pipewire.capture),
                                 channels: pipewire_track_channels(&self.pipewire, track),
                                 cursor: self.pipewire.capture.monitor().next_index(),
-                                fallback_cursor: monitor.next_index(),
+                                fallback_cursor: monitor.clocked_cursor(self.buffer_frames),
                                 fallback: monitor,
                             }
                         } else {
@@ -5854,26 +5792,16 @@ impl Studio {
         self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;
-        self.arrange_gesture = None;
-        self.ruler_gesture = None;
-        self.loop_drag = None;
-        self.punch_drag = None;
-        self.clip_drag_preview = None;
-        self.clip_drag_origin_x = None;
-        self.clip_gesture_snap = None;
-        self.clip_resize_drag = None;
-        self.clip_resize_preview = None;
+        self.arrange_drag.reset_for_project();
         self.queued_arrange_zoom = None;
         // Release can arrive in the replacement project, where a new clip
         // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
-        self.piano_lane_gesture = None;
+        self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
         self.warp_marker_selected = None;
         self.warp_marker_drag = None;
-        self.arrangement_plain_press = false;
-        self.crossfade_drag = None;
         self.time_selection = None;
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;
@@ -5885,13 +5813,7 @@ impl Studio {
         // is current, so the old job is dropped with its receiver. Its WAV
         // stays in Music/Rusty Plugin Renders; it is never added here.
         self.plugin_job = None;
-        self.track_meters.clear();
-        self.track_rms_meters.clear();
-        self.track_clips.clear();
-        self.master_meter_left = EgMeter::default();
-        self.master_meter_right = EgMeter::default();
-        self.master_clip = false;
-        self.scope_samples.clear();
+        self.meters.reset_for_project();
         self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
         self.track_rename = None;
@@ -6650,9 +6572,8 @@ impl Studio {
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
         self.midi_map.learn_shortcut(ctx);
-        self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
-        if self.meters_need_repaint {
+        if self.meters.needs_repaint() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.push_master_monitor();
@@ -7021,8 +6942,8 @@ impl Studio {
         if escaped && self.piano_note_drag.take().is_some() {
             self.status = "note edit canceled".into();
         }
-        if escaped && self.clip_drag_origin_x.is_some() {
-            self.cancel_clip_gesture();
+        if escaped && self.arrange_drag.clip_drag_started() {
+            self.arrange_drag.cancel_clip();
             // End egui's own drag too, or the held button re-creates the preview.
             ctx.stop_dragging();
             self.status = "move canceled".into();
@@ -7031,8 +6952,8 @@ impl Studio {
             // A tempo drag whose point stopped being interactive never reaches
             // its own stop handler; never leave its frozen snap behind.
             ctx.data_mut(clear_tempo_drag_freeze);
-            self.cancel_clip_gesture();
-            self.piano_lane_gesture = None;
+            self.arrange_drag.cancel_clip();
+            self.piano_lanes.cancel_gesture();
             self.piano_rubber = None;
             self.piano_note_drag = None;
         }

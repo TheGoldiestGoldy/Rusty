@@ -921,7 +921,7 @@ impl Studio {
         let latency_frames = chain_latency_frames(effects, self.sample_rate);
         let latency_ms = latency_frames as f32 * 1000.0 / self.sample_rate.max(1) as f32;
         if target.is_master() {
-            let loudness = self.master_loudness;
+            let loudness = self.meters.loudness();
             let true_peak = if loudness.true_peak > 0.0 {
                 format!("{:.1} dB", 20.0 * loudness.true_peak.log10())
             } else {
