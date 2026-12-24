@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the tests on a computer that has a sound card, as CI does without one.
+
+    python3 scripts/test-local.py                    # the whole workspace
+    python3 scripts/test-local.py -p daw-ui          # one crate
+    python3 scripts/test-local.py -p daw-ui -- midi  # only tests named so
+
+It builds once and runs up to three test programs side by side, on a private
+X server and without access to sound devices or the desktop's sound server.
+Tests with a time limit can miss it under this load, so each failure runs once
+more alone; only a test that fails twice counts. Needs bubblewrap and Xvfb.
+
+On a computer whose worktrees share ~/.cache/rusty-build, it uses that folder
+and holds its lock throughout, so no other build can swap the programs.
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SHARED = Path.home() / ".cache/rusty-build"
+ENV = {
+    **os.environ,
+    "RUST_MIN_STACK": "16777216",
+    "RUSTY_REQUIRE_X11_TEST": "1",
+    "RUSTY_EDITOR_TEST_USE_DISPLAY": "1",
+}
+QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
+
+
+def build(arguments):
+    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+    done = subprocess.run([*command, *arguments], cwd=ROOT, env=ENV, stdout=subprocess.PIPE, text=True)
+    if done.returncode:
+        sys.exit(done.returncode)
+    programs = []
+    for line in done.stdout.splitlines():
+        message = json.loads(line)
+        if message["reason"] == "compiler-artifact" and message["profile"]["test"] and message["executable"]:
+            programs.append((message["executable"], str(Path(message["manifest_path"]).parent)))
+    return programs
+
+
+def run(program, *arguments):
+    executable, folder = program
+    # Its own X server: a client that quits must not reset another's.
+    command = [*QUIET, "xvfb-run", "-a", executable, *arguments]
+    with tempfile.TemporaryFile() as output:
+        code = subprocess.run(
+            command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
+        ).returncode
+        output.seek(0)
+        return code, output.read().decode(errors="replace")
+
+
+def main():
+    arguments = sys.argv[1:]
+    if {"-h", "--help"} & set(arguments):
+        sys.exit(__doc__)
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    packages, filters = arguments[:split] or ["--workspace"], arguments[split + 1 :]
+    if SHARED.is_dir():
+        lock = open(SHARED / "build.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ENV.update(CARGO_TARGET_DIR=str(SHARED / "target"), CARGO_INCREMENTAL="0")
+        # Another worktree may have built newer files into the shared folder.
+        for source in ROOT.glob("crates/**/*.rs"):
+            source.touch()
+    programs = build(packages)
+    # Start with the longest.
+    programs.sort(key=lambda program: "/daw_ui-" not in program[0])
+    passed, broken = 0, []
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(lambda program: run(program, *filters), programs))
+    for program, (code, output) in zip(programs, results):
+        passed += sum(map(int, re.findall(r"^test result: .*?(\d+) passed", output, re.M)))
+        if not code:
+            continue
+        failed = re.findall(r"^test (\S+) (?:- should panic )?\.\.\. FAILED", output, re.M)
+        if not failed:
+            broken.append(program[0])
+            print(output[-3000:])
+        for name in failed:
+            again, output = run(program, "--exact", name)
+            if again or "1 passed" not in output:
+                broken.append(name)
+                print(output[-3000:])
+            else:
+                passed += 1
+                print(f"passed alone: {name}")
+    if packages == ["--workspace"] and not filters:
+        if subprocess.run(["cargo", "test", "--locked", "--doc", "--workspace", "-q"], cwd=ROOT, env=ENV).returncode:
+            broken.append("documentation tests")
+    print(f"{passed} passed, {len(broken)} failed", *broken, sep="\n  ")
+    sys.exit(bool(broken))
+
+
+if __name__ == "__main__":
+    main()
