@@ -517,6 +517,107 @@ fn a_session_take_starts_once_while_automation_moves_a_running_plugin() {
     assert!(ran);
 }
 
+/// A generic state-dirty notice has no origin. A plug-in can send it for
+/// automation or an opaque preset, so one conservative replacement is
+/// permitted; it must not cancel, duplicate or keep restarting the take.
+fn automated_notice_frame(studio: &mut Studio, ctx: &egui::Context) {
+    for runtime in studio.live_plugin_runtimes.values() {
+        runtime.control.mark_state_dirty();
+    }
+    std::thread::sleep(Duration::from_millis(2));
+    studio.poll_native_plugin_edits();
+    studio.poll_publication_live_rebuild();
+    studio.poll_plugin_starts(ctx);
+}
+
+#[test]
+fn a_generic_state_notice_during_automation_restarts_at_most_once_and_keeps_the_take() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let ctx = egui::Context::default();
+        let mut studio = playing_studio(&folder, &clap);
+        let original_automation = studio.project.tracks[0].automation.clone();
+        let tempo = studio.project.tempo_map.clone();
+        let ticket = studio.session_record_ticket;
+        let playback = studio.playback_instance;
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        assert!(studio.plugin_starts.pending().is_some());
+        wait_until("the worker never started", || folder.pids().len() == 2);
+
+        // The fixture's Level (7) is automated. Mode (21) is a separate,
+        // manually movable and persisted stepped value.
+        let old_control = studio.plugin_control(1, 0).unwrap();
+        assert!(old_control.set_param(21, 2.0 / 3.0));
+        studio.wait_for_param_echo(&old_control);
+        let state_mode = |bytes: &[u8]| f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        wait_until("the manual Mode never reached the old worker", || {
+            old_control
+                .capture_state(Duration::from_secs(2))
+                .is_ok_and(|bytes| state_mode(&bytes) == 2.0)
+        });
+        for _ in 0..10 {
+            automated_notice_frame(&mut studio, &ctx);
+        }
+        let before = studio.project.tracks[0].live_inserts[0].state.clone();
+        wait_until("automation never moved the plug-in", || {
+            studio.capture_live_plugin_states(None);
+            studio.project.tracks[0].live_inserts[0].state != before
+        });
+        folder.release();
+        wait_until("the take never started", || {
+            automated_notice_frame(&mut studio, &ctx);
+            studio.midi_take.is_some()
+        });
+        assert_eq!(folder.pids().len(), 3, "one conservative replacement");
+        assert_eq!(studio.session_record_ticket, ticket + 1);
+        assert_eq!(studio.playback_instance, playback + 1);
+        assert!(studio.plugin_starts.pending().is_none());
+        let target = studio.session_record_target.unwrap();
+        assert_eq!((target.track, target.scene), (2, 30));
+        let take = studio.midi_take.as_ref().unwrap();
+        assert_eq!(take.track_id, 2);
+        assert_eq!(take.tempo_map, tempo);
+        let start = take.start_tick;
+
+        // Continue reporting generic notices after the request ran. They
+        // must not queue a fresh take or restart its running worker.
+        for _ in 0..30 {
+            automated_notice_frame(&mut studio, &ctx);
+        }
+        assert_eq!(folder.pids().len(), 3);
+        assert_eq!(studio.session_record_ticket, ticket + 1);
+        assert_eq!(studio.playback_instance, playback + 1);
+        assert_eq!(studio.midi_take.as_ref().unwrap().start_tick, start);
+        assert!(studio.plugin_starts.pending().is_none());
+        assert_eq!(studio.project.tracks[0].automation, original_automation);
+        let saved = studio.project.tracks[0].live_inserts[0]
+            .state
+            .as_ref()
+            .unwrap()
+            .decode(FORMAT_CLAP)
+            .unwrap();
+        assert_eq!(state_mode(&saved), 2.0, "manual Mode in saved project");
+        let new_control = studio.plugin_control(1, 0).unwrap();
+        let expected_level = saved_level(&studio.project.tracks[0].live_inserts[0]).unwrap();
+        wait_until("replacement did not inherit captured state", || {
+            new_control
+                .capture_state(Duration::from_secs(2))
+                .is_ok_and(|bytes| {
+                    state_mode(&bytes) == 2.0
+                        && ((f64::from_le_bytes(bytes[..8].try_into().unwrap()) + 1.0) / 2.0
+                            - expected_level)
+                            .abs()
+                            < 0.01
+                })
+        });
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        studio.cancel_session_take();
+    });
+    assert!(ran);
+}
+
 #[test]
 fn a_live_edit_keeps_the_sound_until_its_plugin_is_ready() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
