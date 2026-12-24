@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
-use crate::studio::test_cpu::thread_cpu_time;
+use crate::studio::test_cpu::BlockingClock;
 
 /// Record a committed project state the way one app frame does.
 fn observe_swap(studio: &mut Studio) {
@@ -13188,10 +13188,10 @@ fn full_frame_desktop_os_drop_batches_midi_and_audio_through_bounded_classifier(
             ..Default::default()
         },
     ];
-    let started = thread_cpu_time();
+    let clock = BlockingClock::start();
     studio.midi_last_scan = Some(Instant::now());
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut studio, ctx, &mut frame));
-    let spent = thread_cpu_time() - started;
+    let spent = clock.elapsed();
     assert!(
         spent < Duration::from_millis(400),
         "desktop drop frame blocked: {spent:?}"
@@ -13268,10 +13268,10 @@ fn full_frame_desktop_os_drop_rejects_oversize_without_blocking() {
             ..Default::default()
         })
         .collect();
-    let started = thread_cpu_time();
+    let clock = BlockingClock::start();
     studio.midi_last_scan = Some(Instant::now());
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut studio, ctx, &mut frame));
-    let spent = thread_cpu_time() - started;
+    let spent = clock.elapsed();
     assert!(
         spent < Duration::from_millis(500),
         "oversize drop frame blocked: {spent:?}"
@@ -13490,11 +13490,11 @@ fn full_frame_sampler_base_drop_stays_unchanged_until_blocked_classifier_release
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = thread_cpu_time();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(base_pos))
     });
-    assert!(thread_cpu_time() - started < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(
         studio.project, before,
         "sampler base drop cannot mutate before classification"
@@ -13566,11 +13566,11 @@ fn full_frame_sampler_zone_drop_stays_unchanged_until_blocked_classifier_release
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = thread_cpu_time();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(zone_pos))
     });
-    assert!(thread_cpu_time() - started < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(
         studio.project, before,
         "sampler zone drop cannot mutate before classification"
@@ -14151,11 +14151,11 @@ fn full_frame_visible_pad_drop_is_nonblocking_and_targets_the_pad() {
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = thread_cpu_time();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(center))
     });
-    assert!(thread_cpu_time() - started < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
     assert_eq!(pad_sample(&studio, track, 3), old_pad);
     assert_eq!(
