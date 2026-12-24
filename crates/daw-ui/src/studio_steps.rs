@@ -1086,7 +1086,9 @@ impl Studio {
                         _ => None,
                     };
                     let Some((pos, released)) = pos else { continue };
-                    if first < last {
+                    // Capture still receives movement and release outside the viewport.
+                    // Paint only rows under the visible part of the canvas.
+                    if first < last && (press_rect.top()..press_rect.bottom()).contains(&pos.y) {
                         let clamped = Pos2::new(
                             pos.x.clamp(rect.left() + first as f32 * cell_w + 0.1,
                                 rect.left() + last as f32 * cell_w - 0.1),
@@ -2073,6 +2075,70 @@ mod step_sequencer_tests {
             assert!(after.cell_center(15, 0).y > studio.detail_rect.top(),
                 "last pad remains in reach at {height} px");
         }
+    }
+
+    #[test]
+    fn step_drag_skips_clipped_rows_after_scrolling_and_finishes_on_hidden_release() {
+        let (mut studio, ctx, _, clip) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        studio.detail_height = 250.0;
+        studio.select_detail_tab(Detail::DrumSequencer, false);
+        let draw = |studio: &mut Studio, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| studio.detail_panel(ctx),
+            );
+        };
+
+        draw(&mut studio, vec![]);
+        let point = studio.step_ui.geometry.cell_center(1, 1);
+        draw(&mut studio, vec![Event::PointerMoved(point)]);
+        for _ in 0..7 {
+            draw(
+                &mut studio,
+                vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -180.0),
+                    modifiers: none,
+                }],
+            );
+        }
+        draw(&mut studio, vec![]);
+        let g = studio.step_ui.geometry;
+        let start = g.cell_center(15, 0);
+        let end = g.cell_center(15, 3);
+        let hidden = g.cell_center(0, 4);
+        assert!(studio.detail_rect.contains(start));
+        assert!(hidden.y < studio.detail_rect.top());
+
+        let undo_before = studio.history.undo_len();
+        draw(&mut studio, vec![Event::PointerMoved(start), button(start, true, none)]);
+        assert!(studio.step_ui.paint.is_some());
+        draw(&mut studio, vec![Event::PointerMoved(hidden)]);
+        draw(&mut studio, vec![Event::PointerMoved(end)]);
+        draw(&mut studio, vec![button(hidden, false, none)]);
+        assert!(studio.step_ui.paint.is_none());
+        let painted = notes(&studio, clip);
+        assert!(painted.iter().all(|note| note.pitch == 51), "no edits to the hidden pad");
+        assert_eq!(
+            painted.iter().map(|note| note.start.ticks()).collect::<Vec<_>>(),
+            [0, g.step_ticks, 2 * g.step_ticks, 3 * g.step_ticks],
+        );
+
+        studio.select_detail_tab(Detail::Clip, false);
+        draw(&mut studio, vec![]);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
+        draw(&mut studio, vec![]);
+        assert!(studio.step_ui.paint.is_none());
+        assert_eq!(notes(&studio, clip), painted);
+        observe(&mut studio); // The detail-panel harness does not run App::update.
+        assert_eq!(studio.history.undo_len(), undo_before + 1);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert!(notes(&studio, clip).is_empty());
     }
 
     #[test]
