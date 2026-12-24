@@ -38,6 +38,25 @@ fn search_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     }
 }
 
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn opening_audio_settings_leaves_server_managed_pipewire_unchanged() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::PipeWire;
+    studio.pipewire.fixed_quantum = false;
+    studio.settings.open = true;
+    studio.settings.section = SettingsSection::Audio;
+    let dir = temp_config("pipewire-auto");
+    studio.settings.config_dir = Some(dir.clone());
+    let generation = studio.audio_reconfig_generation;
+    search_frame(&ctx, &mut studio, vec![]);
+    search_frame(&ctx, &mut studio, vec![]);
+    assert!(!studio.pipewire.fixed_quantum);
+    assert_eq!(studio.audio_reconfig_generation, generation);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn help_keys_focus_search_and_enter_jumps_to_buffer() {
     for (key, modifiers) in [

@@ -36,7 +36,7 @@ fn save_buffer_frames(path: &Path, frames: u32) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    fs::write(path, format!("{frames}\n")).map_err(|e| e.to_string())
+    atomic_save_project(path, format!("{frames}\n").as_bytes())
 }
 
 /// One buffer's latency in milliseconds.
@@ -652,6 +652,15 @@ impl Studio {
     }
 
     pub(super) fn set_buffer_frames(&mut self, frames: u32) {
+        let preference = self
+            .settings
+            .config_dir
+            .as_ref()
+            .map_or_else(audio_buffer_path, |dir| dir.join("audio-buffer-frames"));
+        self.set_buffer_frames_at(frames, &preference);
+    }
+
+    fn set_buffer_frames_at(&mut self, frames: u32, preference: &Path) {
         #[cfg(feature = "native-pipewire")]
         let selecting_fixed = self.backend == Backend::PipeWire && !self.pipewire.fixed_quantum;
         #[cfg(not(feature = "native-pipewire"))]
@@ -666,6 +675,15 @@ impl Studio {
             self.error = Some("finish the take before changing the buffer size".into());
             return;
         }
+        // Do not tear down a working route or cancel an intent if the
+        // preference could not be committed. The previous file is atomic.
+        if let Err(error) = save_buffer_frames(preference, frames) {
+            self.error = Some(format!("could not save the buffer size: {error}"));
+            return;
+        }
+        let previous_status = self.status.clone();
+        let rewarm_stopped =
+            !self.playing && self.driver.is_none() && self.plugin_starts.pending().is_none();
         self.note_output_clock_reconfiguration("the audio buffer changed.");
         self.input_probes.clear();
         self.buffer_frames = frames;
@@ -673,16 +691,28 @@ impl Studio {
         {
             self.pipewire.fixed_quantum = true;
         }
-        if let Err(error) = save_buffer_frames(&audio_buffer_path(), frames) {
-            self.error = Some(format!("could not save the buffer size: {error}"));
-        }
+        self.settings.calibration_status =
+            Some("buffer request changed; confirm or measure this route's offset.".into());
         // Only the stream restarts; the project and graph stay as they are.
         self.drop_all_drivers();
         self.restart_for_edit();
-        self.status = format!(
-            "buffer {frames} frames ({:.1} ms)",
-            buffer_latency_ms(frames, self.sample_rate)
-        );
+        // An idle parked stream has no transport/monitor restart to reopen
+        // it. Let the ordinary stopped warm-up run once with the new request.
+        if rewarm_stopped
+            && !self.playing
+            && self.current_audio_driver().is_none()
+            && self.plugin_starts.pending().is_none()
+        {
+            self.output_warm_attempted = false;
+        }
+        // Do not replace a restart failure or queued-intent explanation with
+        // an implied successful device period. This is only the request.
+        if self.error.is_none() && self.status == previous_status {
+            self.status = format!(
+                "buffer request {frames} frames ({:.1} ms block)",
+                buffer_latency_ms(frames, self.sample_rate)
+            );
+        }
     }
 
     /// Follow the sound server to a new rate. Media decoded at the old rate
@@ -778,10 +808,13 @@ impl Studio {
                 .color(STUDIO_DIM),
         );
         let mut frames = self.buffer_frames;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
-            self.audio_buffer_picker(ui, "audio_buffer_frames", &mut frames);
-        });
+        let picked = ui
+            .horizontal(|ui| {
+                ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
+                self.audio_buffer_picker(ui, "audio_buffer_frames", &mut frames)
+                    .changed()
+            })
+            .inner;
         if let Some(driver) = self.current_audio_driver() {
             let info = driver.info();
             let report = buffer_report(
@@ -795,7 +828,9 @@ impl Studio {
                 .on_hover_text("the saved setting, what was asked of the backend, what it accepted and the callback sizes actually measured.");
         }
         self.audio_route_controls(ui);
-        self.set_buffer_frames(frames);
+        if picked {
+            self.set_buffer_frames(frames);
+        }
     }
 
     pub(super) fn clear_device_recovery(&mut self) {
@@ -1093,19 +1128,34 @@ impl Studio {
     ) -> egui::Response {
         let rate = self.sample_rate;
         let jack = self.backend == Backend::Jack;
+        #[cfg(feature = "native-pipewire")]
+        let managed = self.backend == Backend::PipeWire && !self.pipewire.fixed_quantum;
+        #[cfg(not(feature = "native-pipewire"))]
+        let managed = false;
         let label = if jack {
             "server controlled".into()
+        } else if managed {
+            "server managed".into()
         } else {
             format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
         };
         ui.add_enabled_ui(!jack, |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
+            let picked = egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
+                let mut picked = false;
                 for size in AUDIO_BUFFER_SIZES {
-                    ui.selectable_value(frames, size,
-                        format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
+                    picked |= ui.selectable_value(frames, size,
+                        format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate))).clicked();
                 }
-            }).response
-        }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack and pipewire-jack use the server's period.")
+                picked
+            });
+            let mut response = picked.response;
+            // Selecting the current row also expresses intent: on PipeWire
+            // it switches server-managed quantum to the explicit fixed size.
+            if picked.inner.unwrap_or(false) {
+                response.mark_changed();
+            }
+            response
+        }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack uses the server's period. native pipewire follows the server until you select a fixed size.")
     }
 
     /// Read the stream's health counters once per frame.

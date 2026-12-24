@@ -90,6 +90,151 @@ fn pulse_44k1_offsets_follow_both_saved_buffer_and_fixed_request() {
 }
 
 #[test]
+fn negotiated_native_output_periods_and_pipewire_mode_do_not_share_calibrations() {
+    use daw_engine::driver::BufferSelection;
+    let source = CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Alsa, "source"),
+        label: "input".into(),
+        channels: 2,
+    };
+    let channels = InputChannelMap::Stereo(0);
+    let mut info = daw_engine::DriverInfo {
+        backend: "Alsa".into(),
+        device: "output".into(),
+        device_id: "alsa:output".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        physical_output_channels: 2,
+        requested_fixed_buffer_frames: Some(128),
+        buffer_selection: BufferSelection::Fixed,
+        negotiated_buffer_frames: Some(128),
+        jack_buffer_frames_at_open: None,
+        jack_route: None,
+        rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+        render_workers: 0,
+    };
+    let key = |info: &daw_engine::DriverInfo, observed| {
+        calibration_key_for_output(&source, channels, info, observed, 128)
+    };
+    let exact = key(&info, 128).unwrap();
+    let legacy = input_route_key(&source.id, channels, &info.device_id, 48_000, 128, None);
+    let dir = std::env::temp_dir().join(format!("rusty-calibration-period-{}", std::process::id()));
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.settings.config_dir = Some(dir.clone());
+    let measured = |frames| InputCalibration {
+        measured: Some(frames),
+        ..InputCalibration::default()
+    };
+    studio
+        .write_input_calibration(legacy.clone(), measured(99))
+        .unwrap();
+    assert_ne!(
+        exact, legacy,
+        "the generic legacy key does not prove an exact prior period"
+    );
+    assert_eq!(
+        input_offset_for_output(&studio.settings, &source, channels, &info, 128, 128),
+        None
+    );
+    studio
+        .write_input_calibration(exact.clone(), measured(131))
+        .unwrap();
+    assert_eq!(
+        input_offset_for_output(&studio.settings, &source, channels, &info, 128, 128),
+        Some(131)
+    );
+    info.negotiated_buffer_frames = Some(256);
+    let rounded = key(&info, 256).unwrap();
+    assert_ne!(
+        exact, rounded,
+        "rounded ALSA period must require a distinct calibration"
+    );
+    assert_eq!(
+        input_offset_for_output(&studio.settings, &source, channels, &info, 256, 128),
+        None
+    );
+    studio
+        .write_input_calibration(rounded.clone(), measured(262))
+        .unwrap();
+    assert_eq!(
+        input_offset_for_output(&studio.settings, &source, channels, &info, 256, 128),
+        Some(262)
+    );
+    let reopened = AppSettings::load(Some(dir.clone()));
+    assert_eq!(reopened.input_calibrations[&legacy].offset(), Some(99));
+    assert_eq!(reopened.input_calibrations[&exact].offset(), Some(131));
+    assert_eq!(reopened.input_calibrations[&rounded].offset(), Some(262));
+    assert!(reopened.confirmed_input_calibrations.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+    // Callback block length is not necessarily the backend's negotiated period.
+    assert_eq!(key(&info, 64).as_deref(), Some(rounded.as_str()));
+    info.backend = "PipeWire".into();
+    info.device_id = "pipewire:output".into();
+    info.negotiated_buffer_frames = Some(128);
+    let fixed = key(&info, 128).unwrap();
+    info.requested_fixed_buffer_frames = None;
+    info.buffer_selection = BufferSelection::ServerManaged;
+    let auto = key(&info, 128).unwrap();
+    assert_ne!(fixed, auto, "server-managed quantum is not the fixed route");
+    assert_ne!(
+        key(&info, 256).unwrap(),
+        auto,
+        "live quantum change invalidates old offset"
+    );
+    info.negotiated_buffer_frames = None;
+    assert!(
+        key(&info, 0).is_none(),
+        "unknown quantum cannot identify calibration"
+    );
+}
+
+#[test]
+fn calibration_settings_explains_unmatched_route_and_keeps_history() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::Alsa;
+    studio.settings.alsa_output = None;
+    studio.selected_track = None;
+    let source = CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Alsa, "source"),
+        label: "test input".into(),
+        channels: 2,
+    };
+    studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone()])));
+    let historical = input_route_key(
+        &source.id,
+        InputChannelMap::Stereo(0),
+        "old-output",
+        48_000,
+        128,
+        None,
+    );
+    studio.settings.input_calibrations.insert(
+        historical.clone(),
+        InputCalibration {
+            measured: Some(111),
+            ..InputCalibration::default()
+        },
+    );
+    studio.warm_output_once();
+    assert!(studio.current_audio_driver().is_some());
+    let ctx = eg_test_context();
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.settings_input_calibration(ui));
+        },
+    );
+    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().contains("no saved offset for this route and buffer"))));
+    assert_eq!(
+        studio.settings.input_calibrations[&historical].offset(),
+        Some(111)
+    );
+}
+
+#[test]
 fn manual_and_measured_preferences_survive_restart_and_follow_the_route() {
     let dir = std::env::temp_dir().join(format!("rusty-calibration-prefs-{}", std::process::id()));
     let mut studio = Studio::with_sample_rate(48_000);
