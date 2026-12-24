@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 15:06  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open.",
+  "asof": "24 DEC 2026 15:45  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open. Q03: checked latency-readout slice; buffer apply, physical calibration and integration remain open.",
   "groups": [
     [
       "First session",
@@ -68,8 +68,19 @@
           "id": "03",
           "desc": "Explain real latency and apply buffers safely",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              23,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 15:45 UTC: #295 checked and ready on f2563a74, Rust checks and DevSkim green, independent review approved. Audio Settings labels backend-predicted output delay separately from callback, backend and saved block durations; stale readings marked, XRUN/GAPS counters remain visible. Three injected telemetry regressions, requested/backend buffer report, active-take guard, deferred reopen-or-stop and obsolete restart/driverless recording guard passed; hosted UI suite 1647 passed, zero failed, 38 ignored. Merge, complete safe buffer apply/rollback and recalibration, matched installed physical round-trip and bridge timing remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/295",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51614425507",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51614425484"
+          ]
         },
         {
           "id": "04",
@@ -1511,6 +1522,11 @@
       "24 DEC 15:06 · SEARCH MERGE",
       "#91a3bf",
       "2026-12-24T15:06:03+00:00"
+    ],
+    [
+      "24 DEC 15:45 · LATENCY READOUT",
+      "#82a2c6",
+      "2026-12-24T15:45:45+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1535,12 +1551,13 @@
     "#829dba",
     "#8aa9a4",
     "#91a8d1",
+    "#6fa3be",
     "#ff6a32",
     "#ffab68"
   ],
   "ember_session_indexes": [
-    21,
-    22
+    22,
+    23
   ],
-  "rendered_at": "2026-12-24T15:07:08.724773+00:00"
+  "rendered_at": "2026-12-24T15:47:06.843760+00:00"
 }
