@@ -602,7 +602,8 @@ impl Studio {
     /// Forget every request and stop the workers started for it.
     pub(super) fn cancel_plugin_starts(&mut self) {
         if self.cancel_waiting_take() {
-            self.error = Some("recording not started: playback was stopped while plug-ins started.".into());
+            self.error =
+                Some("recording not started: playback was stopped while plug-ins started.".into());
         }
         self.finish_waiting();
         self.plugin_starts.refresh_owed = false;

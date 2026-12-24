@@ -226,7 +226,7 @@ fn stopping_or_changing_project_while_a_take_waits_explains_cancellation() {
         let mut studio = studio_with(vec![insert(folder.bundle("record", HANG))]);
         studio.project.tracks[0].armed = true;
         studio.toggle_recording();
-        assert_eq!(studio.plugin_starts.pending(), Some(StartRequest::Record));
+        assert!(studio.plugin_starts.pending() == Some(StartRequest::Record));
         wait_until("the worker never started", || folder.pids().len() == 1);
         match change {
             "stop" => studio.stop_playback(),
@@ -400,8 +400,7 @@ fn held(folder: &Folder, clap: &Path, name: &str) -> PathBuf {
 /// mark makes every capture ask for its state, as a moved value does.
 fn automated_frame(studio: &mut Studio, ctx: &egui::Context) {
     for runtime in studio.live_plugin_runtimes.values() {
-        // Same as a moved value: sets the table flag and the state notice.
-        runtime.control.mark_state_dirty();
+        runtime.control.update_params(|table| table.dirty = true);
     }
     std::thread::sleep(Duration::from_millis(2));
     studio.poll_native_plugin_edits();

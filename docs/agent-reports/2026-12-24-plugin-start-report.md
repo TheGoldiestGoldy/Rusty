@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-12-24 / background plug-in startup
 
 > **Status:** Implemented. Tested with the test plug-in and a fake worker; not tried in the running app.
-> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `3c0c646` merged
+> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `b7ecd3c` merged
 > **Agent and date:** Claude, 24 December 2026
 
 ## 1. What I implemented
@@ -79,6 +79,8 @@ A fifth review, of `040d4da`, found that those unsaved values beat undo and an o
 
 Found while testing redo: with playback stopped, a knob turned after an undo first stored the parked worker's older state over the undone one. A parked worker no longer overwrites a state that undo or a preset replaced.
 
+A review bot committed `20c8e9a` to this branch: Stop or a project change now says why a waiting recording did not start. It is kept, with two repairs. Its test did not compile. Its change to the test helper `automated_frame` announced a state change on every frame, which a moved value does not do, and made an existing test fail, so the helper is as before.
+
 Also fixed: a live edit used to replace a waiting Session take. Now it gives way, and still runs if the take is called off.
 
 Two callers still start plug-ins on the interface thread on purpose: an external MIDI clock start (the clock cannot be kept waiting) and offline export (not changed). Saving automated plug-in state also still starts its offline worker in place.
@@ -100,7 +102,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Applied |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | FULLCOUNT (44 of them for this module) |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1707 passed, 0 failed (45 of them for this module) |
 | Clippy | `cargo clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed |
 | Release | only the probe test build | App release not built |
 | Source layout, licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -112,6 +114,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Third review | the 6 new tests on the code of `8f10bd2` | All 6 failed for the expected reason: replace, remove, reorder and undo in the saved file or project; two copies of a channel; duplicate during a wait. The error-label and wheel-burst fixes have no test of their own |
 | Fourth review | the 11 new tests on the code of `dae0af3` plus `main` at `6c1ceb9` | All 11 failed: Stop and Play again (channel, group, rack), Save during the wait (channel, rack), undo then a knob in a waiting take (2), Stop during the wait, a failed start, a knob while stopped, a long drag. The two rack tests first failed in their set-up; with that corrected, they failed for the expected reason |
 | Fifth review | the new undo, redo and preset tests on the code of `040d4da` | Undo, undo of only the last-touched mark, redo, and the preset during a Play wait failed. The test that an unrelated undo keeps the value passes before and after. The history-jump test was added with the fix and was not seen failing |
+| Hung run | one full run stopped after 11 minutes | The recorder test `finalizer_spawn_failure_retires_delayed_backend_callback_off_ui` waited for its own writer while unwinding, most likely after one of its 150 ms limits failed under load. That test and the code it runs are not changed here. The two full runs after it finished |
 | Test load | this module's tests run side by side | 9 of 28 failed on the starved computer and passed alone. Without a sound card, a silent stream runs flat out at realtime priority. The tests now take turns; then 28 passed together |
 
 The code was written before the tests; the tests were then shown to fail with the gate switched off.
@@ -156,4 +159,4 @@ The code was written before the tests; the tests were then shown to fail with th
 
 ## 7. Next-agent handoff
 
-The storage guard showed 48.76 of 70 GB after the last build. Check it before the next build.
+The storage guard showed 54.09 of 70 GB after the last build. Check it before the next build.
