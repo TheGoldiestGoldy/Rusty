@@ -8,9 +8,11 @@
 // (schema 11). Undo clears the session snapshots because the restored
 // project is then the truth.
 
+use super::*;
+
 /// Identifies one card that can carry a preset strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresetTarget {
+pub(super) enum PresetTarget {
     Effect { track: u64, uid: u64 },
     Midi { track: u64, uid: u64 },
     Instrument { track: u64 },
@@ -21,16 +23,18 @@ enum PresetTarget {
 impl PresetTarget {
     /// Session-map key. Plug-ins use a private high bit so their slot index
     /// cannot collide with a device uid.
-    fn key(self) -> (u64, u64) {
+    pub(super) fn key(self) -> (u64, u64) {
         const PLUGIN_KEY: u64 = 1 << 63;
         match self {
-            Self::Effect { track, uid } | Self::Midi { track, uid } | Self::Rack { track, uid } => (track, uid),
+            Self::Effect { track, uid } | Self::Midi { track, uid } | Self::Rack { track, uid } => {
+                (track, uid)
+            }
             Self::Instrument { track } => (track, daw_core::INSTRUMENT_DEVICE),
             Self::Plugin { track, index } => (track, PLUGIN_KEY | index as u64),
         }
     }
 
-    fn track(self) -> u64 {
+    pub(super) fn track(self) -> u64 {
         match self {
             Self::Effect { track, .. }
             | Self::Midi { track, .. }
@@ -42,50 +46,50 @@ impl PresetTarget {
 }
 
 #[derive(Clone, Debug)]
-struct CurrentPreset {
-    name: String,
-    id: String,
-    path: Option<PathBuf>,
+pub(super) struct CurrentPreset {
+    pub(super) name: String,
+    pub(super) id: String,
+    pub(super) path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
-struct PresetChoice {
-    preset: daw_core::DevicePreset,
-    id: String,
-    path: Option<PathBuf>,
+pub(super) struct PresetChoice {
+    pub(super) preset: daw_core::DevicePreset,
+    pub(super) id: String,
+    pub(super) path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
-struct AbSlots {
-    a: daw_core::DevicePreset,
-    b: daw_core::DevicePreset,
+pub(super) struct AbSlots {
+    pub(super) a: daw_core::DevicePreset,
+    pub(super) b: daw_core::DevicePreset,
 }
 
 #[derive(Clone, Debug)]
-struct PresetSaveDialog {
-    target: PresetTarget,
-    name: String,
+pub(super) struct PresetSaveDialog {
+    pub(super) target: PresetTarget,
+    pub(super) name: String,
 }
 
 #[derive(Default)]
-struct PresetUi {
-    store: Option<daw_core::PresetStore>,
-    user: Vec<daw_core::StoredPreset>,
-    errors: Vec<String>,
-    favourites: daw_core::PresetFavourites,
-    loaded: bool,
+pub(super) struct PresetUi {
+    pub(super) store: Option<daw_core::PresetStore>,
+    pub(super) user: Vec<daw_core::StoredPreset>,
+    pub(super) errors: Vec<String>,
+    pub(super) favourites: daw_core::PresetFavourites,
+    pub(super) loaded: bool,
     /// Factory and user choices per device kind, built on demand.
-    choices: HashMap<String, Vec<PresetChoice>>,
+    pub(super) choices: HashMap<String, Vec<PresetChoice>>,
     /// The user/factory preset a card last loaded, for SAVE and ★.
-    current: HashMap<(u64, u64), CurrentPreset>,
+    pub(super) current: HashMap<(u64, u64), CurrentPreset>,
     /// Session-only A/B snapshots.
     ab: HashMap<(u64, u64), AbSlots>,
     browse: HashMap<(u64, u64), usize>,
-    dialog: Option<PresetSaveDialog>,
+    pub(super) dialog: Option<PresetSaveDialog>,
 }
 
 impl PresetUi {
-    fn reset_session_state(&mut self) {
+    pub(super) fn reset_session_state(&mut self) {
         self.ab.clear();
         self.current.clear();
         self.browse.clear();
@@ -94,17 +98,17 @@ impl PresetUi {
 }
 
 #[derive(Clone, Debug)]
-struct PresetStripInfo {
-    target: PresetTarget,
-    label: String,
+pub(super) struct PresetStripInfo {
+    pub(super) target: PresetTarget,
+    pub(super) label: String,
     kind_label: String,
     favourite: bool,
-    side: daw_core::AbSide,
-    enabled: bool,
+    pub(super) side: daw_core::AbSide,
+    pub(super) enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresetAction {
+pub(super) enum PresetAction {
     Browse(PresetTarget, i32),
     Save(PresetTarget),
     SaveAs(PresetTarget),
@@ -115,7 +119,7 @@ enum PresetAction {
 
 /// The card's compact preset and A/B row. Free function so a card may call
 /// it while the project device is mutably borrowed.
-fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAction> {
+pub(super) fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAction> {
     let key = info.target.key();
     let mut action = None;
     if !info.enabled {
@@ -123,10 +127,24 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
         return None;
     }
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("preset").font(eg_mono(8.5)).color(EG_ASH));
-        if eg_key(ui, ("preset-prev", key), Vec2::new(18.0, 18.0), "‹", false, EgKeyStyle::Toggle)
-            .help("PREVIOUS PRESET", "load the previous factory or user preset for this device.")
-            .clicked()
+        ui.label(
+            egui::RichText::new("preset")
+                .font(eg_mono(8.5))
+                .color(EG_ASH),
+        );
+        if eg_key(
+            ui,
+            ("preset-prev", key),
+            Vec2::new(18.0, 18.0),
+            "‹",
+            false,
+            EgKeyStyle::Toggle,
+        )
+        .help(
+            "PREVIOUS PRESET",
+            "load the previous factory or user preset for this device.",
+        )
+        .clicked()
         {
             action = Some(PresetAction::Browse(info.target, -1));
         }
@@ -139,10 +157,23 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
                     .color(EG_BONE),
             ),
         )
-        .on_hover_text(format!("{} preset. {} means edited settings.", info.kind_label, "CUSTOM"));
-        if eg_key(ui, ("preset-next", key), Vec2::new(18.0, 18.0), "›", false, EgKeyStyle::Toggle)
-            .help("NEXT PRESET", "load the next factory or user preset for this device.")
-            .clicked()
+        .on_hover_text(format!(
+            "{} preset. {} means edited settings.",
+            info.kind_label, "CUSTOM"
+        ));
+        if eg_key(
+            ui,
+            ("preset-next", key),
+            Vec2::new(18.0, 18.0),
+            "›",
+            false,
+            EgKeyStyle::Toggle,
+        )
+        .help(
+            "NEXT PRESET",
+            "load the next factory or user preset for this device.",
+        )
+        .clicked()
         {
             action = Some(PresetAction::Browse(info.target, 1));
         }
@@ -154,22 +185,42 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.favourite,
             EgKeyStyle::Toggle,
         )
-        .help("FAVOURITE", "mark this preset as a favourite. favourites list first.")
+        .help(
+            "FAVOURITE",
+            "mark this preset as a favourite. favourites list first.",
+        )
         .clicked()
         {
             action = Some(PresetAction::Favourite(info.target));
         }
     });
     ui.horizontal(|ui| {
-        if eg_key(ui, ("preset-save", key), Vec2::new(44.0, 18.0), "SAVE", false, EgKeyStyle::Toggle)
-            .help("SAVE", "save the current settings back to this user preset, or name a new one.")
-            .clicked()
+        if eg_key(
+            ui,
+            ("preset-save", key),
+            Vec2::new(44.0, 18.0),
+            "SAVE",
+            false,
+            EgKeyStyle::Toggle,
+        )
+        .help(
+            "SAVE",
+            "save the current settings back to this user preset, or name a new one.",
+        )
+        .clicked()
         {
             action = Some(PresetAction::Save(info.target));
         }
-        if eg_key(ui, ("preset-save-as", key), Vec2::new(58.0, 18.0), "SAVE AS", false, EgKeyStyle::Toggle)
-            .help("SAVE AS", "save the current settings as a new user preset.")
-            .clicked()
+        if eg_key(
+            ui,
+            ("preset-save-as", key),
+            Vec2::new(58.0, 18.0),
+            "SAVE AS",
+            false,
+            EgKeyStyle::Toggle,
+        )
+        .help("SAVE AS", "save the current settings as a new user preset.")
+        .clicked()
         {
             action = Some(PresetAction::SaveAs(info.target));
         }
@@ -183,7 +234,10 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.side == daw_core::AbSide::A,
             EgKeyStyle::Toggle,
         )
-        .help("SIDE A", "switch to comparison side a without rebuilding the graph.")
+        .help(
+            "SIDE A",
+            "switch to comparison side a without rebuilding the graph.",
+        )
         .clicked()
         {
             action = Some(PresetAction::Ab(info.target, daw_core::AbSide::A));
@@ -196,14 +250,24 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.side == daw_core::AbSide::B,
             EgKeyStyle::Toggle,
         )
-        .help("SIDE B", "switch to comparison side b without rebuilding the graph.")
+        .help(
+            "SIDE B",
+            "switch to comparison side b without rebuilding the graph.",
+        )
         .clicked()
         {
             action = Some(PresetAction::Ab(info.target, daw_core::AbSide::B));
         }
-        if eg_key(ui, ("preset-a-to-b", key), Vec2::new(42.0, 18.0), "A→B", false, EgKeyStyle::Toggle)
-            .help("COPY A TO B", "copy side a's settings over side b.")
-            .clicked()
+        if eg_key(
+            ui,
+            ("preset-a-to-b", key),
+            Vec2::new(42.0, 18.0),
+            "A→B",
+            false,
+            EgKeyStyle::Toggle,
+        )
+        .help("COPY A TO B", "copy side a's settings over side b.")
+        .clicked()
         {
             action = Some(PresetAction::AbCopy(info.target));
         }
@@ -231,7 +295,10 @@ fn instrument_structure_changes(
         return true;
     }
     let sampler_sample = |instrument: &daw_core::BuiltinInstrument| {
-        instrument.sampler.as_ref().and_then(|state| state.sample.clone())
+        instrument
+            .sampler
+            .as_ref()
+            .and_then(|state| state.sample.clone())
     };
     if sampler_sample(before) != sampler_sample(after) {
         return true;
@@ -239,10 +306,17 @@ fn instrument_structure_changes(
     let pad_samples = |instrument: &daw_core::BuiltinInstrument| {
         instrument.drum_rack.as_ref().map(|rack| {
             rack.all_pads()
-                .map(|pad| (
-                    pad.note, pad.sample.clone(), pad.layers.clone(), pad.region,
-                    pad.fade_in_ms, pad.fade_out_ms, pad.reversed,
-                ))
+                .map(|pad| {
+                    (
+                        pad.note,
+                        pad.sample.clone(),
+                        pad.layers.clone(),
+                        pad.region,
+                        pad.fade_in_ms,
+                        pad.fade_out_ms,
+                        pad.reversed,
+                    )
+                })
                 .collect::<Vec<_>>()
         })
     };
@@ -274,7 +348,7 @@ fn instrument_structure_changes(
 }
 
 impl Studio {
-    fn ensure_presets_loaded(&mut self) {
+    pub(super) fn ensure_presets_loaded(&mut self) {
         if self.presets.loaded {
             return;
         }
@@ -282,7 +356,7 @@ impl Studio {
         self.refresh_presets();
     }
 
-    fn refresh_presets(&mut self) {
+    pub(super) fn refresh_presets(&mut self) {
         self.presets.choices.clear();
         let store = match self.presets.store.clone() {
             Some(store) => store,
@@ -353,7 +427,12 @@ impl Studio {
             favourites
                 .contains(&b.id)
                 .cmp(&favourites.contains(&a.id))
-                .then_with(|| a.preset.name.to_lowercase().cmp(&b.preset.name.to_lowercase()))
+                .then_with(|| {
+                    a.preset
+                        .name
+                        .to_lowercase()
+                        .cmp(&b.preset.name.to_lowercase())
+                })
         });
         self.presets.choices.insert(device_kind.to_owned(), choices);
     }
@@ -391,8 +470,14 @@ impl Studio {
                 .live_inserts
                 .get(index)
                 .map(daw_core::plugin_device_kind),
-            PresetTarget::Rack { track, uid } => self.project.tracks.iter()
-                .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
+            PresetTarget::Rack { track, uid } => self
+                .project
+                .tracks
+                .iter()
+                .find(|candidate| candidate.id == track)?
+                .racks
+                .iter()
+                .find(|rack| rack.uid == uid)
                 .map(|rack| match rack.kind {
                     RackKind::Audio => "rack/audio".into(),
                     RackKind::Instrument => "rack/instrument".into(),
@@ -400,7 +485,11 @@ impl Studio {
         }
     }
 
-    fn preset_info(&mut self, target: PresetTarget, enabled: bool) -> Option<PresetStripInfo> {
+    pub(super) fn preset_info(
+        &mut self,
+        target: PresetTarget,
+        enabled: bool,
+    ) -> Option<PresetStripInfo> {
         self.ensure_presets_loaded();
         let kind = self.preset_kind(target)?;
         self.ensure_preset_choices(&kind);
@@ -491,8 +580,13 @@ impl Studio {
                 .map(|instrument| daw_core::instrument_preset(instrument, "snapshot")),
             PresetTarget::Rack { track, uid } => {
                 self.capture_live_plugin_state(track);
-                self.project.tracks.iter()
-                    .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
+                self.project
+                    .tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)?
+                    .racks
+                    .iter()
+                    .find(|rack| rack.uid == uid)
                     .map(|rack| daw_core::preset::rack_preset(rack, "snapshot"))
             }
             PresetTarget::Plugin { track, index } => {
@@ -522,7 +616,7 @@ impl Studio {
         }
     }
 
-    fn capture_live_plugin_state(&mut self, track: u64) {
+    pub(super) fn capture_live_plugin_state(&mut self, track: u64) {
         if self.driver.is_some() {
             self.capture_live_plugin_states(Some(track));
         }
@@ -602,7 +696,7 @@ impl Studio {
 
     /// Apply a validated preset to one card. Every family keeps the device's
     /// stable identity and bypass; live families update their running DSP.
-    fn apply_device_preset(
+    pub(super) fn apply_device_preset(
         &mut self,
         target: PresetTarget,
         preset: &daw_core::DevicePreset,
@@ -718,7 +812,7 @@ impl Studio {
         self.status = format!("preset: {}", choice.preset.name);
     }
 
-    fn save_preset_dialog(&mut self, target: PresetTarget) {
+    pub(super) fn save_preset_dialog(&mut self, target: PresetTarget) {
         let key = target.key();
         let name = self
             .presets
@@ -853,7 +947,7 @@ impl Studio {
         Some(slots)
     }
 
-    fn switch_ab(&mut self, target: PresetTarget, requested: daw_core::AbSide) {
+    pub(super) fn switch_ab(&mut self, target: PresetTarget, requested: daw_core::AbSide) {
         let Some(mut slots) = self.ab_slots(target) else {
             self.error = Some("the device disappeared before it could be compared".into());
             return;
@@ -881,10 +975,7 @@ impl Studio {
         let Some(device) = self.preset_ab_device(target) else {
             return;
         };
-        if self
-            .project
-            .set_ab_side(target.track(), device, requested)
-        {
+        if self.project.set_ab_side(target.track(), device, requested) {
             self.dirty = true;
         }
         self.status = format!("comparing side {}", requested.label());
@@ -913,7 +1004,7 @@ impl Studio {
         self.status = "copied a to b".into();
     }
 
-    fn apply_preset_action(&mut self, action: PresetAction) {
+    pub(super) fn apply_preset_action(&mut self, action: PresetAction) {
         match action {
             PresetAction::Browse(target, step) => self.browse_preset(target, step),
             PresetAction::Save(target) => self.save_current_preset(target),
@@ -928,13 +1019,13 @@ impl Studio {
         }
     }
 
-    fn forget_preset_comparisons(&mut self) {
+    pub(super) fn forget_preset_comparisons(&mut self) {
         self.presets.ab.clear();
         self.presets.current.clear();
         self.presets.browse.clear();
     }
 
-    fn draw_preset_save_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn draw_preset_save_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.presets.dialog.clone() else {
             return;
         };
@@ -978,16 +1069,23 @@ impl Studio {
 
     /// A Library row was chosen: apply it to the first matching device on the
     /// selected track (or the master chain when MASTER is focused).
-    fn apply_preset_from_library(
+    pub(super) fn apply_preset_from_library(
         &mut self,
         preset: &daw_core::DevicePreset,
         id: String,
         path: Option<PathBuf>,
     ) {
-        if matches!(preset.family(), Some(daw_core::preset::PresetFamily::Rack(_))) {
+        if matches!(
+            preset.family(),
+            Some(daw_core::preset::PresetFamily::Rack(_))
+        ) {
             if self.master_selected()
-                && matches!(preset.family(), Some(daw_core::preset::PresetFamily::Rack(
-                    daw_core::device_rack::RackKind::Audio)))
+                && matches!(
+                    preset.family(),
+                    Some(daw_core::preset::PresetFamily::Rack(
+                        daw_core::device_rack::RackKind::Audio
+                    ))
+                )
             {
                 self.request_master_variation(preset.clone(), id, path);
                 return;
@@ -1046,20 +1144,31 @@ impl Studio {
         }
     }
 
-    fn insert_rack_from_library(
-        &mut self, preset: &daw_core::DevicePreset, id: String, path: Option<PathBuf>,
+    pub(super) fn insert_rack_from_library(
+        &mut self,
+        preset: &daw_core::DevicePreset,
+        id: String,
+        path: Option<PathBuf>,
     ) -> Result<(), String> {
         preset.validate()?;
         let payload = preset.rack.as_ref().ok_or("the preset needs a rack")?;
         if self.recorder.is_some() || self.midi_take.is_some() {
             return Err("finish the take before inserting a rack".into());
         }
-        let track_id = self.selected_track.filter(|_| !self.master_selected())
+        let track_id = self
+            .selected_track
+            .filter(|_| !self.master_selected())
             .ok_or("select a track for the rack preset")?;
-        let track = self.project.tracks.iter().find(|track| track.id == track_id)
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
             .ok_or("the selected track is unavailable")?;
         if !track_accepts_rack_preset(track, payload) {
-            return Err("the rack preset needs a compatible track and devices without sidechains".into());
+            return Err(
+                "the rack preset needs a compatible track and devices without sidechains".into(),
+            );
         }
         let mut missing = None;
         let mut banks = std::collections::BTreeSet::new();
@@ -1068,16 +1177,30 @@ impl Studio {
                 if self.soundfonts.contains_key(&device.bank) {
                     return;
                 }
-                if self.soundfont_path(&device.bank).is_some_and(|path| path.is_file()) {
+                if self
+                    .soundfont_path(&device.bank)
+                    .is_some_and(|path| path.is_file())
+                {
                     banks.insert(device.bank.clone());
                 } else {
-                    missing.get_or_insert_with(|| format!("rack preset needs the SoundFont bank {}", device.bank));
+                    missing.get_or_insert_with(|| {
+                        format!("rack preset needs the SoundFont bank {}", device.bank)
+                    });
                 }
             } else if device.bank == daw_core::MULTISAMPLER_BANK
-                && device.multisampler.as_ref().and_then(|state| state.sfz.as_ref())
-                    .and_then(sfz_location).is_none_or(|(path, _)| !path.is_file())
+                && device
+                    .multisampler
+                    .as_ref()
+                    .and_then(|state| state.sfz.as_ref())
+                    .and_then(sfz_location)
+                    .is_none_or(|(path, _)| !path.is_file())
             {
-                missing.get_or_insert_with(|| format!("rack preset needs the MULTI-SAMPLER instrument file for {}", device.preset));
+                missing.get_or_insert_with(|| {
+                    format!(
+                        "rack preset needs the MULTI-SAMPLER instrument file for {}",
+                        device.preset
+                    )
+                });
             }
         });
         payload.visit_plugins(&mut |insert, _instrument| {
@@ -1087,9 +1210,15 @@ impl Studio {
             if !insert.bundle.exists()
                 || !matches!(plugin_format(&insert.bundle), Some("CLAP" | "VST3" | "LV2"))
             {
-                missing = Some(format!("rack preset needs the plug-in {}", insert.bundle.display()));
-            } else if let Some(reason) = self.plugin_manager.blocked_reason(&insert.bundle) {
-                missing = Some(format!("rack preset plug-in {} is unavailable ({reason})", insert.bundle.display()));
+                missing = Some(format!(
+                    "rack preset needs the plug-in {}",
+                    insert.bundle.display()
+                ));
+            } else if let Some(reason) = self.refuse_unallowed_plugin(&insert.bundle) {
+                missing = Some(format!(
+                    "rack preset plug-in {} is unavailable ({reason})",
+                    insert.bundle.display()
+                ));
             }
         });
         if let Some(error) = missing {
@@ -1099,9 +1228,18 @@ impl Studio {
         for bank in banks {
             self.ensure_soundfont_loaded(&bank);
         }
-        self.presets.current.insert(PresetTarget::Rack { track: track_id, uid }.key(), CurrentPreset {
-            name: preset.name.clone(), id, path,
-        });
+        self.presets.current.insert(
+            PresetTarget::Rack {
+                track: track_id,
+                uid,
+            }
+            .key(),
+            CurrentPreset {
+                name: preset.name.clone(),
+                id,
+                path,
+            },
+        );
         self.dirty = true;
         self.fx_rebuild_pending = true;
         self.detail = Detail::Channel;
@@ -1114,7 +1252,11 @@ impl Studio {
         track_id: u64,
         preset: &daw_core::DevicePreset,
     ) -> Option<PresetTarget> {
-        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)?;
         if let Some(slug) = preset.device_kind.strip_prefix("native_effect/") {
             let kind = daw_core::effect_kind_from_slug(slug)?;
             return track
@@ -1139,7 +1281,8 @@ impl Studio {
         }
         if let Some(bank) = preset.device_kind.strip_prefix("native_instrument/") {
             let instrument = track.instrument.as_ref()?;
-            return (instrument.bank == bank).then_some(PresetTarget::Instrument { track: track_id });
+            return (instrument.bank == bank)
+                .then_some(PresetTarget::Instrument { track: track_id });
         }
         if preset.device_kind.starts_with("plugin/") {
             return track
@@ -1156,7 +1299,7 @@ impl Studio {
 
     /// Presets section of the Library: favourites first, then factory
     /// effects by device, then user presets.
-    fn presets_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+    pub(super) fn presets_browser(&mut self, ui: &mut egui::Ui, query: &str) {
         self.ensure_presets_loaded();
         let query = query.to_lowercase();
         let mut chosen: Option<(daw_core::DevicePreset, String, Option<PathBuf>)> = None;
@@ -1178,11 +1321,7 @@ impl Studio {
             daw_core::BuiltinEffectKind::Phaser,
             daw_core::BuiltinEffectKind::AutoPan,
         ];
-        eg_group_row(
-            ui,
-            "favourites",
-            Some(favourite_ids.len()),
-        );
+        eg_group_row(ui, "favourites", Some(favourite_ids.len()));
         if favourite_ids.is_empty() {
             ui.label(
                 egui::RichText::new("star a preset on a device card to keep it here.")
@@ -1197,25 +1336,19 @@ impl Studio {
                 if favourite_ids.contains(&id)
                     && self.library_text_matches(&id, factory.name, &query)
                 {
-                    favourite_rows.push((
-                        daw_core::factory_effect_preset(kind, factory),
-                        id,
-                        None,
-                    ));
+                    favourite_rows.push((daw_core::factory_effect_preset(kind, factory), id, None));
                 }
             }
         }
         for stored in &self.presets.user {
-            let Some(store) = &self.presets.store else { break };
+            let Some(store) = &self.presets.store else {
+                break;
+            };
             let id = store.id_for(&stored.path);
             if favourite_ids.contains(&id)
                 && self.library_text_matches(&id, &stored.preset.name, &query)
             {
-                favourite_rows.push((
-                    stored.preset.clone(),
-                    id,
-                    Some(stored.path.clone()),
-                ));
+                favourite_rows.push((stored.preset.clone(), id, Some(stored.path.clone())));
             }
         }
         for native in daw_engine::NativeKind::ALL {
@@ -1250,7 +1383,10 @@ impl Studio {
                 true,
             );
             paint_row_marks(ui, &row, &self.library.marks, &id);
-            row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, false, &mut mark); });
+            row.context_menu(|ui| {
+                eg_menu_body(ui);
+                mark_menu(ui, &self.library.marks, &id, false, &mut mark);
+            });
             if row.clicked() {
                 chosen = Some((preset, id, path));
             }
@@ -1267,7 +1403,11 @@ impl Studio {
             return;
         }
 
-        eg_group_row(ui, "factory effect presets", Some(daw_core::factory_effect_preset_count()));
+        eg_group_row(
+            ui,
+            "factory effect presets",
+            Some(daw_core::factory_effect_preset_count()),
+        );
         for kind in effect_kinds {
             let device_kind = daw_core::effect_device_kind(kind);
             let presets: Vec<_> = daw_core::factory_effect_presets(kind)
@@ -1275,7 +1415,11 @@ impl Studio {
                 .filter(|factory| {
                     let id = daw_core::factory_preset_id(&device_kind, factory.name);
                     self.library_shows_colour(&id)
-                        && self.library_text_matches(&id, &format!("{} {}", factory.name, kind.label()), &query)
+                        && self.library_text_matches(
+                            &id,
+                            &format!("{} {}", factory.name, kind.label()),
+                            &query,
+                        )
                 })
                 .collect();
             if presets.is_empty() {
@@ -1291,7 +1435,11 @@ impl Studio {
                 for factory in presets {
                     let preset = daw_core::factory_effect_preset(kind, factory);
                     let id = daw_core::factory_preset_id(&device_kind, factory.name);
-                    let star = if favourite_ids.contains(&id) { "★ " } else { "" };
+                    let star = if favourite_ids.contains(&id) {
+                        "★ "
+                    } else {
+                        ""
+                    };
                     let row = eg_list_row(
                         ui,
                         EgGlyph::Circle,
@@ -1301,7 +1449,10 @@ impl Studio {
                         true,
                     );
                     paint_row_marks(ui, &row, &self.library.marks, &id);
-                    row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, false, &mut mark); });
+                    row.context_menu(|ui| {
+                        eg_menu_body(ui);
+                        mark_menu(ui, &self.library.marks, &id, false, &mut mark);
+                    });
                     if row.clicked() {
                         chosen = Some((preset, id, None));
                     }
@@ -1349,16 +1500,16 @@ impl Studio {
             ));
             if let Some(id) = &id {
                 paint_row_marks(ui, &row, &self.library.marks, id);
-                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, id, false, &mut mark); });
+                row.context_menu(|ui| {
+                    eg_menu_body(ui);
+                    mark_menu(ui, &self.library.marks, id, false, &mut mark);
+                });
             }
             if row.clicked() {
                 chosen = Some((
                     stored.preset.clone(),
                     id.unwrap_or_else(|| {
-                        daw_core::factory_preset_id(
-                            &stored.preset.device_kind,
-                            &stored.preset.name,
-                        )
+                        daw_core::factory_preset_id(&stored.preset.device_kind, &stored.preset.name)
                     }),
                     Some(stored.path.clone()),
                 ));
@@ -1393,502 +1544,5 @@ impl Studio {
 }
 
 #[cfg(test)]
-mod preset_ui_tests {
-    use super::*;
-
-    fn studio_with_effect(kind: daw_core::BuiltinEffectKind) -> (Studio, u64, u64) {
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.project.tracks.clear();
-        let mut track = Track::new(1, "Presets", TrackKind::Audio);
-        let effect = BuiltinEffect::new(kind);
-        let uid = effect.uid;
-        track.effects.push(effect);
-        studio.project.tracks.push(track);
-        studio.selected_track = Some(1);
-        studio.history = ProjectHistory::new(&studio.project);
-        (studio, 1, uid)
-    }
-
-    fn effect_values(studio: &Studio, track: u64, uid: u64) -> [f32; daw_core::EFFECT_PARAM_COUNT] {
-        studio
-            .effect_chain(track)
-            .and_then(|effects| effects.iter().find(|effect| effect.uid == uid))
-            .map(BuiltinEffect::param_values)
-            .unwrap()
-    }
-
-    #[test]
-    fn ab_scan_switches_the_live_bank_without_rebuilding_and_undo_restores() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Eq3);
-        let target = PresetTarget::Effect { track, uid };
-        let _ = studio.compiled_graph().expect("graph compiles");
-        let compiles = studio.graph_compiles;
-        let a_values = { let mut values = effect_values(&studio, track, uid); values[0] = 6.0; values };
-        let values = studio
-            .effect_chain_mut(track)
-            .unwrap()
-            .iter_mut()
-            .find(|effect| effect.uid == uid)
-            .unwrap();
-        for (index, value) in a_values.iter().enumerate() {
-            values.set_param_value(index as u16, *value);
-        }
-        // Establish side A, then edit B and switch.
-        studio.switch_ab(target, daw_core::AbSide::B);
-        assert_eq!(studio.preset_ab_side(target), Some(daw_core::AbSide::B));
-        let mut b_values = effect_values(&studio, track, uid);
-        b_values[0] = -9.0;
-        let values = studio
-            .effect_chain_mut(track)
-            .unwrap()
-            .iter_mut()
-            .find(|effect| effect.uid == uid)
-            .unwrap();
-        for (index, value) in b_values.iter().enumerate() {
-            values.set_param_value(index as u16, *value);
-        }
-        // Undo must restore this exactly; start history at the B state.
-        studio.history = ProjectHistory::new(&studio.project);
-        studio.switch_ab(target, daw_core::AbSide::A);
-        assert_eq!(effect_values(&studio, track, uid)[0], 6.0);
-        assert_eq!(studio.graph_compiles, compiles, "A/B never recompiles");
-        assert_eq!(
-            studio
-                .effect_params
-                .get(&(track, uid))
-                .map(|bank| bank.get(0)),
-            Some(6.0),
-            "the running DSP bank took the switch"
-        );
-        // Undo restores the previous project values.
-        let selection = EditorSelection::default();
-        studio.history.observe(&mut studio.project, selection.clone(), false);
-        studio.history_step(false);
-        assert_eq!(effect_values(&studio, track, uid)[0], -9.0);
-        assert!(studio.presets.ab.is_empty(), "undo drops stale comparison slots");
-    }
-
-    #[test]
-    fn undo_of_a_knob_only_ab_switch_takes_the_live_path() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Eq3);
-        let target = PresetTarget::Effect { track, uid };
-        studio.compiled_graph().expect("graph compiles");
-        let set_first = |studio: &mut Studio, value: f32| {
-            let effect = studio
-                .effect_chain_mut(track)
-                .unwrap()
-                .iter_mut()
-                .find(|effect| effect.uid == uid)
-                .unwrap();
-            effect.set_param_value(0, value);
-        };
-        set_first(&mut studio, 6.0);
-        studio.switch_ab(target, daw_core::AbSide::B);
-        set_first(&mut studio, -9.0);
-        // Start history on side B, then switch back to A. The switch changes
-        // knob values and the persisted active side, but no graph structure.
-        studio.history = ProjectHistory::new(&studio.project);
-        studio.switch_ab(target, daw_core::AbSide::A);
-        assert_eq!(effect_values(&studio, track, uid)[0], 6.0);
-        assert_eq!(studio.project.ab_side(track, uid), daw_core::AbSide::A);
-        let before_switch = studio.project.clone();
-        let selection = EditorSelection::default();
-        studio.history.observe(&mut studio.project, selection, false);
-        let compiles = studio.graph_compiles;
-        studio.history_step(false);
-        assert_eq!(effect_values(&studio, track, uid)[0], -9.0);
-        assert_eq!(studio.project.ab_side(track, uid), daw_core::AbSide::B);
-        assert_eq!(
-            studio.graph_compiles, compiles,
-            "undo of a knob-only A/B switch must not rebuild the graph"
-        );
-        assert!(
-            studio.only_effect_params_differ(&before_switch),
-            "A/B bookkeeping is not graph structure"
-        );
-        assert_eq!(
-            studio
-                .effect_params
-                .get(&(track, uid))
-                .map(|bank| bank.get(0)),
-            Some(-9.0),
-            "undo pushed the restored value to the live bank"
-        );
-    }
-
-    #[test]
-    fn ab_side_survives_a_project_reopen() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Delay);
-        let target = PresetTarget::Effect { track, uid };
-        studio.switch_ab(target, daw_core::AbSide::B);
-        let bytes = daw_core::project_to_json(&studio.project, true).unwrap();
-        let reopened = daw_core::load_project_bytes(&bytes).unwrap();
-        assert_eq!(reopened.project.ab_side(track, uid), daw_core::AbSide::B);
-        assert_eq!(reopened.file_version, daw_core::CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn midi_ab_switch_updates_the_project_without_a_graph_rebuild() {
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.project.tracks.clear();
-        let mut track = Track::new(2, "MIDI", TrackKind::Midi);
-        let effect = MidiEffect::new(daw_core::MidiEffectKind::Pitch);
-        let uid = effect.uid;
-        track.midi_effects.push(effect);
-        studio.project.tracks.push(track);
-        studio.selected_track = Some(2);
-        let target = PresetTarget::Midi { track: 2, uid };
-        studio.switch_ab(target, daw_core::AbSide::B);
-        let values = studio.project.tracks[0].midi_effects[0].param_values();
-        studio.project.tracks[0].midi_effects[0].params[0] = 12.0;
-        studio.switch_ab(target, daw_core::AbSide::A);
-        assert_eq!(
-            studio.project.tracks[0].midi_effects[0].param_values()[0],
-            values[0]
-        );
-        assert!(!studio.fx_rebuild_pending, "MIDI A/B needs no rebuild");
-    }
-
-    #[test]
-    fn an_unchanged_soundfont_ab_switch_does_not_force_a_rebuild() {
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.project.tracks.clear();
-        let mut track = Track::new(3, "Strings", TrackKind::Midi);
-        track.instrument = Some(BuiltinInstrument::new("Orchestra.sf2", "Strings"));
-        studio.project.tracks.push(track);
-        studio.selected_track = Some(3);
-        let target = PresetTarget::Instrument { track: 3 };
-        studio.soundfont_rebuild_pending = false;
-        studio.switch_ab(target, daw_core::AbSide::B);
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert_eq!(studio.preset_ab_side(target), Some(daw_core::AbSide::B));
-        assert!(
-            !studio.soundfont_rebuild_pending,
-            "an unchanged SoundFont payload must not force restart_for_edit"
-        );
-    }
-
-    #[test]
-    fn browsing_factory_presets_applies_them_without_a_rebuild() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Delay);
-        let target = PresetTarget::Effect { track, uid };
-        let _ = studio.compiled_graph().expect("graph compiles");
-        let compiles = studio.graph_compiles;
-        let before = effect_values(&studio, track, uid);
-        studio.browse_preset(target, 1);
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        let after_first = effect_values(&studio, track, uid);
-        assert_ne!(after_first, before);
-        assert!(studio.presets.current.contains_key(&target.key()));
-        assert_eq!(studio.graph_compiles, compiles, "preset load never recompiles");
-        studio.browse_preset(target, -1);
-        assert_ne!(effect_values(&studio, track, uid), after_first);
-    }
-
-    #[test]
-    fn through_zero_flanger_preset_rebuilds_with_declared_latency() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Flanger);
-        let target = PresetTarget::Effect { track, uid };
-        let _ = studio.compiled_graph().expect("graph compiles");
-        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
-        let factory = |name: &str| {
-            let listed = daw_core::factory_effect_presets(daw_core::BuiltinEffectKind::Flanger)
-                .iter()
-                .find(|preset| preset.name == name)
-                .expect("flanger factory preset");
-            daw_core::factory_effect_preset(daw_core::BuiltinEffectKind::Flanger, listed)
-        };
-        // Ordinary flanger presets stay on the live path.
-        studio
-            .apply_device_preset(target, &factory("Jet"))
-            .expect("Jet preset applies");
-        assert!(!studio.fx_rebuild_pending, "Jet only changes live knobs");
-        // Through-zero changes the reported latency, so it must rebuild.
-        studio
-            .apply_device_preset(target, &factory("Through Zero"))
-            .expect("Through Zero preset applies");
-        let effect = studio
-            .effect_chain(track)
-            .unwrap()
-            .iter()
-            .find(|effect| effect.uid == uid)
-            .unwrap();
-        assert!(effect.beat.flanger.through_zero);
-        assert!(studio.fx_rebuild_pending, "Through Zero preset changes graph latency");
-        assert_eq!(
-            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
-            Some(reference),
-        );
-        // Leaving through-zero must rebuild back to zero latency too.
-        studio.fx_rebuild_pending = false;
-        studio
-            .apply_device_preset(target, &factory("Jet"))
-            .expect("Jet preset applies again");
-        assert!(studio.fx_rebuild_pending, "leaving through-zero changes graph latency");
-        assert_eq!(
-            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
-            Some(0),
-        );
-    }
-
-    #[test]
-    fn through_zero_ab_switch_rebuilds_reported_latency() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Flanger);
-        let target = PresetTarget::Effect { track, uid };
-        let _ = studio.compiled_graph().expect("graph compiles");
-        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
-        studio.switch_ab(target, daw_core::AbSide::B);
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        studio.effect_chain_mut(track).unwrap()[0].beat.flanger.through_zero = true;
-        studio.switch_ab(target, daw_core::AbSide::A);
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert!(
-            !studio.effect_chain(track).unwrap()[0].beat.flanger.through_zero
-        );
-        assert!(studio.fx_rebuild_pending, "returning to A clears through-zero");
-        assert_eq!(
-            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
-            Some(0),
-        );
-        studio.fx_rebuild_pending = false;
-        studio.switch_ab(target, daw_core::AbSide::B);
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert!(studio.effect_chain(track).unwrap()[0].beat.flanger.through_zero);
-        assert!(studio.fx_rebuild_pending, "returning to B restores through-zero");
-        assert_eq!(
-            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
-            Some(reference),
-        );
-    }
-
-    #[test]
-    fn a_wrong_family_preset_cannot_be_applied_to_a_card() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Eq3);
-        let target = PresetTarget::Effect { track, uid };
-        let before = effect_values(&studio, track, uid);
-        let midi = daw_core::midi_effect_preset(&MidiEffect::new(daw_core::MidiEffectKind::Arp), "Arp");
-        let error = studio.apply_device_preset(target, &midi).unwrap_err();
-        assert!(error.contains("not for a native effect"), "{error}");
-        assert_eq!(effect_values(&studio, track, uid), before);
-    }
-
-    #[test]
-    fn preset_save_dialog_draws_without_editing_the_project() {
-        let ctx = eg_test_context();
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Chorus);
-        let before = studio.project.clone();
-        studio.presets.dialog = Some(PresetSaveDialog {
-            target: PresetTarget::Effect { track, uid },
-            name: "Dialog Chorus".into(),
-        });
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            studio.draw_preset_save_dialog(ctx);
-        });
-        assert!(!output.shapes.is_empty());
-        assert_eq!(studio.project, before);
-        assert!(studio.presets.dialog.is_some());
-    }
-
-    #[test]
-    fn broken_preset_files_are_skipped_without_hiding_good_ones() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Eq8);
-        let root = std::env::temp_dir().join(format!(
-            "rusty-preset-broken-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let store = daw_core::PresetStore::new(root.clone());
-        let good = daw_core::effect_preset(
-            &BuiltinEffect::new(daw_core::BuiltinEffectKind::Eq8),
-            "Good Curve",
-        );
-        store.save(&good).unwrap();
-        let broken = root.join("native_effect/eq8/Broken.rustypreset");
-        fs::create_dir_all(broken.parent().unwrap()).unwrap();
-        fs::write(&broken, b"{not a preset").unwrap();
-        studio.presets.loaded = true;
-        studio.presets.store = Some(store);
-        studio.refresh_presets();
-        assert_eq!(studio.presets.user.len(), 1);
-        assert_eq!(studio.presets.errors.len(), 1);
-        let (_, choices) = studio
-            .preset_choices(PresetTarget::Effect { track, uid })
-            .unwrap();
-        assert!(choices.iter().any(|choice| choice.preset.name == "Good Curve"));
-        assert!(!choices.iter().any(|choice| choice.preset.name == "Broken"));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn saving_and_browsing_presets_uses_the_user_folder() {
-        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Filter);
-        let root = std::env::temp_dir().join(format!(
-            "rusty-preset-ui-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        studio.presets.loaded = true;
-        studio.presets.store = Some(daw_core::PresetStore::new(root.clone()));
-        studio.refresh_presets();
-        let target = PresetTarget::Effect { track, uid };
-        studio.save_preset_as(target, "Wobble User");
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        studio.refresh_presets();
-        assert_eq!(studio.presets.user.len(), 1);
-        studio.ensure_preset_choices("native_effect/filter");
-        let choices = studio
-            .presets
-            .choices
-            .get("native_effect/filter")
-            .unwrap();
-        assert!(choices.iter().any(|choice| choice.preset.name == "Wobble User"));
-        assert!(choices.len() > daw_core::factory_effect_presets(daw_core::BuiltinEffectKind::Filter).len());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn rack_preset_saves_from_channel_and_recalls_mappings_with_new_ids() {
-        use daw_core::device_rack::{MacroMapping, RackChain};
-
-        let root = std::env::temp_dir().join(format!("rusty-rack-preset-ui-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let store = daw_core::PresetStore::new(root.clone());
-        let mut source = Studio::with_sample_rate(48_000);
-        source.project = Project::new("Source rack", Tempo::default());
-        let mut track = Track::new(1, "Source", TrackKind::Audio);
-        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Utility);
-        effect.uid = 7;
-        let mut chain = RackChain::new(3);
-        chain.devices.push(RackDevice::Builtin(Box::new(effect)));
-        let mut rack = DeviceRack {
-            uid: 2,
-            kind: RackKind::Audio,
-            selector: 0,
-            chains: vec![chain, RackChain::new(4)],
-            macros: Default::default(),
-        };
-        let param = daw_core::EffectParam::UtilityGain as u16;
-        rack.macros[0].value = 0.6;
-        rack.macros[0].mappings.push(MacroMapping {
-            target: MacroTarget::Native { uid: 7, param }, min: 0.8, max: 0.2,
-        });
-        track.racks.push(rack);
-        track.device_chain = Some(daw_core::TrackDeviceChain {
-            effects: vec![TrackEffectRef::Rack(2)], ..Default::default()
-        });
-        source.project.tracks.push(track);
-        source.presets.store = Some(store.clone());
-        let target = PresetTarget::Rack { track: 1, uid: 2 };
-        source.save_preset_dialog(target);
-        assert_eq!(source.presets.dialog.as_ref().unwrap().target, target);
-        source.save_preset_as(target, "Parallel utility");
-        assert!(source.error.is_none(), "{:?}", source.error);
-        let [saved] = source.presets.user.as_slice() else { panic!("one saved preset") };
-
-        let mut destination = Studio::with_sample_rate(48_000);
-        destination.project = Project::new("Destination rack", Tempo::default());
-        destination.project.tracks.push(Track::new(10, "Destination", TrackKind::Audio));
-        destination.selected_track = Some(10);
-        for _ in 0..2 {
-            destination.apply_preset_from_library(&saved.preset, store.id_for(&saved.path), Some(saved.path.clone()));
-            assert!(destination.error.is_none(), "{:?}", destination.error);
-        }
-        let [first, second] = destination.project.tracks[0].racks.as_slice() else { panic!("two inserted racks") };
-        assert_ne!(first.uid, 2);
-        assert_ne!(first.uid, second.uid);
-        for rack in [first, second] {
-            let RackDevice::Builtin(child) = &rack.chains[0].devices[0] else { panic!("utility in recalled rack") };
-            assert_ne!(child.uid, 7);
-            assert_eq!(rack.macros[0].value, 0.6);
-            assert_eq!(rack.macros[0].mappings[0], MacroMapping {
-                target: MacroTarget::Native { uid: child.uid, param }, min: 0.8, max: 0.2,
-            });
-        }
-        assert!(destination.fx_rebuild_pending);
-        assert!(destination.compiled_graph_with_live(false).is_ok());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn rack_preset_with_unavailable_instrument_files_does_not_change_the_project() {
-        use daw_core::device_rack::RackChain;
-
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.project = Project::new("Missing rack media", Tempo::default());
-        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
-        studio.selected_track = Some(1);
-        let original = studio.project.clone();
-        let pending = studio.fx_rebuild_pending;
-        let compiles = studio.graph_compiles;
-        let soundfont = BuiltinInstrument::new("rusty-unavailable-rack-test.sf2", "Strings");
-        let multisampler = BuiltinInstrument::multisampler(MultiSamplerState {
-            sfz: Some(SampleRef::File { path: PathBuf::from("/nonexistent/rusty-rack-preset-test.sfz") }),
-            ..Default::default()
-        });
-        for (device, expected) in [(soundfont, "SoundFont bank"), (multisampler, "MULTI-SAMPLER instrument file")] {
-            let mut chain = RackChain::new(3);
-            chain.instrument = Some(RackInstrument::Native(Box::new(device)));
-            let rack = DeviceRack {
-                uid: 2, kind: RackKind::Instrument, selector: 0,
-                chains: vec![chain], macros: Default::default(),
-            };
-            let preset = daw_core::preset::rack_preset(&rack, "Missing instrument");
-            studio.apply_preset_from_library(&preset, "missing-preset".into(), None);
-            assert!(studio.error.as_deref().is_some_and(|error| error.contains(expected)), "{:?}", studio.error);
-            assert_eq!(studio.project, original);
-            assert!(studio.presets.current.is_empty());
-            assert_eq!(studio.fx_rebuild_pending, pending);
-            assert_eq!(studio.graph_compiles, compiles);
-            assert!(studio.soundfont_loads.is_empty());
-            assert!(studio.multi_samples.slots.is_empty());
-        }
-    }
-
-    #[test]
-    fn library_presets_section_lists_factory_and_user_presets() {
-        let ctx = eg_test_context();
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.browser_ready = true;
-        let root = std::env::temp_dir().join(format!(
-            "rusty-preset-library-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let store = daw_core::PresetStore::new(root.clone());
-        let preset = daw_core::effect_preset(
-            &BuiltinEffect::new(daw_core::BuiltinEffectKind::Delay),
-            "Library Echo",
-        );
-        store.save(&preset).unwrap();
-        studio.presets.loaded = true;
-        studio.presets.store = Some(store);
-        studio.refresh_presets();
-        studio.browser_section = BrowserSection::Presets;
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
-                ..Default::default()
-            },
-            |ctx| studio.studio_browser(ctx),
-        );
-        let labels: Vec<String> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text) => {
-                    Some(text.galley.text().replace('\u{2009}', ""))
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(
-            labels.iter().any(|text| text.to_lowercase().contains("factory effect presets")),
-            "{labels:?}"
-        );
-        assert!(
-            labels.iter().any(|text| text.contains("Library Echo")),
-            "{labels:?}"
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-}
+#[path = "studio_preset_ui_tests.rs"]
+mod preset_ui_tests;

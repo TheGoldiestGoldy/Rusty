@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::*;
+
 #[derive(Default)]
-struct MidiFxEditor {
-    selected: Option<(u64, u64)>,
-    bank: usize,
+pub(super) struct MidiFxEditor {
+    pub(super) selected: Option<(u64, u64)>,
+    pub(super) bank: usize,
     dock_height: Option<f32>,
-    preview_started: Option<Instant>,
-    preview_visible: bool,
-    preview_step: usize,
+    pub(super) preview_started: Option<Instant>,
+    pub(super) preview_visible: bool,
+    pub(super) preview_step: usize,
 }
 
 impl MidiFxEditor {
-    fn select(&mut self, device: (u64, u64)) {
+    pub(super) fn select(&mut self, device: (u64, u64)) {
         if self.selected != Some(device) {
             self.selected = Some(device);
             self.bank = 0;
@@ -20,7 +22,7 @@ impl MidiFxEditor {
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 }
@@ -59,7 +61,7 @@ fn midi_fx_title(kind: MidiEffectKind) -> &'static str {
 }
 
 #[derive(Clone, Copy)]
-enum MidiFxEdit {
+pub(super) enum MidiFxEdit {
     Set(u16, f32),
     Bypass,
     Earlier,
@@ -68,7 +70,7 @@ enum MidiFxEdit {
 }
 
 impl Studio {
-    fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui, visible_height: f32) {
+    pub(super) fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui, visible_height: f32) {
         let Some(track_id) = self.selected_track else {
             return;
         };
@@ -91,7 +93,10 @@ impl Studio {
             .filter(|uid| midi_uids.contains(uid))
             .unwrap_or(midi_uids[0]);
         let preset_info = self.preset_info(
-            PresetTarget::Midi { track: track_id, uid: chosen },
+            PresetTarget::Midi {
+                track: track_id,
+                uid: chosen,
+            },
             editing,
         );
         let mut preset_action = None;
@@ -339,7 +344,8 @@ fn midi_fx_controls(
                 edits.push(MidiFxEdit::Bypass);
             }
             ui.add_enabled_ui(editing, |ui| {
-                ui.menu_button("chain actions", |ui| { eg_menu_body(ui);
+                ui.menu_button("chain actions", |ui| {
+                    eg_menu_body(ui);
                     for (allowed, label, action) in [
                         (position > 0, "move earlier", MidiFxEdit::Earlier),
                         (
@@ -448,7 +454,8 @@ fn midi_fx_control(
                     egui::ComboBox::from_id_salt("choice")
                         .width(112.0_f32.min(ui.available_width()))
                         .selected_text(format(value))
-                        .show_ui(ui, |ui| { eg_menu_body(ui);
+                        .show_ui(ui, |ui| {
+                            eg_menu_body(ui);
                             for choice in info.min as i32..=info.max as i32 {
                                 changed |= ui
                                     .selectable_value(

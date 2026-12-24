@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native, scale-aware MIDI note editor. Original drawing/editing implementation.
-const PIANO_NAMES: [&str; 12] = [
+
+use super::*;
+
+pub(super) const PIANO_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
-const PIANO_ROW_H: f32 = 18.0;
-const PIANO_RULER_H: f32 = 22.0;
-const PIANO_KEY_W: f32 = 58.0;
+pub(super) const PIANO_ROW_H: f32 = 18.0;
+pub(super) const PIANO_RULER_H: f32 = 22.0;
+pub(super) const PIANO_KEY_W: f32 = 58.0;
 
-fn snap_piano_tick(tick: i64, quantum: i64) -> i64 {
+pub(super) fn snap_piano_tick(tick: i64, quantum: i64) -> i64 {
     nearest_edit_grid_tick(tick.max(0), 0, quantum.max(1))
 }
 
 /// Map a pointer Y inside the velocity lane to a bounded MIDI velocity.
 /// Releasing outside the panel still yields 1..=127 rather than 0 or 255.
-fn velocity_from_lane_y(y: f32, top: f32, bottom: f32) -> u8 {
+pub(super) fn velocity_from_lane_y(y: f32, top: f32, bottom: f32) -> u8 {
     if !y.is_finite() || bottom <= top {
         return 100;
     }
@@ -45,68 +48,68 @@ fn initial_piano_scroll_offset(rows: &[u8], pitches: &[u8], viewport_height: f32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PianoNoteId {
-    clip: u64,
-    index: usize,
+pub(super) struct PianoNoteId {
+    pub(super) clip: u64,
+    pub(super) index: usize,
 }
 
 #[derive(Clone, Copy)]
-struct PianoNoteDrag {
-    id: PianoNoteId,
-    resize: bool,
+pub(super) struct PianoNoteDrag {
+    pub(super) id: PianoNoteId,
+    pub(super) resize: bool,
     stored_length: i64,
     visible_length: i64,
-    press: Pos2,
+    pub(super) press: Pos2,
     /// Division, SNAP and scale frozen when the drag was accepted.
-    snap: EditGestureSnap<EditDivision>,
+    pub(super) snap: EditGestureSnap<EditDivision>,
 }
 
 /// The chosen note area on the roll's shared time axis. It is kept next to
 /// the note IDs so rests inside the span travel with a copy even though a
 /// rest has no note to select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PianoSpan {
-    start: i64,
-    end: i64,
+pub(super) struct PianoSpan {
+    pub(super) start: i64,
+    pub(super) end: i64,
 }
 
 /// One note in a copied phrase. `offset` is measured from the span's left
 /// edge on the roll axis. It can be negative for an edge-crossing note.
 #[derive(Clone, Debug)]
-struct PianoPhraseNote {
-    clip: u64,
-    offset: i64,
-    note: MidiNote,
+pub(super) struct PianoPhraseNote {
+    pub(super) clip: u64,
+    pub(super) offset: i64,
+    pub(super) note: MidiNote,
 }
 
 /// A value snapshot of the selected phrase. UI state only: it is never
 /// saved into the project or the shared clip clipboard.
 #[derive(Clone, Debug)]
-struct PianoPhrase {
+pub(super) struct PianoPhrase {
     /// Span length in ticks, including rests inside the selection.
-    span: i64,
-    notes: Vec<PianoPhraseNote>,
+    pub(super) span: i64,
+    pub(super) notes: Vec<PianoPhraseNote>,
 }
 
-struct PianoClipView {
-    id: u64,
-    label: String,
-    color: Color32,
-    offset: i64,
-    length: i64,
+pub(super) struct PianoClipView {
+    pub(super) id: u64,
+    pub(super) label: String,
+    pub(super) color: Color32,
+    pub(super) offset: i64,
+    pub(super) length: i64,
 }
 
-struct PianoRoll {
-    active: u64,
-    origin: i64,
-    span: i64,
-    clips: Vec<PianoClipView>,
+pub(super) struct PianoRoll {
+    pub(super) active: u64,
+    pub(super) origin: i64,
+    pub(super) span: i64,
+    pub(super) clips: Vec<PianoClipView>,
     /// Only editable notes, projected onto the roll's shared time axis.
-    notes: BTreeMap<PianoNoteId, MidiNote>,
+    pub(super) notes: BTreeMap<PianoNoteId, MidiNote>,
 }
 
 impl PianoRoll {
-    fn notes_of(&self, id: u64) -> impl Iterator<Item = (PianoNoteId, &MidiNote)> {
+    pub(super) fn notes_of(&self, id: u64) -> impl Iterator<Item = (PianoNoteId, &MidiNote)> {
         self.notes
             .range(
                 PianoNoteId { clip: id, index: 0 }..=PianoNoteId {
@@ -117,14 +120,14 @@ impl PianoRoll {
             .map(|(&id, note)| (id, note))
     }
 
-    fn clip_offset(&self, id: u64) -> i64 {
+    pub(super) fn clip_offset(&self, id: u64) -> i64 {
         self.clips
             .iter()
             .find(|clip| clip.id == id)
             .map_or(0, |clip| clip.offset)
     }
 
-    fn active_offset(&self) -> i64 {
+    pub(super) fn active_offset(&self) -> i64 {
         self.clip_offset(self.active)
     }
 
@@ -132,7 +135,7 @@ impl PianoRoll {
     /// floors to the preceding grid line of the roll's zero-based axis (or
     /// to the first line at or after the clip's start); without SNAP it is
     /// the exact tick. A click before the active clip is rejected.
-    fn placement_tick(&self, roll_tick: i64, grid: i64, snap: bool) -> Option<i64> {
+    pub(super) fn placement_tick(&self, roll_tick: i64, grid: i64, snap: bool) -> Option<i64> {
         let offset = self.active_offset();
         if roll_tick < offset {
             return None;
@@ -152,12 +155,12 @@ impl PianoRoll {
         Some(snapped.saturating_sub(offset))
     }
 
-    fn clip_ids(&self) -> BTreeSet<u64> {
+    pub(super) fn clip_ids(&self) -> BTreeSet<u64> {
         self.clips.iter().map(|clip| clip.id).collect()
     }
 }
 
-fn note_timing_reference(roll_tick: i64, clip_offset: i64, step: i64) -> Option<i64> {
+pub(super) fn note_timing_reference(roll_tick: i64, clip_offset: i64, step: i64) -> Option<i64> {
     if step <= 0 || clip_offset < 0 || roll_tick < 0 {
         return None;
     }
@@ -165,15 +168,24 @@ fn note_timing_reference(roll_tick: i64, clip_offset: i64, step: i64) -> Option<
     Some(nearest_edit_grid_tick(roll_tick.max(first), first, step))
 }
 
-fn note_timing_offset_ms(map: &daw_core::TempoMap, sample_rate: u32, actual: i64, reference: i64) -> Option<f64> {
+pub(super) fn note_timing_offset_ms(
+    map: &daw_core::TempoMap,
+    sample_rate: u32,
+    actual: i64,
+    reference: i64,
+) -> Option<f64> {
     if sample_rate == 0 || actual < 0 || reference < 0 {
         return None;
     }
-    let frame = |tick| map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate).ok().map(i128::from);
+    let frame = |tick| {
+        map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate)
+            .ok()
+            .map(i128::from)
+    };
     Some((frame(actual)? - frame(reference)?) as f64 * 1000.0 / f64::from(sample_rate))
 }
 
-fn piano_note_name(pitch: u8) -> String {
+pub(super) fn piano_note_name(pitch: u8) -> String {
     format!(
         "{}{}",
         PIANO_NAMES[(pitch % 12) as usize],
@@ -193,11 +205,21 @@ fn notes_in_band<Id: Copy + Ord>(rects: &[(Id, Rect)], band: Rect) -> BTreeSet<I
 impl Studio {
     fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
         let division = self.piano_quantize.division;
-        let Some(reference) = note_timing_reference(tick, roll.clip_offset(id.clip), division.ticks()) else {
+        let Some(reference) =
+            note_timing_reference(tick, roll.clip_offset(id.clip), division.ticks())
+        else {
             return String::new();
         };
-        let origin = if self.view == View::Arrangement { roll.origin } else { 0 };
-        let mut label = format!("{} straight · {:+} ticks", division.label(), tick - reference);
+        let origin = if self.view == View::Arrangement {
+            roll.origin
+        } else {
+            0
+        };
+        let mut label = format!(
+            "{} straight · {:+} ticks",
+            division.label(),
+            tick - reference
+        );
         if let (Some(a), Some(r)) = (origin.checked_add(tick), origin.checked_add(reference))
             && let Some(ms) = note_timing_offset_ms(&self.project.tempo_map, self.sample_rate, a, r)
         {
@@ -206,13 +228,13 @@ impl Studio {
         label
     }
 
-    fn piano_scale(&self, clip: &Clip) -> ScaleDefinition {
+    pub(super) fn piano_scale(&self, clip: &Clip) -> ScaleDefinition {
         clip.scale_override
             .or(self.project.global_scale)
             .unwrap_or(ScaleDefinition::new(PitchClass::C, ScaleMode::Major))
     }
 
-    fn piano_roll(&self, active: &Clip) -> PianoRoll {
+    pub(super) fn piano_roll(&self, active: &Clip) -> PianoRoll {
         let mut clips: Vec<_> = if self.view == View::Arrangement {
             self.selected_arrangement_clips()
                 .filter(|(_, clip)| {
@@ -285,7 +307,7 @@ impl Studio {
     }
 
     /// A note is visible for selection and editing unless FOLD hides its pitch.
-    fn piano_note_visible(&self, roll: &PianoRoll, note: &MidiNote) -> bool {
+    pub(super) fn piano_note_visible(&self, roll: &PianoRoll, note: &MidiNote) -> bool {
         if !self.fold {
             return true;
         }
@@ -313,7 +335,7 @@ impl Studio {
     }
 
     /// Recorded Session captures are protected performance data.
-    fn piano_selection_has_captured(&self) -> bool {
+    pub(super) fn piano_selection_has_captured(&self) -> bool {
         if self
             .selected_clip_pair()
             .is_some_and(|(_, clip)| clip.session_capture.is_some())
@@ -326,7 +348,7 @@ impl Studio {
             })
     }
 
-    fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
+    pub(super) fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
         self.piano_selection_has_captured()
             || self
                 .piano_clip(roll.active)
@@ -337,7 +359,7 @@ impl Studio {
             })
     }
 
-    fn sync_piano_selection(&mut self, roll: &PianoRoll) {
+    pub(super) fn sync_piano_selection(&mut self, roll: &PianoRoll) {
         let clips = roll.clip_ids();
         if self.piano_selection_clips != clips {
             self.piano_selection_clips = clips;
@@ -375,7 +397,7 @@ impl Studio {
         }
     }
 
-    fn piano_note_extent(&self, id: PianoNoteId) -> Option<PianoSpan> {
+    pub(super) fn piano_note_extent(&self, id: PianoNoteId) -> Option<PianoSpan> {
         let clip = self.piano_clip(self.selected_clip_pair()?.1.id)?.clone();
         let roll = self.piano_roll(&clip);
         let note = roll.notes.get(&id)?;
@@ -385,7 +407,7 @@ impl Studio {
     }
 
     /// Retained span when one exists, else the extent of the selected notes.
-    fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
+    pub(super) fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
         let bounds = self.piano_bounds_of(roll, &self.piano_selection)?;
         if let Some(span) = self.piano_span {
             return (span.end > span.start).then_some(span);
@@ -407,7 +429,7 @@ impl Studio {
         }
     }
 
-    fn piano_chord(
+    pub(super) fn piano_chord(
         &self,
         roll: &PianoRoll,
         playhead: Option<i64>,
@@ -438,7 +460,7 @@ impl Studio {
 
     /// Arrangement ghosts follow song time. Session ghosts share the active
     /// slot's local tick zero. Neither view creates editable note IDs here.
-    fn piano_ghost_notes(&self, roll: &PianoRoll, through: i64) -> Vec<MidiNote> {
+    pub(super) fn piano_ghost_notes(&self, roll: &PianoRoll, through: i64) -> Vec<MidiNote> {
         if !self.piano_show_ghosts {
             return Vec::new();
         }
@@ -495,7 +517,8 @@ impl Studio {
     }
 
     fn piano_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(eg_legend("VIEW"), |ui| { eg_menu_body(ui);
+        ui.menu_button(eg_legend("VIEW"), |ui| {
+            eg_menu_body(ui);
             ui.checkbox(&mut self.piano_note_names, "note names").help(
                 "NOTE NAMES",
                 "show pitch names on note bodies where there is room.",
@@ -521,7 +544,8 @@ impl Studio {
             {
                 self.piano_ghost_tracks = None;
             }
-            ui.menu_button("choose tracks", |ui| { eg_menu_body(ui);
+            ui.menu_button("choose tracks", |ui| {
+                eg_menu_body(ui);
                 let active = self.selected_clip.and_then(|clip| self.clip_track_id(clip));
                 let tracks: BTreeSet<_> = self
                     .piano_ghost_tracks
@@ -567,7 +591,7 @@ impl Studio {
         );
     }
 
-    fn piano_positions(
+    pub(super) fn piano_positions(
         &self,
         roll: &PianoRoll,
         ticks: i64,
@@ -593,9 +617,11 @@ impl Studio {
         if let Some(span) = self.piano_span {
             min_delta = min_delta.max(-span.start);
         }
-        let last_end = targets.iter()
+        let last_end = targets
+            .iter()
             .map(|(_, note, start)| start.saturating_add(note.duration.ticks()))
-            .max().unwrap_or(0);
+            .max()
+            .unwrap_or(0);
         let ticks = ticks.clamp(min_delta, i64::MAX - last_end);
         targets
             .into_iter()
@@ -603,30 +629,37 @@ impl Studio {
             .collect()
     }
 
-    fn piano_move_conflicts(
+    pub(super) fn piano_move_conflicts(
         &self,
         positions: &[(PianoNoteId, i64, u8)],
         mut check: impl FnMut(u64, i64) -> bool,
     ) -> bool {
         // piano_positions emits each owner's targets contiguously. Only
         // its furthest projected end can determine whether growth is safe.
-        positions.chunk_by(|(a, ..), (b, ..)| a.clip == b.clip).any(|group| {
-            let (id, delta, _) = group[0];
-            if delta <= 0 {
-                return false;
-            }
-            let Some(Clip { kind: ClipKind::Midi(midi), .. }) = self.piano_clip(id.clip) else {
-                return true;
-            };
-            group.iter()
-                .filter_map(|(target, ..)| midi.notes.get(target.index))
-                .map(note_end)
-                .max()
-                .is_some_and(|end| check(id.clip, end.saturating_add(delta)))
-        })
+        positions
+            .chunk_by(|(a, ..), (b, ..)| a.clip == b.clip)
+            .any(|group| {
+                let (id, delta, _) = group[0];
+                if delta <= 0 {
+                    return false;
+                }
+                let Some(Clip {
+                    kind: ClipKind::Midi(midi),
+                    ..
+                }) = self.piano_clip(id.clip)
+                else {
+                    return true;
+                };
+                group
+                    .iter()
+                    .filter_map(|(target, ..)| midi.notes.get(target.index))
+                    .map(note_end)
+                    .max()
+                    .is_some_and(|end| check(id.clip, end.saturating_add(delta)))
+            })
     }
 
-    fn draw_or_stamp_note(
+    pub(super) fn draw_or_stamp_note(
         &self,
         clip: &Clip,
         scale: ScaleDefinition,
@@ -646,7 +679,8 @@ impl Studio {
                 self.scale_lock.then_some(scale),
             )
         } else {
-            vec![MidiNote { expression: None,
+            vec![MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start,
@@ -658,7 +692,7 @@ impl Studio {
         PianoEdit::Insert(clip.id, notes)
     }
 
-    fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+    pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
         let mut scale = self.piano_scale(clip);
@@ -1473,8 +1507,13 @@ impl Studio {
                     }
             });
         if let Some((id, tick, pos)) = timing_slot {
-            ui.painter().text(pos, egui::Align2::LEFT_CENTER,
-                self.note_timing_label(&roll, id, tick), eg_mono(10.0), EG_ASH);
+            ui.painter().text(
+                pos,
+                egui::Align2::LEFT_CENTER,
+                self.note_timing_label(&roll, id, tick),
+                eg_mono(10.0),
+                EG_ASH,
+            );
         }
         // A zoom that arrives during a note drag waits until the drag ends.
         let zoom_result = if self.piano_note_drag.is_some() {

@@ -1,43 +1,99 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive audio clip editing and waveform preview.
+
+use super::*;
+
 impl Studio {
-    fn audio_detail_editor(&mut self, ui: &mut egui::Ui, track_id: u64,
-                           track_name: &str, clip: &Clip) {
-        let ClipKind::Audio(audio) = &clip.kind else { return };
+    pub(super) fn audio_detail_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        track_name: &str,
+        clip: &Clip,
+    ) {
+        let ClipKind::Audio(audio) = &clip.kind else {
+            return;
+        };
         ui.horizontal(|ui| {
             ui.heading(format!("≈  {track_name}"));
             ui.separator();
-            ui.label(egui::RichText::new(
-                audio.source.file_name().unwrap_or_default().to_string_lossy()
-            ).size(11.0).color(STUDIO_DIM)).help("SOURCE FILE", audio.source.display().to_string());
+            ui.label(
+                egui::RichText::new(
+                    audio
+                        .source
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                )
+                .size(11.0)
+                .color(STUDIO_DIM),
+            )
+            .help("SOURCE FILE", audio.source.display().to_string());
         });
         let saved_map = audio.warp.as_ref().and_then(|warp| warp.map.as_ref());
-        let trim_rate = saved_map.map_or(self.sample_rate, |map| map.sample_rate).max(1);
-        let bpm = self.project.tempo_map.tempo_at(clip.start)
+        let trim_rate = saved_map
+            .map_or(self.sample_rate, |map| map.sample_rate)
+            .max(1);
+        let bpm = self
+            .project
+            .tempo_map
+            .tempo_at(clip.start)
             .map_or(120.0, |t| t.bpm());
         ui.horizontal(|ui| {
             let mut start_beats = clip.start.ticks() as f64 / PPQ as f64;
             let mut duration_beats = clip.duration.ticks() as f64 / PPQ as f64;
-            ui.label("start").help("START", "where the clip starts, in beats.");
-            let moved = ui.add_enabled(self.view == View::Arrangement, egui::DragValue::new(&mut start_beats)
-                .speed(0.25).range(0.0..=10000.0).suffix(" beats"))
-                .help("START", "move the clip. the audio itself is not changed.").changed();
+            ui.label("start")
+                .help("START", "where the clip starts, in beats.");
+            let moved = ui
+                .add_enabled(
+                    self.view == View::Arrangement,
+                    egui::DragValue::new(&mut start_beats)
+                        .speed(0.25)
+                        .range(0.0..=10000.0)
+                        .suffix(" beats"),
+                )
+                .help("START", "move the clip. the audio itself is not changed.")
+                .changed();
             ui.separator();
-            ui.label("length").help("LENGTH", "how long the clip plays. the source file is not changed.");
-            let trimmed = ui.add(egui::DragValue::new(&mut duration_beats)
-                .speed(0.25).range(0.01..=10000.0).suffix(" beats"))
-                .help("LENGTH", "how long the clip plays. the file is not changed.").changed();
+            ui.label("length").help(
+                "LENGTH",
+                "how long the clip plays. the source file is not changed.",
+            );
+            let trimmed = ui
+                .add(
+                    egui::DragValue::new(&mut duration_beats)
+                        .speed(0.25)
+                        .range(0.01..=10000.0)
+                        .suffix(" beats"),
+                )
+                .help(
+                    "LENGTH",
+                    "how long the clip plays. the file is not changed.",
+                )
+                .changed();
             if moved || trimmed {
                 let start_ticks = (start_beats * PPQ as f64).round().max(0.0) as i64;
                 let length_ticks = (duration_beats * PPQ as f64).round().max(1.0) as i64;
                 if trimmed && saved_map.is_some() {
-                    self.apply_clip_trim(clip.id, ClipTrimEdge::Right, length_ticks - clip.duration.ticks());
+                    self.apply_clip_trim(
+                        clip.id,
+                        ClipTrimEdge::Right,
+                        length_ticks - clip.duration.ticks(),
+                    );
                 }
-                if (moved || (trimmed && saved_map.is_none())) && self.arrangement_tracks_editable([track_id])
-                    && let Some(target) = self.project.track_mut(track_id)
-                    .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id)) {
-                    if moved { target.start = MusicalTime::from_ticks(start_ticks); }
-                    if trimmed && saved_map.is_none() { target.duration = MusicalTime::from_ticks(length_ticks); }
+                if (moved || (trimmed && saved_map.is_none()))
+                    && self.arrangement_tracks_editable([track_id])
+                    && let Some(target) = self
+                        .project
+                        .track_mut(track_id)
+                        .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
+                {
+                    if moved {
+                        target.start = MusicalTime::from_ticks(start_ticks);
+                    }
+                    if trimmed && saved_map.is_none() {
+                        target.duration = MusicalTime::from_ticks(length_ticks);
+                    }
                     self.dirty = true;
                     self.restart_for_edit();
                 }
@@ -46,14 +102,24 @@ impl Studio {
         ui.horizontal(|ui| {
             // Left trim is expressed in source frames so split/trim never
             // changes the original WAV or silently shifts audio content.
-            let mut trim_in_beats = audio.source_offset_frames as f64
-                / f64::from(trim_rate) * bpm / 60.0;
+            let mut trim_in_beats =
+                audio.source_offset_frames as f64 / f64::from(trim_rate) * bpm / 60.0;
             let before = trim_in_beats;
-            ui.label("trim in").help("TRIM IN", 
-                "skip audio at the start. the file is not changed.");
-            let changed = ui.add(egui::DragValue::new(&mut trim_in_beats)
-                .speed(0.05).range(0.0..=10_000.0).suffix(" beats"))
-                .help("TRIM IN", "skip audio at the start. the file is not changed.")
+            ui.label("trim in").help(
+                "TRIM IN",
+                "skip audio at the start. the file is not changed.",
+            );
+            let changed = ui
+                .add(
+                    egui::DragValue::new(&mut trim_in_beats)
+                        .speed(0.05)
+                        .range(0.0..=10_000.0)
+                        .suffix(" beats"),
+                )
+                .help(
+                    "TRIM IN",
+                    "skip audio at the start. the file is not changed.",
+                )
                 .changed();
             if changed {
                 let old_ticks = (before * PPQ as f64).round() as i64;
@@ -61,38 +127,80 @@ impl Studio {
                 self.apply_clip_trim(clip.id, ClipTrimEdge::Left, new_ticks - old_ticks);
             }
             ui.separator();
-            ui.label(egui::RichText::new(format!(
-                "source in {} frames · {:.3}s",
-                audio.source_offset_frames,
-                audio.source_offset_frames as f64 / f64::from(trim_rate)
-            )).size(10.0).color(STUDIO_DIM))
-                .help("SOURCE FRAME", "exact source frame of the clip's first sample.");
+            ui.label(
+                egui::RichText::new(format!(
+                    "source in {} frames · {:.3}s",
+                    audio.source_offset_frames,
+                    audio.source_offset_frames as f64 / f64::from(trim_rate)
+                ))
+                .size(10.0)
+                .color(STUDIO_DIM),
+            )
+            .help(
+                "SOURCE FRAME",
+                "exact source frame of the clip's first sample.",
+            );
         });
         ui.horizontal_wrapped(|ui| {
             let mut gain_percent = (audio.gain * 100.0).round().clamp(0.0, 200.0) as i32;
             let mut fade_in_ms = audio.fade_in_ms;
             let mut fade_out_ms = audio.fade_out_ms;
-            ui.label("clip gain").help("CLIP GAIN", "level of this clip only. 100% is the original level.");
-            let gain_changed = ui.add(egui::DragValue::new(&mut gain_percent)
-                .range(0..=200).speed(0.5).suffix("%"))
-                .help("CLIP GAIN", "level of this clip only. 100% is the original level.").changed();
+            ui.label("clip gain").help(
+                "CLIP GAIN",
+                "level of this clip only. 100% is the original level.",
+            );
+            let gain_changed = ui
+                .add(
+                    egui::DragValue::new(&mut gain_percent)
+                        .range(0..=200)
+                        .speed(0.5)
+                        .suffix("%"),
+                )
+                .help(
+                    "CLIP GAIN",
+                    "level of this clip only. 100% is the original level.",
+                )
+                .changed();
             ui.separator();
-            ui.label("fade in").help("FADE IN", "ramp the clip in at its start.");
-            let fade_in_changed = ui.add(egui::DragValue::new(&mut fade_in_ms)
-                .range(0..=20_000).speed(10.0).suffix(" ms"))
-                .help("FADE IN", "length of the fade-in, in milliseconds.").changed();
+            ui.label("fade in")
+                .help("FADE IN", "ramp the clip in at its start.");
+            let fade_in_changed = ui
+                .add(
+                    egui::DragValue::new(&mut fade_in_ms)
+                        .range(0..=20_000)
+                        .speed(10.0)
+                        .suffix(" ms"),
+                )
+                .help("FADE IN", "length of the fade-in, in milliseconds.")
+                .changed();
             ui.separator();
-            ui.label("fade out").help("FADE OUT", "ramp the clip out before it ends.");
-            let fade_out_changed = ui.add(egui::DragValue::new(&mut fade_out_ms)
-                .range(0..=20_000).speed(10.0).suffix(" ms"))
-                .help("FADE OUT", "length of the fade-out, in milliseconds.").changed();
+            ui.label("fade out")
+                .help("FADE OUT", "ramp the clip out before it ends.");
+            let fade_out_changed = ui
+                .add(
+                    egui::DragValue::new(&mut fade_out_ms)
+                        .range(0..=20_000)
+                        .speed(10.0)
+                        .suffix(" ms"),
+                )
+                .help("FADE OUT", "length of the fade-out, in milliseconds.")
+                .changed();
             if (gain_changed || fade_in_changed || fade_out_changed)
-                && let Some(target) = self.project.track_mut(track_id)
-                    .and_then(|t| t.all_clips_mut().find(|c|c.id == clip.id))
-                && let ClipKind::Audio(ref mut settings) = target.kind {
-                if gain_changed { settings.gain = gain_percent as f32 / 100.0; }
-                if fade_in_changed { settings.fade_in_ms = fade_in_ms; }
-                if fade_out_changed { settings.fade_out_ms = fade_out_ms; }
+                && let Some(target) = self
+                    .project
+                    .track_mut(track_id)
+                    .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
+                && let ClipKind::Audio(ref mut settings) = target.kind
+            {
+                if gain_changed {
+                    settings.gain = gain_percent as f32 / 100.0;
+                }
+                if fade_in_changed {
+                    settings.fade_in_ms = fade_in_ms;
+                }
+                if fade_out_changed {
+                    settings.fade_out_ms = fade_out_ms;
+                }
                 self.dirty = true;
                 self.restart_for_edit();
             }
@@ -206,7 +314,8 @@ impl Studio {
         });
         // Detected tempo is a proposal. Only "apply beats" writes markers.
         let proposals = self.warp_beat_proposals(clip.id);
-        let selected_marker = self.warp_marker_selected
+        let selected_marker = self
+            .warp_marker_selected
             .filter(|(id, _)| *id == clip.id)
             .map(|(_, source_frame)| source_frame);
         ui.horizontal_wrapped(|ui| {
@@ -263,8 +372,10 @@ impl Studio {
                 let wave_scroll = egui::ScrollArea::horizontal()
                     .id_salt(("audio_wave_scroll", clip.id))
                     .auto_shrink([false, true])
-                    .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
-                        egui::scroll_area::ScrollSource::MOUSE_WHEEL);
+                    .scroll_source(
+                        egui::scroll_area::ScrollSource::SCROLL_BAR
+                            | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                    );
                 let wave_scroll = match pending_scroll {
                     Some(x) => wave_scroll.horizontal_scroll_offset(x),
                     None => wave_scroll,
@@ -404,14 +515,23 @@ impl Studio {
                     warp_event = Some((geometry, WarpPointer::DragCancel));
                 }
                 });
-                ui.label(format!("source audio: {:.2}s · {} Hz · {} frames",
+                ui.label(format!(
+                    "source audio: {:.2}s · {} Hz · {} frames",
                     prepared.frames() as f64 / self.sample_rate as f64,
-                    self.sample_rate, prepared.frames()));
+                    self.sample_rate,
+                    prepared.frames()
+                ));
             }
             _ => {
-                ui.colored_label(SUNSET, "waveform unavailable. source may be missing or could not be decoded.");
+                ui.colored_label(
+                    SUNSET,
+                    "waveform unavailable. source may be missing or could not be decoded.",
+                );
                 if ui.button("retry decode").clicked()
-                    && let Err(err) = self.decode_cached(&audio.source) { self.error = Some(err); }
+                    && let Err(err) = self.decode_cached(&audio.source)
+                {
+                    self.error = Some(err);
+                }
             }
         }
         if let Some((geometry, pointer)) = warp_event {
@@ -419,7 +539,8 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((zoom, scroll_x)) = zoom_result
-            && (zoom - self.audio_zoom).abs() > f32::EPSILON {
+            && (zoom - self.audio_zoom).abs() > f32::EPSILON
+        {
             self.audio_zoom = zoom;
             self.pending_audio_scroll = Some(scroll_x);
             ui.ctx().request_repaint();

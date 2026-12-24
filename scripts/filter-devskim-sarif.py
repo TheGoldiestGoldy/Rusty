@@ -52,7 +52,7 @@ URI_LINES = {
     "crates/daw-core/src/preset.rs": {
         'class_id: "http://example.com/plugin".into(),',  # DevSkim: ignore DS137138
     },
-    "crates/daw-ui/src/studio_live_plugins.rs": {
+    "crates/daw-ui/src/studio_live_clap_tests.rs": {
         '"http://lsp-plug.in/plugins/lv2/compressor_stereo",',  # DevSkim: ignore DS137138
         '"http://gareus.org/oss/lv2/dpl#stereo",',  # DevSkim: ignore DS137138
     },
@@ -64,6 +64,19 @@ URI_LINES = {
     },
 }
 LV2_BINDINGS = "crates/daw-plugin-host/src/lv2_sys.rs"
+
+# Third-party sources keep their own comments, so exceptions for them live here.
+# DS176209 only reports reminder comments, which are not a security risk.
+# It is hidden for the whole folder, including files with a RUSTY-PATCH.md.
+VENDORED = ("third_party/", "crates/daw-stretch/vendor/")
+COMMENT_RULE = "DS176209"
+# Reviewed copies: both buffers hold hSize complex values.
+VENDORED_LINES = {
+    "crates/daw-stretch/vendor/signalsmith-linear/fft.h": {
+        "std::memcpy(static_cast<void *>(tmpTime.data()), static_cast<const void *>(time), sizeof(Complex)*hSize);",
+        "std::memcpy(static_cast<void *>(time), static_cast<const void *>(tmpTime.data()), sizeof(Complex)*hSize);",
+    },
+}
 
 
 def reviewed_metadata(rule, path, line, snippet):
@@ -100,15 +113,18 @@ def filter_results(sarif, root):
 
     def is_reviewed(result):
         rule = result.get("ruleId")
-        if rule not in {"DS117838", "DS173237", "DS137138"}:
+        if rule not in {"DS117838", "DS173237", "DS137138", "DS121708", COMMENT_RULE}:
             return False
         locations = result.get("locations", [])
         if len(locations) != 1:
             return False
         location = locations[0].get("physicalLocation", {})
         path = location.get("artifactLocation", {}).get("uri")
+        if rule == COMMENT_RULE:
+            return isinstance(path, str) and path.startswith(VENDORED) and ".." not in path
         if (
             path not in PROVENANCE_FIELDS
+            and path not in VENDORED_LINES
             and path not in URI_LINES
             and path not in {SNAPSHOT, LV2_BINDINGS}
         ):
@@ -124,6 +140,8 @@ def filter_results(sarif, root):
         if not snippet or snippet not in line:
             return False
 
+        if rule == "DS121708":
+            return line.strip() in VENDORED_LINES.get(path, ())
         if rule != "DS137138":
             return reviewed_metadata(rule, path, line, snippet)
 

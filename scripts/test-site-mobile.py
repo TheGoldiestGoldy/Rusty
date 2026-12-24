@@ -4,7 +4,7 @@ import os
 from playwright.sync_api import sync_playwright, expect
 
 out = Path(os.environ.get("RUSTY_SITE_SCREENSHOTS", "/tmp/rusty-site-checks"))
-url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")
+url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
 out.mkdir(exist_ok=True)
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
@@ -177,7 +177,7 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda error: errors.append(str(error)))
     media = []
     page.on("request", lambda request: media.append(request.url) if request.url.endswith(".mp4") else None)
-    if url.startswith("http://127.0.0.1:"):
+    if url.startswith("http://127.0.0.1:"):  # DevSkim: ignore DS162092 - local test server
         # The CI server (python -m http.server) ignores byte ranges. Serve the
         # requested bytes of the actual MP4 like Pages, so Chrome can seek
         # before the entire recording has buffered. Never intercept live tests.

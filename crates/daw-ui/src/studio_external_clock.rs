@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+
 /// Clock changes are prepared on the control thread. A replacement takes
 /// effect at one exact upcoming pulse, including while a take owns the driver.
 #[derive(Default)]
-struct ExternalClock {
-    applied: Option<daw_core::TempoMap>,
-    revision: u64,
+pub(super) struct ExternalClock {
+    pub(super) applied: Option<daw_core::TempoMap>,
+    pub(super) revision: u64,
     evaluated_pulse: Option<u64>,
-    last_queued: Option<Instant>,
-    pending: Option<PendingExternalClock>,
+    pub(super) last_queued: Option<Instant>,
+    pub(super) pending: Option<PendingExternalClock>,
 }
 
-struct PendingExternalClock {
-    ticket: u32,
-    map: daw_core::TempoMap,
-    schedule: Option<ArrangementSchedule>,
-    frame: u64,
+pub(super) struct PendingExternalClock {
+    pub(super) ticket: u32,
+    pub(super) map: daw_core::TempoMap,
+    pub(super) schedule: Option<ArrangementSchedule>,
+    pub(super) frame: u64,
 }
 
 impl Studio {
-    fn playback_tempo_map(&self) -> &daw_core::TempoMap {
+    pub(super) fn playback_tempo_map(&self) -> &daw_core::TempoMap {
         self.external_clock
             .applied
             .as_ref()
@@ -28,7 +31,7 @@ impl Studio {
     /// Compile live playback state against the adopted followed map without
     /// mutating the saved project or export map. Exports call the export
     /// routing directly and keep the saved project tempo map.
-    fn with_playback_tempo_map<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+    pub(super) fn with_playback_tempo_map<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
         let Some(mut followed) = self.external_clock.applied.take() else {
             return run(self);
         };
@@ -39,11 +42,11 @@ impl Studio {
         result
     }
 
-    fn playback_tick_at(&self, frame: u64) -> i64 {
+    pub(super) fn playback_tick_at(&self, frame: u64) -> i64 {
         tick_at_project_frame(self.playback_tempo_map(), self.sample_rate, frame)
     }
 
-    fn playback_frame_at(&self, tick: i64) -> u64 {
+    pub(super) fn playback_frame_at(&self, tick: i64) -> u64 {
         self.playback_tempo_map()
             .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), self.sample_rate)
             .unwrap_or(0)
@@ -61,7 +64,10 @@ impl Studio {
         }
         let range = self.project.arrangement_loop.filter(|r| r.active())?;
         let start = map
-            .sample_frame_at(MusicalTime::from_ticks(range.start.ticks()), self.sample_rate)
+            .sample_frame_at(
+                MusicalTime::from_ticks(range.start.ticks()),
+                self.sample_rate,
+            )
             .ok()?;
         let end = map
             .sample_frame_at(MusicalTime::from_ticks(range.end.ticks()), self.sample_rate)
@@ -69,7 +75,7 @@ impl Studio {
         (end > start).then_some((start, end))
     }
 
-    fn adopt_followed_map(&mut self, map: daw_core::TempoMap) {
+    pub(super) fn adopt_followed_map(&mut self, map: daw_core::TempoMap) {
         if let Some(take) = self.midi_take.as_mut() {
             take.tempo_map = map.clone();
         }
@@ -78,7 +84,7 @@ impl Studio {
         self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
     }
 
-    fn observe_clock_adoption(&mut self) {
+    pub(super) fn observe_clock_adoption(&mut self) {
         let Some(driver) = self.driver.as_ref() else {
             return;
         };
@@ -97,7 +103,7 @@ impl Studio {
     /// Returns true when the update can never be reached and must be
     /// cancelled; the engine then rejects its ticket and the next call clears
     /// it, releasing any deferred live edits or schedule refreshes.
-    fn settle_external_clock(&mut self, applied: u32, rejected: u32, now: u64) -> bool {
+    pub(super) fn settle_external_clock(&mut self, applied: u32, rejected: u32, now: u64) -> bool {
         let Some(pending) = &self.external_clock.pending else {
             return false;
         };
@@ -114,11 +120,10 @@ impl Studio {
             return false;
         }
         let loop_range = self.display_loop.or_else(|| self.playback_loop_frames());
-        pending.frame <= now
-            || loop_range.is_some_and(|(_, end)| pending.frame >= end)
+        pending.frame <= now || loop_range.is_some_and(|(_, end)| pending.frame >= end)
     }
 
-    fn external_update_reachable(&self, frame: u64, now: u64) -> bool {
+    pub(super) fn external_update_reachable(&self, frame: u64, now: u64) -> bool {
         if frame <= now {
             return false;
         }
@@ -128,7 +133,7 @@ impl Studio {
         }
     }
 
-    fn follow_incoming_tempo(&mut self) {
+    pub(super) fn follow_incoming_tempo(&mut self) {
         use daw_engine::session::{SessionLaunch, SessionSceneClockUpdate};
         self.observe_clock_adoption();
         let Some(bpm) = self.clock_input_bpm else {
@@ -249,10 +254,7 @@ impl Studio {
         let loop_range = self.projected_loop_range(&projected);
         let packet = packet.external(seq).with_loop_range(loop_range);
         if let Some(driver) = self.driver.as_mut()
-            && driver
-                .controller()
-                .schedule_session_scene(packet)
-                .is_ok()
+            && driver.controller().schedule_session_scene(packet).is_ok()
         {
             self.external_clock.pending = Some(PendingExternalClock {
                 ticket,
@@ -278,27 +280,46 @@ mod external_clock_tests {
         let click = builder
             .project_timeline(&followed, studio.project.time_signature, &[])
             .expect("project timeline must attach to the graph builder");
-        builder.add_node(NodeSpec::audio(1, click)).add_node(NodeSpec::master(2)).route(1, 2, 1.0);
+        builder
+            .add_node(NodeSpec::audio(1, click))
+            .add_node(NodeSpec::master(2))
+            .route(1, 2, 1.0);
         let (mut control, mut renderer) = daw_engine::create_engine(builder.build().unwrap());
         control.immediate(EngineCommand::Play).unwrap();
         renderer.process_interleaved(&mut [0.0; 512 * 2], 2);
         assert!(studio.set_time_signature(3, 4));
-        control.schedule_session_scene(studio.meter_clock_update().unwrap()).unwrap();
+        control
+            .schedule_session_scene(studio.meter_clock_update().unwrap())
+            .unwrap();
         let telemetry = control.telemetry();
         telemetry.session_scene_applied.store(9, Ordering::Release);
         let mut signal = vec![0.0; 48_200 * 2];
         for chunk in signal.chunks_mut(1024) {
             renderer.process_interleaved(chunk, 2);
         }
-        let peak = |at: usize| signal[(at - 512) * 2..(at - 512 + 160) * 2]
-            .iter().map(|sample| sample.abs()).fold(0.0_f32, f32::max);
-        assert_eq!(peak(24_000), 0.0, "project's 120 BPM click must stay silent");
-        assert!(peak(48_000) > 0.01, "followed 60 BPM click survives meter edit");
+        let peak = |at: usize| {
+            signal[(at - 512) * 2..(at - 512 + 160) * 2]
+                .iter()
+                .map(|sample| sample.abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert_eq!(
+            peak(24_000),
+            0.0,
+            "project's 120 BPM click must stay silent"
+        );
+        assert!(
+            peak(48_000) > 0.01,
+            "followed 60 BPM click survives meter edit"
+        );
         assert_eq!(telemetry.session_scene_applied.load(Ordering::Acquire), 9);
 
         studio.pending_performance_scene = Some(PendingPerformanceScene {
-            ticket: 10, frame: 96_000, scene: None,
-            map: followed, meters: studio.project.meter_changes.clone(),
+            ticket: 10,
+            frame: 96_000,
+            scene: None,
+            map: followed,
+            meters: studio.project.meter_changes.clone(),
         });
         let saved_meter = studio.project.time_signature;
         assert!(!studio.set_time_signature(7, 8));

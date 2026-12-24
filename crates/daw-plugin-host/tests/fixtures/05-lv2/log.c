@@ -19,8 +19,8 @@ static LV2_Handle instantiate(const LV2_Descriptor* descriptor,
     for (const LV2_Feature* const* feature = features; feature && *feature; ++feature) {
         if (strcmp((*feature)->URI, LV2_LOG__log) == 0) {
             LV2_Log_Log* log = (*feature)->data;
-            log->printf(log->handle, 0, "log printf %d %s\n", 42, "ok");
-            log->printf(log->handle, 0, "log printf plain\n");
+            log->printf(log->handle, 0, "log printf %d %s\n", 42, "ok"); // DevSkim: ignore DS154189 - constant format, test fixture
+            log->printf(log->handle, 0, "log printf plain\n"); // DevSkim: ignore DS154189 - constant format, test fixture
         }
     }
     return calloc(1, 8);

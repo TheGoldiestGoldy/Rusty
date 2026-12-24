@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::io::{BufReader as ExportReader, BufWriter as ExportWriter};
+
+use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExportFormat {
+pub(super) enum ExportFormat {
     Wav16,
     Wav24,
     WavFloat,
@@ -14,7 +15,7 @@ enum ExportFormat {
 }
 
 impl ExportFormat {
-    const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Wav16,
         Self::Wav24,
         Self::WavFloat,
@@ -25,7 +26,7 @@ impl ExportFormat {
         Self::Midi,
     ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Wav16 => "wav 16-bit",
             Self::Wav24 => "wav 24-bit",
@@ -38,7 +39,7 @@ impl ExportFormat {
         }
     }
 
-    fn extension(self) -> &'static str {
+    pub(super) fn extension(self) -> &'static str {
         match self {
             Self::Wav16 | Self::Wav24 | Self::WavFloat => "wav",
             Self::Flac16 | Self::Flac24 => "flac",
@@ -47,7 +48,7 @@ impl ExportFormat {
         }
     }
 
-    fn bits(self) -> Option<u16> {
+    pub(super) fn bits(self) -> Option<u16> {
         match self {
             Self::Wav16 | Self::Flac16 => Some(16),
             Self::Wav24 | Self::Flac24 => Some(24),
@@ -56,11 +57,11 @@ impl ExportFormat {
     }
 }
 
-fn export_error(error: impl std::fmt::Display) -> String {
+pub(super) fn export_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn export_wav_spec(rate: u32, bits: Option<u16>) -> hound::WavSpec {
+pub(super) fn export_wav_spec(rate: u32, bits: Option<u16>) -> hound::WavSpec {
     hound::WavSpec {
         channels: 2,
         sample_rate: rate,
@@ -73,7 +74,7 @@ fn export_wav_spec(rate: u32, bits: Option<u16>) -> hound::WavSpec {
     }
 }
 
-fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+pub(super) fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         Err("export cancelled".into())
     } else {
@@ -81,7 +82,7 @@ fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn write_export_pcm(
+pub(super) fn write_export_pcm(
     source: &Path,
     output: &Path,
     frames: u64,
@@ -307,7 +308,7 @@ fn export_quantizer(
     }
 }
 
-fn write_export_wav(
+pub(super) fn write_export_wav(
     output: &Path,
     rate: u32,
     bits: Option<u16>,
@@ -426,7 +427,9 @@ mod export_format_tests {
             assert!((measure.lufs.unwrap() + 14.0).abs() <= 0.2);
             let mut loader = MediaLoader::new(directory.join("cache"), false);
             let audio = Studio::prepare_audio_file(&mut loader, &output, rate)
-                .unwrap().resident_frames().unwrap();
+                .unwrap()
+                .resident_frames()
+                .unwrap();
             // The import decoder exposes encoder delay. Align the PCM before
             // comparing the decoded signal and measuring its loudness.
             let reference = &signal[2400..12_000];
@@ -486,9 +489,13 @@ mod export_format_tests {
             .unwrap();
             let mut loader = MediaLoader::new(directory.join("cache"), false);
             let wav = Studio::prepare_audio_file(&mut loader, &wav, 48_000)
-                .unwrap().resident_frames().unwrap();
+                .unwrap()
+                .resident_frames()
+                .unwrap();
             let flac = Studio::prepare_audio_file(&mut loader, &flac, 48_000)
-                .unwrap().resident_frames().unwrap();
+                .unwrap()
+                .resident_frames()
+                .unwrap();
             assert_eq!(flac.len() * 2, samples.len());
             assert!(
                 wav.iter()

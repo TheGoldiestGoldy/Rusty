@@ -2,16 +2,18 @@
 // Missing-media inventory, checksum search and relink. The audio callback
 // never sees these files; all work happens on the control thread or a worker.
 
+use super::*;
+
 /// One recursive checksum search. The cancel flag stops a long scan promptly.
 /// The searched file is identified by path, never by list position, so a Skip
 /// or Locate on another row cannot redirect the finished search.
-struct MediaSearchJob {
-    missing: PathBuf,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
+pub(super) struct MediaSearchJob {
+    pub(super) missing: PathBuf,
+    pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
 }
 
-enum MissingAction {
+pub(super) enum MissingAction {
     Search(PathBuf),
     CancelSearch,
     Locate(PathBuf),
@@ -20,7 +22,7 @@ enum MissingAction {
 }
 
 impl Studio {
-    fn missing_media_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn missing_media_window(&mut self, ctx: &egui::Context) {
         self.poll_media_search(ctx);
         if !self.show_missing_media || self.missing_media.is_empty() {
             return;
@@ -148,14 +150,12 @@ impl Studio {
                 self.status = "media search cancelled".into();
             }
             Some(MissingAction::Locate(missing)) => {
-                if let Some(path) = Self::pick_path(false, true) {
-                    self.relink_missing_media(&missing, path);
-                }
+                self.choose_audio_file(move |studio, path| {
+                    studio.relink_missing_media(&missing, path)
+                });
             }
             Some(MissingAction::Skip(missing)) => self.skip_missing_media(&missing),
-            Some(MissingAction::Relink(missing, path)) => {
-                self.relink_missing_media(&missing, path)
-            }
+            Some(MissingAction::Relink(missing, path)) => self.relink_missing_media(&missing, path),
             None => {}
         }
         if !open {
@@ -165,18 +165,30 @@ impl Studio {
     }
 
     fn search_missing_media(&mut self, missing: PathBuf) {
-        let Some(expected) = self
+        if self.missing_media_checksum(&missing).is_some() {
+            self.choose_folder("search for missing media", move |studio, root| {
+                studio.search_missing_media_in(missing, root);
+            });
+        }
+    }
+
+    fn missing_media_checksum(
+        &mut self,
+        missing: &Path,
+    ) -> Option<crate::project_media::MediaAsset> {
+        let expected = self
             .missing_media
             .iter()
             .find(|entry| entry.path == missing)
-            .and_then(|entry| entry.expected.clone())
-        else {
-            self.error = Some(
-                "no checksum recorded. skip and reimport this file.".into(),
-            );
-            return;
-        };
-        let Some(root) = pick_folder("search for missing media") else {
+            .and_then(|entry| entry.expected.clone());
+        if expected.is_none() {
+            self.error = Some("no checksum recorded. skip and reimport this file.".into());
+        }
+        expected
+    }
+
+    fn search_missing_media_in(&mut self, missing: PathBuf, root: PathBuf) {
+        let Some(expected) = self.missing_media_checksum(&missing) else {
             return;
         };
         self.cancel_media_search();
@@ -212,19 +224,13 @@ impl Studio {
             Ok(Ok(matches)) => {
                 let missing = job.missing.clone();
                 self.media_search_job = None;
-                if !self
-                    .missing_media
-                    .iter()
-                    .any(|entry| entry.path == missing)
-                {
+                if !self.missing_media.iter().any(|entry| entry.path == missing) {
                     self.status = "the missing list changed. search discarded.".into();
                     return;
                 }
                 match matches.as_slice() {
                     [] => {
-                        self.error = Some(
-                            "no verified match in that folder.".into(),
-                        );
+                        self.error = Some("no verified match in that folder.".into());
                     }
                     [path] => self.relink_missing_media(&missing, path.clone()),
                     _ => {
@@ -252,8 +258,7 @@ impl Studio {
 
     fn cancel_media_search(&mut self) {
         if let Some(job) = self.media_search_job.take() {
-            job.cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -275,7 +280,7 @@ impl Studio {
         }
     }
 
-    fn relink_missing_media(&mut self, missing: &Path, candidate: PathBuf) {
+    pub(super) fn relink_missing_media(&mut self, missing: &Path, candidate: PathBuf) {
         let Some(index) = self
             .missing_media
             .iter()
@@ -285,16 +290,15 @@ impl Studio {
         };
         let missing = self.missing_media[index].clone();
         let Some(expected) = missing.expected.as_ref() else {
-            self.error = Some(
-                "no checksum recorded. skip and reimport this file.".into(),
-            );
+            self.error = Some("no checksum recorded. skip and reimport this file.".into());
             return;
         };
         if let Err(error) = crate::project_media::verify_candidate(&candidate, expected) {
             self.error = Some(error);
             return;
         }
-        let impulse = crate::project_media::impulse_paths(&self.project).any(|path| path == missing.path);
+        let impulse =
+            crate::project_media::impulse_paths(&self.project).any(|path| path == missing.path);
         let candidate = if impulse {
             let Some(project) = &self.project_path else {
                 self.error = Some("save the project before relinking its impulse response".into());
@@ -305,7 +309,9 @@ impl Studio {
                     crate::project_media::verify_candidate(&path, expected)?;
                     Ok(path)
                 });
-            let Some(path) = self.apply_error(staged) else { return; };
+            let Some(path) = self.apply_error(staged) else {
+                return;
+            };
             path
         } else {
             candidate

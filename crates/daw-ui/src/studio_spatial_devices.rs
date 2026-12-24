@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use daw_core::spatial_fx::{FactoryIr, FdnVoice, ImpulseResponse, SpectrumSettings};
-use daw_engine::analysis::{AnalysisReader, Pitch};
+
+use super::*;
 
 /// Control readouts use the same positions and token colors on both reverb
 /// pages. The view state is local to the egui card rather than saved.
@@ -37,17 +37,17 @@ fn spatial_control(
     .inner
 }
 
-fn spatial_percent(value: f32) -> String {
+pub(super) fn spatial_percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
 #[derive(Default)]
-struct SpatialEdit {
-    changed: bool,
-    load_wav: bool,
+pub(super) struct SpatialEdit {
+    pub(super) changed: bool,
+    pub(super) load_wav: bool,
 }
 
-fn draw_convolution(
+pub(super) fn draw_convolution(
     ui: &mut egui::Ui,
     effect: &mut BuiltinEffect,
     track: u64,
@@ -184,7 +184,8 @@ fn draw_convolution(
         });
     }
     ui.horizontal(|ui| {
-        ui.menu_button("impulse", |ui| { eg_menu_body(ui);
+        ui.menu_button("impulse", |ui| {
+            eg_menu_body(ui);
             for recipe in FactoryIr::ALL {
                 if ui
                     .selectable_label(*response == ImpulseResponse::Factory(recipe), recipe.name())
@@ -203,7 +204,7 @@ fn draw_convolution(
     edit
 }
 
-fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
+pub(super) fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
     let default = |param| {
         daw_core::params::effect_param_info(effect.kind, param as u16)
             .map_or(0.0, |info| info.default)
@@ -294,7 +295,7 @@ fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
     changed
 }
 
-fn draw_spectrum_trace(
+pub(super) fn draw_spectrum_trace(
     painter: &egui::Painter,
     plot: Rect,
     bins: &[f32],
@@ -334,7 +335,7 @@ fn draw_spectrum_trace(
     painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, color)));
 }
 
-fn draw_spectrum(
+pub(super) fn draw_spectrum(
     ui: &mut egui::Ui,
     settings: &mut SpectrumSettings,
     reader: Option<&mut AnalysisReader>,
@@ -394,7 +395,7 @@ fn draw_spectrum(
     changed
 }
 
-fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
+pub(super) fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
     let (stage, _) = ui.allocate_exact_size(Vec2::new(200.0, 94.0), Sense::hover());
     let painter = ui.painter_at(stage);
     eg_lcd_backdrop(&painter, stage);
@@ -458,13 +459,13 @@ fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
     }
 }
 
-struct VisibleAnalysis {
-    reader: AnalysisReader,
+pub(super) struct VisibleAnalysis {
+    pub(super) reader: AnalysisReader,
     last_drawn: f64,
 }
 
 impl VisibleAnalysis {
-    fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
+    pub(super) fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
         self.last_drawn = ui.input(|input| input.time);
         self.reader.set_active(active);
         if active {
@@ -476,29 +477,29 @@ impl VisibleAnalysis {
     }
 }
 
-struct ImpulseLoadJob {
-    owner: u64,
-    uid: u64,
-    project: PathBuf,
-    rate: u32,
+pub(super) struct ImpulseLoadJob {
+    pub(super) owner: u64,
+    pub(super) uid: u64,
+    pub(super) project: PathBuf,
+    pub(super) rate: u32,
     response_before: ImpulseResponse,
     size_before: f32,
     trim_before: f32,
-    receiver: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
+    pub(super) receiver: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
 }
 
 #[derive(Default)]
-struct SpatialUi {
-    readers: HashMap<u64, Vec<(u32, VisibleAnalysis)>>,
-    load: Option<ImpulseLoadJob>,
-    resident_bytes: usize,
-    previous_bytes: usize,
-    workload_frames: u64,
-    deferred_graph: bool,
+pub(super) struct SpatialUi {
+    pub(super) readers: HashMap<u64, Vec<(u32, VisibleAnalysis)>>,
+    pub(super) load: Option<ImpulseLoadJob>,
+    pub(super) resident_bytes: usize,
+    pub(super) previous_bytes: usize,
+    pub(super) workload_frames: u64,
+    pub(super) deferred_graph: bool,
 }
 
 impl SpatialUi {
-    fn held_graph_bytes(&self) -> usize {
+    pub(super) fn held_graph_bytes(&self) -> usize {
         self.resident_bytes.saturating_add(self.previous_bytes)
     }
 
@@ -517,7 +518,7 @@ impl SpatialUi {
         }
     }
 
-    fn activate(&mut self, graph: SpatialGraphUi, retains_old: bool) {
+    pub(super) fn activate(&mut self, graph: SpatialGraphUi, retains_old: bool) {
         self.previous_bytes = if retains_old { self.resident_bytes } else { 0 };
         self.resident_bytes = graph.reservation;
         self.workload_frames = graph.workload;
@@ -527,18 +528,24 @@ impl SpatialUi {
         }
         self.readers.clear();
         for (node, uid, reader) in graph.readers {
-            self.readers.entry(uid).or_default().push((node, VisibleAnalysis {
-                reader,
-                last_drawn: f64::NEG_INFINITY,
-            }));
+            self.readers.entry(uid).or_default().push((
+                node,
+                VisibleAnalysis {
+                    reader,
+                    last_drawn: f64::NEG_INFINITY,
+                },
+            ));
         }
     }
 }
 
-fn select_analysis_reader(
-    readers: &mut [(u32, VisibleAnalysis)], preferred: Option<u32>,
+pub(super) fn select_analysis_reader(
+    readers: &mut [(u32, VisibleAnalysis)],
+    preferred: Option<u32>,
 ) -> Option<&mut VisibleAnalysis> {
-    let selected = readers.iter().position(|(node, _)| Some(*node) == preferred)
+    let selected = readers
+        .iter()
+        .position(|(node, _)| Some(*node) == preferred)
         .or_else(|| readers.len().checked_sub(1))?;
     for (index, (_, entry)) in readers.iter_mut().enumerate() {
         if index != selected && entry.last_drawn.is_finite() {
@@ -549,14 +556,14 @@ fn select_analysis_reader(
     Some(&mut readers[selected].1)
 }
 
-struct SpatialGraphUi {
-    readers: Vec<(u32, u64, AnalysisReader)>,
+pub(super) struct SpatialGraphUi {
+    pub(super) readers: Vec<(u32, u64, AnalysisReader)>,
     reservation: usize,
-    workload: u64,
+    pub(super) workload: u64,
 }
 
 impl SpatialGraphUi {
-    fn take(graph: &mut daw_engine::AudioGraph) -> Self {
+    pub(super) fn take(graph: &mut daw_engine::AudioGraph) -> Self {
         Self {
             readers: graph.take_analysis_readers(),
             reservation: graph.spatial_reservation(),
@@ -566,26 +573,42 @@ impl SpatialGraphUi {
 }
 
 impl Studio {
-    fn preferred_analysis_node(&self, owner: u64) -> Option<u32> {
+    pub(super) fn preferred_analysis_node(&self, owner: u64) -> Option<u32> {
         let track = self.project.tracks.iter().find(|track| track.id == owner)?;
         if track.kind != TrackKind::Audio {
             return None;
         }
         if track.has_interleaved_effects() {
             Self::live_audio_bus_node(owner).ok()
-        } else if track.armed && track.input_tap != Some(AudioInputTap::Master) {
+        } else if (track.armed || self.input_monitors.live(track))
+            && track.input_tap != Some(AudioInputTap::Master)
+        {
             Self::monitor_node(owner).ok()
         } else {
             Self::track_audio_node(owner).ok()
         }
     }
 
-    fn start_impulse_load(&mut self, owner: u64, uid: u64) {
-        if self.spatial_ui.load.is_some() {
-            return;
+    pub(super) fn start_impulse_load(&mut self, owner: u64, uid: u64) {
+        if self.impulse_load_project().is_some() {
+            self.choose_audio_file(move |studio, path| studio.load_impulse_from(owner, uid, path));
         }
-        let Some(project) = self.project_path.clone() else {
+    }
+
+    /// The saved project that would own a new impulse response, or None with
+    /// the reason in the footer.
+    fn impulse_load_project(&mut self) -> Option<PathBuf> {
+        if self.spatial_ui.load.is_some() {
+            return None;
+        }
+        if self.project_path.is_none() {
             self.status = "save the project before loading an impulse response".into();
+        }
+        self.project_path.clone()
+    }
+
+    fn load_impulse_from(&mut self, owner: u64, uid: u64, path: PathBuf) {
+        let Some(project) = self.impulse_load_project() else {
             return;
         };
         let Some(effect) = self
@@ -597,9 +620,6 @@ impl Studio {
         let response_before = effect.spatial.response.clone();
         let size_before = effect.spatial.size;
         let trim_before = effect.spatial.trim;
-        let Some(path) = Self::pick_path(false, true) else {
-            return;
-        };
         let (sender, receiver) = std::sync::mpsc::channel();
         let target = project.clone();
         let rate = self.sample_rate;
@@ -623,7 +643,7 @@ impl Studio {
         self.status = "loading impulse response…".into();
     }
 
-    fn poll_impulse_load(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_impulse_load(&mut self, ctx: &egui::Context) {
         self.spatial_ui.expire_hidden(ctx);
         let Some(job) = &self.spatial_ui.load else {
             return;
@@ -667,7 +687,7 @@ impl Studio {
     }
 }
 
-fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
+pub(super) fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
     // At 192 kHz/32 frames, roughly two 48,000-frame stereo processors
     // consumed ~60–63% of a callback at p99 in the isolated fade fixture.
     // Scale down at shorter periods. Larger periods get up to the test's
@@ -682,13 +702,19 @@ mod spatial_device_tests {
     #[test]
     fn tuner_reads_armed_input_and_then_the_clip_lane() {
         let wav = std::env::temp_dir().join(format!("rusty-tuner-clip-{}.wav", std::process::id()));
-        let tone = |hz: f32, frame: u64| 0.3 * (std::f32::consts::TAU * hz * frame as f32 / 48_000.0).sin();
-        let mut writer = hound::WavWriter::create(&wav, hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        }).unwrap();
+        let tone = |hz: f32, frame: u64| {
+            0.3 * (std::f32::consts::TAU * hz * frame as f32 / 48_000.0).sin()
+        };
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
         for frame in 0..12_000 {
             writer.write_sample(tone(220.0, frame)).unwrap();
         }
@@ -698,7 +724,9 @@ mod spatial_device_tests {
         studio.view = View::Arrangement;
         studio.project = Project::new("tuner", Tempo::default());
         let mut track = Track::new(1, "guitar", TrackKind::Audio);
-        track.effects.push(BuiltinEffect::new(BuiltinEffectKind::Tuner));
+        track
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Tuner));
         track.clips.push(printed_clip(4, wav.clone(), 0, PPQ));
         studio.project.tracks.push(track);
         for (armed, note) in [(true, 69), (false, 57)] {
@@ -715,10 +743,17 @@ mod spatial_device_tests {
             let monitor = &studio.track_monitors[&1];
             for frame in 0..6_000 {
                 let sample = tone(440.0, frame);
-                monitor.write(StereoFrame { left: sample, right: sample });
+                monitor.write(StereoFrame {
+                    left: sample,
+                    right: sample,
+                });
                 graph.render_frame(frame);
             }
-            assert_eq!(reader.pitch().map(|pitch| pitch.note), Some(note), "armed={armed}");
+            assert_eq!(
+                reader.pitch().map(|pitch| pitch.note),
+                Some(note),
+                "armed={armed}"
+            );
         }
         std::fs::remove_file(wav).unwrap();
     }
@@ -765,9 +800,13 @@ mod spatial_device_tests {
         let selection = studio.editor_selection();
         let original_volume = studio.project.master.volume;
         studio.project.master.volume = 0.5;
-        studio.history.observe(&mut studio.project, selection.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
         studio.project.master.volume = 0.75;
-        studio.history.observe(&mut studio.project, selection, false);
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
         studio.history_step(false);
         assert_eq!(studio.project.master.volume, 0.5);
         let before_save = (studio.history.revision(), studio.history.rows());
@@ -797,11 +836,18 @@ mod spatial_device_tests {
         let manifest = crate::project_media::read_manifest(&copy).unwrap();
         assert!(manifest.assets.iter().any(|asset| asset.path == relative));
         std::fs::remove_file(&staged).unwrap();
-        assert_eq!((studio.history.revision(), studio.history.rows()), before_save);
+        assert_eq!(
+            (studio.history.revision(), studio.history.rows()),
+            before_save
+        );
         for (redo, expected_volume) in [(false, original_volume), (true, 0.5), (true, 0.75)] {
             studio.history_step(redo);
             assert_eq!(studio.project.master.volume, expected_volume);
-            let ir = studio.project.master.effects[0].spatial.response.path().unwrap();
+            let ir = studio.project.master.effects[0]
+                .spatial
+                .response
+                .path()
+                .unwrap();
             assert_eq!(ir, contained);
             assert!(ir.is_file());
         }
@@ -827,12 +873,22 @@ mod spatial_device_tests {
         studio.project.master.volume = 0.35;
         studio.dirty = true;
         studio.wait_for_save();
-        assert!(studio.dirty, "the save did not include the edit made after it started");
+        assert!(
+            studio.dirty,
+            "the save did not include the edit made after it started"
+        );
         assert_eq!(studio.history.revision(), revision + 1);
         std::fs::remove_file(contained).unwrap();
         studio.history_step(false);
         assert_eq!(studio.project.master.volume, 0.75);
-        assert!(studio.project.master.effects[0].spatial.response.path().unwrap().is_file());
+        assert!(
+            studio.project.master.effects[0]
+                .spatial
+                .response
+                .path()
+                .unwrap()
+                .is_file()
+        );
         std::fs::remove_dir_all(&temp).unwrap();
     }
 }

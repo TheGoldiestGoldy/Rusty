@@ -3,8 +3,8 @@
 Rust edition 2024; declared minimum Rust 1.89. Use a current compatible Linux Rust toolchain. The native development baseline is CachyOS/Arch; CI uses Ubuntu. Other environments require validation.
 
 ```bash
-git clone https://github.com/TheGoldiestGoldy/Rustie.git
-cd Rustie
+git clone https://github.com/TheGoldiestGoldy/Rusty.git
+cd Rusty
 cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui
 ```
@@ -19,7 +19,10 @@ The [CI workflow](../.github/workflows/ci.yml) lists the Ubuntu development pack
 cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/check-source-layout.py
 ```
+
+Some tests behave differently on a computer with a sound card. `python3 scripts/test-local.py` runs the same tests without access to sound devices, as in CI. It needs `bubblewrap` and `xvfb`.
 
 For a versioned local installation from clean committed source, use `./scripts/install-rusty-local.sh`; see [installation](RUSTY_DESKTOP_INSTALL.md). Source publication does not automatically upgrade the desktop app.
 

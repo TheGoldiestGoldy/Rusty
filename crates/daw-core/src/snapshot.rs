@@ -245,12 +245,14 @@ impl ProjectSnapshot {
             fields: &fields,
             tracks: &self.tracks,
         };
-        if pretty {
+        let bytes = if pretty {
             serde_json::to_vec_pretty(&document)
         } else {
             serde_json::to_vec(&document)
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        crate::migrate::check_readable(&bytes)?;
+        Ok(bytes)
     }
 
     /// Approximate heap bytes this snapshot holds that `other` does not

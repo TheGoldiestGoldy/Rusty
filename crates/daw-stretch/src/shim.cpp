@@ -99,7 +99,7 @@ static thread_local bool g_probe_on = false;
 static thread_local unsigned long g_probe_calls = 0;
 static void *counted_alloc(std::size_t n) {
     if (g_probe_on) ++g_probe_calls;
-    void *p = std::malloc(n ? n : 1);
+    void *p = std::malloc(n ? n : 1); // DevSkim: ignore DS161085 - null result is checked
     if (!p) throw std::bad_alloc();
     return p;
 }
@@ -117,7 +117,7 @@ extern "C" {
 void ss_probe_begin(void) { g_probe_calls = 0; g_probe_on = true; }
 unsigned long ss_probe_end(void) { g_probe_on = false; return g_probe_calls; }
 // Positive control: one deliberate allocation inside a probe window.
-static char *volatile g_sink;
+static thread_local char *volatile g_sink;
 void ss_probe_allocate_once(void) {
     g_sink = new char[16];  // volatile store: the compiler may not elide the pair
     delete[] g_sink;

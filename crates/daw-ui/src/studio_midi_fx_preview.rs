@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::*;
+
 #[derive(Clone, Copy)]
-struct MidiFxPreviewClock {
-    bpm: f32,
-    meter: daw_core::TimeSignature,
-    scale: Option<daw_core::ScaleDefinition>,
+pub(super) struct MidiFxPreviewClock {
+    pub(super) bpm: f32,
+    pub(super) meter: daw_core::TimeSignature,
+    pub(super) scale: Option<daw_core::ScaleDefinition>,
 }
 
 impl MidiFxPreviewClock {
     const SAMPLE_RATE: u32 = 48_000;
 
-    fn from_project(project: &Project) -> Self {
+    pub(super) fn from_project(project: &Project) -> Self {
         Self {
             bpm: project
                 .tempo_map
@@ -32,7 +34,7 @@ impl MidiFxPreviewClock {
         Self::SAMPLE_RATE as f32 * 60.0 / self.bpm.max(1.0) * quarters * meter
     }
 
-    fn chain(self, effect: &MidiEffect) -> daw_engine::MidiFxChain {
+    pub(super) fn chain(self, effect: &MidiEffect) -> daw_engine::MidiFxChain {
         // This deterministic example has no relationship to the live graph or
         // its per-project random sequence.
         daw_engine::MidiFxChain::from_effects_with_clock_and_scale(
@@ -46,7 +48,7 @@ impl MidiFxPreviewClock {
     }
 }
 
-fn midi_fx_preview(
+pub(super) fn midi_fx_preview(
     ui: &mut egui::Ui,
     editor: &mut MidiFxEditor,
     effect: &MidiEffect,
@@ -328,13 +330,13 @@ fn midi_fx_plot_text(painter: &egui::Painter, center: Pos2, label: &str) {
     );
 }
 
-struct MidiFxArpStep {
-    start: u64,
-    duration: u64,
-    notes: Vec<u8>,
+pub(super) struct MidiFxArpStep {
+    pub(super) start: u64,
+    pub(super) duration: u64,
+    pub(super) notes: Vec<u8>,
 }
 
-fn midi_fx_arp_steps(
+pub(super) fn midi_fx_arp_steps(
     effect: &MidiEffect,
     values: &[f32],
     clock: MidiFxPreviewClock,
