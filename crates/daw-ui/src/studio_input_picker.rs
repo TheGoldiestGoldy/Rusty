@@ -588,10 +588,7 @@ impl Studio {
         #[cfg(feature = "native-pipewire")]
         let routing_changed = routing_changed || self.backend == Backend::PipeWire;
         if routing_changed {
-            self.tap_edges_stale = false;
             self.restart_for_edit();
-        } else {
-            self.refresh_tapped_monitors();
         }
     }
 

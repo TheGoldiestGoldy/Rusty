@@ -58,9 +58,9 @@ Still open: MON switched during a take by ear, save and reopen on the owner's ma
 
 A read-only reviewer requested changes on `1e4a71d` (main `1a590d4` merged in). Fixed, each with a test that failed first:
 
-1. When a track taps another track, turning the source's MON off by changing its input, or because its device went away, left the live signal in the listener's running graph. The graph is now rebuilt, or the listener is silenced until a running take ends.
+1. When a track taps another track, turning the source's MON off by changing its input, or because its device went away, left the live signal in the listener's running graph. A first repair rebuilt the graph, but the reviewer found cases where the rebuild was skipped. The live signal now passes a route that always exists and whose gain follows the source's MON, the way sends work. Nothing is rebuilt. `AudioGraph` gained `route_pre_fx_gain`; the callback code is unchanged.
 2. A recorded Session performance stored and replayed monitor gains, so it could mute a live return or bring one back. Monitor events are no longer captured, and saved ones are ignored.
-3. MON on a tapped track could show off during a MIDI take or a performance while still sounding. It now waits for Stop, as during an audio take.
+3. MON on a tapped track could show off during a MIDI take or a performance while still sounding. The live gate above lets it change at once. During an audio take it still waits for Stop, because the tapped signal may be what is being recorded.
 
 Known limits, now in KNOWN_LIMITATIONS: one input owner per interface on direct ALSA, and sidechain LISTEN.
 

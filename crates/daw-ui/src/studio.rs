@@ -421,8 +421,6 @@ pub struct Studio {
     auto_inputs: HashMap<u64, (cpal::DeviceId, String)>,
     /// Live returns the user turned on this session; never saved.
     input_monitors: InputMonitors,
-    /// A tapped track changed MON since the running graph was compiled.
-    tap_edges_stale: bool,
     /// An Add Audio still waiting for discovery or for the user's input choice.
     pending_audio_add: Option<PendingAudioAdd>,
     hardware_outputs: HardwareOutputRouting,
@@ -1505,7 +1503,6 @@ impl Studio {
             auto_inputs: HashMap::new(),
             pending_audio_add: None,
             input_monitors: InputMonitors::default(),
-            tap_edges_stale: false,
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             schedule_refresh_pending: false,
@@ -3731,6 +3728,7 @@ impl Studio {
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
         }
+        let mut live_routes = Vec::new();
         for track in &self.project.tracks {
             if !session && track.frozen.is_some() {
                 continue;
@@ -3759,33 +3757,43 @@ impl Studio {
             } else {
                 &key_nodes
             };
-            let inactive_monitor = (source.kind == TrackKind::Audio
-                && !self.input_monitors.live(source))
-            .then(|| Self::monitor_node(source.id))
-            .transpose()?;
+            // The live input of a tapped track passes only while its own MON
+            // is on. The route always exists, so MON moves a gain here too and
+            // a running graph never needs a rebuild to go silent.
+            let monitor_source = (source.kind == TrackKind::Audio)
+                .then(|| Self::monitor_node(source.id))
+                .transpose()?;
             for &node in nodes.get(&source.id).into_iter().flatten() {
-                if Some(node) == inactive_monitor {
-                    continue;
+                let inlet = if stage == TrackTapStage::PreFx {
+                    rack_bus_inputs.get(&node).copied().unwrap_or(node)
+                } else {
+                    node
+                };
+                let mut gain = 1.0;
+                if Some(node) == monitor_source {
+                    gain = f32::from(self.input_monitors.live(source));
+                    live_routes.push(LiveRoute {
+                        from: inlet,
+                        to: tap_node,
+                        send: None,
+                        tap_source: Some(source.id),
+                        gain,
+                        pre_fader: false,
+                        automation_audible: None,
+                        session_audible: None,
+                    });
                 }
                 match stage {
-                    TrackTapStage::PreFx => {
-                        let inlet = rack_bus_inputs.get(&node).copied().unwrap_or(node);
-                        builder.route_pre_fx(inlet, tap_node);
-                    }
-                    TrackTapStage::PostFx => {
-                        builder.route_pre_fader(node, tap_node, 1.0);
-                    }
-                    TrackTapStage::PostMixer => {
-                        builder.route(node, tap_node, 1.0);
-                    }
-                }
+                    TrackTapStage::PreFx => builder.route_pre_fx_gain(inlet, tap_node, gain),
+                    TrackTapStage::PostFx => builder.route_pre_fader(node, tap_node, gain),
+                    TrackTapStage::PostMixer => builder.route(node, tap_node, gain),
+                };
             }
         }
         // Every channel that can send gets a route to every return, silent
         // until its send knob is turned, so knob moves never recompile
         // (SetRouteGain ramps them). A pre-fader send taps the post-effects,
         // pre-fader signal of the nodes that carry the track's effects.
-        let mut live_routes = Vec::new();
         for track in &self.project.tracks {
             if !sends_to_returns(track.kind) {
                 continue;
@@ -3818,6 +3826,7 @@ impl Studio {
                         from: source,
                         to: destination,
                         send: Some((track.id, return_id)),
+                        tap_source: None,
                         gain,
                         pre_fader,
                         automation_audible: None,
@@ -3883,6 +3892,7 @@ impl Studio {
                     from,
                     to,
                     send: None,
+                    tap_source: None,
                     gain,
                     pre_fader: false,
                     automation_audible: None,

@@ -20,6 +20,9 @@ struct LiveRoute {
     /// `(track, return)` for a send; `None` for a channel's direct path to
     /// the master (cut while only a return is soloed).
     send: Option<(u64, u64)>,
+    /// The audio track whose live input this route carries into a track that
+    /// taps it. Open only while that track's MON is on.
+    tap_source: Option<u64>,
     /// The gain the graph has now: compiled, or last sent.
     gain: f32,
     pre_fader: bool,
@@ -214,6 +217,8 @@ impl Studio {
                     .map_or(0.0, |track| {
                         Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, route.from)
                     }),
+                None if route.tap_source.is_some() => f32::from(self.project.tracks.iter()
+                    .any(|track| Some(track.id) == route.tap_source && self.input_monitors.live(track))),
                 None if cut => 0.0,
                 None => 1.0,
             };
