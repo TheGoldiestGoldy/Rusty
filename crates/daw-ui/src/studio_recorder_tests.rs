@@ -10133,7 +10133,14 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         while studio.playhead_frame <= cursor_before {
             assert!(
                 Instant::now() < deadline,
-                "{tag}: playback did not advance during live-refresh preparation"
+                "{tag}: playback did not advance during live-refresh preparation: \
+                 playing {}, playhead {}, engine at {}",
+                studio.playing,
+                studio.playhead_frame,
+                studio
+                    .driver
+                    .as_ref()
+                    .map_or(0, |d| d.telemetry().project_frame.load(Ordering::Relaxed))
             );
             std::thread::sleep(Duration::from_millis(5));
             full_ui_step(&ctx, &mut studio, &mut frame);
