@@ -66,6 +66,7 @@ impl Studio {
     fn refresh_library(&mut self) {
         self.boot_plugin_catalog = None;
         self.rescan_library();
+        self.refresh_trusted_plugin_folders();
         self.install_plugin_scan(scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders)));
         self.browser_ready = true;
     }
@@ -713,7 +714,7 @@ impl Studio {
                                     .help("ADD FOLDER", "add a folder of samples to the library.").clicked() { add_folder = true; }
                                 if eg_key(ui, "import_file", Vec2::new(72.0, 24.0), "import…", false, EgKeyStyle::Toggle).help("IMPORT FILE",
                                     "file chooser shortcut: import an audio file onto an audio track. drag library samples to place them instead.").clicked() {
-                                    import = Self::pick_path(false, true);
+                                    self.choose_audio_file(Self::import_audio);
                                 }
                             });
                         }
@@ -744,16 +745,8 @@ impl Studio {
             self.remove_library_place(&folder);
         }
 
-        if add_folder
-            && let Ok(output) = Command::new("zenity")
-                .args(["--file-selection", "--directory", "--title=Choose sample folder"])
-                .output()
-                && output.status.success()
-            {
-                let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-                if path.is_dir() {
-                    self.add_library_place(path);
-                }
+        if add_folder {
+            self.choose_folder("Choose sample folder", Self::add_library_place);
         }
         self.finish_library_close(ctx);
         if refresh { self.refresh_library(); self.refresh_presets(); }

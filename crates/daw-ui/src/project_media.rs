@@ -1410,7 +1410,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     )
 }
 
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("Sync directory {}: {error}", path.display()))

@@ -1,5 +1,23 @@
 # Rusty changelog
 
+## 24 December 2026 · Damaged files and a crash log
+
+- Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.
+- A project with an impossibly large number is refused with a clear message when you open it.
+- After an internal failure, `~/.cache/rusty/crash.log` holds the version, time, place and message. It stays on your computer.
+
+## 24 December 2026 · File windows no longer stop the interface
+
+- While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
+- Until you answer the file window, Rusty takes no other clicks or keys, so the answer always applies to what you had selected. Press Esc in Rusty to cancel it. Closing Rusty waits for the answer.
+- A cancelled folder window returns to the export choices.
+
+## 24 December 2026 · Plug-ins from shared projects ask first
+
+- A project or preset can name a plug-in file anywhere on the computer. Rusty now starts a plug-in only from the folders it scans, including the ones you add in Settings. Anything else stays off, and opening the project tells you its name.
+- If you trust it, press **allow** in Plug-ins → manager. Rusty remembers the choice until you press **stop allowing**. The project keeps the plug-in and its settings either way.
+- Saving a project now also syncs its folder, so a power cut right after a save cannot bring back the older file.
+
 ## 24 December 2026 · Predictable inputs and a MON switch
 
 - A new empty audio track takes the first free input of your interface: IN 1, then IN 2. When every input is in use, Rusty asks which one to share and names the tracks using it. Cancel adds no track.

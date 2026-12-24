@@ -258,19 +258,6 @@ impl AppSettings {
     }
 }
 
-/// Ask for a folder with the desktop's folder chooser.
-fn pick_folder(title: &str) -> Option<PathBuf> {
-    let output = Command::new("zenity")
-        .args(["--file-selection", "--directory", &format!("--title={title}")])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    path.is_dir().then_some(path)
-}
-
 impl Studio {
     fn offer_native_pipewire(&self) -> bool {
         #[cfg(not(feature = "native-pipewire"))]
@@ -810,10 +797,8 @@ impl Studio {
             }
             let add = eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
                 .help("ADD FOLDER", "add a folder of your own to the plug-in scan. rusty looks in it for every format.");
-            if add.clicked()
-                && let Some(folder) = pick_folder("choose a plug-in folder")
-            {
-                self.add_plugin_folder(folder);
+            if add.clicked() {
+                self.choose_folder("choose a plug-in folder", Self::add_plugin_folder);
             }
             (scan.rect, add.rect)
         }).inner;

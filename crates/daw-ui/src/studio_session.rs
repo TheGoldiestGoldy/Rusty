@@ -1482,9 +1482,8 @@ impl Studio {
         if let Some(scene) = launch_scene { self.session_launch_scene(scene); }
         if let Some((track, clip)) = launch_clip { self.session_launch_clip(track, clip); }
         if let Some((track, scene)) = append_midi { self.session_append_midi(track, scene); }
-        if let Some((track, scene)) = append_audio
-            && let Some(path) = Self::pick_path(false, true) {
-            self.import_audio_cell(track, Some(scene), path);
+        if let Some((track, scene)) = append_audio {
+            self.choose_audio_file(move |studio, path| studio.import_audio_cell(track, Some(scene), path));
         }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some(track) = arm_track { self.toggle_arm(track); }
