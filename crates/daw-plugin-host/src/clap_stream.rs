@@ -91,6 +91,8 @@ unsafe impl Extension for PluginStateExt {
     type ExtensionSide = PluginExtensionSide;
 
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_STATE, and this cast only sets the type to clap_plugin_state, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }
@@ -171,6 +173,8 @@ unsafe impl Extension for PluginAudioPortsExt {
 
     #[inline]
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_AUDIO_PORTS, and this cast only sets the type to clap_plugin_audio_ports, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }
@@ -215,6 +219,8 @@ unsafe impl Extension for PluginNotePorts {
     type ExtensionSide = PluginExtensionSide;
 
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_NOTE_PORTS, and this cast only sets the type to clap_plugin_note_ports, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }
@@ -496,6 +502,8 @@ unsafe impl Extension for PluginParamsExt {
     type ExtensionSide = PluginExtensionSide;
 
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_PARAMS, and this cast only sets the type to clap_plugin_params, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }
@@ -647,6 +655,8 @@ unsafe impl Extension for PluginLatencyExt {
     type ExtensionSide = PluginExtensionSide;
 
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_LATENCY, and this cast only sets the type to clap_plugin_latency, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }
@@ -675,6 +685,8 @@ unsafe impl Extension for PluginTailExt {
     type ExtensionSide = PluginExtensionSide;
 
     unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        // SAFETY: clack calls from_raw only with the pointer that get_extension returned for
+        // CLAP_EXT_TAIL, and this cast only sets the type to clap_plugin_tail, the table for that identifier.
         Self(unsafe { raw.cast() })
     }
 }

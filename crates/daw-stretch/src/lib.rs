@@ -103,7 +103,9 @@ pub struct Stretcher {
     channels: usize,
 }
 
-// The C++ object has no thread affinity; it is only unsafe to share.
+// SAFETY: the C++ object owns all of its state. shim.cpp reaches no shared or
+// thread-local state through the handle, and Stretcher is not Sync, so one thread at a
+// time uses it. Moving it to another thread is therefore allowed.
 unsafe impl Send for Stretcher {}
 
 impl Drop for Stretcher {
@@ -144,16 +146,19 @@ impl Stretcher {
 
     /// Output frames between the analysis centre and what `process` emits.
     pub fn output_latency(&self) -> usize {
+        // SAFETY: raw is live until Drop, and the getter takes a const handle, so it only reads.
         usize::try_from(unsafe { ss_output_latency(self.raw.as_ptr()) }).unwrap_or(0)
     }
 
     /// STFT block length in frames.
     pub fn block_samples(&self) -> usize {
+        // SAFETY: same as output_latency: raw is live until Drop and the getter only reads.
         usize::try_from(unsafe { ss_block_samples(self.raw.as_ptr()) }).unwrap_or(0)
     }
 
     /// STFT hop length in frames.
     pub fn interval_samples(&self) -> usize {
+        // SAFETY: same as output_latency: raw is live until Drop and the getter only reads.
         usize::try_from(unsafe { ss_interval_samples(self.raw.as_ptr()) }).unwrap_or(0)
     }
 
@@ -189,6 +194,7 @@ impl Stretcher {
         } else {
             0.0
         };
+        // SAFETY: raw is live until Drop, and &mut self gives this call exclusive access to it.
         unsafe { ss_set_transpose_semitones(self.raw.as_ptr(), semitones) }
     }
 
@@ -203,6 +209,7 @@ impl Stretcher {
         } else {
             0.0
         };
+        // SAFETY: raw is live until Drop, and &mut self gives this call exclusive access to it.
         unsafe { ss_set_transpose_tonal(self.raw.as_ptr(), semitones, tonality_hz) }
     }
 
