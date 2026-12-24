@@ -1338,7 +1338,11 @@ fn pitch_row_zoom_is_view_only_and_selected_notes_drag_one_zoomed_row() {
         assert_eq!(note.duration, baseline.duration);
         assert_eq!(note.pitch, baseline.pitch + u8::from(index < 3));
     }
-    assert_eq!(studio.history.undo_len(), 1, "one selected-note drag, one undo");
+    assert_eq!(
+        studio.history.undo_len(),
+        1,
+        "one selected-note drag, one undo"
+    );
 }
 
 #[test]
