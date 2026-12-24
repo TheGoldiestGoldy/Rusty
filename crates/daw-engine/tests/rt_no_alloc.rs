@@ -1106,6 +1106,51 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     assert!(stereo_input > 0.1);
 }
 
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn pipewire_fallback_monitor_follows_drift_without_allocations() {
+    use daw_engine::{driver_pipewire::PipeWireCapture, monitor::RecordingMonitor};
+    use std::sync::Arc;
+
+    let fallback = Arc::new(RecordingMonitor::new());
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::PipeWireInput {
+                capture: Arc::new(PipeWireCapture::default()),
+                channels: None,
+                cursor: 0,
+                fallback_cursor: fallback.clocked_cursor(128),
+                fallback: Arc::clone(&fallback),
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let mut output = [0.0_f32; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for block in 0..512 {
+            // Capture runs slightly fast, so the read rate has to move.
+            for _ in 0..128 + usize::from(block % 8 == 0) {
+                fallback.write(StereoFrame {
+                    left: 0.2,
+                    right: 0.2,
+                });
+            }
+            engine.process_interleaved(&mut output, 2);
+            for sample in &output {
+                peak = peak.max(sample.abs());
+            }
+        }
+    });
+    assert!(peak > 0.1);
+}
+
 #[test]
 fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
     use daw_engine::monitor::RecordingMonitor;

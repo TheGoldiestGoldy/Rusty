@@ -26,7 +26,7 @@ permissions:
 
 concurrency:
   group: speed-and-coverage-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   speed:
@@ -55,6 +55,8 @@ jobs:
           base="$RUNNER_TEMP/base"
           git worktree add --detach "$base" HEAD^1
           mkdir -p "$RUNNER_TEMP/bench/base" "$RUNNER_TEMP/bench/head"
+          flags="$RUNNER_TEMP/bench/flags"
+          : > "$flags"
           for bench in daw-engine:render_bench daw-core:project_bench; do
             package=${bench%:*}
             name=${bench#*:}
@@ -64,6 +66,9 @@ jobs:
             cp "target/release/examples/$name" "$RUNNER_TEMP/bench/head/"
             # Both sides run this commit's workload. Where it does not build
             # against the base, the base's own copy is used, if it has one.
+            if git -C "$base" cat-file -e "HEAD:$source" 2>/dev/null; then
+              echo --base-has-benchmarks > "$flags"
+            fi
             mkdir -p "$base/$(dirname "$source")"
             cp "$source" "$base/$source"
             if ! (cd "$base" && "${build[@]}"); then
@@ -71,13 +76,16 @@ jobs:
                 echo "::warning::$name does not build against the base."
                 continue
               fi
+              echo "::warning::$name: this commit's copy does not build against the base, so the base's own copy was used. The workloads may differ."
             fi
             cp "$base/target/release/examples/$name" "$RUNNER_TEMP/bench/base/"
           done
       - name: Compare on this machine
         run: |
           set -o pipefail
-          python3 scripts/compare-speed.py "$RUNNER_TEMP/bench/base" "$RUNNER_TEMP/bench/head" \
+          # The flags file is empty or holds one option.
+          mapfile -t flags < "$RUNNER_TEMP/bench/flags"
+          python3 scripts/compare-speed.py "${flags[@]}" "$RUNNER_TEMP/bench/base" "$RUNNER_TEMP/bench/head" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
   coverage:
