@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import math
-import mimetypes
 import re
 import shutil
 import subprocess
@@ -37,6 +36,7 @@ KEY_PATTERN = re.compile(r"[a-z0-9-]{1,120}\Z")
 VOICE_PATTERN = re.compile(r"[a-z_]+_[0-9]{2}(?:_v[0-9]{3}_r[0-9]{2})?\.wav\Z")
 DIAGNOSTIC_FILES = {"voices_24s.wav", "dynamics_12s.wav"}
 MAX_SAMPLES = 1152
+CONTENT_TYPES = {".json": "application/json", ".wav": "audio/wav"}
 
 
 def settings_from(data):
@@ -399,7 +399,7 @@ class CreatorHandler(BaseHTTPRequestHandler):
             if filename not in allowed:
                 return self.json_response({"error": "File not found."}, 404)
             path = self.server.output / key / filename
-            return self.send_file(path, mimetypes.guess_type(filename)[0] or "application/octet-stream")
+            return self.send_file(path, CONTENT_TYPES.get(path.suffix, "application/octet-stream"))
         return self.json_response({"error": "Not found."}, 404)
 
     def do_POST(self):
@@ -464,7 +464,9 @@ class CreatorHandler(BaseHTTPRequestHandler):
         if content_type.startswith("text/html"):
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
         if download_name:
-            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            # result() already validates the manifest; keep header syntax out here too.
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", download_name)
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()

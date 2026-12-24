@@ -293,8 +293,8 @@ def revision_of(source: dict, lock: dict) -> tuple[str, str]:
     entry = lock.get(source.get("registry_id", ""), {})
     if entry.get("sha256"):
         return "archive_sha256", entry["sha256"]
-    if source.get("sha1"):
-        return "archive_sha1_upstream_only", source["sha1"]
+    if source.get("sha1"):  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is preferred
+        return "archive_sha1_upstream_only", source["sha1"]  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is preferred
     return "unrecorded", ""
 
 

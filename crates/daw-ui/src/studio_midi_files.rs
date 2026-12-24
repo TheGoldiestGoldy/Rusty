@@ -29,7 +29,7 @@ fn preset_for_program(program: u8, drums: bool) -> Option<InstrumentPreset> {
 }
 
 impl Studio {
-    fn pick_midi_path(save: bool, default_name: &str) -> Option<PathBuf> {
+    fn choose_midi_file(&mut self, save: bool, default_name: &str, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
         let filename = format!("--filename={default_name}");
         let mut args = vec![
             "--file-selection",
@@ -44,9 +44,7 @@ impl Studio {
             args.extend(["--save", "--confirm-overwrite", filename.as_str()]);
         }
         args.push("--file-filter=midi files | *.mid *.midi *.mid");
-        let output = Command::new("zenity").args(&args).output().ok()?;
-        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !name.is_empty()).then(|| PathBuf::from(name))
+        self.choose_path(&args, chosen);
     }
 
     /// Import a .mid file. Each MIDI track (and channel) becomes a Rusty MIDI
@@ -333,16 +331,15 @@ impl Studio {
             .chars()
             .map(|c| if c == '/' { '-' } else { c })
             .collect();
-        let Some(mut path) = Self::pick_midi_path(true, &safe) else {
-            return;
-        };
-        if !is_midi_path(&path) {
-            path.set_extension("mid");
-        }
-        match fs::write(&path, bytes) {
-            Ok(()) => self.status = format!("midi exported: {}", path.display()),
-            Err(err) => self.error = Some(format!("midi export failed: {err}")),
-        }
+        self.choose_midi_file(true, &safe, move |studio, mut path| {
+            if !is_midi_path(&path) {
+                path.set_extension("mid");
+            }
+            match fs::write(&path, bytes) {
+                Ok(()) => studio.status = format!("midi exported: {}", path.display()),
+                Err(err) => studio.error = Some(format!("midi export failed: {err}")),
+            }
+        });
     }
 }
 

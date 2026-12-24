@@ -99,7 +99,7 @@ static thread_local bool g_probe_on = false;
 static thread_local unsigned long g_probe_calls = 0;
 static void *counted_alloc(std::size_t n) {
     if (g_probe_on) ++g_probe_calls;
-    void *p = std::malloc(n ? n : 1);
+    void *p = std::malloc(n ? n : 1); // DevSkim: ignore DS161085 - null result is checked
     if (!p) throw std::bad_alloc();
     return p;
 }

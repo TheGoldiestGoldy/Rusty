@@ -5,6 +5,9 @@ const PLUGIN_POLICY_PREF: &str = "plugin-policy.json";
 /// Visibility is its own preference so an older build rolling back still
 /// reads the exact `[disabled, blocked]` pair it expects.
 const PLUGIN_VISIBILITY_PREF: &str = "plugin-visibility.json";
+/// Bundles outside every plug-in folder that the user allowed to start.
+const PLUGIN_ALLOWED_PREF: &str = "plugin-allowed.json";
+const PLUGIN_NOT_ALLOWED: &str = "outside your plug-in folders and not allowed yet";
 const PLUGIN_CRASH_LIMIT: u8 = 3;
 
 type DisabledBundles = BTreeSet<PathBuf>;
@@ -57,6 +60,13 @@ struct PluginManager {
     /// Exact identity of the separate expansion's bundle, refreshed from
     /// each installed scan so aliases and later installs stay consistent.
     separate_identity: Option<PathBuf>,
+    /// The scanned plug-in folders, as given and resolved. A project or
+    /// preset file can name any path, so only bundles in these folders or in
+    /// `allowed` may start. `None` skips the check.
+    folders: Option<Vec<PathBuf>>,
+    allowed: BTreeSet<PathBuf>,
+    /// Bundles that a preset asked for and that need permission first.
+    refused: BTreeSet<PathBuf>,
     last_crashes: BTreeMap<PathBuf, String>,
     crash_counts: HashMap<PathBuf, u8>,
     scan_errors: BTreeMap<PathBuf, String>,
@@ -80,7 +90,11 @@ impl PluginManager {
             .and_then(|text| serde_json::from_str::<(HiddenBundles, HiddenBundles)>(&text).ok())
             .map(|(hidden, shown)| VisibilityChoices { hidden, shown })
             .unwrap_or_default();
+        let allowed = read_pref(config_dir, PLUGIN_ALLOWED_PREF)
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         Self {
+            allowed,
             disabled,
             blocked,
             hidden,
@@ -105,6 +119,49 @@ impl PluginManager {
             .map_err(|error| error.to_string())?;
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         atomic_save_project(&dir.join(PLUGIN_VISIBILITY_PREF), &bytes)
+    }
+
+    fn save_allowed(&self, config_dir: Option<&Path>) -> Result<(), String> {
+        let Some(dir) = config_dir else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&self.allowed).map_err(|error| error.to_string())?;
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        atomic_save_project(&dir.join(PLUGIN_ALLOWED_PREF), &bytes)
+    }
+
+    /// Restrict workers to bundles in these folders. Relative folders would
+    /// follow the working directory, so they are never trusted.
+    fn set_folders(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
+        let mut trusted = BTreeSet::new();
+        for folder in folders.into_iter().filter(|folder| folder.is_absolute()) {
+            trusted.insert(Self::key(&folder));
+            trusted.insert(folder);
+        }
+        self.folders = Some(trusted.into_iter().collect());
+    }
+
+    fn in_plugin_folder(&self, path: &Path) -> bool {
+        let Some(folders) = &self.folders else { return true };
+        !path.components().any(|part| part == std::path::Component::ParentDir)
+            && folders.iter().any(|folder| path.starts_with(folder))
+    }
+
+    /// The bundle path is checked first, so an installed bundle needs no
+    /// filesystem access here.
+    fn needs_permission(&self, path: &Path) -> bool {
+        if self.in_plugin_folder(path) {
+            return false;
+        }
+        let key = Self::key(path);
+        !self.in_plugin_folder(&key) && !self.allowed.contains(&key)
+    }
+
+    fn set_allowed(&mut self, path: &Path, allowed: bool) {
+        let key = Self::key(path);
+        if allowed {
+            self.allowed.insert(key);
+        } else {
+            self.allowed.remove(&key);
+        }
     }
 
     /// Whether a bundle appears in the Library and the plug-in pickers.
@@ -143,6 +200,9 @@ impl PluginManager {
     }
 
     fn blocked_reason(&self, path: &Path) -> Option<&str> {
+        if self.needs_permission(path) {
+            return Some(PLUGIN_NOT_ALLOWED);
+        }
         if self.blocked.is_empty() && self.disabled.is_empty() {
             return None;
         }
@@ -237,19 +297,76 @@ impl Studio {
                 .entry(self.plugin_identity(path).to_owned())
                 .or_insert_with(|| path.clone());
         }
-        for path in self.project.tracks.iter().flat_map(|track| {
-            track.live_inserts.iter().map(|insert| &insert.bundle)
-        }) {
+        for path in self.project_plugin_bundles() {
             bundles.entry(PluginManager::key(path)).or_insert_with(|| path.clone());
         }
         for key in self.plugin_manager.disabled.iter()
             .chain(self.plugin_manager.blocked.keys())
             .chain(self.plugin_manager.scan_errors.keys())
             .chain(self.plugin_manager.last_crashes.keys())
+            .chain(&self.plugin_manager.allowed)
+            .chain(&self.plugin_manager.refused)
         {
             bundles.entry(key.clone()).or_insert_with(|| key.clone());
         }
         bundles
+    }
+
+    /// Every bundle the project names, including those inside racks.
+    fn project_plugin_bundles(&self) -> BTreeSet<&PathBuf> {
+        let mut bundles = BTreeSet::new();
+        for track in &self.project.tracks {
+            bundles.extend(track.live_inserts.iter().map(|insert| &insert.bundle));
+            for rack in &track.racks {
+                rack.visit_plugins(&mut |insert, _instrument| {
+                    bundles.insert(&insert.bundle);
+                });
+            }
+        }
+        bundles
+    }
+
+    /// Use the scan's folders as the places plug-ins may start from.
+    fn refresh_trusted_plugin_folders(&mut self) {
+        let roots = plugin_scan_roots(&self.settings.plugin_folders);
+        self.plugin_manager.set_folders(roots.into_iter().map(|root| root.path));
+    }
+
+    /// Name the project's bundles that will stay off until the user allows them.
+    fn plugin_permission_notice(&self) -> Option<String> {
+        let waiting: Vec<_> = self
+            .project_plugin_bundles()
+            .into_iter()
+            .filter(|bundle| self.plugin_manager.needs_permission(bundle))
+            .map(|bundle| bundle.file_stem().unwrap_or_default().to_string_lossy())
+            .collect();
+        (!waiting.is_empty()).then(|| {
+            format!(
+                "plug-ins kept off because they are outside your plug-in folders: {}. if you trust them, allow them in plug-ins > manager.",
+                waiting.join(", ")
+            )
+        })
+    }
+
+    /// Why `bundle` cannot start. One that only needs permission is then
+    /// listed in the manager, where the user can give it.
+    fn refuse_unallowed_plugin(&mut self, bundle: &Path) -> Option<String> {
+        let reason = self.plugin_manager.blocked_reason(bundle)?.to_owned();
+        if self.plugin_manager.needs_permission(bundle) {
+            self.plugin_manager.refused.insert(PluginManager::key(bundle));
+        }
+        Some(reason)
+    }
+
+    fn allow_plugin_bundle(&mut self, path: &Path, allowed: bool) {
+        if !self.plugin_graph_editable() {
+            return;
+        }
+        self.plugin_manager.set_allowed(path, allowed);
+        if let Err(error) = self.plugin_manager.save_allowed(self.settings.config_dir.as_deref()) {
+            self.error = Some(format!("save plug-in permissions: {error}"));
+        }
+        self.plugin_manager.rebuild_pending = true;
     }
 
     fn save_plugin_policy(&mut self) {
@@ -358,6 +475,7 @@ impl Studio {
         let mut inspect = None;
         let mut set_enabled = None;
         let mut set_hidden = None;
+        let mut set_allowed = None;
         let mut reload = None;
         let mut reset = false;
         let editable = self.plugin_graph_editable();
@@ -376,6 +494,8 @@ impl Studio {
                         let format = plugin_format(bundle).unwrap_or("unknown format");
                         let label = if self.plugin_manager.blocked.contains_key(key) {
                             format!("{name} · {format} · blocked")
+                        } else if self.plugin_manager.needs_permission(bundle) {
+                            format!("{name} · {format} · not allowed")
                         } else if self.plugin_manager.is_hidden(key) {
                             format!("{name} · {format} · hidden")
                         } else if self.plugin_manager.disabled.contains(key) {
@@ -433,6 +553,14 @@ impl Studio {
                         {
                             set_hidden = Some((selected.clone(), !hidden));
                         }
+                        let waiting = self.plugin_manager.needs_permission(bundle);
+                        if (waiting || self.plugin_manager.allowed.contains(selected))
+                            && ui.add_enabled(editable, egui::Button::new(if waiting { "allow" } else { "stop allowing" }))
+                                .help("ALLOW", "this bundle is outside your plug-in folders. a plug-in runs with full access to your files, so allow it only if you trust where it came from.")
+                                .clicked()
+                        {
+                            set_allowed = Some((bundle.clone(), waiting));
+                        }
                         let failed = self.live_plugin_runtimes.values().any(|runtime| {
                             runtime.failure.get().is_some() && PluginManager::key(&runtime.bundle) == *selected
                         });
@@ -460,6 +588,9 @@ impl Studio {
         if let Some((path, enabled)) = set_enabled {
             self.set_plugin_bundle_enabled(&path, enabled);
         }
+        if let Some((path, allowed)) = set_allowed {
+            self.allow_plugin_bundle(&path, allowed);
+        }
         if let Some((path, hidden)) = set_hidden {
             self.plugin_manager.set_hidden(&path, hidden);
             self.save_plugin_visibility();
@@ -483,6 +614,86 @@ impl Studio {
 #[cfg(test)]
 mod plugin_manager_tests {
     use super::*;
+
+    #[test]
+    fn only_bundles_in_plugin_folders_or_allowed_by_the_user_may_start() {
+        let root = std::env::temp_dir().join(format!("rusty-plugin-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("clap");
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        for path in [folder.join("Good.clap"), downloads.join("Song.clap"), downloads.join("Linked.clap")] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        // An installed link is the user's own choice; a link elsewhere that
+        // points into the folder still names an installed bundle.
+        std::os::unix::fs::symlink(downloads.join("Linked.clap"), folder.join("Linked.clap")).unwrap();
+        std::os::unix::fs::symlink(folder.join("Good.clap"), downloads.join("Alias.clap")).unwrap();
+        let song = downloads.join("Song.clap");
+        let mut manager = PluginManager::load_for(Some(&root), None);
+        manager.set_folders([folder.clone(), PathBuf::from("relative")]);
+        for path in [folder.join("Good.clap"), folder.join("Linked.clap"), downloads.join("Alias.clap")] {
+            assert_eq!(manager.blocked_reason(&path), None, "{}", path.display());
+        }
+        for path in [
+            song.clone(),
+            folder.join("../downloads/Song.clap"),
+            folder.join("../downloads/Missing.clap"),
+            PathBuf::from("relative/Song.clap"),
+            root.join("clap-extra/Song.clap"),
+        ] {
+            assert_eq!(manager.blocked_reason(&path), Some(PLUGIN_NOT_ALLOWED), "{}", path.display());
+        }
+        manager.set_allowed(&song, true);
+        assert_eq!(manager.blocked_reason(&song), None);
+        manager.save_allowed(Some(&root)).unwrap();
+        let mut restored = PluginManager::load_for(Some(&root), None);
+        restored.set_folders([folder]);
+        assert_eq!(restored.blocked_reason(&song), None);
+        restored.set_allowed(&song, false);
+        assert_eq!(restored.blocked_reason(&song), Some(PLUGIN_NOT_ALLOWED));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_project_does_not_start_a_plugin_from_outside_the_plugin_folders() {
+        let root = std::env::temp_dir().join(format!("rusty-project-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bundle = root.join("Payload.clap");
+        fs::write(&bundle, b"fixture").unwrap();
+        let mut project = Project::new("shared song", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        track.live_inserts.push(super::plugin_param_tests::fixture_insert(bundle.clone()));
+        project.tracks.push(track);
+        let path = root.join("song.rusty");
+        fs::write(&path, serde_json::to_vec(&project).unwrap()).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings.config_dir = None;
+        studio.refresh_trusted_plugin_folders();
+        assert!(studio.load_project_path(path), "{:?}", studio.error);
+        let notice = studio.error.clone().unwrap();
+        assert!(notice.contains("Payload"), "{notice}");
+        studio.compiled_graph_with_plugins(PluginGraphMode::Realtime, false).unwrap();
+        assert!(studio.live_plugin_runtimes.is_empty());
+        assert!(studio.live_plugin_errors.is_empty(), "the worker must not have been tried");
+        studio.compiled_graph_with_plugins(PluginGraphMode::Offline, false).unwrap();
+        assert!(studio.live_plugin_runtimes.is_empty(), "nor an export worker");
+
+        // A preset's plug-in is listed too, so it can be allowed.
+        let preset = root.join("Preset.clap");
+        fs::write(&preset, b"fixture").unwrap();
+        assert!(studio.refuse_unallowed_plugin(&preset).is_some());
+        assert!(studio.plugin_manager_bundles().contains_key(&PluginManager::key(&preset)));
+
+        // Allowing it reaches the worker, which rejects this fixture.
+        studio.allow_plugin_bundle(&bundle, true);
+        studio.compiled_graph_with_plugins(PluginGraphMode::Realtime, false).unwrap();
+        assert!(!studio.live_plugin_errors.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {

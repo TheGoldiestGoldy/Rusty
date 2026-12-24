@@ -97,7 +97,7 @@ static LV2_State_Status save(LV2_Handle handle,
     const float gain = self->has_restored ? self->restored : *self->gain;
     char* absolute = make->path(make->handle, "sub/gain.bin");
     if (!absolute) return LV2_STATE_ERR_UNKNOWN;
-    FILE* file = fopen(absolute, "wb");
+    FILE* file = fopen(absolute, "wb"); // DevSkim: ignore DS154189 - checked file, test fixture
     if (!file) { free(absolute); return LV2_STATE_ERR_UNKNOWN; }
     const int written = fwrite(&gain, sizeof gain, 1, file) == 1
         && fwrite(&self->inverted, sizeof self->inverted, 1, file) == 1;
@@ -107,7 +107,7 @@ static LV2_State_Status save(LV2_Handle handle,
     free(absolute);
     if (!abstract) return LV2_STATE_ERR_UNKNOWN;
     const LV2_State_Status status = store(state, self->file_key, abstract,
-                                          strlen(abstract) + 1, self->atom_path,
+                                          strlen(abstract) + 1, self->atom_path, // DevSkim: ignore DS140021 - host returns a NUL-terminated path, test fixture
                                           LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
     free(abstract);
     return status;
@@ -133,7 +133,7 @@ static LV2_State_Status restore(LV2_Handle handle,
     if (!abstract || type != self->atom_path) return LV2_STATE_ERR_NO_PROPERTY;
     char* absolute = map->absolute_path(map->handle, abstract);
     if (!absolute) return LV2_STATE_ERR_UNKNOWN;
-    FILE* file = fopen(absolute, "rb");
+    FILE* file = fopen(absolute, "rb"); // DevSkim: ignore DS154189 - checked file, test fixture
     free(absolute);
     if (!file) return LV2_STATE_ERR_UNKNOWN;
     float gain = 0.0f;
