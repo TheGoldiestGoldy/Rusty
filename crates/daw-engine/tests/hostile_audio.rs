@@ -235,15 +235,20 @@ fn resident(path: &Path, rate: u32) -> Result<Arc<[StereoFrame]>, AudioLoadError
 
 fn chunked(path: &Path, rate: u32) -> Result<u64, AudioLoadError> {
     let mut total = 0_u64;
-    let length = decode_to_chunks(path, rate, |frames| {
-        assert!(finite(frames), "non-finite chunk");
+    // The decoder turns a panic in the consumer into an error, so record what
+    // it saw and assert once it has returned.
+    let mut all_finite = true;
+    let decoded = decode_to_chunks(path, rate, |frames| {
+        all_finite &= finite(frames);
         total += frames.len() as u64;
         // A lying file must not run for ever.
         if total > 4_000_000 {
             return Err(AudioLoadError::TooLong);
         }
         Ok(())
-    })?;
+    });
+    assert!(all_finite, "non-finite chunk");
+    let length = decoded?;
     assert_eq!(length, total);
     Ok(total)
 }
@@ -370,6 +375,18 @@ fn a_tiny_wav_with_an_absurd_sample_rate_is_refused_cheaply() {
         );
         assert!(bounded(|| chunked(&path, 48_000)).is_err(), "{rate} Hz");
     }
+}
+
+/// The room size sets the rate an impulse response is converted to, so it can
+/// share no factor with the rate of the file.
+#[test]
+fn a_custom_impulse_response_loads_at_any_project_rate_and_size() {
+    let folder = Folder::new();
+    let path = folder.file("ir.wav", &pcm16(48_000, 4_800));
+    // 192,000 Hz at size 1.500005 converts to 288,001 Hz.
+    let ir = PreparedIr::load(IrSource::Wav(&path), 192_000, 1.500_005, 1.0)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(ir.len(), 28_801);
 }
 
 #[test]
@@ -530,6 +547,38 @@ fn damaged_cache_files_are_rebuilt_from_the_source() {
             }
         },
     );
+}
+
+/// Rusty once wrote what a float file held into its cache, so a cache made
+/// then can hold not-a-number under digests that are all correct.
+#[test]
+fn an_older_cache_holding_non_finite_audio_reads_as_finite() {
+    let folder = Folder::new();
+    let source = folder.file("source.wav", &pcm16(48_000, 3_000));
+    let cache = folder.0.join("cache");
+    drop(streamed(&cache, &source));
+    let payload = cache_file(&cache, "f32");
+    let mut bytes = fs::read(&payload).unwrap();
+    for (frame, value) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[frame * 8..][..4].copy_from_slice(&value.to_le_bytes());
+        bytes[frame * 8 + 4..][..4].copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(&payload, &bytes).unwrap();
+    // One block holds all 3,000 frames.
+    let mut hash = Sha256::new();
+    hash.update(&bytes);
+    fs::write(cache_file(&cache, "blocks"), hash.finish()).unwrap();
+    reseal(&cache);
+    let loaded = streamed(&cache, &source);
+    let AudioAsset::Streamed(asset) = loaded.as_ref() else {
+        panic!("expected a streamed asset");
+    };
+    let frames = asset.read_resident_frames().unwrap();
+    assert_eq!(fs::read(&payload).unwrap(), bytes, "the cache was rebuilt");
+    assert!(finite(&frames), "non-finite audio from the cache");
 }
 
 fn lie_or_cut(bytes: &mut Vec<u8>, rng: &mut Rng) {

@@ -3,8 +3,10 @@
 ## 24 December 2026 · Damaged audio files
 
 - A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- Custom impulse responses load again at every project rate and room size. Some were refused at 176.4 and 192 kHz.
 - A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
-- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+- More AIFF files load in streaming mode and previews. Rusty refused some whole files as cut short.
+- Audio cached by an earlier version no longer plays "not a number" or infinity.
 
 ## 24 December 2026 · Drum step drags stay in view
 
