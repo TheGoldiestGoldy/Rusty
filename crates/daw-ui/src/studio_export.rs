@@ -1588,6 +1588,90 @@ mod export_tests {
     }
 
     #[test]
+    fn offline_export_keeps_two_instances_of_the_same_class() {
+        let executed = super::plugin_param_tests::with_fixture(|clap| {
+            let dir = std::env::temp_dir().join(format!(
+                "rusty-repeated-export-{}", std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("input.wav");
+            write_test_wav(&source, 2, &[0.1, -0.05]);
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("Repeated class", Tempo::default());
+            let mut track = Track::new(1, "Two instances", TrackKind::Audio);
+            track.clips.push(printed_clip(2, source, 0, PPQ));
+            for uid in [3, 4] {
+                let mut insert = super::plugin_param_tests::fixture_insert(clap.clone());
+                insert.uid = uid;
+                track.live_inserts.push(insert);
+            }
+            studio.project.tracks = vec![track];
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let mut workers: Vec<_> = compiled.runtimes.values().map(|runtime| {
+                (runtime.track, runtime.slot, runtime.pid.load(Ordering::Acquire))
+            }).collect();
+            workers.sort_unstable();
+            assert_eq!(workers.len(), 2);
+            let [(1, 0, first), (1, 1, second)] = workers.as_slice() else {
+                panic!("unexpected offline workers: {workers:?}");
+            };
+            assert!(*first != 0 && *second != 0 && first != second);
+            let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+            stream_export(compiled, &schedule, 0, 4096, false, |_| Ok(())).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        });
+        assert!(executed, "offline export regression requires the workspace test CLAP and worker");
+    }
+
+    #[test]
+    #[ignore = "requires LSP CLAP, LV2 Balance and RUSTY_PLUGIN_WORKER"]
+    fn mixed_clap_lv2_export_retains_every_worker() {
+        const BALANCE_URI: &str = "http://gareus.org/oss/lv2/balance"; // DevSkim: ignore DS137138 - LV2 class identifier, never fetched
+        let dir = std::env::temp_dir().join(format!("rusty-mixed-export-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("input.wav");
+        write_test_wav(&source, 2, &[0.1, -0.05]);
+        let insert = |uid, bundle: &str, class: &str| daw_core::ClapLiveInsert {
+            uid,
+            bundle: bundle.into(),
+            class_id: class.into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        };
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Mixed export", Tempo::default());
+        let mut first = Track::new(1, "Mixed", TrackKind::Audio);
+        first.clips.push(printed_clip(3, source.clone(), 0, PPQ));
+        first.live_inserts = vec![
+            insert(4, "/usr/lib/clap/lsp-plugins.clap", "in.lsp-plug.compressor_stereo"),
+            insert(5, "/usr/lib/lv2/balance.lv2", BALANCE_URI),
+        ];
+        let mut second = Track::new(2, "Repeated class", TrackKind::Audio);
+        second.clips.push(printed_clip(6, source, 0, PPQ));
+        second.live_inserts.push(insert(7, "/usr/lib/lv2/balance.lv2", BALANCE_URI));
+        studio.project.tracks = vec![first, second];
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        let mut slots: Vec<_> = compiled.runtimes.values().map(|r| (r.track, r.slot)).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [(1, 0), (1, 1), (2, 0)]);
+        let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+        let mut peak = 0.0_f32;
+        stream_export(compiled, &schedule, 0, 4096, false, |block| {
+            for sample in block {
+                assert!(sample.is_finite());
+                peak = peak.max(sample.abs());
+            }
+            Ok(())
+        }).unwrap();
+        assert!(peak > 0.01);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn changing_clap_latency_preserves_paced_playback_and_export_positions() {
         super::plugin_param_tests::with_fixture(|clap| {
             const RATE: u32 = 48_000;

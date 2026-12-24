@@ -538,6 +538,9 @@ pub struct Studio {
     /// Barrier generation that could not yet be admitted to the engine's
     /// recovery ring and must be republished before panics.
     midi_pending_barrier: Option<u64>,
+    /// Ordered-notice sequence superseded by the latest routing reset. Notices
+    /// extracted before a clock-driven stop must not be applied afterwards.
+    midi_notice_floor: u64,
     /// External output ports whose emergency silence failed and must retry.
     midi_pending_output_panics: std::collections::BTreeSet<String>,
     midi_output_panic_retry_at: Option<Instant>,
@@ -553,6 +556,7 @@ pub struct Studio {
     /// Complete pre-record expression snapshots by destination route, input
     /// port and source channel. Multiple ports can hold state at once.
     midi_mpe_snapshots: HashMap<MidiSnapshotKey, MidiSnapshotState>,
+    pending_midi_expression: Vec<PendingMidiExpression>,
     /// Selected live-MIDI target node last advertised by sync_live_midi.
     midi_routed_node: Option<u32>,
     midi_overdub: bool,
@@ -1153,6 +1157,23 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
+        // A worker owns the old origin after admission. An empty-lane
+        // click may also have cleared it before the click deadline. Either
+        // way a newer seek needs its own clock until the restart completes.
+        let restart_outstanding = self.pending_restart_origin.is_some()
+            || self.pending_driver_handover.is_some()
+            || self.deferred_publication_refresh == Some(DeferredPublicationRefresh::FullRestart)
+            || self
+                .publication_rebuild_job
+                .as_ref()
+                .is_some_and(|job| matches!(job.purpose, PublicationRebuildPurpose::FullRestart));
+        let seek_origin = restart_outstanding.then(|| {
+            RestartOrigin::new(
+                self.recording_cursor_on_saved_map(frame),
+                self.sample_rate,
+                &self.project.tempo_map,
+            )
+        });
         let queued_canceled = self.note_explicit_transport_change();
         if self.playing
             && self.playback_view == View::Arrangement
@@ -1168,6 +1189,7 @@ impl Studio {
                     Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
             }
+            self.pending_restart_origin = seek_origin;
             self.arrangement_seek_revision = revision;
             self.pending_arrangement_seek = Some(frame);
             self.playhead_frame = frame;
@@ -1175,6 +1197,7 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
+            self.pending_restart_origin = seek_origin;
             // A draining take has already handed its writers to the
             // background finalizer; update the cursor without rebuilding the
             // output/monitor stream on the UI thread.
@@ -1540,6 +1563,7 @@ impl Studio {
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_panics_sent: BTreeMap::new(),
             midi_pending_barrier: None,
+            midi_notice_floor: 0,
             midi_pending_output_panics: std::collections::BTreeSet::new(),
             midi_output_panic_retry_at: None,
             midi_overflow: Arc::default(),
@@ -1550,6 +1574,7 @@ impl Studio {
             midi_mpe_timbre: [64; 16],
             midi_mpe_route: None,
             midi_mpe_snapshots: HashMap::new(),
+            pending_midi_expression: Vec::new(),
             midi_routed_node: None,
             midi_overdub: false,
             soundfont_banks: Vec::new(),
@@ -2597,8 +2622,14 @@ impl Studio {
                         continue;
                     }
                     let prepared = if plugin_mode == PluginGraphMode::Offline {
-                        prepare_offline_plugin(insert, self.sample_rate, false)
-                            .map_err(PluginActivationFailure::from)
+                        Self::prepare_offline_insert(
+                            insert,
+                            group.id,
+                            index,
+                            node_id,
+                            false,
+                            self.sample_rate,
+                        )
                     } else {
                         Self::prepare_live_insert(
                             &mut previous_runtimes,
@@ -2983,8 +3014,14 @@ impl Studio {
                             && self.plugin_manager.blocked_reason(&insert.bundle).is_none()
                         {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                prepare_offline_plugin(insert, self.sample_rate, true)
-                                    .map_err(PluginActivationFailure::from)
+                                Self::prepare_offline_insert(
+                                    insert,
+                                    track.id,
+                                    index,
+                                    id,
+                                    true,
+                                    self.sample_rate,
+                                )
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
@@ -3042,8 +3079,14 @@ impl Studio {
                                     continue;
                                 }
                                 let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                    prepare_offline_plugin(insert, self.sample_rate, false)
-                                        .map_err(PluginActivationFailure::from)
+                                    Self::prepare_offline_insert(
+                                        insert,
+                                        track.id,
+                                        index,
+                                        id,
+                                        false,
+                                        self.sample_rate,
+                                    )
                                 } else {
                                     Self::prepare_live_insert(
                                         &mut previous_runtimes,
@@ -3211,8 +3254,14 @@ impl Studio {
                                 continue;
                             }
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
-                                prepare_offline_plugin(insert, self.sample_rate, false)
-                                    .map_err(PluginActivationFailure::from)
+                                Self::prepare_offline_insert(
+                                    insert,
+                                    track.id,
+                                    index,
+                                    node_id,
+                                    false,
+                                    self.sample_rate,
+                                )
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
@@ -4826,6 +4875,24 @@ impl Studio {
         }
     }
 
+    /// Offline workers are always fresh, but still need distinct registration
+    /// keys so later inserts cannot replace earlier workers before rendering.
+    fn prepare_offline_insert(
+        insert: &ClapLiveInsert,
+        track: u64,
+        index: usize,
+        node_id: u32,
+        instrument: bool,
+        rate: u32,
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
+    {
+        let (mut effect, control, mut runtime) = prepare_offline_plugin(insert, rate, instrument)?;
+        let key = live_adoption_key(insert, track, index, node_id, rate);
+        effect.set_runtime_key(key);
+        runtime.adoption_key = key;
+        Ok((effect, control, runtime))
+    }
+
     /// Prepare the realtime effect for one insert, adopting the still-running
     /// worker of an unchanged insert instead of respawning it. `previous`
     /// holds the last compile's runtimes; an adopted entry moves out of it
@@ -5210,6 +5277,7 @@ impl Studio {
         self.midi_mpe_timbre = [64; 16];
         self.midi_mpe_route = None;
         self.midi_mpe_snapshots.clear();
+        self.pending_midi_expression.clear();
         self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;
