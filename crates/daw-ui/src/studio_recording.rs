@@ -3674,6 +3674,13 @@ impl Studio {
         {
             return TrackInputStatus::Unavailable(error);
         }
+        // A successful fresh inventory is authoritative even before the next
+        // poll retires a stale idle probe. Active lanes were handled above.
+        if matches!(self.capture_devices, Some((_, Ok(_))))
+            && self.track_capture_settings(Some(track_id)).is_err()
+        {
+            return TrackInputStatus::Unavailable("the selected input or channel is unavailable");
+        }
         let Some(probe) = self.input_probes.get(&track_id) else {
             if self.capture_devices.is_some() && self.track_capture_settings(Some(track_id)).is_err() {
                 return TrackInputStatus::Unavailable("the selected input or channel is unavailable");
@@ -3875,15 +3882,19 @@ impl Studio {
         if self.settings.calibration_job.is_some() {
             return;
         }
+        #[cfg(feature = "native-pipewire")]
+        if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
+            self.retire_failed_input_monitors();
+            self.input_probes.clear();
+            if !self.wanted_input_tracks().is_empty() { ctx.request_repaint_after(Duration::from_millis(50)); }
+            return;
+        }
+        // Consume a completed inventory before checking MON. No newly resolved
+        // AUTO device may attach to a ring with the old graph's live gain.
+        if !self.wanted_input_tracks().is_empty() { self.capture_device_cache(); }
         self.retire_failed_input_monitors();
         let recording_tracks = self.recording_lane_track_ids();
         let wanted = self.wanted_input_tracks();
-        #[cfg(feature = "native-pipewire")]
-        if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
-            self.input_probes.clear();
-            if !wanted.is_empty() { ctx.request_repaint_after(Duration::from_millis(50)); }
-            return;
-        }
         // Close inputs nobody needs any more (disarmed and deselected), and
         // retire any competing probe for a lane owned by the active take.
         // Keep each retired JACK probe's peer mapping for the next open.
@@ -3908,10 +3919,10 @@ impl Studio {
             .retain(|id, _| wanted.contains(id) && !recording_tracks.contains(id));
         if wanted.is_empty() {
             self.auto_inputs.clear();
+            self.refresh_monitor_input_graph();
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
-        self.capture_device_cache();
         self.note_auto_inputs();
         for track_id in wanted {
             // The recorder owns the single shared stream for every active lane.
@@ -3919,6 +3930,17 @@ impl Studio {
                 continue;
             }
             let Ok((source, channels)) = self.track_capture_settings(Some(track_id)) else {
+                // Failed/initial enumeration is not proof of disconnection.
+                // A successful inventory missing the saved route is: retire
+                // this idle probe, without clearing the selected id or JACK map.
+                if matches!(self.capture_devices, Some((_, Ok(_))))
+                    && let Some(probe) = self.input_probes.remove(&track_id)
+                {
+                    if let Some(route) = probe.input.as_ref().ok().and_then(|input| input.stream.jack_route()) {
+                        self.remember_jack_capture_route([track_id], &route);
+                    }
+                    self.isolate_idle_monitor_ring(track_id);
+                }
                 continue;
             };
             let source = source.clone();
@@ -3947,7 +3969,11 @@ impl Studio {
                 }
             }
             // Retire the old connection before opening a new one, even if the
-            // user is moving quickly between inputs.
+            // user is moving quickly between inputs. A different physical
+            // route must not feed an old graph whose gain is still ramping down.
+            if probe.as_ref().is_some_and(|probe| probe.source_id != source.id || probe.channels != channels) {
+                self.isolate_idle_monitor_ring(track_id);
+            }
             drop(probe);
             let monitor = Arc::clone(
                 self.track_monitors
@@ -3965,6 +3991,7 @@ impl Studio {
                 attempted_at: Instant::now(),
             });
         }
+        self.refresh_monitor_input_graph();
     }
 
     /// Arm or disarm a track. Arming chooses what Record captures; hearing the

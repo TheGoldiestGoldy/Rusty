@@ -18,7 +18,7 @@ struct MonitoredInput {
 
 /// Tracks whose live input the user asked to hear.
 #[derive(Debug, Default)]
-struct InputMonitors(HashMap<u64, MonitoredInput>);
+struct InputMonitors(HashMap<u64, MonitoredInput>, bool);
 
 impl InputMonitors {
     /// Whether this track's live input may reach any output, send or tap.
@@ -148,6 +148,27 @@ impl Studio {
         }
     }
 
+    /// Detach the old ring before a different idle capture can write into it.
+    /// A graph that is still fading out retains its old Arc and cannot hear
+    /// frames from the replacement. The next graph uses the fresh ring.
+    fn isolate_idle_monitor_ring(&mut self, track_id: u64) {
+        if self.track_monitors.remove(&track_id).is_some() {
+            self.input_monitors.1 = true;
+        }
+    }
+
+    /// Rebuild the graph with MON off and the replacement ring. Do not disturb
+    /// a running take or Session performance; keep the refresh pending.
+    fn refresh_monitor_input_graph(&mut self) {
+        if !self.input_monitors.1 || self.recorder.is_some()
+            || self.midi_take.is_some() || self.session_performance.is_some()
+        {
+            return;
+        }
+        self.input_monitors.1 = false;
+        if self.driver.is_some() { self.restart_for_edit(); }
+    }
+
     /// Drop every MON whose input changed, vanished or failed. A running take
     /// keeps going; its own faults are reported by the recorder.
     fn retire_failed_input_monitors(&mut self) {
@@ -155,6 +176,7 @@ impl Studio {
         let mut dropped = Vec::new();
         let mut reasons = Vec::new();
         let mut resolved = Vec::new();
+        let mut changed_sources = Vec::new();
         for (&id, input) in &self.input_monitors.0 {
             let Some(track) = self.project.tracks.iter().find(|track| track.id == id)
                 .filter(|track| self.input_monitors.live(track)) else {
@@ -173,9 +195,14 @@ impl Studio {
             let probe_error = self.input_probes.get(&id).and_then(|probe| probe.input.as_ref().err());
             let reason = if matches!(self.capture_devices, Some((_, Ok(_)))) {
                 match self.track_capture_settings(Some(id)) {
-                    Err(_) => Some(format!("{label} is not connected")),
-                    Ok((source, _)) if input.device.as_ref().is_some_and(|device| *device != source.id) =>
-                        Some(format!("the automatic input is now {}", source.label)),
+                    Err(_) => {
+                        changed_sources.push(id);
+                        Some(format!("{label} is not connected"))
+                    }
+                    Ok((source, _)) if input.device.as_ref().is_some_and(|device| *device != source.id) => {
+                        changed_sources.push(id);
+                        Some(format!("the automatic input is now {}", source.label))
+                    }
                     Ok((source, _)) => {
                         if input.device.is_none() { resolved.push((id, source.id.clone())); }
                         probe_error.map(|error| format!("{label} stopped: {error}"))
@@ -200,6 +227,10 @@ impl Studio {
         }
         if dropped.is_empty() { return; }
         for id in dropped { self.input_monitors.0.remove(&id); }
+        let recording_tracks = self.recording_lane_track_ids();
+        for id in changed_sources {
+            if !recording_tracks.contains(&id) { self.isolate_idle_monitor_ring(id); }
+        }
         self.push_input_monitors();
         if !reasons.is_empty() {
             let message = format!("{} press mon to hear it again.", reasons.join(" "));
@@ -604,6 +635,8 @@ mod input_monitor_tests {
         studio.toggle_input_monitor(1);
         assert!(studio.input_monitored(1));
         studio.note_auto_inputs();
+        let mut old_graph = studio.compiled_graph_with_live(false).unwrap();
+        let old_ring = Arc::clone(&studio.track_monitors[&1]);
         let other = CaptureSource {
             id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.other"),
             label: "Other".into(),
@@ -615,6 +648,16 @@ mod input_monitor_tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| studio.poll_track_input(ctx));
         assert_eq!(studio.track_capture_settings(Some(1)).unwrap().0.id, other.id);
         assert!(!studio.input_monitored(1), "MON must turn off in the same poll before the replacement can feed audio");
+        let replacement_ring = &studio.track_monitors[&1];
+        assert!(!Arc::ptr_eq(&old_ring, replacement_ring), "the fading graph must never share the replacement producer's ring");
+        // This graph deliberately never receives the new zero-gain command.
+        // Even a still-open MON on the old graph cannot hear the new input.
+        let mut heard = 0.0;
+        for frame in 0..8_000 {
+            replacement_ring.write(StereoFrame { left: LIVE, right: LIVE });
+            heard = old_graph.render_frame(frame).left;
+        }
+        assert!((heard - PRIOR).abs() < 1e-4, "replacement audio reached the old graph: {heard}");
         assert!(studio.auto_input_changed(&[1]), "Record still requires confirmation");
         assert!(!studio.auto_input_changed(&[1]));
         fs::remove_dir_all(dir).unwrap();
