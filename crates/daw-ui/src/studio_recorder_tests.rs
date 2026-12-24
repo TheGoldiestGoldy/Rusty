@@ -9864,6 +9864,15 @@ fn queued_recording_cancels_on_view_change_and_competing_session_take() {
     }
 }
 
+/// The null output never waits, so a real-time callback would hold a processor
+/// for good and starve the interface and preparation threads under test.
+#[test]
+fn private_test_output_does_not_ask_for_real_time_priority() {
+    let (studio, _dir, _devices) = two_armed_audio_studio(48_000, "private-priority");
+    assert!(!studio.driver_config().promote_realtime);
+    assert!(daw_engine::driver::DriverConfig::default().promote_realtime);
+}
+
 #[test]
 fn rejected_arrangement_publication_swap_defers_full_restart_media_preparation() {
     let rate = 48_000_u32;
@@ -10083,6 +10092,20 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
                 .unwrap();
             studio.arrangement_seek_revision = revision;
             studio.pending_arrangement_seek = Some(followed_cursor);
+            // Until the engine has made this seek, the playhead rightly holds
+            // still, and one interface frame can outlast the wait for it below.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while initial_telemetry
+                .arrangement_seek_revision
+                .load(Ordering::Acquire)
+                != revision
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{tag}: the engine never made the seek"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let fanout = FakeFanoutGuard::enable();
         let reject = RejectLiveSwapGuard::enable();
