@@ -429,6 +429,30 @@ pub(crate) fn resolve_project_references(
     })
 }
 
+/// Resolve the relative paths of a freshly loaded project the way opening it
+/// does: frozen audio first, then every other media reference.
+pub(crate) fn resolve_opened_paths(
+    project: &mut Project,
+    project_file: &Path,
+) -> Result<(), String> {
+    if project.tracks.iter().any(|track| track.frozen.is_some()) {
+        let directory = project_file
+            .parent()
+            .ok_or_else(|| "Project path has no parent directory".to_owned())?;
+        for frozen in project
+            .tracks
+            .iter_mut()
+            .filter_map(|track| track.frozen.as_mut())
+        {
+            if frozen.path.is_relative() {
+                frozen.path =
+                    crate::studio::Studio::resolve_relative_frozen_path(directory, &frozen.path);
+            }
+        }
+    }
+    resolve_project_references(project, project_file)
+}
+
 /// Rewrites paths for a saved copy without mutating the live project or its
 /// undo history. Paths inside the project become portable relative paths.
 pub(crate) fn rewrite_project_references(
@@ -1410,7 +1434,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     )
 }
 
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("Sync directory {}: {error}", path.display()))

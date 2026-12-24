@@ -1,43 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use daw_engine::dither::DitherMode;
+
+use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExportRange {
+pub(super) enum ExportRange {
     Song,
     Loop,
     Selection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExportContent {
+pub(super) enum ExportContent {
     Mix,
     Stems,
     Selected,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExportNormalize {
+pub(super) enum ExportNormalize {
     Off,
     Peak,
     Loudness,
 }
 
 #[derive(Clone)]
-struct ExportOptions {
-    content: ExportContent,
-    range: ExportRange,
-    format: ExportFormat,
-    tracks: HashSet<u64>,
-    with_master: bool,
-    rate: Option<u32>,
-    dither: DitherMode,
-    normalize: ExportNormalize,
-    target_lufs: f64,
-    mp3_bitrate: u16,
-    until_silence: bool,
+pub(super) struct ExportOptions {
+    pub(super) content: ExportContent,
+    pub(super) range: ExportRange,
+    pub(super) format: ExportFormat,
+    pub(super) tracks: HashSet<u64>,
+    pub(super) with_master: bool,
+    pub(super) rate: Option<u32>,
+    pub(super) dither: DitherMode,
+    pub(super) normalize: ExportNormalize,
+    pub(super) target_lufs: f64,
+    pub(super) mp3_bitrate: u16,
+    pub(super) until_silence: bool,
     /// Explicit acknowledgement that normalization after an active master
     /// chain can exceed a mastered ceiling. Session-only; never saved.
-    confirm_master_normalize: bool,
+    pub(super) confirm_master_normalize: bool,
 }
 
 impl Default for ExportOptions {
@@ -59,37 +60,37 @@ impl Default for ExportOptions {
     }
 }
 
-struct ExportOutput {
-    channel: Option<u64>,
-    name: String,
+pub(super) struct ExportOutput {
+    pub(super) channel: Option<u64>,
+    pub(super) name: String,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ExportMeasurement {
-    peak: f32,
-    lufs: Option<f64>,
+pub(super) struct ExportMeasurement {
+    pub(super) peak: f32,
+    pub(super) lufs: Option<f64>,
 }
 
-enum ExportStep {
+pub(super) enum ExportStep {
     Rendered(u64),
     Encoded(ExportMeasurement),
 }
 
-struct ArrangementExportJob {
-    options: ExportOptions,
-    project: Project,
-    rate: u32,
-    project_path: Option<PathBuf>,
-    start: u64,
-    end: u64,
-    outputs: Vec<ExportOutput>,
-    rendered: Vec<u64>,
-    completed: Vec<ExportMeasurement>,
-    stage: PathBuf,
-    destination: PathBuf,
-    cancel: Arc<AtomicBool>,
-    progress: Arc<AtomicU64>,
-    result: Option<export_mpsc::Receiver<Result<ExportStep, String>>>,
+pub(super) struct ArrangementExportJob {
+    pub(super) options: ExportOptions,
+    pub(super) project: Project,
+    pub(super) rate: u32,
+    pub(super) project_path: Option<PathBuf>,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) outputs: Vec<ExportOutput>,
+    pub(super) rendered: Vec<u64>,
+    pub(super) completed: Vec<ExportMeasurement>,
+    pub(super) stage: PathBuf,
+    pub(super) destination: PathBuf,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) progress: Arc<AtomicU64>,
+    pub(super) result: Option<export_mpsc::Receiver<Result<ExportStep, String>>>,
 }
 
 impl Drop for ArrangementExportJob {
@@ -99,7 +100,7 @@ impl Drop for ArrangementExportJob {
     }
 }
 
-fn export_media_name(name: &str, max_bytes: usize) -> String {
+pub(super) fn export_media_name(name: &str, max_bytes: usize) -> String {
     let mut safe = String::new();
     for character in name.chars() {
         let character = if character.is_control() || matches!(character, '/' | '\\' | ':') {
@@ -121,7 +122,7 @@ fn export_media_name(name: &str, max_bytes: usize) -> String {
 }
 
 impl Studio {
-    fn open_arrangement_export(&mut self) {
+    pub(super) fn open_arrangement_export(&mut self) {
         if self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()
@@ -162,10 +163,27 @@ impl Studio {
         }
         // Match the first enabled, nonempty MasterVolume lane used by the
         // arrangement compiler; later lanes do not drive the export.
-        let automated_gain = self.project.master.automation.iter().find(|lane| {
-            lane.enabled && lane.target == AutomationTarget::MasterVolume && !lane.points.is_empty()
-        }).is_some_and(|lane| lane.points.iter().any(|point| (point.value - 1.0).abs() > 1.0e-4));
-        let active = self.project.master.effects.iter().any(|effect| effect.enabled)
+        let automated_gain = self
+            .project
+            .master
+            .automation
+            .iter()
+            .find(|lane| {
+                lane.enabled
+                    && lane.target == AutomationTarget::MasterVolume
+                    && !lane.points.is_empty()
+            })
+            .is_some_and(|lane| {
+                lane.points
+                    .iter()
+                    .any(|point| (point.value - 1.0).abs() > 1.0e-4)
+            });
+        let active = self
+            .project
+            .master
+            .effects
+            .iter()
+            .any(|effect| effect.enabled)
             || (self.project.master.volume - 1.0).abs() > 1.0e-4
             || automated_gain;
         if !active {
@@ -194,7 +212,7 @@ impl Studio {
         Ok(())
     }
 
-    fn arrangement_export_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn arrangement_export_window(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.export_job {
             eg_window("exporting")
                 .collapsible(false)
@@ -359,20 +377,26 @@ impl Studio {
         if export && options.format == ExportFormat::Midi {
             self.export_midi_file(options.content != ExportContent::Selected);
         } else if export {
-            match self.start_arrangement_export(options.clone()) {
-                Ok(true) => {}
-                Ok(false) => self.export_dialog = Some(options),
-                Err(error) => {
-                    self.error = Some(error);
-                    self.export_dialog = Some(options);
-                }
+            // Keep the dialog until an export starts, so a cancelled folder
+            // window returns to the same choices.
+            if let Err(error) = self.start_arrangement_export(options.clone(), None) {
+                self.error = Some(error);
+            } else {
+                let options = options.clone();
+                self.choose_folder("Export folder", move |studio, folder| {
+                    match studio.start_arrangement_export(options, Some(folder)) {
+                        Ok(()) => studio.export_dialog = None,
+                        Err(error) => studio.error = Some(error),
+                    }
+                });
             }
+            self.export_dialog = Some(options);
         } else if open {
             self.export_dialog = Some(options);
         }
     }
 
-    fn arrangement_export_selection(&self) -> Option<(i64, i64)> {
+    pub(super) fn arrangement_export_selection(&self) -> Option<(i64, i64)> {
         if self.view != View::Arrangement {
             return None;
         }
@@ -396,7 +420,13 @@ impl Studio {
         }))
     }
 
-    fn start_arrangement_export(&mut self, mut options: ExportOptions) -> Result<bool, String> {
+    /// Check the choices and, given a folder, start the export. The project
+    /// may change while the folder window is open, so both calls check.
+    fn start_arrangement_export(
+        &mut self,
+        mut options: ExportOptions,
+        folder: Option<PathBuf>,
+    ) -> Result<(), String> {
         if self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()
@@ -489,15 +519,9 @@ impl Studio {
         if outputs.is_empty() {
             return Err("select one or more channels to export".into());
         }
-        let folder = Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=Export folder"])
-            .output()
-            .map_err(|error| format!("open folder chooser: {error}"))?;
-        if !folder.status.success() {
-            return Ok(false);
-        }
-        let destination =
-            PathBuf::from(String::from_utf8_lossy(&folder.stdout).trim_end_matches(['\n', '\r']));
+        let Some(destination) = folder else {
+            return Ok(());
+        };
         if outputs
             .iter()
             .any(|output| destination.join(&output.name).exists())
@@ -530,10 +554,10 @@ impl Studio {
             progress: Arc::new(AtomicU64::new(0)),
             result: None,
         });
-        Ok(true)
+        Ok(())
     }
 
-    fn poll_arrangement_export(&mut self) {
+    pub(super) fn poll_arrangement_export(&mut self) {
         let Some(mut job) = self.export_job.take() else {
             return;
         };
@@ -830,7 +854,10 @@ mod master_export_guard_tests {
         lane.set_point(MusicalTime::from_ticks(0), 1.0);
         lane.set_point(MusicalTime::from_ticks(960), 1.2);
         studio.project.master.automation.push(lane);
-        let mut options = ExportOptions { normalize: ExportNormalize::Peak, ..ExportOptions::default() };
+        let mut options = ExportOptions {
+            normalize: ExportNormalize::Peak,
+            ..ExportOptions::default()
+        };
         assert!(studio.export_master_normalize_conflict(&options).is_some());
 
         options.normalize = ExportNormalize::Off;
@@ -851,7 +878,10 @@ mod master_export_guard_tests {
         let mut later = daw_core::AutomationLane::new(AutomationTarget::MasterVolume);
         later.set_point(MusicalTime::from_ticks(0), 0.5);
         studio.project.master.automation.push(later);
-        assert!(studio.export_master_normalize_conflict(&options).is_none(), "only the first active lane is compiled");
+        assert!(
+            studio.export_master_normalize_conflict(&options).is_none(),
+            "only the first active lane is compiled"
+        );
     }
 
     fn mastered_studio() -> Studio {
@@ -872,7 +902,10 @@ mod master_export_guard_tests {
         let mut studio = mastered_studio();
         studio.open_arrangement_export();
         let options = studio.export_dialog.clone().expect("export dialog open");
-        assert!(matches!(options.normalize, ExportNormalize::Off), "mastered export opens with unchanged gain");
+        assert!(
+            matches!(options.normalize, ExportNormalize::Off),
+            "mastered export opens with unchanged gain"
+        );
         assert!(!options.confirm_master_normalize);
         assert!(studio.export_master_normalize_conflict(&options).is_none());
         studio.export_dialog = None;
@@ -882,7 +915,10 @@ mod master_export_guard_tests {
             ..ExportOptions::default()
         };
         assert!(studio.export_master_normalize_conflict(&peak).is_some());
-        assert!(studio.confirm_extra_master_normalization(&peak).is_err(), "extra gain is blocked without explicit confirmation");
+        assert!(
+            studio.confirm_extra_master_normalization(&peak).is_err(),
+            "extra gain is blocked without explicit confirmation"
+        );
         // Explicit confirm allows it; a default (Off) never warns.
         peak.confirm_master_normalize = true;
         assert!(studio.confirm_extra_master_normalization(&peak).is_ok());
@@ -895,9 +931,17 @@ mod master_export_guard_tests {
             normalize: ExportNormalize::Peak,
             ..ExportOptions::default()
         };
-        assert!(studio.export_master_normalize_conflict(&stem_without_master).is_none());
+        assert!(
+            studio
+                .export_master_normalize_conflict(&stem_without_master)
+                .is_none()
+        );
         stem_without_master.with_master = true;
-        assert!(studio.export_master_normalize_conflict(&stem_without_master).is_some());
+        assert!(
+            studio
+                .export_master_normalize_conflict(&stem_without_master)
+                .is_some()
+        );
     }
 
     #[test]

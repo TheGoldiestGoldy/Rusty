@@ -1157,6 +1157,8 @@ impl DirFd {
 
     fn open_dir_optional(&self, name: &str) -> Result<Option<Self>, String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: self.file is an open directory owned by this DirFd, so its descriptor
+        // is valid for the call. c_name is NUL-terminated and lives past it.
         let fd = unsafe {
             libc::openat(
                 self.raw_fd(),
@@ -1166,6 +1168,8 @@ impl DirFd {
         };
         if fd >= 0 {
             return Ok(Some(Self {
+                // SAFETY: openat returned a new descriptor (fd >= 0) that nothing else owns,
+                // so this File becomes its only owner.
                 file: unsafe { std::fs::File::from_raw_fd(fd) },
             }));
         }
@@ -1186,6 +1190,8 @@ impl DirFd {
 
     fn open_file(&self, name: &str) -> Result<std::fs::File, String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: same invariant as open_dir_optional: a valid directory descriptor
+        // and a NUL-terminated name that outlives the call.
         let fd = unsafe {
             libc::openat(
                 self.raw_fd(),
@@ -1199,11 +1205,15 @@ impl DirFd {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: fd >= 0 was checked above, so openat returned a new descriptor
+        // that this File now owns alone.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
     fn create_file(&self, name: &str) -> Result<std::fs::File, String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor from self.file and a NUL-terminated name.
+        // O_EXCL with O_NOFOLLOW makes the create fail rather than follow a link.
         let fd = unsafe {
             libc::openat(
                 self.raw_fd(),
@@ -1218,6 +1228,7 @@ impl DirFd {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: fd >= 0 was checked above, so this File is the sole owner.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
@@ -1225,6 +1236,8 @@ impl DirFd {
         use std::mem::MaybeUninit;
         let c_name = Self::check_component(name)?;
         let mut stat = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: valid directory descriptor and NUL-terminated name. stat is only read
+        // after the call returns 0, which means the kernel wrote it.
         let result = unsafe {
             libc::fstatat(
                 self.raw_fd(),
@@ -1240,6 +1253,7 @@ impl DirFd {
             }
             return Err(format!("inspect {name:?}: {error}"));
         }
+        // SAFETY: result == 0 returned above, so fstatat has initialized the struct.
         let stat = unsafe { stat.assume_init() };
         let kind = stat.st_mode & libc::S_IFMT;
         Ok(Some(EntryStat {
@@ -1256,6 +1270,8 @@ impl DirFd {
         let c_from = Self::check_component(from)?;
         let c_to = Self::check_component(to)?;
         let result =
+            // SAFETY: both calls use this DirFd's valid descriptor and NUL-terminated names
+            // that stay alive for the call.
             unsafe { libc::renameat(self.raw_fd(), c_from.as_ptr(), self.raw_fd(), c_to.as_ptr()) };
         if result == 0 {
             Ok(())
@@ -1270,6 +1286,8 @@ impl DirFd {
     fn hard_link(&self, from: &str, to: &str) -> Result<(), String> {
         let c_from = Self::check_component(from)?;
         let c_to = Self::check_component(to)?;
+        // SAFETY: both calls use this DirFd's valid descriptor and NUL-terminated names
+        // that stay alive for the call. Flags 0 means no symlink following.
         let result = unsafe {
             libc::linkat(
                 self.raw_fd(),
@@ -1291,6 +1309,7 @@ impl DirFd {
 
     fn unlink(&self, name: &str) -> Result<(), String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. Flags 0 removes files only.
         let result = unsafe { libc::unlinkat(self.raw_fd(), c_name.as_ptr(), 0) };
         if result == 0 {
             Ok(())
@@ -1306,6 +1325,8 @@ impl DirFd {
 
     fn remove_dir(&self, name: &str) -> Result<(), String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. The kernel refuses
+        // AT_REMOVEDIR unless the directory is empty, so it cannot remove a tree.
         let result = unsafe { libc::unlinkat(self.raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
         if result == 0 {
             Ok(())
@@ -1321,6 +1342,7 @@ impl DirFd {
 
     fn mkdir(&self, name: &str) -> Result<(), String> {
         let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. EEXIST is handled below.
         let result = unsafe { libc::mkdirat(self.raw_fd(), c_name.as_ptr(), 0o755) };
         if result == 0 {
             Ok(())
@@ -1353,6 +1375,7 @@ impl DirFd {
 
     fn lock_exclusive(&self) -> Result<(), String> {
         loop {
+            // SAFETY: self.file keeps the descriptor open for the lock call. EINTR is retried below.
             let result = unsafe { libc::flock(self.raw_fd(), libc::LOCK_EX) };
             if result == 0 {
                 return Ok(());
@@ -1367,6 +1390,7 @@ impl DirFd {
 
     fn try_lock_shared(&self) -> Result<bool, String> {
         loop {
+            // SAFETY: self.file keeps the descriptor open for the lock call. EINTR is retried below.
             let result = unsafe { libc::flock(self.raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
             if result == 0 {
                 return Ok(true);

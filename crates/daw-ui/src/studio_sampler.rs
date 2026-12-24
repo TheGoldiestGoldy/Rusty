@@ -4,8 +4,10 @@
 // Knob and marker edits reach the running sampler through `SamplerHandle`
 // atomics; loading a different sample rebuilds the graph.
 
+use super::*;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SamplerMarker {
+pub(super) enum SamplerMarker {
     Start,
     End,
     LoopStart,
@@ -17,62 +19,62 @@ enum SamplerMarker {
 /// preceding rendered frame, live track/instrument, detail layout and
 /// topmost egui layer.
 #[derive(Clone, Debug)]
-struct SamplerDropGeometry {
-    pass_nr: u64,
-    generation: u64,
-    track: u64,
-    instrument_uid: u64,
-    content_rect: Rect,
-    detail_height: f32,
-    detail_rect: Rect,
-    clip_rect: Rect,
-    layer_id: egui::LayerId,
-    base_rect: Rect,
-    zone_rect: Option<Rect>,
+pub(super) struct SamplerDropGeometry {
+    pub(super) pass_nr: u64,
+    pub(super) generation: u64,
+    pub(super) track: u64,
+    pub(super) instrument_uid: u64,
+    pub(super) content_rect: Rect,
+    pub(super) detail_height: f32,
+    pub(super) detail_rect: Rect,
+    pub(super) clip_rect: Rect,
+    pub(super) layer_id: egui::LayerId,
+    pub(super) base_rect: Rect,
+    pub(super) zone_rect: Option<Rect>,
     #[cfg(test)]
-    raw_base_rect: Rect,
+    pub(super) raw_base_rect: Rect,
     #[cfg(test)]
-    raw_zone_rect: Option<Rect>,
+    pub(super) raw_zone_rect: Option<Rect>,
     #[cfg(test)]
-    test_fixture: bool,
+    pub(super) test_fixture: bool,
 }
 
 #[derive(Default)]
-struct SamplerUi {
-    dragging: Option<SamplerMarker>,
+pub(super) struct SamplerUi {
+    pub(super) dragging: Option<SamplerMarker>,
     /// Keyboard note held by the pointer, as (graph node, note).
-    pressed: Option<(u32, u8)>,
+    pub(super) pressed: Option<(u32, u8)>,
     /// Last rendered sampler drop hit geometry; cleared at frame start.
-    drop_geometry: Option<SamplerDropGeometry>,
+    pub(super) drop_geometry: Option<SamplerDropGeometry>,
     /// Selected zone row in the zone map.
     selected_zone: Option<usize>,
     /// Selected slice row in the slice bar.
     selected_slice: Option<usize>,
     /// Hot-swap sample still decoding; the current one plays until it is ready.
-    swap: Option<SamplerSwap>,
+    pub(super) swap: Option<SamplerSwap>,
     /// Substitute the native chooser output only in full-frame UI tests.
     #[cfg(test)]
-    zone_picker_output: Option<Vec<u8>>,
+    pub(super) zone_picker_output: Option<Vec<u8>>,
 }
 
 /// One hot-swap decode, kept out of the shared cache until it succeeds.
-struct SamplerSwap {
-    track: u64,
-    instrument: u64,
+pub(super) struct SamplerSwap {
+    pub(super) track: u64,
+    pub(super) instrument: u64,
     /// The sampler's sample when the swap was asked for.
-    current: Option<SampleRef>,
-    generation: u64,
-    sample: SampleRef,
-    decode: NativeSampleCache,
+    pub(super) current: Option<SampleRef>,
+    pub(super) generation: u64,
+    pub(super) sample: SampleRef,
+    pub(super) decode: NativeSampleCache,
 }
 
 impl SamplerUi {
-    fn clear_drop_geometry(&mut self) {
+    pub(super) fn clear_drop_geometry(&mut self) {
         self.drop_geometry = None;
     }
 
     #[cfg(test)]
-    fn set_test_drop_rects(&mut self, base: Rect, zone: Option<Rect>) {
+    pub(super) fn set_test_drop_rects(&mut self, base: Rect, zone: Option<Rect>) {
         self.drop_geometry = Some(SamplerDropGeometry {
             pass_nr: 0,
             generation: 0,
@@ -92,7 +94,7 @@ impl SamplerUi {
     }
 
     #[cfg(test)]
-    fn set_test_zone_rect(&mut self, zone: Option<Rect>) {
+    pub(super) fn set_test_zone_rect(&mut self, zone: Option<Rect>) {
         if let Some(geometry) = self.drop_geometry.as_mut() {
             geometry.zone_rect = zone;
             geometry.raw_zone_rect = zone;
@@ -101,7 +103,7 @@ impl SamplerUi {
 }
 
 /// Largest zone list the sampler keeps, matching the engine's match array.
-const MAX_SAMPLER_ZONES: usize = 256;
+pub(super) const MAX_SAMPLER_ZONES: usize = 256;
 
 /// Note name in a file stem, e.g. `Piano_C#4.wav` -> 61. The last valid
 /// token wins, so takes and numbers before the note do not matter.
@@ -153,7 +155,7 @@ fn note_name_from_path(path: &Path) -> Option<u8> {
 }
 
 /// MIDI note of a decoded sample: YIN on its mono mix, rounded.
-fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
+pub(super) fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
     let mono: Vec<f32> = frames
         .iter()
         .map(|frame| (frame.left + frame.right) * 0.5)
@@ -165,7 +167,7 @@ fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
 
 /// Zenity appends a newline. Preserve spaces and ordinary punctuation in
 /// filenames and reject a malformed selection instead of opening a lossy path.
-fn sampler_zone_paths(output: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+pub(super) fn sampler_zone_paths(output: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
     let output = std::str::from_utf8(output).map_err(|_| "choose files with UTF-8 names")?;
     let output = output.strip_suffix('\n').unwrap_or(output);
     if output.is_empty() {
@@ -205,7 +207,9 @@ fn zones_from_files(
             break;
         }
         let sample = SampleRef::File { path: path.clone() };
-        let Some(decoded) = frames(&sample) else { continue };
+        let Some(decoded) = frames(&sample) else {
+            continue;
+        };
         let note = detected_note(&decoded, rate).or_else(|| note_name_from_path(path));
         let Some(note) = note else { continue };
         let (group, seq_position) = match groups.get_mut(&note) {
@@ -265,7 +269,12 @@ fn set_sampler_marker(state: &mut SamplerState, marker: SamplerMarker, value: f3
 }
 
 impl Studio {
-    fn edit_sampler(&mut self, track_id: u64, rebuild: bool, edit: impl FnOnce(&mut SamplerState)) {
+    pub(super) fn edit_sampler(
+        &mut self,
+        track_id: u64,
+        rebuild: bool,
+        edit: impl FnOnce(&mut SamplerState),
+    ) {
         let Some(instrument) = self
             .project
             .track_mut(track_id)
@@ -286,11 +295,11 @@ impl Studio {
         }
     }
 
-    fn set_sampler_file(&mut self, track_id: u64, path: PathBuf) {
+    pub(super) fn set_sampler_file(&mut self, track_id: u64, path: PathBuf) {
         self.set_sampler_sample(track_id, SampleRef::File { path });
     }
 
-    fn set_sampler_sample(&mut self, track_id: u64, sample: SampleRef) {
+    pub(super) fn set_sampler_sample(&mut self, track_id: u64, sample: SampleRef) {
         if self.arrangement_frozen_track(track_id) {
             self.status = "unfreeze the track in arrangement to edit the sampler".into();
             return;
@@ -304,17 +313,22 @@ impl Studio {
 
     /// Decode `sample`, then swap it into the armed sampler. The newest click
     /// wins, and a file that cannot be read changes nothing.
-    fn request_sampler_swap(&mut self, track: u64, sample: SampleRef) {
+    pub(super) fn request_sampler_swap(&mut self, track: u64, sample: SampleRef) {
         self.sampler_ui.swap = None;
         if let Some(reason) = self.sampler_swap_lock(track) {
             self.status = reason.into();
             return;
         }
-        let Some((instrument, current)) = self.flat_sampler(track) else { return };
+        let Some((instrument, current)) = self.flat_sampler(track) else {
+            return;
+        };
         let mut decode = NativeSampleCache::default();
         decode.set_rate(self.sample_rate);
         decode.request(&sample);
-        self.status = format!("sampler: loading {} · current sound stays until ready", sample.label());
+        self.status = format!(
+            "sampler: loading {} · current sound stays until ready",
+            sample.label()
+        );
         self.sampler_ui.swap = Some(SamplerSwap {
             track,
             instrument,
@@ -337,16 +351,28 @@ impl Studio {
 
     /// The uid and sample of the sampler that is this track's instrument.
     fn flat_sampler(&self, track: u64) -> Option<(u64, Option<SampleRef>)> {
-        let instrument = self.project.tracks.iter()
+        let instrument = self
+            .project
+            .tracks
+            .iter()
             .find(|candidate| candidate.id == track)?
-            .instrument.as_ref()
+            .instrument
+            .as_ref()
             .filter(|instrument| instrument.bank == SAMPLER_BANK)?;
-        Some((instrument.uid, instrument.sampler.as_ref().and_then(|state| state.sample.clone())))
+        Some((
+            instrument.uid,
+            instrument
+                .sampler
+                .as_ref()
+                .and_then(|state| state.sample.clone()),
+        ))
     }
 
     /// Called once per frame: finish a hot-swap whose sample is decoded.
-    fn poll_sampler_swap(&mut self, ctx: &egui::Context) {
-        let Some(swap) = self.sampler_ui.swap.as_mut() else { return };
+    pub(super) fn poll_sampler_swap(&mut self, ctx: &egui::Context) {
+        let Some(swap) = self.sampler_ui.swap.as_mut() else {
+            return;
+        };
         swap.decode.poll();
         match swap.decode.status(&swap.sample) {
             NativeSampleStatus::Loading => {
@@ -360,7 +386,9 @@ impl Studio {
             }
             NativeSampleStatus::Ready => {}
         }
-        let Some(mut swap) = self.sampler_ui.swap.take() else { return };
+        let Some(mut swap) = self.sampler_ui.swap.take() else {
+            return;
+        };
         if swap.generation != self.factory.previewer.clear_generation
             || swap.decode.rate != self.sample_rate
             || self.flat_sampler(swap.track) != Some((swap.instrument, swap.current.clone()))
@@ -372,25 +400,34 @@ impl Studio {
             self.status = format!("sampler unchanged: {reason}");
             return;
         }
-        let Some(slot) = swap.decode.slots.remove(&swap.sample) else { return };
+        let Some(slot) = swap.decode.slots.remove(&swap.sample) else {
+            return;
+        };
         // The swap is one undo step of its own, whatever else this frame edits.
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
         self.native_samples.slots.insert(swap.sample.clone(), slot);
-        self.status = format!("hot-swapped to {} · undo restores the previous sample", swap.sample.label());
+        self.status = format!(
+            "hot-swapped to {} · undo restores the previous sample",
+            swap.sample.label()
+        );
         self.edit_sampler(swap.track, true, |state| state.sample = Some(swap.sample));
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
         // Keep the replaced buffer, so undo during playback has no gap.
         let mut keep: HashSet<_> = project_native_samples(&self.project).into_iter().collect();
         keep.extend(swap.current);
-        self.native_samples.slots.retain(|sample, _| keep.contains(sample));
+        self.native_samples
+            .slots
+            .retain(|sample, _| keep.contains(sample));
     }
 
     /// Library "Open in Sampler": a new MIDI track with a sampler on `path`.
-    fn open_in_sampler(&mut self, path: PathBuf) {
+    pub(super) fn open_in_sampler(&mut self, path: PathBuf) {
         self.load_native_device(None, SAMPLER_BANK);
-        let Some(track_id) = self.selected_track else { return };
+        let Some(track_id) = self.selected_track else {
+            return;
+        };
         if self.native_kind(track_id) != Some(NativeKind::Sampler) {
             return;
         }
@@ -402,39 +439,61 @@ impl Studio {
 
     /// One modal choice captures all paths. The selected track remains the
     /// owner of the map throughout the choice, independent of pointer motion.
-    fn choose_sampler_zones(&mut self, track_id: u64) {
-        if self.arrangement_frozen_track(track_id) {
-            self.status = "unfreeze the track in arrangement to edit the sampler".into();
-            return;
-        }
-        let Some(instrument) = self.project.tracks.iter()
-            .find(|track| track.id == track_id)
-            .and_then(|track| track.instrument.as_ref())
-            .filter(|instrument| instrument.bank == SAMPLER_BANK)
-        else { return };
-        let used = instrument.sampler.as_ref().map_or(0, |state| state.zones.len());
-        let remaining = MAX_SAMPLER_ZONES.saturating_sub(used);
-        if remaining == 0 {
-            self.status = "sampler: zone map full".into();
+    pub(super) fn choose_sampler_zones(&mut self, track_id: u64) {
+        if self.free_sampler_zones(track_id).is_none() {
             return;
         }
         #[cfg(test)]
-        let output = self.sampler_ui.zone_picker_output.take().unwrap_or_default();
-        #[cfg(not(test))]
-        let output = match Command::new("zenity").args([
-            "--file-selection", "--multiple", "--separator=\u{1f}",
-            "--title=Add sampler zones",
-            "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
-            "--file-filter=All files | *",
-        ]).output() {
-            Ok(output) if output.status.success() => output.stdout,
-            Ok(output) if output.status.code() == Some(1) => return,
-            _ => {
-                self.error = Some("could not open the sampler file chooser (zenity)".into());
-                return;
-            }
+        if let Some(output) = self.sampler_ui.zone_picker_output.take() {
+            self.add_chosen_sampler_zones(track_id, &output);
+            return;
+        }
+        self.open_file_window(
+            &[
+                "--file-selection", "--multiple", "--separator=\u{1f}",
+                "--title=Add sampler zones",
+                "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
+                "--file-filter=All files | *",
+            ],
+            move |studio, answer| match answer {
+                Answer::Confirmed(output) => studio.add_chosen_sampler_zones(track_id, &output),
+                Answer::Cancelled => {}
+                Answer::Failed(error) => studio.error = Some(error),
+            },
+        );
+    }
+
+    /// How many zones the track's sampler can still take, or None with the
+    /// reason in the footer.
+    fn free_sampler_zones(&mut self, track_id: u64) -> Option<usize> {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return None;
+        }
+        let instrument = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)?;
+        let used = instrument
+            .sampler
+            .as_ref()
+            .map_or(0, |state| state.zones.len());
+        let remaining = MAX_SAMPLER_ZONES.saturating_sub(used);
+        if remaining == 0 {
+            self.status = "sampler: zone map full".into();
+            return None;
+        }
+        Some(remaining)
+    }
+
+    fn add_chosen_sampler_zones(&mut self, track_id: u64, output: &[u8]) {
+        let Some(remaining) = self.free_sampler_zones(track_id) else {
+            return;
         };
-        match sampler_zone_paths(&output) {
+        match sampler_zone_paths(output) {
             Ok(paths) if paths.is_empty() => {}
             Ok(paths) if paths.len() > remaining => {
                 self.status = format!("sampler: choose at most {remaining} more files");
@@ -446,7 +505,7 @@ impl Studio {
 
     /// Add all selected zones in one project edit. Decoding still waits on
     /// the UI thread, never on the audio callback.
-    fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
+    pub(super) fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
         if self.arrangement_frozen_track(track_id) {
             self.status = "unfreeze the track in arrangement to edit the sampler".into();
             return;
@@ -470,29 +529,36 @@ impl Studio {
         let referenced: HashSet<_> = project_native_samples(&self.project).into_iter().collect();
         let cache = &mut self.native_samples;
         let mut conflict = false;
-        let zones = zones_from_files(paths, |sample| {
-            let decoded = staged.frames(sample, true)?;
-            if decoded.is_empty() {
-                return None;
-            }
-            // One project key cannot play two versions. Keep the original
-            // buffer when another voice is already using this path.
-            if referenced.contains(sample) && let Some(slot) = cache.slots.get(sample) {
-                let loading = matches!(slot, NativeSampleSlot::Loading(_));
-                if let Some(live) = cache.frames(sample, true) {
-                    // Waiting here can consume a completion before the normal
-                    // poll sees it. The running graph still needs that sample
-                    // even if the new zone is rejected or has no pitch.
-                    self.soundfont_rebuild_pending |= loading;
-                    if live != decoded {
-                        conflict = true;
-                        return None;
-                    }
-                    return Some(live);
+        let zones = zones_from_files(
+            paths,
+            |sample| {
+                let decoded = staged.frames(sample, true)?;
+                if decoded.is_empty() {
+                    return None;
                 }
-            }
-            Some(decoded)
-        }, rate, &existing);
+                // One project key cannot play two versions. Keep the original
+                // buffer when another voice is already using this path.
+                if referenced.contains(sample)
+                    && let Some(slot) = cache.slots.get(sample)
+                {
+                    let loading = matches!(slot, NativeSampleSlot::Loading(_));
+                    if let Some(live) = cache.frames(sample, true) {
+                        // Waiting here can consume a completion before the normal
+                        // poll sees it. The running graph still needs that sample
+                        // even if the new zone is rejected or has no pitch.
+                        self.soundfont_rebuild_pending |= loading;
+                        if live != decoded {
+                            conflict = true;
+                            return None;
+                        }
+                        return Some(live);
+                    }
+                }
+                Some(decoded)
+            },
+            rate,
+            &existing,
+        );
         let added = zones.len();
         if added > 0 {
             for zone in &zones {
@@ -506,11 +572,16 @@ impl Studio {
             self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
         }
         self.status = if conflict {
-            format!("sampler: {added} added · file changed while in use. save it under a different name")
+            format!(
+                "sampler: {added} added · file changed while in use. save it under a different name"
+            )
         } else if added == 0 {
             "sampler: no playable samples with a detectable pitch or note name".into()
         } else if added < paths.len() {
-            format!("sampler: {added} zones added · {} files skipped", paths.len() - added)
+            format!(
+                "sampler: {added} zones added · {} files skipped",
+                paths.len() - added
+            )
         } else {
             format!("sampler: {added} zone(s) added")
         };
@@ -563,7 +634,7 @@ impl Studio {
         self.status = format!("sampler: {count} slices from C1");
     }
 
-    fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+    pub(super) fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
         let instrument_uid = self
             .project
             .tracks
@@ -594,15 +665,26 @@ impl Studio {
         let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
         let pass_nr = ui.ctx().cumulative_pass_nr();
         let content_rect = ui.ctx().content_rect();
-        let playhead = self.instrument_key(track_id)
+        let playhead = self
+            .instrument_key(track_id)
             .and_then(|key| self.sampler_handles.get(&key))
             .and_then(|handle| handle.playhead());
         if playhead.is_some() || self.driver.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
-        let status = state.sample.as_ref().map(|sample| self.native_samples.status(sample));
-        let ready = state.sample.as_ref().and_then(|sample| self.native_samples.ready(sample)).cloned();
-        let sample_name = state.sample.as_ref().map_or("NO SAMPLE".to_string(), |s| s.label().to_uppercase());
+        let status = state
+            .sample
+            .as_ref()
+            .map(|sample| self.native_samples.status(sample));
+        let ready = state
+            .sample
+            .as_ref()
+            .and_then(|sample| self.native_samples.ready(sample))
+            .cloned();
+        let sample_name = state
+            .sample
+            .as_ref()
+            .map_or("NO SAMPLE".to_string(), |s| s.label().to_uppercase());
 
         let frame = chassis_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1179,7 +1261,8 @@ impl Studio {
             if let Some(previous) = self.sampler_ui.pressed.take() {
                 self.stop_audition_note(previous);
             }
-            self.sampler_ui.pressed = key_target.and_then(|note| self.start_audition_note_velocity(note, 100));
+            self.sampler_ui.pressed =
+                key_target.and_then(|note| self.start_audition_note_velocity(note, 100));
         }
         if changed {
             self.edit_sampler(track_id, rebuild, |state| {
@@ -1202,276 +1285,12 @@ impl Studio {
         if add_zones {
             self.choose_sampler_zones(track_id);
         }
-        if load && let Some(path) = Self::pick_path(false, true) {
-            self.set_sampler_file(track_id, path);
+        if load {
+            self.choose_audio_file(move |studio, path| studio.set_sampler_file(track_id, path));
         }
     }
 }
 
 #[cfg(test)]
-mod sampler_ui_tests {
-    use super::*;
-
-    #[test]
-    fn markers_stay_ordered_inside_the_play_region() {
-        let mut state = SamplerState::default();
-        set_sampler_marker(&mut state, SamplerMarker::Start, 0.9);
-        assert!(state.start < state.end);
-        set_sampler_marker(&mut state, SamplerMarker::End, 0.1);
-        assert!(state.end > state.start);
-        let mut state = SamplerState::default();
-        set_sampler_marker(&mut state, SamplerMarker::LoopStart, 0.8);
-        set_sampler_marker(&mut state, SamplerMarker::LoopEnd, 0.2);
-        assert!(state.loop_start < state.loop_end);
-        set_sampler_marker(&mut state, SamplerMarker::End, 0.5);
-        assert!(state.loop_end <= state.end && state.loop_start <= state.loop_end);
-    }
-
-    fn sine(len: usize, hz: f32, rate: u32) -> Arc<[StereoFrame]> {
-        (0..len)
-            .map(|i| {
-                let value = (i as f32 * hz * std::f32::consts::TAU / rate as f32).sin() * 0.5;
-                StereoFrame {
-                    left: value,
-                    right: value,
-                }
-            })
-            .collect::<Vec<_>>()
-            .into()
-    }
-
-    #[test]
-    fn filename_note_names_are_read_from_the_stem() {
-        assert_eq!(note_name_from_path(Path::new("/x/Piano_C4.wav")), Some(60));
-        assert_eq!(note_name_from_path(Path::new("bass_A#2.wav")), Some(46));
-        assert_eq!(note_name_from_path(Path::new("pad_Bb3.wav")), Some(58));
-        assert_eq!(note_name_from_path(Path::new("no-note-here.wav")), None);
-    }
-
-    #[test]
-    fn zone_pitch_prefers_yin_and_falls_back_to_the_filename() {
-        let rate = 48_000;
-        let entries: Vec<(PathBuf, Arc<[StereoFrame]>)> = vec![
-            (PathBuf::from("/x/take1.wav"), sine(4_096, 440.0, rate)),
-            (PathBuf::from("/x/take2.wav"), sine(4_096, 440.0, rate)),
-            (
-                PathBuf::from("/x/Piano_C4.wav"),
-                vec![StereoFrame::default(); 4_096].into(),
-            ),
-            (
-                PathBuf::from("/x/mystery.wav"),
-                vec![StereoFrame::default(); 4_096].into(),
-            ),
-        ];
-        let paths: Vec<PathBuf> = entries.iter().map(|(path, _)| path.clone()).collect();
-        let zones = zones_from_files(
-            &paths,
-            |sample| match sample {
-                SampleRef::File { path } => entries
-                    .iter()
-                    .find(|(candidate, _)| candidate == path)
-                    .map(|(_, frames)| frames.clone()),
-                _ => None,
-            },
-            rate,
-            &[],
-        );
-        assert_eq!(zones.len(), 3, "mystery.wav has no pitch and no note name");
-        assert_eq!((zones[0].key_low, zones[0].key_high), (69, 69), "YIN A4");
-        assert_eq!((zones[1].key_low, zones[1].key_high), (69, 69));
-        assert_eq!((zones[0].group, zones[0].seq_position), (1, 1));
-        assert_eq!(
-            (zones[1].group, zones[1].seq_position),
-            (1, 2),
-            "the same pitch alternates"
-        );
-        assert_eq!(zones[2].key_low, 60, "filename note name");
-        assert_eq!(zones[2].group, 2, "a different pitch gets its own group");
-    }
-
-    #[test]
-    fn a_multi_file_zone_drop_is_one_undo_step() {
-        let dir = std::env::temp_dir().join(format!("rusty-zone-undo-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        // Two takes of C4 join one round robin; the rest are distinct keys.
-        let pitches = [261.63_f32, 261.63, 293.66, 329.63, 392.0];
-        let paths: Vec<PathBuf> = pitches
-            .iter()
-            .enumerate()
-            .map(|(index, hz)| {
-                let path = dir.join(format!("piano-{index}.wav"));
-                let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-                for i in 0..4_800 {
-                    let value =
-                        ((i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0)
-                            as i16;
-                    writer.write_sample(value).unwrap();
-                }
-                writer.finalize().unwrap();
-                path
-            })
-            .collect();
-
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.open_in_sampler(paths[0].clone());
-        let track = studio.selected_track.unwrap();
-        let selection = studio.editor_selection();
-        // Commit the open as its own history step.
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, true);
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, false);
-        let before = studio.history.undo_len();
-
-        studio.add_sampler_zones(track, &paths);
-        let zones = studio
-            .project
-            .tracks
-            .iter()
-            .find(|candidate| candidate.id == track)
-            .and_then(|track| track.instrument.as_ref())
-            .and_then(|instrument| instrument.sampler.as_ref())
-            .map(|sampler| sampler.zones.clone())
-            .unwrap();
-        assert_eq!(zones.len(), 5, "five piano notes become five zones");
-        let keys: BTreeSet<u8> = zones.iter().map(|zone| zone.key_low).collect();
-        assert_eq!(keys, BTreeSet::from([60, 62, 64, 67]));
-        assert_eq!(zones[0].group, zones[1].group, "C4 takes share a group");
-        assert_eq!((zones[0].seq_position, zones[1].seq_position), (1, 2));
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, true);
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, false);
-        assert_eq!(
-            studio.history.undo_len(),
-            before + 1,
-            "one gesture, one step"
-        );
-
-        studio.history.undo(&mut studio.project, selection);
-        let after = studio
-            .project
-            .tracks
-            .iter()
-            .find(|candidate| candidate.id == track)
-            .and_then(|track| track.instrument.as_ref())
-            .and_then(|instrument| instrument.sampler.as_ref())
-            .map(|sampler| sampler.zones.len())
-            .unwrap();
-        assert_eq!(after, 0, "one undo removes every zone from the drop");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn sampler_slice_to_keys_single_undo() {
-        let dir = std::env::temp_dir().join(format!("rusty-slice-undo-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("break.wav");
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-        for i in 0..9_600 {
-            let value =
-                ((i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
-            writer.write_sample(value).unwrap();
-        }
-        writer.finalize().unwrap();
-
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.open_in_sampler(path.clone());
-        let track = studio.selected_track.unwrap();
-        let sample = SampleRef::File { path };
-        studio.native_samples.set_rate(48_000);
-        studio.native_samples.frames(&sample, true).unwrap();
-        let selection = studio.editor_selection();
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, true);
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, false);
-
-        studio.slice_sampler(track, daw_engine::slicing::SliceMode::Equal(4));
-        let slices = studio
-            .project
-            .tracks
-            .iter()
-            .find(|candidate| candidate.id == track)
-            .and_then(|track| track.instrument.as_ref())
-            .and_then(|instrument| instrument.sampler.as_ref())
-            .map(|sampler| sampler.slices.clone())
-            .unwrap();
-        assert_eq!(slices.len(), 4);
-        assert_eq!(
-            slices.iter().map(|slice| slice.key).collect::<Vec<_>>(),
-            vec![36, 37, 38, 39],
-            "slices map from C1 up"
-        );
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, true);
-        studio
-            .history
-            .observe_frame(&mut studio.project, selection.clone(), false, false);
-        studio.history.undo(&mut studio.project, selection);
-        let after = studio
-            .project
-            .tracks
-            .iter()
-            .find(|candidate| candidate.id == track)
-            .and_then(|track| track.instrument.as_ref())
-            .and_then(|instrument| instrument.sampler.as_ref())
-            .map(|sampler| sampler.slices.len())
-            .unwrap();
-        assert_eq!(after, 0, "one undo removes the whole slice map");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn open_in_sampler_makes_a_sampler_track_that_renders_offline() {
-        let dir = std::env::temp_dir().join(format!("rusty-sampler-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tone.wav");
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-        for i in 0..4_800 {
-            let v = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
-            writer.write_sample(v).unwrap();
-        }
-        writer.finalize().unwrap();
-        let mut studio = Studio::with_sample_rate(48_000);
-        let before = studio.project.tracks.len();
-        studio.open_in_sampler(path.clone());
-        assert_eq!(studio.project.tracks.len(), before + 1);
-        let track_id = studio.selected_track.unwrap();
-        assert_eq!(studio.native_kind(track_id), Some(NativeKind::Sampler));
-        assert_eq!(studio.project.track_mut(track_id).unwrap().name, "tone");
-        // Offline graphs wait for the decode, so the sampler has its sample.
-        assert!(studio.compiled_graph_with_live(false).is_ok());
-        let sample = SampleRef::File { path };
-        assert_eq!(studio.native_samples.status(&sample), NativeSampleStatus::Ready);
-        assert_eq!(studio.native_samples.ready(&sample).unwrap().frames.len(), 4_800);
-        let text = serde_json::to_string(&studio.project).unwrap();
-        assert_eq!(serde_json::from_str::<Project>(&text).unwrap(), studio.project);
-        let _ = fs::remove_dir_all(dir);
-    }
-}
+#[path = "studio_sampler_ui_tests.rs"]
+mod sampler_ui_tests;

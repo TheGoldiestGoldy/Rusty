@@ -474,6 +474,8 @@ fn read_ports(plugin: *const sys::LilvPlugin, nodes: &ClassNodes) -> Vec<PortInf
             continue;
         }
         let symbol = node_string(unsafe { sys::lilv_port_get_symbol(plugin, port) });
+        // SAFETY: port is non-null (checked above) and belongs to the live plugin. Lilv returns an owned node,
+        // which owned_node_string frees.
         let name = owned_node_string(unsafe { sys::lilv_port_get_name(plugin, port) });
         let mut def = ptr::null_mut();
         let mut min = ptr::null_mut();
@@ -1054,11 +1056,14 @@ impl Lv2Instance {
             handle: ptr::null_mut(),
             // These are the C shim's real entry points; the Rust host only
             // stores their addresses in the feature struct.
+            // SAFETY: rusty_lv2_log_printf is a real function address. The field is an opaque
+            // unsafe extern "C" fn(), and Rust only stores it. C calls it with its real signature.
             printf: Some(unsafe {
                 std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(
                     rusty_lv2_log_printf as *const c_void,
                 )
             }),
+            // SAFETY: rusty_lv2_log_vprintf is a real function address, stored the same way as printf above.
             vprintf: Some(unsafe {
                 std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(
                     rusty_lv2_log_vprintf as *const c_void,
@@ -1202,6 +1207,8 @@ impl Lv2Instance {
                 (!ptr.is_null()).then_some(ptr.cast::<sys::LV2_State_Interface>())
             })
         };
+        // SAFETY: descriptor was null-checked above and stays live while the plug-in library is loaded.
+        // extension_data is the plug-in's own query, called with a NUL-terminated URI that outlives the call.
         let worker_interface = unsafe {
             (*descriptor).extension_data.and_then(|extension| {
                 let uri = cstring(sys::LV2_WORKER__INTERFACE).ok()?;

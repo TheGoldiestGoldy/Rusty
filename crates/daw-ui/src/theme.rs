@@ -2,17 +2,20 @@
 // Rusty: Ember/Grid theme (2026-11-29). Legacy names map onto the Ember/Grid
 // tokens in ember_grid.rs so every existing view picks up the new palette.
 // Pure OLED black panels, one orange that means "alive", square keys.
-const INK_0: Color32 = EG_VOID;
-const INK_1: Color32 = EG_CARBON;
-const STUDIO_BORDER: Color32 = EG_LINE2;
-const STUDIO_TEXT: Color32 = EG_BONE;
-const STUDIO_DIM: Color32 = EG_ASH;
-const ACCENT: Color32 = EG_EMBER;
-const ACCENT_BRIGHT: Color32 = EG_EMBER_HI;
-const ACCENT_DARK: Color32 = Color32::from_rgb(90, 34, 14);
-const ACCENT_TINT: Color32 = EG_EMBER_LO;
 
-fn install_midnight_ember_theme(ctx: &egui::Context) {
+use super::*;
+
+pub(super) const INK_0: Color32 = EG_VOID;
+const INK_1: Color32 = EG_CARBON;
+pub(super) const STUDIO_BORDER: Color32 = EG_LINE2;
+const STUDIO_TEXT: Color32 = EG_BONE;
+pub(super) const STUDIO_DIM: Color32 = EG_ASH;
+const ACCENT: Color32 = EG_EMBER;
+pub(super) const ACCENT_BRIGHT: Color32 = EG_EMBER_HI;
+const ACCENT_DARK: Color32 = Color32::from_rgb(90, 34, 14);
+pub(super) const ACCENT_TINT: Color32 = EG_EMBER_LO;
+
+pub(super) fn install_midnight_ember_theme(ctx: &egui::Context) {
     install_ember_grid_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     // Owner, 11 Dec 2026: gray grounds read muddy; panels and windows sit on
@@ -80,11 +83,20 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
         style.visuals.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.6 };
         use egui::{FontFamily, TextStyle};
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(17.0, FontFamily::Name(EG_FONT_DISPLAY.into()))),
+            (
+                TextStyle::Heading,
+                FontId::new(17.0, FontFamily::Name(EG_FONT_DISPLAY.into())),
+            ),
             (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(12.5, FontFamily::Name(EG_FONT_LABEL.into()))),
+            (
+                TextStyle::Button,
+                FontId::new(12.5, FontFamily::Name(EG_FONT_LABEL.into())),
+            ),
             (TextStyle::Small, FontId::new(10.0, FontFamily::Monospace)),
-            (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
+            (
+                TextStyle::Monospace,
+                FontId::new(12.0, FontFamily::Monospace),
+            ),
         ]
         .into();
     });

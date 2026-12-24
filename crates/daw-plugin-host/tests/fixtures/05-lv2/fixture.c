@@ -233,7 +233,7 @@ static LV2_State_Status restore_state(LV2_Handle handle,
         if (type != instrument->uris.integer || size != sizeof(note)) {
             return LV2_STATE_ERR_BAD_TYPE;
         }
-        memcpy(&note, value, sizeof(note));
+        memcpy(&note, value, sizeof(note)); // DevSkim: ignore DS121708 - size checked above
         if (note < 0 || note > 128) {
             return LV2_STATE_ERR_UNKNOWN;
         }

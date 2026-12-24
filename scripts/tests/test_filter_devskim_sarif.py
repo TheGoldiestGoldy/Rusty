@@ -56,6 +56,29 @@ class FilterDevSkimSarifTests(unittest.TestCase):
         self.assertEqual(self.filter(approved, *retained), ({"DS173237": 1}, retained))
         self.assertEqual(self.filter(approved, tool="CodeQL"), ({}, [approved]))
 
+    def test_comment_findings_are_omitted_only_in_vendored_sources(self):
+        vendored = [
+            finding("DS176209", "third_party/cpal/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+            finding("DS176209", "crates/daw-stretch/vendor/signalsmith-stretch.h", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+        ]
+        retained = [
+            finding("DS176209", "crates/daw-core/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+            finding("DS176209", "third_party/../crates/daw-core/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+            finding("DS154189", "third_party/cpal/src/lib.rs", 1, "strcpy"),
+        ]
+        self.assertEqual(self.filter(*vendored, *retained), ({"DS176209": 2}, retained))
+
+    def test_vendored_copy_exception_requires_the_reviewed_line(self):
+        path = "crates/daw-stretch/vendor/signalsmith-linear/fft.h"
+        reviewed = sorted(filter_module.VENDORED_LINES[path])[0]
+        self.write(path, f"\t{reviewed}\n\tstd::memcpy(a, b, n);\n")
+        approved = finding("DS121708", path, 1, "memcpy(")
+        retained = [
+            finding("DS121708", path, 2, "memcpy("),
+            finding("DS173237", path, 1, "memcpy("),
+        ]
+        self.assertEqual(self.filter(approved, *retained), ({"DS121708": 1}, retained))
+
     def test_license_exception_requires_a_public_commit_permalink(self):
         path = "CONTENT_SOURCES.json"
         url = "https://github.com/" + "owner/repo/blob/" + "a1" * 20

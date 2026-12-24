@@ -3,12 +3,14 @@
 // node_peaks). A track's level is the loudest of the graph nodes it owns, so a
 // meter only moves when that track really produces output. Nothing is simulated.
 
+use super::*;
+
 /// Samples of master output the top-bar scope shows (decimated by 4 in the
 /// engine, so about 43 ms at 48 kHz).
-const MASTER_SCOPE_SAMPLES: usize = 512;
+pub(super) const MASTER_SCOPE_SAMPLES: usize = 512;
 
 /// Hover text for the L/R output meter.
-fn master_peak_help(left: f32, right: f32) -> String {
+pub(super) fn master_peak_help(left: f32, right: f32) -> String {
     let level = |peak: f32| {
         if peak > 0.0 {
             format!("{:.1} dBFS", 20.0 * peak.log10())
@@ -19,28 +21,40 @@ fn master_peak_help(left: f32, right: f32) -> String {
     if left <= 0.0 && right <= 0.0 {
         "master output peak, left and right: silent.".to_owned()
     } else {
-        format!("master output peak, left and right: l {}, r {}.", level(left), level(right))
+        format!(
+            "master output peak, left and right: l {}, r {}.",
+            level(left),
+            level(right)
+        )
     }
 }
 
 impl Studio {
     /// Graph nodes whose post-fader output belongs to `track`.
-    fn track_meter_nodes(track: &daw_core::Track, view: View) -> Vec<u32> {
+    pub(super) fn track_meter_nodes(track: &daw_core::Track, view: View) -> Vec<u32> {
         let mut nodes = Vec::new();
         match track.kind {
             TrackKind::Midi => {
-                nodes.extend(Self::track_midi_node(track.id).ok()
-                    .map(|node| Self::rack_midi_fader_node(track, node)));
+                nodes.extend(
+                    Self::track_midi_node(track.id)
+                        .ok()
+                        .map(|node| Self::rack_midi_fader_node(track, node)),
+                );
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
                 if !track.session_slots.is_empty() {
-                    nodes.extend(Self::session_midi_node(track.id).ok()
-                        .map(|node| Self::rack_midi_fader_node(track, node)));
+                    nodes.extend(
+                        Self::session_midi_node(track.id)
+                            .ok()
+                            .map(|node| Self::rack_midi_fader_node(track, node)),
+                    );
                 }
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             TrackKind::Return => nodes.extend(Self::return_node(track.id).ok()),
-            TrackKind::Audio if Self::audio_uses_insert_bus(track)
-                && (view == View::Session || track.frozen.is_none()) => {
+            TrackKind::Audio
+                if Self::audio_uses_insert_bus(track)
+                    && (view == View::Session || track.frozen.is_none()) =>
+            {
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
             }
             _ => {
@@ -54,7 +68,7 @@ impl Studio {
     /// Read the latest block peaks and RMS and advance every track meter's
     /// ballistics. A peak at 0 dBFS latches the strip's clip LED until the
     /// user clicks it.
-    fn update_track_meters(&mut self, dt: f32) {
+    pub(super) fn update_track_meters(&mut self, dt: f32) {
         let (peaks, rms, clips): (HashMap<u32, f32>, HashMap<u32, f32>, HashMap<u32, f32>) = self
             .driver
             .as_ref()
@@ -72,7 +86,11 @@ impl Studio {
         let mut active = false;
         for track in &self.project.tracks {
             let nodes = Self::track_meter_nodes(track, self.playback_view);
-            if live && nodes.iter().any(|node| clips.get(node).copied().unwrap_or(0.0) >= 0.5) {
+            if live
+                && nodes
+                    .iter()
+                    .any(|node| clips.get(node).copied().unwrap_or(0.0) >= 0.5)
+            {
                 self.track_clips.insert(track.id);
             }
             let level = if live {
@@ -133,13 +151,16 @@ impl Studio {
     }
 
     /// Clear the latched clip flags in the engine and in the two local sets.
-    fn reset_clip_meters(&mut self) {
+    pub(super) fn reset_clip_meters(&mut self) {
         let Some(driver) = self.driver.as_mut() else {
             self.master_clip = false;
             self.track_clips.clear();
             return;
         };
-        match driver.controller().immediate(EngineCommand::ResetClipMeters) {
+        match driver
+            .controller()
+            .immediate(EngineCommand::ResetClipMeters)
+        {
             Ok(()) => {
                 self.master_clip = false;
                 self.track_clips.clear();
@@ -152,7 +173,7 @@ impl Studio {
 
     /// Read the latest left/right output peaks and advance both master
     /// meters. Returns the peaks (0 when no driver is running).
-    fn update_master_meters(&mut self, dt: f32) -> (f32, f32) {
+    pub(super) fn update_master_meters(&mut self, dt: f32) -> (f32, f32) {
         let (left, right) = self.driver.as_ref().map_or((0.0, 0.0), |driver| {
             let telemetry = driver.telemetry();
             (
@@ -165,19 +186,23 @@ impl Studio {
         (left, right)
     }
 
-    fn master_meters_idle(&self) -> bool {
+    pub(super) fn master_meters_idle(&self) -> bool {
         self.master_meter_left.is_idle() && self.master_meter_right.is_idle()
     }
 
     /// The louder of the two master meters, for single-bar master readouts.
-    fn master_meter_mono(&self) -> EgMeter {
+    pub(super) fn master_meter_mono(&self) -> EgMeter {
         let (left, right) = (self.master_meter_left, self.master_meter_right);
-        if (right.level, right.peak) > (left.level, left.peak) { right } else { left }
+        if (right.level, right.peak) > (left.level, left.peak) {
+            right
+        } else {
+            left
+        }
     }
 
     /// Fill `scope_samples` with `width` points of the newest master output,
     /// or leave it empty (flat centre line) when there is nothing to show.
-    fn refresh_master_scope(&mut self, width: usize, show: bool) {
+    pub(super) fn refresh_master_scope(&mut self, width: usize, show: bool) {
         self.scope_samples.clear();
         let Some(driver) = self.driver.as_ref().filter(|_| show) else {
             return;
@@ -185,23 +210,25 @@ impl Studio {
         driver.telemetry().scope.read_latest(&mut self.scope_buffer);
         let last = self.scope_buffer.len().saturating_sub(1);
         let points = width.max(2);
-        self.scope_samples.extend(
-            (0..points).map(|index| self.scope_buffer[index * last / (points - 1)]),
-        );
+        self.scope_samples
+            .extend((0..points).map(|index| self.scope_buffer[index * last / (points - 1)]));
     }
 
     #[cfg(test)]
     fn track_meter(&self, track_id: u64) -> EgMeter {
-        self.track_meters.get(&track_id).copied().unwrap_or_default()
+        self.track_meters
+            .get(&track_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Format one live LUFS value for the master strip.
-    fn lufs_text(value: Option<f32>) -> String {
+    pub(super) fn lufs_text(value: Option<f32>) -> String {
         value.map_or_else(|| "—".to_owned(), |value| format!("{value:.1}"))
     }
 
     /// True-peak text for the master strip.
-    fn true_peak_text(peak: f32) -> String {
+    pub(super) fn true_peak_text(peak: f32) -> String {
         if peak > 0.0 {
             format!("{:.1}", 20.0 * peak.log10())
         } else {

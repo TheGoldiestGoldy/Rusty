@@ -4,6 +4,8 @@
 // whose value arcs glow ember. Parameters are applied by rebuilding only after
 // the drag ends, keeping the audio callback lock-free.
 
+use super::*;
+
 const LNF_CHASSIS: Color32 = EG_CHASSIS;
 const LNF_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
 const LNF_KEY: Color32 = Color32::from_rgb(245, 244, 240);
@@ -13,7 +15,7 @@ const LNF_DIM: Color32 = Color32::from_rgb(111, 108, 102);
 const LNF_ORANGE: Color32 = EG_EMBER;
 
 impl Studio {
-    fn draw_lnf1_device(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_lnf1_device(&mut self, ui: &mut egui::Ui) {
         let selected = self.selected_track.and_then(|id| {
             self.project
                 .tracks
@@ -39,8 +41,11 @@ impl Studio {
                     .color(LNF_INK),
             );
             ui.weak("original two-mode piano engine. no gpl source or sample data is bundled.");
-            if ui.button("load LNF-1 on selected midi track")
-                .help("LOAD LNF-1", "load the piano on the selected midi track.").clicked() {
+            if ui
+                .button("load LNF-1 on selected midi track")
+                .help("LOAD LNF-1", "load the piano on the selected midi track.")
+                .clicked()
+            {
                 if !self.can_assign_flat_instrument(track_id) {
                     return;
                 }
@@ -86,8 +91,11 @@ impl Studio {
                             .color(LNF_INK),
                     );
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("PIANO · NATIVE · 32 VOICES")
-                        .font(eg_mono(9.0)).color(LNF_DIM));
+                    ui.label(
+                        egui::RichText::new("PIANO · NATIVE · 32 VOICES")
+                            .font(eg_mono(9.0))
+                            .color(LNF_DIM),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(format!("{}k", self.sample_rate / 1000))
@@ -100,14 +108,20 @@ impl Studio {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let mut acoustic = !electric;
-                    if ui.selectable_label(acoustic, "a · acoustic")
-                        .help("ACOUSTIC", "play the acoustic piano model.").clicked() {
+                    if ui
+                        .selectable_label(acoustic, "a · acoustic")
+                        .help("ACOUSTIC", "play the acoustic piano model.")
+                        .clicked()
+                    {
                         acoustic = true;
                         params.set(daw_engine::Lnf1ParamId::Instrument, 0.0);
                         changed = true;
                     }
-                    if ui.selectable_label(!acoustic, "e · electric")
-                        .help("ELECTRIC", "play the electric piano model.").clicked() {
+                    if ui
+                        .selectable_label(!acoustic, "e · electric")
+                        .help("ELECTRIC", "play the electric piano model.")
+                        .clicked()
+                    {
                         params.set(daw_engine::Lnf1ParamId::Instrument, 1.0);
                         changed = true;
                     }
@@ -120,9 +134,11 @@ impl Studio {
                             daw_engine::Lnf1Page::Fx => "4 fx",
                             daw_engine::Lnf1Page::Room => "5 room",
                         };
-                        if ui.selectable_label(self.lnf1_page == page, label)
+                        if ui
+                            .selectable_label(self.lnf1_page == page, label)
                             .help("PAGE", format!("show the {} controls.", &label[2..]))
-                            .clicked() {
+                            .clicked()
+                        {
                             self.lnf1_page = page;
                         }
                     }
@@ -141,13 +157,7 @@ impl Studio {
                             if let Some(id) = param {
                                 let spec = daw_engine::PARAM_SPECS[id.index()];
                                 let mut value = params.get(id);
-                                if draw_lnf1_encoder(
-                                    ui,
-                                    slot,
-                                    spec.name,
-                                    &mut value,
-                                    spec,
-                                ) {
+                                if draw_lnf1_encoder(ui, slot, spec.name, &mut value, spec) {
                                     params.set(id, value);
                                     changed = true;
                                 }
@@ -175,16 +185,23 @@ impl Studio {
             }
             self.dirty = true;
             // Maker a moved encoder a confirmed gesture: write its lane.
-            let uid = self.project.tracks.iter()
+            let uid = self
+                .project
+                .tracks
+                .iter()
                 .find(|track| track.id == track_id)
                 .and_then(|track| track.instrument.as_ref())
                 .map(|instrument| instrument.uid);
             if let Some(uid) = uid {
                 let values_after = *params.values();
-                for (param, (before, after)) in values_before.iter().zip(values_after.iter()).enumerate() {
+                for (param, (before, after)) in
+                    values_before.iter().zip(values_after.iter()).enumerate()
+                {
                     if before != after
                         && let Some(info) = daw_core::params::instrument_param_info(
-                            self.project.tracks.iter()
+                            self.project
+                                .tracks
+                                .iter()
                                 .find(|track| track.id == track_id)
                                 .and_then(|track| track.instrument.as_ref())
                                 .expect("instrument checked above"),
@@ -193,7 +210,10 @@ impl Studio {
                     {
                         self.automation_knob_change(
                             track_id,
-                            AutomationTarget::DeviceParam { device_uid: uid, param: info.index },
+                            AutomationTarget::DeviceParam {
+                                device_uid: uid,
+                                param: info.index,
+                            },
                             info.normalize(*after),
                         );
                     }
@@ -202,7 +222,7 @@ impl Studio {
         }
     }
 
-    fn draw_lnf1_keyboard(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn draw_lnf1_keyboard(&mut self, ui: &mut egui::Ui) -> bool {
         let whites: [u8; 14] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23];
         let base = 60 + i32::from(self.keyboard_octave) * 12;
         ui.label(
@@ -294,7 +314,12 @@ fn draw_lnf1_display(
 ) {
     let width = ui.available_width().min(448.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
-    help_at(ui, rect, "LNF-1 DISPLAY", "the current page. the encoders below change it.");
+    help_at(
+        ui,
+        rect,
+        "LNF-1 DISPLAY",
+        "the current page. the encoders below change it.",
+    );
     let painter = ui.painter_at(rect);
     eg_lcd_backdrop(&painter, rect);
     let title = match page {
@@ -437,12 +462,18 @@ fn draw_lnf1_encoder(
     let mut normal = spec.normalize(*value);
     let before = normal;
     let response = ui
-        .push_id(("lnf1-encoder", slot), |ui| eg_knob_wired(ui, &mut normal, 52.0, true, eg_control_color(slot)))
+        .push_id(("lnf1-encoder", slot), |ui| {
+            eg_knob_wired(ui, &mut normal, 52.0, true, eg_control_color(slot))
+        })
         .inner;
     let response = if response.hovered() || response.dragged() {
-        response.help(&label.to_uppercase(), format!(
-            "{:.2} ({} to {}). shift: fine. double-click resets.",
-            *value, spec.min, spec.max))
+        response.help(
+            &label.to_uppercase(),
+            format!(
+                "{:.2} ({} to {}). shift: fine. double-click resets.",
+                *value, spec.min, spec.max
+            ),
+        )
     } else {
         response.on_hover_text("drag up or down. shift drags finely. double-click resets.")
     };
@@ -473,9 +504,5 @@ fn draw_lnf1_empty_encoder(ui: &mut egui::Ui, _slot: usize) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(58.0), Sense::hover());
     ui.painter_at(rect)
         .circle_stroke(rect.center(), 20.0, Stroke::new(1.0_f32, LNF_EDGE));
-    ui.label(
-        egui::RichText::new("—")
-            .font(eg_mono(9.0))
-            .color(LNF_DIM),
-    );
+    ui.label(egui::RichText::new("—").font(eg_mono(9.0)).color(LNF_DIM));
 }

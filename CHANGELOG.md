@@ -1,5 +1,39 @@
 # Rusty changelog
 
+## 24 December 2026 · Plug-in parameter searches stay with their device
+
+- Each plug-in card keeps its own search, focus and scroll position when you reorder, close or reopen the card. Removing or replacing a plug-in discards its search. Searches are not saved to the project.
+
+## 24 December 2026 · `--check-project` judges files as the app does
+
+- `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.
+
+## 24 December 2026 · Damaged files and a crash log
+
+- Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.
+- A project with an impossibly large number is refused with a clear message when you open it.
+- After an internal failure, `~/.cache/rusty/crash.log` holds the version, time, place and message. It stays on your computer.
+
+## 24 December 2026 · File windows no longer stop the interface
+
+- While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
+- Until you answer the file window, Rusty takes no other clicks or keys, so the answer always applies to what you had selected. Press Esc in Rusty to cancel it. Closing Rusty waits for the answer. The status bar says so for as long as the window is open.
+- A cancelled folder window returns to the export choices.
+
+## 24 December 2026 · Plug-ins from shared projects ask first
+
+- A project or preset can name a plug-in file anywhere on the computer. Rusty now starts a plug-in only from the folders it scans, including the ones you add in Settings. Anything else stays off, and opening the project tells you its name.
+- If you trust it, press **allow** in Plug-ins → manager. Rusty remembers the choice until you press **stop allowing**. The project keeps the plug-in and its settings either way.
+- Saving a project now also syncs its folder, so a power cut right after a save cannot bring back the older file.
+
+## 24 December 2026 · Predictable inputs and a MON switch
+
+- A new empty audio track takes the first free input of your interface: IN 1, then IN 2. When every input is in use, Rusty asks which one to share and names the tracks using it. Cancel adds no track.
+- Arming a track no longer plays its live input. The new **MON** key beside the input meter does that. It is off on new, copied and opened tracks, works during a take without changing the recording, and turns itself off when the input changes or its device disappears.
+- If an interface disappears, a message above the status bar says which device it was, what stopped, how many seconds were kept on which tracks, and what to do next. When the device returns, nothing plays, records or monitors until you ask.
+- When several armed tracks record together, every one of them draws its take while it grows.
+- Recover Session says why a session can't be recovered and what you can still open.
+
 ## 24 December 2026 · Safer multi-core audio
 
 - An internal failure in one instrument or effect no longer freezes audio or crashes Rusty when several CPU cores render. Audio goes silent and **restart audio** is offered. An export in progress stops with an error instead of running forever.
