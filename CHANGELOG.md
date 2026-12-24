@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Audio loads in the background
+
+- Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.
+
 ## 24 December 2026 · Plug-ins start in the background
 
 - Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off; if a waiting recording is cancelled, Rusty explains that the take did not start, and distinguishes stopping playback from changing projects.
