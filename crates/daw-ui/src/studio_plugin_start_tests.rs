@@ -218,6 +218,34 @@ fn stop_project_change_and_insert_change_cancel_without_leaving_a_worker() {
 }
 
 #[test]
+fn stopping_or_changing_project_while_a_take_waits_explains_cancellation() {
+    use_fake_worker();
+    let ctx = egui::Context::default();
+    for change in ["stop", "project"] {
+        let folder = Folder::new();
+        let mut studio = studio_with(vec![insert(folder.bundle("record", HANG))]);
+        studio.project.tracks[0].armed = true;
+        studio.toggle_recording();
+        assert_eq!(studio.plugin_starts.pending(), Some(StartRequest::Record));
+        wait_until("the worker never started", || folder.pids().len() == 1);
+        match change {
+            "stop" => studio.stop_playback(),
+            _ => {
+                studio.project_generation += 1;
+                studio.poll_plugin_starts(&ctx);
+            }
+        }
+        assert_eq!(
+            studio.error.as_deref(),
+            Some("recording not started: playback was stopped while plug-ins started."),
+            "{change}"
+        );
+        assert!(studio.plugin_starts.pending().is_none(), "{change}");
+        assert_no_child_left(&folder, 1);
+    }
+}
+
+#[test]
 fn a_blocked_plugin_never_starts() {
     use_fake_worker();
     let folder = Folder::new();
@@ -372,7 +400,8 @@ fn held(folder: &Folder, clap: &Path, name: &str) -> PathBuf {
 /// mark makes every capture ask for its state, as a moved value does.
 fn automated_frame(studio: &mut Studio, ctx: &egui::Context) {
     for runtime in studio.live_plugin_runtimes.values() {
-        runtime.control.update_params(|table| table.dirty = true);
+        // Same as a moved value: sets the table flag and the state notice.
+        runtime.control.mark_state_dirty();
     }
     std::thread::sleep(Duration::from_millis(2));
     studio.poll_native_plugin_edits();

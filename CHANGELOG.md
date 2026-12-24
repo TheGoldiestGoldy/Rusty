@@ -2,7 +2,7 @@
 
 ## 24 December 2026 · Plug-ins start in the background
 
-- Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off.
+- Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off; if a waiting recording is cancelled, Rusty explains that the take did not start.
 - Several plug-ins start side by side, so ones that fail no longer add their waits together.
 - Removing one of two copies of the same plug-in during playback no longer gives the other copy the removed one's settings.
 - A plug-in knob you turn while playback is stopped, or while Play waits for plug-ins, is no longer lost. It reaches the project once playback runs. If you save before that, Rusty says that those values are not saved yet and keeps the project marked as changed.
