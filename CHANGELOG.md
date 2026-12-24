@@ -10,8 +10,10 @@
 ## 24 December 2026 · Damaged audio files
 
 - A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- Custom impulse responses load again at every project rate and room size. Some were refused at 176.4 and 192 kHz.
 - A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
-- AIFF files load in streaming mode and previews. Rusty refused every one as cut short.
+- More AIFF files load in streaming mode and previews. Rusty refused some whole files as cut short.
+- Audio cached by an earlier version no longer plays "not a number" or infinity.
 
 ## 24 December 2026 · Drum step drags stay in view
 
@@ -62,6 +64,10 @@
 ## 24 December 2026 · Safer multi-core audio
 
 - An internal failure in one instrument or effect no longer freezes audio or crashes Rusty when several CPU cores render. Audio goes silent and **restart audio** is offered. An export in progress stops with an error instead of running forever.
+
+## 24 December 2026 · Scroll to adjust the opening tempo
+
+- Hover over TEMPO and scroll to preview the opening tempo by 1 BPM per notch; hold Shift for 0.1 BPM. The preview applies once scrolling stops, without changing recording clocks mid-gesture.
 
 ## 23 December 2026 · Drop where you release, swap from the device
 

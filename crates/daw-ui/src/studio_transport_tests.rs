@@ -2114,3 +2114,450 @@ fn transport_help_wheel_and_shortcuts_stay_intact() {
         );
     }
 }
+
+fn tempo_lcd_center(harness: &TransportHarness) -> Pos2 {
+    harness
+        .ctx
+        .read_response(egui::Id::new("tempo_lcd_bpm"))
+        .expect("tempo LCD is visible")
+        .rect
+        .center()
+}
+
+fn tempo_wheel_at(
+    harness: &mut TransportHarness,
+    pos: Pos2,
+    unit: egui::MouseWheelUnit,
+    amount: f32,
+    shift: bool,
+) {
+    let modifiers = egui::Modifiers {
+        shift,
+        ..Default::default()
+    };
+    harness.raw(vec![egui::Event::PointerMoved(pos)]);
+    harness.time += 0.016;
+    let _ = harness.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(harness.width, 900.0),
+            )),
+            time: Some(harness.time),
+            modifiers,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit,
+                    delta: Vec2::new(0.0, amount),
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| harness.studio.studio_transport(ctx),
+    );
+}
+
+fn finish_tempo_wheel(harness: &mut TransportHarness) {
+    harness.time += 0.3;
+    harness.raw(vec![]);
+}
+
+fn opening_bpm(harness: &TransportHarness) -> f64 {
+    harness
+        .studio
+        .project
+        .tempo_map
+        .tempo_at(MusicalTime::ZERO)
+        .unwrap()
+        .bpm()
+}
+
+fn assert_bpm(harness: &TransportHarness, expected: f64) {
+    assert!(
+        (opening_bpm(harness) - expected).abs() < 1e-5,
+        "{} opening BPM, expected {expected}",
+        opening_bpm(harness)
+    );
+}
+
+#[test]
+fn tempo_lcd_wheel_steps_clamps_and_undoes_in_both_views() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        let at = MusicalTime::from_ticks(4 * PPQ);
+        h.studio
+            .project
+            .tempo_map
+            .insert(at, Tempo::from_bpm(98.0).unwrap())
+            .unwrap();
+        h.studio.playhead_frame = 10 * 48_000;
+        let original = h.studio.project.clone();
+        h.studio.history = ProjectHistory::new(&original);
+        h.settle();
+        let pos = tempo_lcd_center(&h);
+        let selection = EditorSelection::default();
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        assert_eq!(h.ctx.input(|i| i.raw_scroll_delta), Vec2::ZERO);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 121.0);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Point, -40.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 120.0);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, true);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 120.1);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, -1.0, true);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 120.0);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+        assert_eq!(h.studio.project.tempo_map.tempo_at(at).unwrap().bpm(), 98.0);
+        assert_eq!(h.studio.history.undo_len(), 4);
+        h.studio
+            .history
+            .undo(&mut h.studio.project, selection.clone());
+        assert_bpm(&h, 120.1);
+        h.studio.history.redo(&mut h.studio.project, selection);
+        assert_bpm(&h, 120.0);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1000.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 300.0);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, -1000.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 20.0);
+    }
+}
+
+#[test]
+fn tempo_lcd_wheel_keeps_pointer_off_and_recording_locked() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        let pos = tempo_lcd_center(&h);
+        let off = Pos2::new(pos.x, 700.0);
+        tempo_wheel_at(&mut h, off, egui::MouseWheelUnit::Line, 1.0, false);
+        assert_bpm(&h, 120.0);
+        assert_ne!(h.ctx.input(|i| i.raw_scroll_delta), Vec2::ZERO);
+        install_recording_fixture(&mut h);
+        let locked_pos = tempo_lcd_center(&h);
+        tempo_wheel_at(&mut h, locked_pos, egui::MouseWheelUnit::Line, 3.0, true);
+        assert_bpm(&h, 120.0);
+        assert!(h.studio.midi_take.is_some());
+        assert!(!h.studio.dirty);
+        h.studio.midi_take = None;
+        h.settle();
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 121.0);
+    }
+}
+
+#[test]
+fn tempo_lcd_wheel_does_not_interfere_with_held_pointer_or_tap() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        let pos = tempo_lcd_center(&h);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.raw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 120.0);
+        h.raw(vec![button(false)]);
+        h.studio.history = ProjectHistory::new(&h.studio.project);
+        let selection = EditorSelection::default();
+        let now = Instant::now() + Duration::from_secs(3600);
+        h.studio.tap_tempo(now - Duration::from_millis(600));
+        assert!(h.studio.tap_tempo(now));
+        assert_bpm(&h, 100.0);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), true);
+        let prior_tap_count = h.studio.tap.taps.len();
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        finish_tempo_wheel(&mut h);
+        assert_bpm(&h, 101.0);
+        assert_eq!(h.studio.tap.taps.len(), prior_tap_count);
+        assert!(h.studio.tap.burst_active(Instant::now()));
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), true);
+        assert_eq!(h.studio.history.undo_len(), 0, "held TAP not committed");
+        h.studio.tap.taps.clear();
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+        assert_eq!(h.studio.history.undo_len(), 1);
+        h.studio.history.undo(&mut h.studio.project, selection);
+        assert_bpm(&h, 120.0);
+    }
+}
+
+#[test]
+fn tempo_lcd_drag_still_edits_opening_tempo() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        let at = MusicalTime::from_ticks(4 * PPQ);
+        h.studio
+            .project
+            .tempo_map
+            .insert(at, Tempo::from_bpm(98.0).unwrap())
+            .unwrap();
+        let pos = tempo_lcd_center(&h);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.raw(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+        let next = pos - Vec2::new(0.0, 16.0);
+        h.raw(vec![egui::Event::PointerMoved(next)]);
+        h.raw(vec![button(next, false)]);
+        assert_bpm(&h, 124.0);
+        assert_eq!(h.studio.project.tempo_map.tempo_at(at).unwrap().bpm(), 98.0);
+    }
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_retains_tiny_fine_points_until_one_commit() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    let pos = tempo_lcd_center(&h);
+    let selection = EditorSelection::default();
+    h.studio.history = ProjectHistory::new(&h.studio.project);
+    for _ in 0..40 {
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Point, 1.0, true);
+        assert_bpm(&h, 120.0);
+        h.studio
+            .history
+            .observe(&mut h.studio.project, selection.clone(), false);
+    }
+    assert_eq!(h.studio.history.undo_len(), 0);
+    h.time += 0.3;
+    h.raw(vec![]);
+    assert_bpm(&h, 120.1);
+    h.studio
+        .history
+        .observe(&mut h.studio.project, selection.clone(), false);
+    assert_eq!(h.studio.history.undo_len(), 1);
+    h.studio.history.undo(&mut h.studio.project, selection);
+    assert_bpm(&h, 120.0);
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_does_not_restart_playback_per_wheel_frame() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    h.studio.backend = Backend::Alsa;
+    h.studio.playing = true;
+    h.studio.playback_view = View::Arrangement;
+    let instance = h.studio.playback_instance;
+    let pos = tempo_lcd_center(&h);
+    for _ in 0..3 {
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        assert_eq!(h.studio.playback_instance, instance, "no restart mid-burst");
+        assert_bpm(&h, 120.0);
+    }
+    h.time += 0.3;
+    h.raw(vec![]);
+    assert_bpm(&h, 123.0);
+    assert_eq!(
+        h.studio.playback_instance,
+        instance + 1,
+        "one restart for completed burst"
+    );
+    h.time += 0.3;
+    h.raw(vec![]);
+    assert_eq!(
+        h.studio.playback_instance,
+        instance + 1,
+        "no repeated restart"
+    );
+    h.studio.stop_playback();
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_external_record_keeps_committed_clock() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    let mut track = Track::new(1, "Keys", TrackKind::Midi);
+    track.armed = true;
+    h.studio.project.tracks.push(track);
+    h.studio.selected_track = Some(1);
+    h.studio.computer_keyboard = true;
+    h.studio.project.count_in_bars = 0;
+    h.studio.playing = true;
+    h.studio.playback_view = View::Arrangement;
+    let pos = tempo_lcd_center(&h);
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+    assert_bpm(&h, 120.0);
+    // Use the real mapped transport action with the existing synthetic-clock
+    // test guard, rather than a physical MIDI port or an invented take.
+    let previous = TEST_TRANSPORT_ENABLED.with(|enabled| enabled.replace(true));
+    h.studio.midi_transport_action(TransportAction::Record);
+    TEST_TRANSPORT_ENABLED.with(|enabled| enabled.set(previous));
+    let take = h
+        .studio
+        .midi_take
+        .as_ref()
+        .expect("mapped Record starts a MIDI take");
+    assert_eq!(
+        take.tempo_map.tempo_at(MusicalTime::ZERO).unwrap().bpm(),
+        120.0
+    );
+    h.time += 0.3;
+    h.raw(vec![]);
+    assert_bpm(&h, 120.0);
+    assert!(h.studio.midi_take.is_some());
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_does_not_leak_into_replaced_project() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    let pos = tempo_lcd_center(&h);
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 2.0, false);
+    assert_bpm(&h, 120.0);
+    let replacement = Project::new("replacement", Tempo::from_bpm(90.0).unwrap());
+    assert!(
+        h.studio
+            .install_project_at(None, replacement, HashMap::new(), Vec::new())
+    );
+    h.time += 0.3;
+    h.raw(vec![]);
+    assert_bpm(&h, 90.0);
+    assert!(!h.studio.dirty);
+}
+
+fn click_transport_before_wheel_idle(h: &mut TransportHarness, label: &str) {
+    let output = h.raw(vec![]);
+    let pos = if label == "●" {
+        // Record is a painted circle, not text in the UI font.
+        let block = h.layout().outer;
+        let metrics = h.metrics();
+        let center = Pos2::new(
+            block.left() - metrics.spacing - metrics.transport_key * 0.5,
+            block.center().y,
+        );
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::epaint::Shape::Circle(circle) if circle.center.distance(center) < 1.0
+        )), "painted Record circle at {center:?}");
+        center
+    } else {
+        label_rect(&output, label).center()
+    };
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.raw(vec![egui::Event::PointerMoved(pos), button(true)]);
+    h.raw(vec![button(false)]);
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_local_play_stop_commit_once_and_preview_is_visible() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    h.studio.backend = Backend::Alsa;
+    let pos = tempo_lcd_center(&h);
+    let instance = h.studio.playback_instance;
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 2.0, false);
+    assert_bpm(&h, 120.0);
+    let output = h.raw(vec![]);
+    let preview_label = label_rect(
+        &output,
+        "O\u{2009}P\u{2009}E\u{2009}N\u{2009}I\u{2009}N\u{2009}G",
+    );
+    let lcd = h
+        .ctx
+        .read_response(egui::Id::new("tempo_lcd_bpm"))
+        .unwrap()
+        .rect;
+    assert!(
+        lcd.contains_rect(preview_label),
+        "opening preview label fits LCD"
+    );
+    click_transport_before_wheel_idle(&mut h, "▶");
+    assert_bpm(&h, 122.0);
+    assert_eq!(h.studio.playback_instance, instance + 1);
+    finish_tempo_wheel(&mut h);
+    assert_eq!(h.studio.playback_instance, instance + 1);
+    // The test can model playback even if the private output backend could
+    // not open. Stop must apply the pending edit, not restart twice.
+    h.studio.playing = true;
+    h.studio.playback_view = View::Arrangement;
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+    assert_bpm(&h, 122.0);
+    click_transport_before_wheel_idle(&mut h, "■");
+    assert_bpm(&h, 123.0);
+    assert!(!h.studio.playing);
+    assert_eq!(h.studio.playback_instance, instance + 2);
+    finish_tempo_wheel(&mut h);
+    assert_eq!(h.studio.playback_instance, instance + 2);
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_local_record_cancels_preview_before_take() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    let mut track = Track::new(1, "Keys", TrackKind::Midi);
+    track.armed = true;
+    h.studio.project.tracks.push(track);
+    h.studio.selected_track = Some(1);
+    h.studio.computer_keyboard = true;
+    h.studio.project.count_in_bars = 0;
+    h.studio.playing = true;
+    h.studio.playback_view = View::Arrangement;
+    let pos = tempo_lcd_center(&h);
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+    assert_bpm(&h, 120.0);
+    let previous = TEST_TRANSPORT_ENABLED.with(|enabled| enabled.replace(true));
+    click_transport_before_wheel_idle(&mut h, "●");
+    TEST_TRANSPORT_ENABLED.with(|enabled| enabled.set(previous));
+    let take = h
+        .studio
+        .midi_take
+        .as_ref()
+        .expect("local Record starts a MIDI take");
+    assert_eq!(
+        take.tempo_map.tempo_at(MusicalTime::ZERO).unwrap().bpm(),
+        120.0
+    );
+    assert!(h.studio.status.contains("tempo scroll preview canceled"));
+    finish_tempo_wheel(&mut h);
+    assert_bpm(&h, 120.0);
+}
+
+#[test]
+fn tempo_lcd_wheel_burst_external_play_stop_cancel_stale_preview() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    h.studio.backend = Backend::Alsa;
+    let pos = tempo_lcd_center(&h);
+    let instance = h.studio.playback_instance;
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+    h.studio.midi_transport_action(TransportAction::Play);
+    finish_tempo_wheel(&mut h);
+    assert_bpm(&h, 120.0);
+    assert_eq!(h.studio.playback_instance, instance + 1);
+    assert!(h.studio.status.contains("tempo scroll preview canceled"));
+    h.studio.playing = true;
+    h.studio.playback_view = View::Arrangement;
+    tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+    h.studio.midi_transport_action(TransportAction::Stop);
+    finish_tempo_wheel(&mut h);
+    assert_bpm(&h, 120.0);
+    assert_eq!(h.studio.playback_instance, instance + 2);
+    assert!(h.studio.status.contains("tempo scroll preview canceled"));
+}

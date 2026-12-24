@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::audio_file::usable_sample;
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -221,8 +222,9 @@ impl BlockingReader {
                 *frame = if stride == FRAME_BYTES {
                     decode_frame(encoded)
                 } else {
-                    let mono =
-                        f32::from_le_bytes(encoded.try_into().expect("four-byte mono frame"));
+                    let mono = usable_sample(f32::from_le_bytes(
+                        encoded.try_into().expect("four-byte mono frame"),
+                    ));
                     StereoFrame {
                         left: mono,
                         right: mono,
@@ -243,9 +245,14 @@ impl BlockingReader {
     }
 }
 
+/// Sanitised on the way in: an older cache can hold what its float source held.
 pub(super) fn decode_frame(bytes: &[u8]) -> StereoFrame {
+    let channel = |at: usize| {
+        let bytes = bytes[at..at + 4].try_into().expect("four-byte channel");
+        usable_sample(f32::from_le_bytes(bytes))
+    };
     StereoFrame {
-        left: f32::from_le_bytes(bytes[..4].try_into().expect("four-byte channel")),
-        right: f32::from_le_bytes(bytes[4..].try_into().expect("four-byte channel")),
+        left: channel(0),
+        right: channel(4),
     }
 }
