@@ -454,7 +454,11 @@ impl AudioDriver {
                     #[cfg(not(feature = "rt-guard"))]
                     health.guarded_process(&mut processor, data, channels);
                     #[cfg(feature = "test-gates")]
-                    crate::media::test_gates::maybe_capture_output(&audio_telemetry, data);
+                    crate::media::test_gates::maybe_capture_output(
+                        &audio_telemetry,
+                        data,
+                        processor.playing(),
+                    );
                 },
                 // Runs on a backend thread, never the render callback. The
                 // UI reads the counters and shows the message.

@@ -1952,9 +1952,9 @@ fn search_over_twenty_thousand_sounds_is_fast() {
             ..FactoryUi::default()
         }
     };
-    let started = std::time::Instant::now();
+    let started = crate::studio::test_cpu::thread_cpu_time();
     ui.refresh_rows("kick 19");
-    let elapsed = started.elapsed();
+    let elapsed = crate::studio::test_cpu::thread_cpu_time() - started;
     let expected = (0..20_000).filter(|i| i.to_string().contains("19")).count();
     assert_eq!(ui.rows.len(), expected);
     ui.kind = FactoryKind::Loops;
@@ -2576,11 +2576,16 @@ fn long_preview_decodes_a_bounded_prefix_before_any_analysis() {
     let dir = preview_dir("long-prefix");
     let wav = write_sparse_long_wav(&dir, "thirty-minutes.wav", 8_000, 30);
     let input_frames = 30 * 60 * 8_000;
-    let started = std::time::Instant::now();
-    let decoded = decode_preview(&wav, PREVIEW_RATE, None).unwrap();
-    let elapsed = started.elapsed();
+    // The decoder reads through duplicates of this handle, which share its
+    // position, so the position afterwards is how far into the file it went.
+    let file = fs::File::open(&wav).unwrap();
+    let never = PreviewAtomicBool::new(false);
+    let Ok(decoded) = decode_preview_job_from_file(&file, &wav, PREVIEW_RATE, None, &never) else {
+        panic!("the long preview decodes");
+    };
+    let bytes_read = std::io::Seek::stream_position(&mut &file).unwrap();
     println!(
-        "460 long preview: {input_frames} input frames decoded to {} preview frames in {elapsed:?}",
+        "460 long preview: {bytes_read} bytes read of {input_frames} input frames for {} preview frames",
         decoded.frames.len()
     );
     assert_eq!(
@@ -2588,9 +2593,11 @@ fn long_preview_decodes_a_bounded_prefix_before_any_analysis() {
         PREVIEW_RATE as usize * MAX_PREVIEW_SECONDS,
         "the preview keeps the bounded sixty-second prefix"
     );
+    // Sixty seconds of mono 16-bit audio, and at most as much again read ahead.
+    let prefix_bytes = MAX_PREVIEW_SECONDS as u64 * 8_000 * 2;
     assert!(
-        elapsed < Duration::from_millis(8_000),
-        "a long source must not be fully decoded before trimming: {elapsed:?} (pre-repair took about 18 s for ten minutes)"
+        (prefix_bytes..2 * prefix_bytes).contains(&bytes_read),
+        "a long source must not be fully decoded before trimming: read {bytes_read} bytes for a {prefix_bytes}-byte prefix"
     );
     let _ = fs::remove_dir_all(dir);
 }

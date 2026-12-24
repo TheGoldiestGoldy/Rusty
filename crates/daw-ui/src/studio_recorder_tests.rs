@@ -6851,7 +6851,7 @@ fn closing_the_output_fades_the_sound_that_is_playing() {
         enabled: true,
     });
     studio.history = ProjectHistory::new(&studio.project);
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(1 << 25);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(1 << 25);
     studio.backend = Backend::Alsa;
     studio.start_playback();
     assert!(studio.playing, "{:?}", studio.error);
@@ -10012,6 +10012,10 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         saved_origin
     );
     assert_ne!(followed_cursor, saved_origin);
+    const CLIP_TICKS: i64 = 120 * PPQ;
+    let clip_end = saved_map
+        .sample_frame_at(MusicalTime::from_ticks(CLIP_TICKS), rate)
+        .unwrap();
     for followed_case in [false, true] {
         let tag = if followed_case {
             "warp-deferred-followed"
@@ -10021,14 +10025,18 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         let (mut studio, dir, _devices) = two_armed_audio_studio(rate, tag);
         studio.project.tempo_map = saved_map.clone();
         studio.history = ProjectHistory::new(&studio.project);
+        // The null output is not paced: the transport runs as fast as the
+        // machine renders, and further the longer the test is kept waiting. A
+        // 4-second clip ends before the handover on a busy computer (seen at
+        // 27 seconds), so this one lasts a minute.
         let source = add_streamed_test_clip(
             &mut studio,
             &dir.dir,
             rate,
             &format!("{tag}.wav"),
-            260_000,
+            50 * rate as usize,
             0,
-            8 * PPQ,
+            CLIP_TICKS,
             Some(test_warp_ratio_settings()),
         );
         studio.settings.media_budget_mb = 512;
@@ -10164,6 +10172,10 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
             handover_frame > saved_origin,
             "{tag}: handover origin did not advance past the initial snapshot"
         );
+        assert!(
+            handover_frame < clip_end,
+            "{tag}: the transport ran past the clip before the handover: {handover_frame}"
+        );
         assert!(matches!(
             job.purpose,
             PublicationRebuildPurpose::FullRestart
@@ -10241,7 +10253,7 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
             Some(handover_frame)
         );
         const CAPTURED: usize = 16_384;
-        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(CAPTURED);
+        let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(CAPTURED);
         daw_engine::media::test_gates::clear_warp_underruns();
         drop(reject);
         drop(gate);
@@ -10502,7 +10514,7 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
         vec![origin_frame, origin_frame, origin_frame]
     );
 
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(16_384);
     drop(gate);
     let deadline = Instant::now() + Duration::from_secs(10);
     while studio.publication_rebuild_job.is_some()
@@ -14081,7 +14093,7 @@ fn capture_rate_remains_authoritative_through_finalization() {
     // onset uses the resampled take.
     studio.settings.preferred_sample_rate = Some(switched_rate);
     install_private_alsa_driver(&mut studio);
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(16_384);
     studio.playhead_frame = 0;
     studio.start_playback();
     assert!(studio.playing, "{:?}", studio.error);
