@@ -154,7 +154,8 @@ fn measure_paced_bridge_capacity() {
             sidechain: None,
         };
         let (mut effect, _, runtime) =
-            prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
+            prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe, false)
+                .unwrap();
         effect.set_bridge_delay_blocks(delay);
         let mut spec = NodeSpec::audio(
             id,

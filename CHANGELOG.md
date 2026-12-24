@@ -4,6 +4,12 @@
 
 - Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A SoundFont still starts fresh if its controllers, pedal or pitch wheel sit away from their starting values, or if its preset or tone was changed during playback without a rebuild. This also applies to SoundFonts in racks, which before kept playing regardless.
 
+## 24 December 2026 · Optional limits on plug-ins
+
+- Plug-ins > manager has a new choice, “limit plug-ins”. It is off by default. When on, a plug-in cannot read common places for keys, passwords and browser data, change your projects or documents, or open ordinary TCP connections. It keeps its existing settings folders. The lists of protected places cannot be complete, and this contains mistakes and nosy plug-ins, not a hostile one.
+- With limits on, online activation fails and a plug-in cannot make its first settings folder. Turn limits off, set the plug-in up once, then turn them on again. A plug-in blocked because it failed with limits on is unblocked when you turn them off. Commercial plug-ins and Windows plug-ins through yabridge are not tested with limits.
+- Limits need Linux 6.7 or newer with Landlock. Elsewhere Rusty says so and the choice cannot be turned on. A project or preset cannot change it.
+
 ## 24 December 2026 · Buffer selection and recording offsets
 
 - If Rusty cannot save a new buffer setting, it keeps the old setting and open audio stream. A stopped output requests a fresh warm-up with the new buffer, and the status distinguishes the request from an actual reported period.
