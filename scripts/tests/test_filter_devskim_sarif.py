@@ -58,12 +58,12 @@ class FilterDevSkimSarifTests(unittest.TestCase):
 
     def test_comment_findings_are_omitted_only_in_vendored_sources(self):
         vendored = [
-            finding("DS176209", "third_party/cpal/src/lib.rs", 1, "TODO"),
-            finding("DS176209", "crates/daw-stretch/vendor/signalsmith-stretch.h", 1, "TODO"),
+            finding("DS176209", "third_party/cpal/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+            finding("DS176209", "crates/daw-stretch/vendor/signalsmith-stretch.h", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
         ]
         retained = [
-            finding("DS176209", "crates/daw-core/src/lib.rs", 1, "TODO"),
-            finding("DS176209", "third_party/../crates/daw-core/src/lib.rs", 1, "TODO"),
+            finding("DS176209", "crates/daw-core/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
+            finding("DS176209", "third_party/../crates/daw-core/src/lib.rs", 1, "TODO"),  # DevSkim: ignore DS176209 - test text
             finding("DS154189", "third_party/cpal/src/lib.rs", 1, "strcpy"),
         ]
         self.assertEqual(self.filter(*vendored, *retained), ({"DS176209": 2}, retained))

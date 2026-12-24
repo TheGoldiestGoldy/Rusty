@@ -66,7 +66,7 @@ URI_LINES = {
 LV2_BINDINGS = "crates/daw-plugin-host/src/lv2_sys.rs"
 
 # Third-party sources keep their own comments, so exceptions for them live here.
-# DS176209 only reports TODO and FIXME comments, which are not a security risk.
+# DS176209 only reports reminder comments, which are not a security risk.
 # It is hidden for the whole folder, including files with a RUSTY-PATCH.md.
 VENDORED = ("third_party/", "crates/daw-stretch/vendor/")
 COMMENT_RULE = "DS176209"
