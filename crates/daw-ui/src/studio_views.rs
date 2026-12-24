@@ -1124,7 +1124,7 @@ impl Studio {
                     eg_dot_matrix(&painter, clock_origin, &clock, clock_pitch, EG_EMBER_HI, true);
                     eg_scanlines(&painter, lcd);
                     lcd_response.help("POSITION", "playhead position in bars and in time.");
-                    // Tempo LCD: drag the BPM up/down.
+                    // Tempo LCD: drag or wheel the opening BPM up/down.
                     let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick))
                         .unwrap_or(120.0);
                     let (tempo_rect, _) = ui.allocate_exact_size(Vec2::new(metrics.tempo_lcd, 46.0), Sense::hover());
@@ -1138,17 +1138,25 @@ impl Studio {
                     let tempo_response = ui.interact(tempo_rect, egui::Id::new("tempo_lcd_bpm"),
                         if recording { Sense::hover() } else { Sense::click_and_drag() })
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                        .help("TEMPO", "displays the playhead tempo. drag to edit the opening bpm. shift: fine steps.");
-                    if tempo_response.dragged() {
+                        .help("TEMPO", "displays the playhead tempo. drag or scroll to edit the opening bpm. wheel: 1 bpm per notch; shift: 0.1 bpm or fine drag.");
+                    let dragging = tempo_response.dragged();
+                    let wheel = if !recording && !ui.input(|i| i.pointer.any_down() || i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt) {
+                        f64::from(eg_wheel_nudge_by(ui, &tempo_response, 0.0, 1.0, 0.1))
+                    } else { 0.0 };
+                    if !recording && (dragging || wheel != 0.0) {
                         let fine = ui.input(|i| i.modifiers.shift);
                         let opening = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                             .map_or(120.0, |tempo| tempo.bpm());
-                        let next = (opening - f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 })
-                            .clamp(20.0, 300.0);
-                        if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0) {
+                        let delta = if dragging {
+                            -f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 }
+                        } else { wheel };
+                        let next = (opening + delta).clamp(20.0, 300.0);
+                        if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0)
+                            && self.project.tempo_map.tempo_at(MusicalTime::ZERO).ok() != Some(tempo) {
                             let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
                             self.dirty = true;
                             self.note_recording_plan_changed();
+                            if wheel != 0.0 { action = Some("refresh"); }
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
