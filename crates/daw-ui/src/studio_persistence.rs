@@ -502,7 +502,7 @@ impl StaleSession {
         if self.live {
             ("still open", EG_BONE)
         } else if self.newest.is_none() {
-            ("no valid copy", EG_AMBER)
+            ("can't recover", EG_AMBER)
         } else if self.newer_damaged {
             ("newest damaged", EG_AMBER)
         } else {
@@ -519,7 +519,11 @@ impl StaleSession {
             });
         }
         let Some((entry, preview)) = self.newest.as_ref().and_then(|e| Some((e, e.preview.as_ref()?))) else {
-            return ("no autosave can be opened".into(), "the files stay on disk. dismiss this offer or discard the closed session.");
+            return ("every autosave of this session is missing or damaged".into(), if self.can_open_saved() {
+                "open the last saved project read-only, or discard this entry. no file is deleted."
+            } else {
+                "it was never saved, so there is nothing to open. discard removes this entry. no file is deleted."
+            });
         };
         if preview.read_only {
             return (if self.newer_damaged {
@@ -1664,7 +1668,7 @@ impl Studio {
                 "Opened the last saved file; newer autosave work was not applied. This window is read-only."
                     .into()
             });
-            self.status = "Opened read-only • use Save As for a separate copy".into();
+            self.status = "opened read-only · to keep changes, use file → save as to make a new copy".into();
             self.release_stale_lock(session);
             return true;
         }

@@ -457,7 +457,7 @@ impl Studio {
             self.plugin_manager.rebuild_pending = true;
             self.status = if self.playing
                 || !self.midi_connections.is_empty()
-                || self.any_audio_armed()
+                || self.any_audio_input_wanted()
                 || !self.plugin_editors.is_empty()
             {
                 "reloading isolated plug-in worker…".into()

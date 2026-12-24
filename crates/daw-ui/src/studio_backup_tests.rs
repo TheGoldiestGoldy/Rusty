@@ -199,6 +199,57 @@ mod backup_tests {
     }
 
     #[test]
+    fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
+        let root = profile("recovery-three-states");
+        let mut studio = studio_in(&root);
+        let saved = root.join("Saved.rusty");
+        fs::write(&saved, bytes_of(&project_named("Saved", 1))).unwrap();
+        let session = |name: &str, path: Option<PathBuf>| {
+            let dir = studio.autosaves_root().join(name);
+            write_lock_file(&dir, &lock(u32::MAX, 1, name, path));
+            dir
+        };
+        let older = session("older", None);
+        write_autosave(&older, &bytes_of(&project_named("older", 1)), 100, 5).unwrap();
+        fs::write(older.join("autosave-200.rusty"), b"partial").unwrap();
+        let damaged = session("lost", None);
+        fs::write(damaged.join("autosave-200.rusty"), b"partial").unwrap();
+        session("saved", Some(saved));
+        studio.refresh_sessions();
+        let all = std::mem::take(&mut studio.pending_sessions);
+        assert_eq!(all.len(), 3);
+        let shown = |studio: &mut Studio, name: &str| {
+            studio.pending_sessions = all.iter().filter(|s| s.lock.project == name).cloned().collect();
+            studio.show_sessions = true;
+            let ctx = eg_test_context();
+            recovery_frame(studio, &ctx, None);
+            recovery_frame(studio, &ctx, None)
+        };
+        let has = |labels: &[String], text: &str| labels.iter().any(|label| label.contains(text));
+
+        // The latest copy is damaged, an older one is offered.
+        let labels = shown(&mut studio, "older");
+        assert!(has(&labels, "newest damaged") && has(&labels, "recover opens the earlier copy"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "RECOVER"), "{labels:?}");
+
+        // Nothing usable: say why, and offer no recovery.
+        let labels = shown(&mut studio, "lost");
+        assert!(has(&labels, "can't recover") && has(&labels, "missing or damaged"), "{labels:?}");
+        assert!(has(&labels, "never saved") && has(&labels, "no file is deleted"), "{labels:?}");
+        assert!(!has(&labels, "RECOVER &") && !labels.iter().any(|label| label == "RECOVER" || label == "OPEN READ-ONLY"));
+
+        // Only the saved file is left: a preview that says how to keep a copy.
+        let labels = shown(&mut studio, "saved");
+        assert!(has(&labels, "open the last saved project read-only"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "OPEN READ-ONLY"));
+        let session = studio.pending_sessions[0].clone();
+        assert!(studio.open_session_read_only(&session), "{:?}", studio.error);
+        assert!(studio.read_only.is_some());
+        assert!(studio.status.contains("file → save as"), "{}", studio.status);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
         let root = profile("recovery-keyboard");
         let mut studio = studio_in(&root);

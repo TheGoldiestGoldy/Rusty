@@ -294,6 +294,14 @@ impl Studio {
             clip.id = self.take_next_id();
             clip.take_id = clip.take_id.and_then(|id| take_ids.get(&id).copied());
         }
+        // An input the project format cannot save lives beside the track. The
+        // clipboard can outlive its project, so check it is the same route.
+        if let Some(&channels) = self.session_input_channels.get(&source.id)
+            && self.project.tracks.iter().any(|track| track.id == source.id
+                && track.record_input_id == source.record_input_id)
+        {
+            self.session_input_channels.insert(copy.id, channels);
+        }
         copy.name = self.copy_name(&source.name);
         copy.armed = false;
         if copy.kind == TrackKind::Group {
