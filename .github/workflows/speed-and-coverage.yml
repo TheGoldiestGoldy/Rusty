@@ -117,15 +117,17 @@ jobs:
           RUSTY_REQUIRE_X11_TEST: "1"
           RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
         # A failed test is noted in the summary; `ci.yml` is what fails for it.
+        # Some tests kill their plug-in workers, which leaves half-written
+        # profiles. `--failure-mode all` skips those instead of giving up.
         run: |
           set -o pipefail
           xvfb-run -a -e /dev/stderr cargo llvm-cov --workspace --locked --ignore-run-fail \
-            --summary-only 2>&1 | tee "$RUNNER_TEMP/coverage.log"
+            --failure-mode all --summary-only 2>&1 | tee "$RUNNER_TEMP/coverage.log"
       - name: Write the report
         run: |
           set -euo pipefail
-          cargo llvm-cov report --summary-only > "$RUNNER_TEMP/coverage.txt"
-          cargo llvm-cov report --html --output-dir "$RUNNER_TEMP/coverage"
+          cargo llvm-cov report --failure-mode all --summary-only > "$RUNNER_TEMP/coverage.txt"
+          cargo llvm-cov report --failure-mode all --html --output-dir "$RUNNER_TEMP/coverage"
           cp "$RUNNER_TEMP/coverage.txt" "$RUNNER_TEMP/coverage/"
           {
             echo '## Test coverage (information only, no threshold)'
