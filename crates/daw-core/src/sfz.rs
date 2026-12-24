@@ -18,7 +18,10 @@ const MAX_SFZ_INCLUDES: usize = 2_048;
 const MAX_SFZ_DEFINES: usize = 16_384;
 const MAX_SFZ_DEFINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SFZ_TOKENS: usize = 262_144;
-const MAX_SFZ_REGIONS: usize = 8_192;
+/// Real keyswitched instruments reach 8,448 regions; this leaves about 20%
+/// headroom. It stays tight because the multisampler scans every zone of a key
+/// on the audio thread at note-on, and indexes each zone under up to 128 keys.
+const MAX_SFZ_REGIONS: usize = 10_240;
 const MAX_SFZ_RETAINED_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SFZ_WORK_UNITS: usize = 64 * 1024 * 1024;
 
@@ -1200,6 +1203,114 @@ mod tests {
                 && error.to_string().contains("missing include"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn region_limit_admits_the_exact_edge_and_rejects_the_next() {
+        // Literal counts, so changing the limit has to be a deliberate edit.
+        let line = "<region> sample=a.wav key=60\n";
+        let inst = parse(&line.repeat(10_240));
+        assert_eq!(inst.regions.len(), 10_240);
+
+        let error = parse_sfz(&line.repeat(10_241), &mut |_| None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SFZ region count exceeds 10240 limit",
+            "one region past the edge is rejected, not truncated"
+        );
+    }
+
+    #[test]
+    fn keyswitched_instrument_with_8448_regions_parses_completely() {
+        use std::fmt::Write as _;
+        // 12 keyswitches x 44 keys x 4 velocity layers x 4 round robins, with
+        // 1,548 distinct samples: the scale of a large real keyswitched bass.
+        let mut text = String::from(
+            "<control> default_path=samples/\n\
+             <global> sw_lokey=24 sw_hikey=35 sw_default=24 ampeg_release=0.3\n",
+        );
+        let mut index = 0_usize;
+        for switch in 24..36 {
+            writeln!(text, "<group> sw_last={switch}").unwrap();
+            for key in 40..84 {
+                for layer in 0..4 {
+                    let (lovel, hivel) = ((layer * 32).max(1), layer * 32 + 31);
+                    for robin in 1..=4 {
+                        writeln!(
+                            text,
+                            "<region> sample=s{}.wav key={key} lovel={lovel} hivel={hivel} \
+                             seq_length=4 seq_position={robin}",
+                            index % 1_548
+                        )
+                        .unwrap();
+                        index += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(index, 8_448);
+
+        let inst = parse(&text);
+        assert_eq!(inst.regions.len(), 8_448);
+        let samples: std::collections::BTreeSet<&str> =
+            inst.regions.iter().map(|r| r.sample.as_str()).collect();
+        assert_eq!(samples.len(), 1_548);
+        assert_eq!((inst.sw_lokey, inst.sw_hikey), (Some(24), Some(35)));
+        assert_eq!(inst.sw_default, Some(24));
+        for switch in 24..36 {
+            let count = inst
+                .regions
+                .iter()
+                .filter(|r| r.sw_last == Some(switch))
+                .count();
+            assert_eq!(count, 704, "keyswitch {switch}");
+        }
+        let last = inst.regions.last().unwrap();
+        assert_eq!(last.sample, format!("samples/s{}.wav", 8_447 % 1_548));
+        assert_eq!((last.lokey, last.hikey, last.pitch_keycenter), (83, 83, 83));
+        assert_eq!((last.lovel, last.hivel), (96, 127));
+        assert_eq!((last.seq_length, last.seq_position), (4, 4));
+        assert_eq!(last.release, 0.3);
+        assert!(inst.approximations.is_empty(), "{:?}", inst.approximations);
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
+    }
+
+    #[test]
+    fn other_budgets_still_stop_parsing_beyond_8192_regions() {
+        use std::cell::Cell;
+        // 30 tokens per region: the token budget runs out in region 8,739.
+        let dense = format!("<region> sample=a.wav{}\n", " tune=1".repeat(28)).repeat(9_000);
+        let error = parse_sfz(&dense, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("token count"), "{error}");
+
+        // 480 retained path bytes per region: also exhausted at region 8,739.
+        let inherited = format!(
+            "<global> sample={}\n{}",
+            "p".repeat(480),
+            "<region> key=60\n".repeat(9_000)
+        );
+        let error = parse_sfz(&inherited, &mut |_| None).unwrap_err();
+        assert!(
+            error.to_string().contains("retained sample paths"),
+            "{error}"
+        );
+
+        // Cancellation is still polled while the last regions are finished.
+        let text = "<region> sample=a.wav key=60\n".repeat(8_448);
+        let calls = Cell::new(0_usize);
+        let count = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let inst = parse_sfz_cancellable(&text, &mut |_| Ok(None), &count).unwrap();
+        assert_eq!(inst.regions.len(), 8_448);
+        let allowed = calls.replace(0) - 10;
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > allowed
+        };
+        let error = parse_sfz_cancellable(&text, &mut |_| Ok(None), &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
     }
 
     #[test]
