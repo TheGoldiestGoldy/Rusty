@@ -102,8 +102,9 @@ A group can route through another group using its existing `group_id`. Each bus 
 An Audio track can select another channel's Pre FX, Post FX or Post Mixer
 signal. Pre FX is after source generation and upstream alignment. For a MIDI
 plug-in instrument it is the instrument's audio output. Post FX includes
-inserts before the fader and pan. The armed destination monitors the tap
-through its own channel, while recording reads the raw stereo tap. The
+inserts before the fader and pan. With MON on, the destination returns the
+tap through its own channel; live input inside a tapped track is included only
+while that track's own MON is on, while recording reads the raw stereo tap. The
 Master choice captures the clamped mix and uses its existing audible output.
 
 The graph orders tap edges alongside audio routes and compressor keys and

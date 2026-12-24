@@ -520,7 +520,10 @@ fn paint_input_meter(
     let meter_width = rect.width() * 0.44;
     let stacked = rect.width() < 170.0;
     let bar = if stacked {
-        Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 6.0), Vec2::new(rect.width(), 6.0))
+        {
+            let bar_height = (rect.height() - 13.0).clamp(4.0, 6.0);
+            Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - bar_height), Vec2::new(rect.width(), bar_height))
+        }
     } else {
         Rect::from_center_size(Pos2::new(rect.right() - meter_width * 0.5, rect.center().y),
             Vec2::new(meter_width, 7.0))
@@ -2576,9 +2579,9 @@ impl Studio {
                     let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(TRACK_HEADER_W - 62.0, 17.0));
+                            Vec2::new(TRACK_HEADER_W - 66.0, 17.0));
                         let monitor_rect = Rect::from_min_size(
-                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(32.0, 17.0));
+                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(36.0, 17.0));
                         let on = self.input_monitors.live(track);
                         if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
                             input_monitor_key(ui, "arrange-monitor", track, on, monitor_rect.size())

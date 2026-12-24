@@ -478,4 +478,61 @@ mod input_monitor_tests {
             fs::remove_dir_all(dir).unwrap();
         }
     }
+
+    /// Writes the owner's Queue 02 test song through the app's own save code.
+    #[test]
+    #[ignore = "writes a test project; set RUSTY_Q02_PROJECT_DIR"]
+    fn write_q02_test_project() {
+        let folder = PathBuf::from(std::env::var("RUSTY_Q02_PROJECT_DIR").unwrap());
+        let staging = std::env::temp_dir().join(format!("rusty-q02-{}", std::process::id()));
+        fs::create_dir_all(&staging).unwrap();
+        let wav = staging.join("Prior playback.wav");
+        // Eight bars at 120 bpm: one soft decaying note per beat, peak -18 dBFS.
+        let mut writer = hound::WavWriter::create(&wav, hound::WavSpec {
+            channels: 2, sample_rate: RATE, bits_per_sample: 24, sample_format: hound::SampleFormat::Int,
+        }).unwrap();
+        let beat = RATE as usize / 2;
+        for index in 0..32 * beat {
+            let hz = [220.0_f32, 261.63, 329.63, 392.0][index / beat % 4];
+            let at = (index % beat) as f32 / RATE as f32;
+            let level = 0.125 * (at * 400.0).min(1.0) * (-at * 7.0).exp() * (1.0 - at * 2.0);
+            let sample = (level * (std::f32::consts::TAU * hz * at).sin() * 8_388_607.0) as i32;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut studio = Studio::with_project(RATE, Studio::empty_project());
+        studio.view = View::Arrangement;
+        studio.project.name = "Q02 test".into();
+        studio.project.metronome_enabled = false;
+        studio.project.tracks.clear();
+        studio.add_audio_track();
+        let first = studio.next_id;
+        studio.next_id += 4;
+        let track = &mut studio.project.tracks[0];
+        track.name = "Prior playback".into();
+        for part in 0..4 { // Just over a minute.
+            let start = part as i64 * 32 * PPQ;
+            track.clips.push(printed_clip(first + part, wav.clone(), start, start + 32 * PPQ));
+        }
+        studio.decode_cached(&wav).unwrap();
+        let path = project_folder_target(&folder.join("Q02 test.rusty")).unwrap();
+        studio.start_save_with_media(path.clone(), true);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        fs::remove_dir_all(&staging).unwrap();
+
+        // Reopen without the staging folder, through the app's load code.
+        let mut reopened = Studio::with_project(RATE, Studio::empty_project());
+        assert!(reopened.open_project_for_viewing(path.clone()), "{:?}", reopened.error);
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        let track = &reopened.project.tracks[0];
+        assert!(!track.armed && track.record_input.is_none() && track.record_input_id.is_none());
+        assert_eq!(track.clips.len(), 4);
+        let sources = track_audio_sources(track);
+        let media = reopened.media.get(sources.iter().next().unwrap()).unwrap();
+        assert_eq!(media.frames(), 32 * beat as u64);
+        println!("wrote {}", path.display());
+    }
 }

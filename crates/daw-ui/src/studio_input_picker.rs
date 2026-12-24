@@ -378,7 +378,8 @@ impl TrackInputView {
 
     /// The other tracks recording from this track's input, if any.
     fn sharing(&self, devices: &[CaptureSource], occupants: &[InputOccupant]) -> Option<String> {
-        if self.tap.is_some() { return None; }
+        // An unarmed auto track has no input of its own yet, so it shares none.
+        if !occupants.iter().any(|occupant| occupant.track_id == self.track_id) { return None; }
         let source = select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices).ok()?;
         input_use_note(&source.id, self.channels.for_source(source.channels), occupants, Some(self.track_id))
     }
@@ -1088,6 +1089,10 @@ mod new_track_input_tests {
         for _ in 0..2 { studio.apply_track_action(TrackAction::AddAudio); }
         assert!(studio.pending_audio_add.is_none());
         assert_eq!(studio.project.tracks[0].record_input_id, None);
+        let occupants = studio.known_input_occupants();
+        let sharing: Vec<_> = studio.project.tracks.iter()
+            .map(|track| studio.track_input_view(track).sharing(&[air()], &occupants)).collect();
+        assert_eq!(sharing, [None, None, None]);
         let inputs: Vec<_> = studio.project.tracks[1..].iter()
             .map(|track| track.record_input_channels).collect();
         assert_eq!(inputs, [RecordInputChannels::Mono1, RecordInputChannels::Mono2]);

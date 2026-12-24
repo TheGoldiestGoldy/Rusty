@@ -1181,9 +1181,9 @@ impl Studio {
                             });
                         let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                         let meter_rect = Rect::from_min_size(header.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(header.width() - 60.0, 17.0));
+                            Vec2::new(header.width() - 64.0, 17.0));
                         let monitor_rect = Rect::from_min_size(
-                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(32.0, 17.0));
+                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(36.0, 17.0));
                         let on = self.input_monitors.live(track);
                         if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
                             input_monitor_key(ui, "session-monitor", track, on, monitor_rect.size())

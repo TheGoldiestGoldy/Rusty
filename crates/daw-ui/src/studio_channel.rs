@@ -483,7 +483,7 @@ impl Studio {
                     armed = track.armed;
                     monitored = self.input_monitors.live(track);
                     toggle_monitor = input_monitor_key(
-                        ui, "channel-monitor", track, monitored, Vec2::new(34.0, 20.0));
+                        ui, "channel-monitor", track, monitored, Vec2::new(36.0, 20.0));
                 }
                 if toggle_monitor {
                     self.toggle_input_monitor(track_id);

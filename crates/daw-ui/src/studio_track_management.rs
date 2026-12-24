@@ -623,7 +623,7 @@ impl Studio {
                                                 input_pick = Some((id, choice));
                                             }
                                             let on = self.input_monitors.live(track);
-                                            if input_monitor_key(ui, "mixer-monitor", track, on, Vec2::new(32.0, 18.0)) {
+                                            if input_monitor_key(ui, "mixer-monitor", track, on, Vec2::new(36.0, 20.0)) {
                                                 monitor_click = Some(id);
                                             }
                                         });
