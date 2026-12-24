@@ -65,6 +65,8 @@ struct PluginManager {
     /// `allowed` may start. `None` skips the check.
     folders: Option<Vec<PathBuf>>,
     allowed: BTreeSet<PathBuf>,
+    /// Bundles that a preset asked for and that need permission first.
+    refused: BTreeSet<PathBuf>,
     last_crashes: BTreeMap<PathBuf, String>,
     crash_counts: HashMap<PathBuf, u8>,
     scan_errors: BTreeMap<PathBuf, String>,
@@ -302,6 +304,8 @@ impl Studio {
             .chain(self.plugin_manager.blocked.keys())
             .chain(self.plugin_manager.scan_errors.keys())
             .chain(self.plugin_manager.last_crashes.keys())
+            .chain(&self.plugin_manager.allowed)
+            .chain(&self.plugin_manager.refused)
         {
             bundles.entry(key.clone()).or_insert_with(|| key.clone());
         }
@@ -342,6 +346,16 @@ impl Studio {
                 waiting.join(", ")
             )
         })
+    }
+
+    /// Why `bundle` cannot start. One that only needs permission is then
+    /// listed in the manager, where the user can give it.
+    fn refuse_unallowed_plugin(&mut self, bundle: &Path) -> Option<String> {
+        let reason = self.plugin_manager.blocked_reason(bundle)?.to_owned();
+        if self.plugin_manager.needs_permission(bundle) {
+            self.plugin_manager.refused.insert(PluginManager::key(bundle));
+        }
+        Some(reason)
     }
 
     fn allow_plugin_bundle(&mut self, path: &Path, allowed: bool) {
@@ -667,6 +681,12 @@ mod plugin_manager_tests {
         assert!(studio.live_plugin_errors.is_empty(), "the worker must not have been tried");
         studio.compiled_graph_with_plugins(PluginGraphMode::Offline, false).unwrap();
         assert!(studio.live_plugin_runtimes.is_empty(), "nor an export worker");
+
+        // A preset's plug-in is listed too, so it can be allowed.
+        let preset = root.join("Preset.clap");
+        fs::write(&preset, b"fixture").unwrap();
+        assert!(studio.refuse_unallowed_plugin(&preset).is_some());
+        assert!(studio.plugin_manager_bundles().contains_key(&PluginManager::key(&preset)));
 
         // Allowing it reaches the worker, which rejects this fixture.
         studio.allow_plugin_bundle(&bundle, true);

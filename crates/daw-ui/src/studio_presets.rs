@@ -1088,7 +1088,7 @@ impl Studio {
                 || !matches!(plugin_format(&insert.bundle), Some("CLAP" | "VST3" | "LV2"))
             {
                 missing = Some(format!("rack preset needs the plug-in {}", insert.bundle.display()));
-            } else if let Some(reason) = self.plugin_manager.blocked_reason(&insert.bundle) {
+            } else if let Some(reason) = self.refuse_unallowed_plugin(&insert.bundle) {
                 missing = Some(format!("rack preset plug-in {} is unavailable ({reason})", insert.bundle.display()));
             }
         });

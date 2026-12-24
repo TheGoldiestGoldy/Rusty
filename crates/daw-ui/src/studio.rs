@@ -5105,6 +5105,10 @@ impl Studio {
                 shown.push(' ');
                 shown.push_str(warning);
             }
+            if let Some(notice) = self.plugin_permission_notice() {
+                shown.push(' ');
+                shown.push_str(&notice);
+            }
             self.error = Some(shown);
             self.read_only = Some(reason);
         } else if !warnings.is_empty() {
