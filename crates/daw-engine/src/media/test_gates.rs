@@ -112,8 +112,16 @@ pub(crate) fn maybe_block_read_ahead() {
     }
 }
 
+/// Which output blocks a capture keeps.
+#[derive(Clone, Copy)]
+enum Keep {
+    Everything,
+    FromPlay,
+    Handover { samples_per_second: u32 },
+}
+
 pub struct OutputState {
-    from_play: bool,
+    keep: Keep,
     /// Total warp underruns after each captured block, with its end sample.
     pub(crate) underruns: Mutex<Vec<(usize, u32)>>,
     pub(crate) samples: Mutex<Vec<f32>>,
@@ -210,19 +218,34 @@ impl Drop for OutputCaptureGuard {
 /// Arm output capture for the next driver stream or graph replacement.
 /// Only that newly installed playback path records samples.
 pub fn arm_next_restart_output_capture(max_samples: usize) -> OutputCaptureGuard {
-    arm_capture(max_samples, false)
+    arm_capture(max_samples, Keep::Everything)
 }
 
 /// Like [`arm_next_restart_output_capture`], but records nothing until the
 /// engine plays. A new stream renders silence until the Play command arrives,
 /// and on a busy computer an unpaced output renders any amount of it.
 pub fn arm_next_restart_playing_capture(max_samples: usize) -> OutputCaptureGuard {
-    arm_capture(max_samples, true)
+    arm_capture(max_samples, Keep::FromPlay)
 }
 
-fn arm_capture(max_samples: usize, from_play: bool) -> OutputCaptureGuard {
+/// Like [`arm_next_restart_playing_capture`], for a handover between two
+/// sides of one stream. It also leaves out silent blocks while the engine is
+/// stopped, because the stream idles for as long as the next side takes to
+/// prepare; a fade after Stop is sound, so it is kept. And it holds the output
+/// to at most `samples_per_second`, as a sound card would: an unpaced output
+/// outruns the streaming reader on a busy computer, leaving holes, and runs
+/// past the end of the clip.
+pub fn arm_next_restart_handover_capture(
+    max_samples: usize,
+    samples_per_second: u32,
+) -> OutputCaptureGuard {
+    let keep = Keep::Handover { samples_per_second };
+    arm_capture(max_samples, keep)
+}
+
+fn arm_capture(max_samples: usize, keep: Keep) -> OutputCaptureGuard {
     let state = Arc::new(OutputState {
-        from_play,
+        keep,
         underruns: Mutex::new(Vec::new()),
         samples: Mutex::new(Vec::with_capacity(max_samples)),
         ready: Condvar::new(),
@@ -267,7 +290,23 @@ pub(crate) fn maybe_capture_output(
         .samples
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if state.from_play && !playing && samples.is_empty() {
+    let skip = match state.keep {
+        Keep::Everything => false,
+        Keep::FromPlay => !playing && samples.is_empty(),
+        Keep::Handover { .. } => {
+            !playing && (samples.is_empty() || data.iter().all(|sample| *sample == 0.0))
+        }
+    };
+    // Test capture only: the sleep stands in for the sound card's clock.
+    let pace = || {
+        if let Keep::Handover { samples_per_second } = state.keep {
+            let seconds = data.len() as f64 / f64::from(samples_per_second);
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+        }
+    };
+    if skip {
+        drop(samples);
+        pace();
         return;
     }
     let remaining = state.capacity.saturating_sub(samples.len());
@@ -281,8 +320,10 @@ pub(crate) fn maybe_capture_output(
             .push((samples.len(), warp_underrun_total()));
     }
     state.ready.notify_all();
-    if samples.len() >= state.capacity {
-        drop(samples);
+    let full = samples.len() >= state.capacity;
+    drop(samples);
+    pace();
+    if full {
         let mut slot = telemetry
             .test_output_capture
             .lock()

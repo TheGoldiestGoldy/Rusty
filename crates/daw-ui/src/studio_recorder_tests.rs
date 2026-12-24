@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::studio::test_cpu::BlockingClock;
 use daw_engine::driver::JackRoute;
 
 #[test]
@@ -6857,9 +6858,13 @@ fn closing_the_output_fades_the_sound_that_is_playing() {
     assert!(studio.playing, "{:?}", studio.error);
     assert!(capture.wait_samples(48_000, Duration::from_secs(5)));
 
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     studio.drop_all_drivers();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let closing = clock.elapsed();
+    assert!(
+        closing < Duration::from_secs(1),
+        "closing blocked: {closing:?}"
+    );
     let samples = capture.samples();
     assert!(
         samples.len() < 1 << 25,
@@ -10089,12 +10094,12 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         assert!(studio.recorder_is_finalizing());
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.recorder.is_some() {
-            let started = Instant::now();
+            let clock = BlockingClock::start();
             studio.poll_recording_input();
             assert!(
-                started.elapsed() < Duration::from_millis(300),
+                clock.elapsed() < Duration::from_millis(300),
                 "{tag}: recording publication blocked UI: {:?}",
-                started.elapsed()
+                clock.elapsed()
             );
             assert!(Instant::now() < deadline, "{tag}: finalization timed out");
             std::thread::sleep(Duration::from_millis(1));
@@ -10103,12 +10108,12 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         assert!(studio.publication_rebuild_job.is_some());
         let deadline = Instant::now() + Duration::from_secs(10);
         while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
-            let started = Instant::now();
+            let clock = BlockingClock::start();
             studio.poll_publication_live_rebuild();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
+                clock.elapsed() < Duration::from_millis(500),
                 "{tag}: live refresh prep blocked UI: {:?}",
-                started.elapsed()
+                clock.elapsed()
             );
             assert!(
                 Instant::now() < deadline,
@@ -10142,12 +10147,12 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         let gate = PrepGateGuard::media(&source, 1);
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.graph_compiles == before_compiles {
-            let started = Instant::now();
+            let clock = BlockingClock::start();
             studio.poll_publication_live_rebuild();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
+                clock.elapsed() < Duration::from_millis(500),
                 "{tag}: rejected live swap blocked UI: {:?}",
-                started.elapsed()
+                clock.elapsed()
             );
             assert!(
                 Instant::now() < deadline,
@@ -10205,12 +10210,12 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
         let compiles_after_reject = studio.graph_compiles;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
-            let started = Instant::now();
+            let clock = BlockingClock::start();
             studio.poll_publication_live_rebuild();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
+                clock.elapsed() < Duration::from_millis(500),
                 "{tag}: fallback media prep blocked UI: {:?}",
-                started.elapsed()
+                clock.elapsed()
             );
             assert!(
                 Instant::now() < deadline,
@@ -10262,12 +10267,12 @@ fn rejected_swap_deferred_restart_primes_streamed_warp_at_one_saved_map_origin()
             || studio.publication_rebuild_needed
             || studio.deferred_publication_refresh.is_some()
         {
-            let started = Instant::now();
+            let clock = BlockingClock::start();
             studio.poll_publication_live_rebuild();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
+                clock.elapsed() < Duration::from_millis(500),
                 "{tag}: deferred full restart blocked UI: {:?}",
-                started.elapsed()
+                clock.elapsed()
             );
             assert!(
                 Instant::now() < deadline,
@@ -10364,8 +10369,10 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
     let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "followed-origin-retry");
     studio.project.tempo_map = saved_map.clone();
     studio.history = ProjectHistory::new(&studio.project);
+    // Twenty seconds: the transport must not reach the end while the test is
+    // kept waiting.
     let source =
-        add_identifiable_streamed_clip(&mut studio, &dir.dir, rate, "followed-origin.wav", 120_000);
+        add_identifiable_streamed_clip(&mut studio, &dir.dir, rate, "followed-origin.wav", 960_000);
     studio.settings.media_budget_mb = 512;
     install_private_alsa_driver(&mut studio);
     studio.playhead_frame = saved_origin;
@@ -10413,9 +10420,9 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
     wait_for_publication_job(&mut studio, PublicationRebuildPurpose::FullRestart);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(clock.elapsed() < Duration::from_millis(300));
         assert!(Instant::now() < deadline, "fallback worker never blocked");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -10431,6 +10438,10 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
     assert!(
         origin_frame > saved_origin,
         "followed handover origin {origin_frame} did not advance past {saved_origin}"
+    );
+    assert!(
+        origin_frame < 960_000,
+        "the transport ran past the clip before the handover: {origin_frame}"
     );
     assert_eq!(job.expected_playhead, origin_frame);
     assert_eq!(studio.playhead_frame, origin_frame);
@@ -10452,9 +10463,9 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
         .is_some_and(|job| job.expected_budget_mb == 513)
         || !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire)
     {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(clock.elapsed() < Duration::from_millis(300));
         assert!(
             Instant::now() < deadline,
             "budget-invalidated restart never reprepaired: {:?} {}",
@@ -10486,9 +10497,9 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
     while streamed_test_playheads(&source).len() == previous_playheads
         || !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire)
     {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(clock.elapsed() < Duration::from_millis(300));
         assert!(
             Instant::now() < deadline,
             "project-invalidated restart never reprepaired: {:?} {}",
@@ -10514,16 +10525,26 @@ fn retried_followed_map_full_restart_keeps_original_saved_map_origin() {
         vec![origin_frame, origin_frame, origin_frame]
     );
 
-    let capture = daw_engine::media::test_gates::arm_next_restart_playing_capture(16_384);
+    let output_channels = studio
+        .parked_driver
+        .as_ref()
+        .unwrap()
+        .driver
+        .info()
+        .channels;
+    let capture = daw_engine::media::test_gates::arm_next_restart_handover_capture(
+        16_384,
+        rate * u32::from(output_channels),
+    );
     drop(gate);
     let deadline = Instant::now() + Duration::from_secs(10);
     while studio.publication_rebuild_job.is_some()
         || studio.deferred_publication_refresh.is_some()
         || studio.publication_rebuild_needed
     {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(clock.elapsed() < Duration::from_millis(500));
         assert!(
             Instant::now() < deadline,
             "retried full restart timed out: {:?} {}",
@@ -10573,11 +10594,25 @@ fn handover_stop_ack_preserves_exact_source_frame_continuity() {
         .unwrap_or_else(|error| error.into_inner());
     let rate = 48_000_u32;
     let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "handover-continuity");
-    let source =
-        add_identifiable_streamed_clip(&mut studio, &dir.dir, rate, "handover-ramp.wav", 100_000);
+    // The old side plays for as long as the test is kept waiting. Twenty
+    // seconds is far longer than that and keeps each frame's number below
+    // full scale.
+    const CLIP_FRAMES: usize = 960_000;
+    let source = add_identifiable_streamed_clip(
+        &mut studio,
+        &dir.dir,
+        rate,
+        "handover-ramp.wav",
+        CLIP_FRAMES,
+    );
     studio.settings.media_budget_mb = 512;
     install_private_alsa_driver(&mut studio);
-    let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(100_000);
+    // Room for both channels of the whole clip.
+    let output_channels = studio.driver.as_ref().unwrap().info().channels;
+    let capture = daw_engine::media::test_gates::arm_next_restart_handover_capture(
+        2 * CLIP_FRAMES,
+        rate * u32::from(output_channels),
+    );
     studio.playhead_frame = 0;
     studio.start_playback();
     assert!(studio.playing, "{:?}", studio.error);
@@ -10598,9 +10633,9 @@ fn handover_stop_ack_preserves_exact_source_frame_continuity() {
     wait_for_publication_job(&mut studio, PublicationRebuildPurpose::FullRestart);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(clock.elapsed() < Duration::from_millis(300));
         assert!(Instant::now() < deadline, "handover worker never blocked");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -10614,6 +10649,10 @@ fn handover_stop_ack_preserves_exact_source_frame_continuity() {
         .expect("handover origin");
     let origin_frame = origin.resolve(&studio.project.tempo_map, studio.sample_rate);
     assert!(origin_frame > 0);
+    assert!(
+        origin_frame < CLIP_FRAMES as u64,
+        "the transport ran past the clip before the handover: {origin_frame}"
+    );
     // Release the gated worker immediately so the parked stream stays
     // silent only briefly before the restarted playback resumes.
     drop(gate);
@@ -10622,9 +10661,9 @@ fn handover_stop_ack_preserves_exact_source_frame_continuity() {
         || studio.deferred_publication_refresh.is_some()
         || studio.publication_rebuild_needed
     {
-        let started = Instant::now();
+        let clock = BlockingClock::start();
         studio.poll_publication_live_rebuild();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(clock.elapsed() < Duration::from_millis(500));
         assert!(
             Instant::now() < deadline,
             "handover restart timed out: {:?} {}",
@@ -10649,12 +10688,23 @@ fn handover_stop_ack_preserves_exact_source_frame_continuity() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        capture.wait_samples(28_000, Duration::from_secs(5)),
-        "capture did not span both sides of the handover"
-    );
-    let samples = capture.samples();
     let channels = usize::from(driver.info().channels).max(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let samples = loop {
+        let samples = capture.samples();
+        let spans_both = samples.len() >= 28_000
+            && samples.chunks_exact(channels).rev().any(|frame| {
+                identifiable_frame(frame[0]).is_some_and(|index| index >= origin_frame + 4_096)
+            });
+        if spans_both {
+            break samples;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture did not span both sides of the handover"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let mut indices = Vec::new();
     // The stopped side fades its last level out over 5 ms. Those samples only
     // ever fall; a repeated piece of the source would rise.
