@@ -3888,7 +3888,7 @@ impl Studio {
                                 capture: Arc::clone(&self.pipewire.capture),
                                 channels: pipewire_track_channels(&self.pipewire, track),
                                 cursor: self.pipewire.capture.monitor().next_index(),
-                                fallback_cursor: monitor.next_index(),
+                                fallback_cursor: monitor.clocked_cursor(self.buffer_frames),
                                 fallback: monitor,
                             }
                         } else {

@@ -220,4 +220,41 @@ mod tests {
             );
         }
     }
+
+    /// Without a PipeWire stream, capture runs on its own device clock.
+    #[cfg(feature = "native-pipewire")]
+    #[test]
+    fn pipewire_fallback_follows_the_capture_clock() {
+        use crate::{driver_pipewire::PipeWireCapture, graph::Source};
+        use std::sync::Arc;
+
+        for ppm in [-1000_i64, 1000] {
+            let ring = Arc::new(RecordingMonitor::new());
+            let mut source = Source::PipeWireInput {
+                capture: Arc::new(PipeWireCapture::default()),
+                channels: None,
+                cursor: 0,
+                fallback_cursor: ring.clocked_cursor(128),
+                fallback: Arc::clone(&ring),
+            };
+            let mut captured = 0;
+            for block in 0..8000 {
+                let expected = 256 + (block + 1) * 128 * (1_000_000 + ppm) / 1_000_000;
+                while captured < expected {
+                    captured += 1;
+                    // Each sample carries its own capture time.
+                    ring.write(StereoFrame {
+                        left: captured as f32,
+                        right: captured as f32,
+                    });
+                }
+                for _ in 0..128 {
+                    let heard = source.sample(0, 48_000).left;
+                    assert!(heard > 0.0, "{ppm} ppm: gap at block {block}");
+                    let latency = captured as f32 - heard;
+                    assert!(latency < 512.0, "{ppm} ppm: {latency} at block {block}");
+                }
+            }
+        }
+    }
 }
