@@ -71,14 +71,20 @@ pub(super) struct PluginManager {
     pub(super) refused: BTreeSet<PathBuf>,
     last_crashes: BTreeMap<PathBuf, String>,
     crash_counts: HashMap<PathBuf, u8>,
+    /// Failures of workers that had limits, and the blocks they led to. The
+    /// limits may be the cause, so these end when the choice changes and are
+    /// never saved.
+    limited_crash_counts: HashMap<PathBuf, u8>,
+    limited_blocks: BTreeSet<PathBuf>,
     pub(super) scan_errors: BTreeMap<PathBuf, String>,
     pub(super) scanned_classes: BTreeMap<PathBuf, Vec<PluginClass>>,
-    rebuild_pending: bool,
+    pub(super) rebuild_pending: bool,
     persist_pending: bool,
 }
 
 impl PluginManager {
     pub(super) fn load(config_dir: Option<&Path>) -> Self {
+        load_plugin_limits(config_dir);
         Self::load_for(config_dir, home_directory().as_deref())
     }
 
@@ -109,7 +115,12 @@ impl PluginManager {
 
     pub(super) fn save(&self, config_dir: Option<&Path>) -> Result<(), String> {
         let Some(dir) = config_dir else { return Ok(()) };
-        let bytes = serde_json::to_vec_pretty(&(&self.disabled, &self.blocked))
+        let blocked: BTreeMap<_, _> = self
+            .blocked
+            .iter()
+            .filter(|(key, _)| !self.limited_blocks.contains(*key))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&(&self.disabled, &blocked))
             .map_err(|error| error.to_string())?;
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         atomic_save_project(&dir.join(PLUGIN_POLICY_PREF), &bytes)
@@ -206,6 +217,9 @@ impl PluginManager {
     }
 
     pub(super) fn blocked_reason(&self, path: &Path) -> Option<&str> {
+        if let Some(reason) = plugin_limits_problem() {
+            return Some(reason);
+        }
         if self.needs_permission(path) {
             return Some(PLUGIN_NOT_ALLOWED);
         }
@@ -221,12 +235,35 @@ impl PluginManager {
     }
 
     /// Report once per failed worker, not once per missed audio block.
-    pub(super) fn record_crash(&mut self, path: &Path, reason: &str, during_scan: bool) -> bool {
+    /// `limited` says whether that worker ran with limits.
+    pub(super) fn record_crash(
+        &mut self,
+        path: &Path,
+        reason: &str,
+        during_scan: bool,
+        limited: bool,
+    ) -> bool {
         let key = Self::key(path);
         self.last_crashes.insert(key.clone(), reason.to_owned());
-        let count = self.crash_counts.entry(key.clone()).or_default();
+        if limited && !plugin_limits_on() {
+            // The limits it ran with are gone, and so is what it showed.
+            return false;
+        }
+        let counts = if limited {
+            &mut self.limited_crash_counts
+        } else {
+            &mut self.crash_counts
+        };
+        let count = counts.entry(key.clone()).or_default();
         *count = count.saturating_add(1);
-        if !self.blocked.contains_key(&key) && (during_scan || *count >= PLUGIN_CRASH_LIMIT) {
+        let blocked =
+            self.blocked.contains_key(&key) && (limited || !self.limited_blocks.contains(&key));
+        if !blocked && (during_scan || *count >= PLUGIN_CRASH_LIMIT) {
+            if limited {
+                self.limited_blocks.insert(key.clone());
+            } else {
+                self.limited_blocks.remove(&key);
+            }
             let reason = if during_scan {
                 format!("blocked after an inspection worker failure. {reason}")
             } else {
@@ -246,13 +283,24 @@ impl PluginManager {
         failure: &PluginActivationFailure,
     ) {
         if let Some(reason) = &failure.worker_crash {
-            self.record_crash(path, reason, false);
+            self.record_crash(path, reason, false, plugin_limits_on());
+        }
+    }
+
+    /// The choice about limits changed: what failed with them may work now.
+    pub(super) fn forget_limited_failures(&mut self) {
+        self.limited_crash_counts.clear();
+        for key in std::mem::take(&mut self.limited_blocks) {
+            self.blocked.remove(&key);
+            self.scan_errors.remove(&key);
         }
     }
 
     fn reset_blocklist(&mut self) {
         self.blocked.clear();
         self.crash_counts.clear();
+        self.limited_crash_counts.clear();
+        self.limited_blocks.clear();
         self.rebuild_pending = true;
     }
 }
@@ -420,7 +468,7 @@ impl Studio {
                 runtime.failure_reported = true;
                 if self
                     .plugin_manager
-                    .record_crash(&runtime.bundle, reason, false)
+                    .record_crash(&runtime.bundle, reason, false, runtime.limited)
                 {
                     policy_changed = true;
                     self.status = format!(
@@ -507,6 +555,8 @@ impl Studio {
             .default_width(630.0)
             .open(&mut open)
             .show(ctx, |ui| {
+                self.plugin_limits_row(ui);
+                ui.separator();
                 let bundles = self.plugin_manager_bundles();
                 if bundles.is_empty() {
                     ui.weak("no plug-in bundles found. use plug-ins > rescan plug-ins to search again.");
@@ -579,7 +629,7 @@ impl Studio {
                         let waiting = self.plugin_manager.needs_permission(bundle);
                         if (waiting || self.plugin_manager.allowed.contains(selected))
                             && ui.add_enabled(editable, egui::Button::new(if waiting { "allow" } else { "stop allowing" }))
-                                .help("ALLOW", "this bundle is outside your plug-in folders. a plug-in runs with full access to your files, so allow it only if you trust where it came from.")
+                                .help("ALLOW", "this bundle is outside your plug-in folders. a plug-in can reach your files, also with limits on, so allow it only if you trust where it came from.")
                                 .clicked()
                         {
                             set_allowed = Some((bundle.clone(), waiting));

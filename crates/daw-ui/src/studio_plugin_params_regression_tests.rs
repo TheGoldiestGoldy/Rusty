@@ -516,6 +516,7 @@ impl SearchCards {
                 bundle: insert.bundle,
                 failure: Arc::default(),
                 failure_reported: false,
+                limited: false,
                 track,
                 slot: index,
                 rack_uid: None,
