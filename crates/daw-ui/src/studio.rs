@@ -5500,15 +5500,19 @@ impl Studio {
         } else {
             self.open_file_window(
                 &[
-                    "--question",
+                    "--list",
                     "--title=save rusty project",
-                    "--text=copy referenced media into this project's media folder?",
-                    "--ok-label=copy media",
-                    "--cancel-label=keep external links",
+                    "--width=500",
+                    "--height=220",
+                    "--text=choose how to save referenced media",
+                    "--column=media handling",
+                    "--print-column=1",
+                    "--ok-label=save",
+                    "--cancel-label=cancel",
+                    COPY_MEDIA_CHOICE,
+                    KEEP_EXTERNAL_LINKS_CHOICE,
                 ],
-                |studio, answer| {
-                    studio.save_project_to(path, Some(matches!(answer, Answer::Confirmed(_))));
-                },
+                |studio, answer| studio.finish_copy_media_choice(path, answer),
             );
         }
     }
