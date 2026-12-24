@@ -464,7 +464,7 @@ class CreatorHandler(BaseHTTPRequestHandler):
         if content_type.startswith("text/html"):
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
         if download_name:
-            # The name comes from a manifest on disk; keep it out of header syntax.
+            # result() already validates the manifest; keep header syntax out here too.
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", download_name)
             self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
         if status == 206:

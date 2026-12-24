@@ -21,7 +21,7 @@ Safety rules this tool keeps:
   licence evidence (a file in the download or archive.org's metadata) agrees.
   NC or ND wording anywhere in that evidence rejects it.
 - Downloads resume from a .part file. Each archive's SHA-256 is checked
-  against the upstream checksum where one is published and then pinned in
+  against the upstream SHA-1 where one is published and then pinned in
   sources.lock.json; a later mismatch is an error, never a silent update.
 - Nothing is uploaded anywhere.
 """
@@ -72,8 +72,8 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def sha1_file(path: Path) -> str:  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is pinned
-    h = hashlib.sha1()  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is pinned
+def sha1_file(path: Path) -> str:  # DevSkim: ignore DS126858 - only checksum the publisher offers; SHA-256 is pinned after the first download
+    h = hashlib.sha1()  # DevSkim: ignore DS126858 - only checksum the publisher offers; SHA-256 is pinned after the first download
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
@@ -244,9 +244,9 @@ def fetch_source(src: dict, work: Path, lock: Lock, budget: int) -> Path:
             download(fetch["url"], archive, fetch.get("size"))
         log(f"{src['id']}: verifying {name}")
         digest = sha256_file(archive)
-        if fetch.get("sha1") and sha1_file(archive) != fetch["sha1"]:  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is pinned
+        if fetch.get("sha1") and sha1_file(archive) != fetch["sha1"]:  # DevSkim: ignore DS126858 - only checksum the publisher offers; SHA-256 is pinned after the first download
             archive.rename(archive.with_suffix(".bad"))
-            raise SystemExit(f"{src['id']}: SHA-1 does not match upstream metadata")  # DevSkim: ignore DS126858 - upstream metadata only; SHA-256 is pinned
+            raise SystemExit(f"{src['id']}: SHA-1 does not match upstream metadata")  # DevSkim: ignore DS126858 - only checksum the publisher offers; SHA-256 is pinned after the first download
         pinned = fetch.get("sha256") or lock.data.get(src["id"], {}).get("sha256")
         if pinned and pinned != digest:
             raise SystemExit(f"{src['id']}: SHA-256 {digest} differs from pinned {pinned}")
