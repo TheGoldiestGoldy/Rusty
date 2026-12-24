@@ -287,6 +287,17 @@ impl Studio {
     /// must fall back to a full restart.
     pub(super) fn live_rebuild(&mut self) -> bool {
         self.observe_clock_adoption();
+        // The old graph keeps playing while new plug-ins start.
+        if self.playing
+            && self.playback_view == View::Arrangement
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.external_clock.pending.is_none()
+            && self.driver.is_some()
+            && !self.plugins_ready(StartRequest::Rebuild)
+        {
+            return true;
+        }
         self.live_rebuild_after_clock_observed()
     }
 
@@ -1429,6 +1440,14 @@ impl Studio {
     }
 
     pub(super) fn poll_publication_live_rebuild(&mut self) {
+        if !self.publication_plugins_ready() {
+            return;
+        }
+        // Whatever this starts must happen now, with the media just prepared.
+        self.with_plugins_in_place(Self::poll_publication_job);
+    }
+
+    fn poll_publication_job(&mut self) {
         self.flush_deferred_retirements();
         self.observe_clock_adoption();
         if !self.poll_driver_handover() {

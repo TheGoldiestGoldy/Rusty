@@ -459,13 +459,14 @@ impl SearchCards {
         cards
     }
 
-    /// Give every insert a running stand-in worker at its present index, as a
-    /// graph rebuild does.
+    /// Give every insert a running stand-in worker, as a graph rebuild does.
+    /// A rebuild also gives every insert its own uid first.
     fn connect(&mut self) {
+        self.studio.project.ensure_insert_uids();
         self.studio.live_plugin_runtimes.clear();
-        self.studio.live_clap_controls.clear();
+        self.studio.live_plugin_controls.clear();
         self.bridges.clear();
-        let slots: Vec<(u64, usize, PathBuf)> = self
+        let slots: Vec<(u64, usize, ClapLiveInsert)> = self
             .studio
             .project
             .tracks
@@ -475,10 +476,10 @@ impl SearchCards {
                     .live_inserts
                     .iter()
                     .enumerate()
-                    .map(|(index, insert)| (track.id, index, insert.bundle.clone()))
+                    .map(|(index, insert)| (track.id, index, insert.clone()))
             })
             .collect();
-        for (track, index, bundle) in slots {
+        for (track, index, insert) in slots {
             let (effect, _worker) = live_plugin_pair();
             let control = effect.control();
             control.load_params(
@@ -502,12 +503,17 @@ impl SearchCards {
                     let _ = stopped.recv();
                 }),
                 missed_blocks: effect.missed_counter(),
-                class_id: "test".into(),
+                class_id: insert.class_id.clone(),
+                uid: insert.uid,
+                asked_class: insert.class_id,
+                continues: Default::default(),
+                hand_set: std::cell::RefCell::new(HandSet::new(&control)),
                 control,
                 adoption_key: self.next_key,
+                identity: 0,
                 bridge_delay_blocks: 1,
                 pid: Arc::default(),
-                bundle,
+                bundle: insert.bundle,
                 failure: Arc::default(),
                 failure_reported: false,
                 track,
@@ -519,7 +525,7 @@ impl SearchCards {
             self.next_key += 1;
             Studio::register_live_insert(
                 &mut self.studio.live_plugin_runtimes,
-                &mut self.studio.live_clap_controls,
+                &mut self.studio.live_plugin_controls,
                 track,
                 index,
                 runtime,
@@ -646,8 +652,17 @@ fn param_search_separates_equal_uids_on_different_tracks() {
 
 #[test]
 fn param_search_normalizes_missing_and_duplicate_uids_before_keying() {
-    let mut cards = SearchCards::new(&[(1, &[0, 0, 33, 33])]);
+    let mut cards = SearchCards::new(&[(1, &[11])]);
     let all = [(1, 0), (1, 1), (1, 2), (1, 3)];
+    // Without a rebuild in between, the search key itself must be unique.
+    cards.studio.project = search_project("search", &[(1, &[0, 0, 33, 33])]);
+    let keys: Vec<u64> = all
+        .iter()
+        .map(|&(track, index)| cards.studio.param_search_uid(track, index).unwrap())
+        .collect();
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 4, "{keys:?}");
+    assert!(!keys.contains(&0));
+    cards.connect();
     cards.type_into(&all, (1, 0), "thresh");
     assert_eq!(
         cards.frame(&all, Vec::new()),

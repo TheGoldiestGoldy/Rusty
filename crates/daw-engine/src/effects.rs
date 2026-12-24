@@ -288,14 +288,21 @@ impl EffectRack {
         self.units.iter().map(|unit| unit.unit.latency()).sum()
     }
 
-    /// Upper bound on the latency variation when existing native Flangers
-    /// switch normal/through-zero mode in a live graph replacement.
-    pub(crate) fn flanger_transition_frames(&self, sample_rate: u32) -> usize {
+    /// Current and maximum fixed latency of existing native Flangers. The
+    /// remaining rack latency is invariant under their mode toggles.
+    pub(crate) fn flanger_latency_bounds(&self, sample_rate: u32) -> (usize, usize) {
+        let reference = crate::beat_effects::flanger_reference_frames(sample_rate);
         self.units
             .iter()
-            .filter(|unit| matches!(&unit.unit, EffectUnit::Flanger(_)))
-            .count()
-            .saturating_mul(crate::beat_effects::flanger_reference_frames(sample_rate))
+            .fold((0_usize, 0_usize), |(active, maximum), unit| {
+                match &unit.unit {
+                    EffectUnit::Flanger(flanger) => (
+                        active.saturating_add(flanger.latency()),
+                        maximum.saturating_add(reference),
+                    ),
+                    _ => (active, maximum),
+                }
+            })
     }
 
     /// Connect an already-created, isolated CLAP realtime bridge after the

@@ -322,6 +322,16 @@ use studio_plugin_manager::*;
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;
 
+#[path = "studio_plugin_hand_set.rs"]
+mod studio_plugin_hand_set;
+use studio_plugin_hand_set::*;
+
+#[path = "studio_plugin_start.rs"]
+mod studio_plugin_start;
+use studio_plugin_start::{
+    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+};
+
 #[path = "studio_live_plugins.rs"]
 mod studio_live_plugins;
 pub(crate) use studio_live_plugins::*;
@@ -933,17 +943,17 @@ pub struct Studio {
     effect_params: HashMap<(u64, u64), Arc<daw_engine::EffectParams>>,
     /// Audio graphs compiled so far (live-edit tests and measurements).
     graph_compiles: u64,
-    live_plugin_errors: HashMap<(u64, usize), String>,
+    /// Why an insert has no worker, by track and insert uid.
+    live_plugin_errors: HashMap<(u64, u64), String>,
     /// Running live worker registries by adoption key. An edit whose insert
     /// identity is unchanged re-registers the same entry, and the engine
     /// moves the running effect into the new graph at the live swap, so the
     /// worker process and bridge survive the edit.
     live_plugin_runtimes: HashMap<u64, LivePluginRuntime>,
-    /// Which adoption key serves a track's insert slot, for state capture
-    /// and parameter access. The audio callback never touches these maps.
-    live_clap_controls: HashMap<(u64, usize), u64>,
-    /// Persistent child UID selects the primary rack worker for state capture.
-    live_rack_plugin_controls: HashMap<(u64, u64), u64>,
+    /// Which adoption key serves an insert, in the chain or in a rack, by
+    /// track and insert uid. Read it through `running_insert`: it describes
+    /// the last compile, not the project. The audio callback never touches it.
+    live_plugin_controls: HashMap<(u64, u64), u64>,
     /// Adoption keys whose live swap was sent but not yet confirmed. Once
     /// the swap lands, an entry whose bridge died respawns on the next
     /// rebuild instead of leaving the insert dry.
@@ -951,6 +961,8 @@ pub struct Studio {
     /// Adoption keys planned by the compile in flight; committed to
     /// `pending_live_adoptions` only when the live swap is accepted.
     planned_live_adoptions: Vec<u64>,
+    /// Plug-in workers started ahead of a compile.
+    plugin_starts: PluginStarts,
     hover_help: HoverHelp,
     oled: OledState,
     top_bar_left_end: f32,
@@ -2009,10 +2021,10 @@ impl Studio {
             graph_compiles: 0,
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
-            live_clap_controls: HashMap::new(),
-            live_rack_plugin_controls: HashMap::new(),
+            live_plugin_controls: HashMap::new(),
             pending_live_adoptions: Vec::new(),
             planned_live_adoptions: Vec::new(),
+            plugin_starts: PluginStarts::default(),
             hover_help: HoverHelp::default(),
             oled: OledState::default(),
             top_bar_left_end: 0.0,
@@ -2808,9 +2820,13 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.with_playback_tempo_map(|studio| {
+        let compiled = self.with_playback_tempo_map(|studio| {
             studio.compiled_export_routing(plugin_mode, allow_adoption, None)
-        })
+        });
+        if plugin_mode == PluginGraphMode::Realtime {
+            self.plugin_starts.compiled();
+        }
+        compiled
     }
 
     fn compiled_export_routing(
@@ -2947,13 +2963,15 @@ impl Studio {
         if enable_plugins {
             self.live_plugin_errors.clear();
             if plugin_mode == PluginGraphMode::Realtime {
+                self.plugin_starts
+                    .kept
+                    .keep(&self.live_plugin_runtimes, &self.live_plugin_controls);
                 previous_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
                 self.live_plugin_runtimes = HashMap::new();
             } else {
                 self.live_plugin_runtimes.clear();
             }
-            self.live_clap_controls.clear();
-            self.live_rack_plugin_controls.clear();
+            self.live_plugin_controls.clear();
         }
         if enable_live {
             self.soundfont_handles.clear();
@@ -3062,10 +3080,11 @@ impl Studio {
                         adopt,
                         primary: true,
                         keys: &mut rack_key_routes,
+                        warm: &mut self.plugin_starts,
                         planned: &mut self.planned_live_adoptions,
                         previous: &mut previous_runtimes,
                         runtimes: &mut self.live_plugin_runtimes,
-                        controls: &mut self.live_rack_plugin_controls,
+                        controls: &mut self.live_plugin_controls,
                         manager: &mut self.plugin_manager,
                         error: &mut self.error,
                     },
@@ -3101,6 +3120,7 @@ impl Studio {
                         )
                     } else {
                         Self::prepare_live_insert(
+                            &mut self.plugin_starts,
                             &mut previous_runtimes,
                             insert,
                             group.id,
@@ -3116,7 +3136,7 @@ impl Studio {
                             latency += effect.declared_latency_samples();
                             Self::register_live_insert(
                                 &mut self.live_plugin_runtimes,
-                                &mut self.live_clap_controls,
+                                &mut self.live_plugin_controls,
                                 group.id,
                                 index,
                                 runtime,
@@ -3140,7 +3160,7 @@ impl Studio {
                             self.plugin_manager
                                 .record_activation_failure(&insert.bundle, &err);
                             self.live_plugin_errors
-                                .insert((group.id, index), err.message);
+                                .insert((group.id, insert.uid), err.message);
                         }
                     }
                 }
@@ -3363,10 +3383,11 @@ impl Studio {
                                 adopt,
                                 primary,
                                 keys: &mut rack_key_routes,
+                                warm: &mut self.plugin_starts,
                                 planned: &mut self.planned_live_adoptions,
                                 previous: &mut previous_runtimes,
                                 runtimes: &mut self.live_plugin_runtimes,
-                                controls: &mut self.live_rack_plugin_controls,
+                                controls: &mut self.live_plugin_controls,
                                 manager: &mut self.plugin_manager,
                                 error: &mut self.error,
                             });
@@ -3493,6 +3514,7 @@ impl Studio {
                                 )
                             } else {
                                 Self::prepare_live_insert(
+                                    &mut self.plugin_starts,
                                     &mut previous_runtimes,
                                     insert,
                                     track.id,
@@ -3514,7 +3536,7 @@ impl Studio {
                                     // same saved state independently.
                                     Self::register_live_insert(
                                         &mut self.live_plugin_runtimes,
-                                        &mut self.live_clap_controls,
+                                        &mut self.live_plugin_controls,
                                         track.id,
                                         index,
                                         runtime,
@@ -3534,7 +3556,7 @@ impl Studio {
                                     self.plugin_manager
                                         .record_activation_failure(&insert.bundle, &err);
                                     self.live_plugin_errors
-                                        .insert((track.id, index), err.message);
+                                        .insert((track.id, insert.uid), err.message);
                                 }
                             }
                         }
@@ -3558,6 +3580,7 @@ impl Studio {
                                     )
                                 } else {
                                     Self::prepare_live_insert(
+                                        &mut self.plugin_starts,
                                         &mut previous_runtimes,
                                         insert,
                                         track.id,
@@ -3573,7 +3596,7 @@ impl Studio {
                                         spec.latency_samples += effect.declared_latency_samples();
                                         Self::register_live_insert(
                                             &mut self.live_plugin_runtimes,
-                                            &mut self.live_clap_controls,
+                                            &mut self.live_plugin_controls,
                                             track.id,
                                             index,
                                             runtime,
@@ -3599,7 +3622,7 @@ impl Studio {
                                         self.plugin_manager
                                             .record_activation_failure(&insert.bundle, &err);
                                         self.live_plugin_errors
-                                            .insert((track.id, index), err.message);
+                                            .insert((track.id, insert.uid), err.message);
                                     }
                                 }
                             }
@@ -3733,6 +3756,7 @@ impl Studio {
                                 )
                             } else {
                                 Self::prepare_live_insert(
+                                    &mut self.plugin_starts,
                                     &mut previous_runtimes,
                                     insert,
                                     track.id,
@@ -3748,7 +3772,7 @@ impl Studio {
                                     bus.latency_samples += effect.declared_latency_samples();
                                     Self::register_live_insert(
                                         &mut self.live_plugin_runtimes,
-                                        &mut self.live_clap_controls,
+                                        &mut self.live_plugin_controls,
                                         track.id,
                                         index,
                                         runtime,
@@ -3772,7 +3796,7 @@ impl Studio {
                                     self.plugin_manager
                                         .record_activation_failure(&insert.bundle, &err);
                                     self.live_plugin_errors
-                                        .insert((track.id, index), err.message);
+                                        .insert((track.id, insert.uid), err.message);
                                 }
                             }
                         }
@@ -3799,10 +3823,11 @@ impl Studio {
                                     adopt,
                                     primary: true,
                                     keys: &mut rack_key_routes,
+                                    warm: &mut self.plugin_starts,
                                     planned: &mut self.planned_live_adoptions,
                                     previous: &mut previous_runtimes,
                                     runtimes: &mut self.live_plugin_runtimes,
-                                    controls: &mut self.live_rack_plugin_controls,
+                                    controls: &mut self.live_plugin_controls,
                                     manager: &mut self.plugin_manager,
                                     error: &mut self.error,
                                 },
@@ -4781,6 +4806,16 @@ impl Studio {
                 }
             }
         }
+        // Recordings and publication have waited for their plug-ins already.
+        if publication_opening_rate.is_none()
+            && recording.is_none()
+            && capture.is_none()
+            && !record_performance
+            && !self.plugins_ready(StartRequest::Play { view: self.view })
+        {
+            self.playing = false;
+            return;
+        }
         let compiled = self.compiled_graph();
         let Some(mut graph) = self.apply_error(compiled) else {
             self.playing = false;
@@ -4927,6 +4962,7 @@ impl Studio {
     }
 
     fn pause_playback(&mut self) {
+        self.cancel_plugin_starts("playback was paused while plug-ins started");
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -4974,6 +5010,11 @@ impl Studio {
     /// the outgoing monitor graph could create a media transport that the
     /// replacement then retires without ownership.
     fn stop_playback_inner(&mut self, restart_monitor: bool) {
+        self.cancel_plugin_starts(if restart_monitor {
+            "playback was stopped while plug-ins started"
+        } else {
+            "the project changed while plug-ins started"
+        });
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -5316,14 +5357,17 @@ impl Studio {
         for key in pending {
             match self.live_plugin_runtimes.get(&key) {
                 Some(runtime) if !runtime.bridge.is_finished() => {}
-                Some(runtime) => lost.push((key, runtime.track, runtime.slot, runtime.rack_uid)),
+                Some(runtime) => lost.push((key, runtime.track, runtime.uid, runtime.rack_uid)),
                 None => {}
             }
         }
         if lost.is_empty() {
             return;
         }
-        for &(key, track, slot, rack_uid) in &lost {
+        self.plugin_starts
+            .kept
+            .keep(&self.live_plugin_runtimes, &self.live_plugin_controls);
+        for &(key, track, insert, rack_uid) in &lost {
             self.live_plugin_runtimes.remove(&key);
             if let Some(uid) = rack_uid {
                 self.error = Some(format!(
@@ -5332,17 +5376,17 @@ impl Studio {
                 continue;
             }
             self.live_plugin_errors
-                .entry((track, slot))
+                .entry((track, insert))
                 .or_insert_with(|| "lost the running plug-in worker during the edit".into());
         }
         self.fx_rebuild_pending = true;
     }
 
     /// Track one running live worker by its adoption key and record which
-    /// key serves the insert slot for state capture (`keep_control`).
+    /// key serves the insert for state capture (`keep_control`).
     fn register_live_insert(
         runtimes: &mut HashMap<u64, LivePluginRuntime>,
-        controls: &mut HashMap<(u64, usize), u64>,
+        controls: &mut HashMap<(u64, u64), u64>,
         track: u64,
         index: usize,
         mut runtime: LivePluginRuntime,
@@ -5350,10 +5394,10 @@ impl Studio {
     ) {
         runtime.track = track;
         runtime.slot = index;
-        let key = runtime.adoption_key;
+        let (key, uid) = (runtime.adoption_key, runtime.uid);
         runtimes.insert(key, runtime);
         if keep_control {
-            controls.insert((track, index), key);
+            controls.insert((track, uid), key);
         }
     }
 
@@ -5369,7 +5413,7 @@ impl Studio {
     ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
     {
         let (mut effect, control, mut runtime) = prepare_offline_plugin(insert, rate, instrument)?;
-        let key = live_adoption_key(insert, track, index, node_id, rate);
+        let key = live_adoption_key(insert, track, index, node_id, instrument, rate);
         effect.set_runtime_key(key);
         runtime.adoption_key = key;
         Ok((effect, control, runtime))
@@ -5383,6 +5427,7 @@ impl Studio {
     /// running effect into the new graph. Control thread only.
     #[allow(clippy::too_many_arguments)]
     fn prepare_live_insert(
+        warm: &mut PluginStarts,
         previous: &mut HashMap<u64, LivePluginRuntime>,
         insert: &ClapLiveInsert,
         track: u64,
@@ -5393,11 +5438,14 @@ impl Studio {
         adopt: bool,
     ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
     {
-        let key = live_adoption_key(insert, track, index, node_id, rate);
-        Self::prepare_live_insert_with_key(previous, insert, key, instrument, rate, adopt)
+        let key = live_adoption_key(insert, track, index, node_id, instrument, rate);
+        let identity = plugin_identity(insert, track, Some(index), instrument, rate);
+        let warm = (warm, track, identity);
+        Self::prepare_live_insert_with_key(warm, previous, insert, key, instrument, rate, adopt)
     }
 
     fn prepare_live_insert_with_key(
+        (warm, track, identity): (&mut PluginStarts, u64, u64),
         previous: &mut HashMap<u64, LivePluginRuntime>,
         insert: &ClapLiveInsert,
         key: u64,
@@ -5411,6 +5459,7 @@ impl Studio {
             && !runtime.bridge.is_finished()
         {
             let control = runtime.control.clone();
+            runtime.continues.replace(insert.state.clone());
             return Ok((
                 live_adoption_placeholder(
                     key,
@@ -5422,43 +5471,40 @@ impl Studio {
                 runtime,
             ));
         }
-        let (mut effect, control, mut runtime) =
-            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)?;
+        let started = warm.take(identity, insert).unwrap_or_else(|| {
+            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)
+        });
+        let (mut effect, control, mut runtime) = started?;
+        runtime.identity = identity;
+        runtime.continues.replace(insert.state.clone());
+        runtime.hand_over(warm.kept.values(track, insert));
         effect.set_runtime_key(key);
         runtime.adoption_key = key;
         Ok((effect, control, runtime))
     }
 
     fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
-        if self.driver.is_none() {
-            return;
+        if self.driver.is_some() {
+            self.capture_running_plugin_states(track_filter);
         }
+    }
+
+    fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
+        let callback = self.running_callback();
         for track in &mut self.project.tracks {
             if track_filter.is_some_and(|id| id != track.id) {
                 continue;
             }
-            let name = track.name.clone();
-            let mut capture = |insert: &mut ClapLiveInsert, key: Option<&u64>| {
-                if !insert.enabled {
-                    return;
-                }
-                if let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key))
-                    && let Err(error) = capture_running_insert(insert, rate, runtime)
-                {
-                    warnings.push(format!("{name}: kept previous plug-in state ({error})"));
-                }
-            };
-            for (index, insert) in track.live_inserts.iter_mut().enumerate() {
-                capture(insert, self.live_clap_controls.get(&(track.id, index)));
-            }
-            for rack in &mut track.racks {
-                rack.visit_plugins_mut(&mut |insert, _instrument| {
-                    let key = self.live_rack_plugin_controls.get(&(track.id, insert.uid));
-                    capture(insert, key);
-                });
-            }
+            warnings.extend(capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                },
+            ));
         }
         if !warnings.is_empty() {
             self.error = Some(warnings.join("; "));
@@ -5880,8 +5926,8 @@ impl Studio {
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
-        self.live_clap_controls.clear();
-        self.live_rack_plugin_controls.clear();
+        self.live_plugin_controls.clear();
+        self.plugin_starts.kept.clear();
         self.pending_live_adoptions.clear();
         self.planned_live_adoptions.clear();
         self.media = media;
@@ -6667,6 +6713,7 @@ impl Studio {
             self.poll_recording_input();
         }
         self.poll_publication_live_rebuild();
+        self.poll_plugin_starts(ctx);
         self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()

@@ -4138,12 +4138,12 @@ impl Studio {
                         self.seek_to_frame(0);
                     }
                     if !self.playing {
-                        self.start_playback();
+                        self.start_playback_for_clock();
                     }
                     self.clock_transport_running = self.playing;
                 }
                 ClockMessage::Stop => {
-                    if self.playing {
+                    if self.playing || self.transport_waits_for_plugins() {
                         self.pause_playback();
                     }
                     self.clock_transport_running = false;

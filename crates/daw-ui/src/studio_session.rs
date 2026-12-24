@@ -91,6 +91,9 @@ impl Studio {
             return;
         }
         self.cancel_pending_queued_recording(Some("queued recording canceled: the view changed."));
+        if self.cancel_waiting_take() {
+            self.error = Some("recording not started: the view changed.".into());
+        }
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.view = next;
         self.detail = if next == View::Session {

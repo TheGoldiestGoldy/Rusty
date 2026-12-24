@@ -1570,8 +1570,8 @@ impl DelayLine {
 
     /// Reserve only PCM (no dynamic delay taps) on the control thread. A
     /// nominally zero-delay sibling must still record its recent samples.
-    fn reserve_native_history(&mut self, extra: usize) {
-        let capacity = self.delay.saturating_add(extra).min(MAX_DELAY_SAMPLES);
+    fn reserve_native_history(&mut self, maximum: usize) {
+        let capacity = self.delay.max(maximum).min(MAX_DELAY_SAMPLES);
         self.native_history = capacity;
         if self.buffer.len() < capacity {
             self.buffer = vec![StereoFrame::ZERO; capacity].into();
@@ -1629,11 +1629,14 @@ impl DelayLine {
     /// Keep the newest history needed for the destination's active delay.
     /// The retiring graph retains its own history for the crossfade.
     fn copy_state_from(&mut self, other: &Self) {
+        self.copy_recent_from(other, self.delay.max(other.delay));
+    }
+
+    fn copy_recent_from(&mut self, other: &Self, needed: usize) {
         let (len, from_len) = (self.buffer.len(), other.buffer.len());
         if len == 0 {
             return;
         }
-        let needed = self.delay.max(other.delay).max(self.native_history);
         let kept = other.valid_frames.min(needed).min(len);
         if kept != 0 {
             let start = (other.cursor + from_len - kept) % from_len;
@@ -1645,10 +1648,64 @@ impl DelayLine {
         self.valid_frames = kept;
     }
 
+    /// Hand off a compatible native-only history ring without copying its
+    /// potentially large dormant reserve. The retiring graph reads at most
+    /// LIVE_SWAP_FADE_FRAMES more samples at its *fixed* old tap, so its
+    /// replacement buffer needs only that chronological read horizon.
+    fn adopt_native_history_from(&mut self, old: &mut Self, reference: usize) {
+        if self.native_history != 0
+            && old.native_history != 0
+            && self.taps.is_none()
+            && old.taps.is_none()
+            && old.buffer.len() >= self.native_history
+            && self.buffer.len() >= old.delay
+        {
+            let active = old.valid_frames.min(old.delay);
+            let missing = old.delay - active;
+            let kept =
+                active.min((crate::engine::LIVE_SWAP_FADE_FRAMES as usize).saturating_sub(missing));
+            if kept != 0 {
+                let from_len = old.buffer.len();
+                let start = (old.cursor + from_len - active) % from_len;
+                let first = kept.min(from_len - start);
+                self.buffer[..first].copy_from_slice(&old.buffer[start..start + first]);
+                self.buffer[first..kept].copy_from_slice(&old.buffer[..kept - first]);
+            }
+            // Until the retiring tap has read these samples, any later cells
+            // are either newly written or unreachable within the fixed fade.
+            self.cursor = active % self.buffer.len();
+            self.valid_frames = active;
+            std::mem::swap(&mut self.buffer, &mut old.buffer);
+            std::mem::swap(&mut self.cursor, &mut old.cursor);
+            std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
+        } else {
+            // A changed capacity/topology may not have a compatible ring to
+            // hand over. Keep the actual target tap and a bounded one-Flanger
+            // dormant horizon; do not copy the whole unused reserve. Dynamic
+            // taps also keep their original nominal-delay copy guarantee.
+            let active = if self.taps.is_some() || old.taps.is_some() {
+                self.delay.max(old.delay)
+            } else {
+                self.delay
+            };
+            self.copy_recent_from(old, active.max(self.native_history.min(reference)));
+        }
+    }
+
     /// Transfer the retained PCM that a migrated phase timeline may still
     /// address. The fading graph keeps the ordinary fade history.
-    fn inherit_timing_from(&mut self, old: &mut Self) {
-        self.copy_state_from(old);
+    fn inherit_timing_from(&mut self, old: &mut Self, native_reference: usize) {
+        if self.native_history != 0 || old.native_history != 0 {
+            // A surviving worker's live phase may already be later than the
+            // prepared nominal tap. When a Flanger also changes mode and the
+            // larger destination ring cannot be handed over, preserve one
+            // bounded native reference beyond both active taps. Do not copy
+            // the entire dormant reservation or change the timing plan.
+            let needed = self.delay.max(old.delay).saturating_add(native_reference);
+            self.copy_recent_from(old, needed);
+        } else {
+            self.copy_state_from(old);
+        }
         // Keep a larger new reservation when the edit increases required delay.
         if self.taps.is_some() && old.taps.is_some() && self.buffer.len() <= old.buffer.len() {
             std::mem::swap(&mut self.buffer, &mut old.buffer);
@@ -3385,9 +3442,12 @@ impl AudioGraph {
                 timing.clear(self.timing_clock);
             }
         }
+        let native_reference = crate::beat_effects::flanger_reference_frames(self.sample_rate);
         let adopt_delay = |new: &mut DelayLine, old: &mut DelayLine| {
             if inherit_timing {
-                new.inherit_timing_from(old);
+                new.inherit_timing_from(old, native_reference);
+            } else if new.native_history != 0 {
+                new.adopt_native_history_from(old, native_reference);
             } else {
                 new.copy_state_from(old);
             }
@@ -4608,49 +4668,67 @@ impl GraphBuilder {
                 })
                 .collect();
         }
-        // A native Flanger changes declared latency only on graph replacement,
-        // not via the dynamic worker tap planner. Retain the PCM of competing
-        // audio routes before such a swap, bounded by the Flanger variation
-        // reachable along each path (not a maximum buffer on every edge).
-        let native_growth: Vec<_> = self
+        // A native Flanger changes declared latency only on graph replacement.
+        // Bound each competing audio route by the largest possible opposing
+        // arrival minus its own smallest arrival, independent of the current
+        // Flanger modes. Compatible graphs therefore prepare equal capacity
+        // instead of growing a dormant ring during a normal/through-zero edit.
+        let native_bounds: Vec<_> = self
             .nodes
             .iter()
-            .map(|node| node.effects.flanger_transition_frames(self.sample_rate))
+            .map(|node| node.effects.flanger_latency_bounds(self.sample_rate))
             .collect();
-        if native_growth.iter().any(|&growth| growth != 0) {
-            let mut native_input = vec![0_usize; count];
-            let mut native_output = vec![0_usize; count];
+        if native_bounds.iter().any(|&(_, maximum)| maximum != 0) {
+            let mut min_input = vec![0_usize; count];
+            let mut max_input = vec![0_usize; count];
+            let mut min_output = vec![0_usize; count];
+            let mut max_output = vec![0_usize; count];
             for &index in &order {
-                let route_growth = |edge: &Edge| match edge.tap {
-                    RouteTap::DrumPad(_) => 0,
-                    RouteTap::PreFx => native_input[edge.source],
-                    _ => native_output[edge.source],
+                let route_bounds = |edge: &Edge| match edge.tap {
+                    RouteTap::DrumPad(_) => (0, 0),
+                    RouteTap::PreFx => {
+                        let instrument = self.nodes[edge.source].effects.input_instrument_latency();
+                        (
+                            min_input[edge.source].saturating_add(instrument),
+                            max_input[edge.source].saturating_add(instrument),
+                        )
+                    }
+                    _ => (min_output[edge.source], max_output[edge.source]),
                 };
-                let audio_growth = incoming[index]
+                let (audio_min, audio_max, variable_audio) = incoming[index].iter().fold(
+                    (0_usize, 0_usize, false),
+                    |(lo, hi, variable), &id| {
+                        let (a, b) = route_bounds(&edges[id]);
+                        (lo.max(a), hi.max(b), variable || a != b)
+                    },
+                );
+                let (key_min, key_max) = key_incoming[index]
                     .iter()
-                    .map(|&id| route_growth(&edges[id]))
-                    .max()
-                    .unwrap_or(0);
-                let key_growth = key_incoming[index]
-                    .iter()
-                    .map(|&(from, _)| native_output[from])
-                    .max()
-                    .unwrap_or(0);
-                if incoming[index].len() > 1 && audio_growth != 0 {
+                    .fold((0_usize, 0_usize), |(lo, hi), &(from, _)| {
+                        (lo.max(min_output[from]), hi.max(max_output[from]))
+                    });
+                if incoming[index].len() > 1 && variable_audio {
                     for &id in &incoming[index] {
-                        let own = route_growth(&edges[id]);
-                        let rival = incoming[index]
+                        let own_min = route_bounds(&edges[id]).0;
+                        let rival_max = incoming[index]
                             .iter()
                             .filter(|&&other| other != id)
-                            .map(|&other| route_growth(&edges[other]))
-                            .max()
-                            .unwrap_or(0);
-                        let extra = own.saturating_add(rival);
-                        edges[id].delay.reserve_native_history(extra);
+                            .map(|&other| route_bounds(&edges[other]).1)
+                            .fold(key_max, usize::max);
+                        let maximum = rival_max.saturating_sub(own_min);
+                        if maximum != 0 {
+                            edges[id].delay.reserve_native_history(maximum);
+                        }
                     }
                 }
-                native_input[index] = audio_growth.max(key_growth);
-                native_output[index] = native_input[index].saturating_add(native_growth[index]);
+                min_input[index] = audio_min.max(key_min);
+                max_input[index] = audio_max.max(key_max);
+                let (active, maximum) = native_bounds[index];
+                let fixed = self.nodes[index].latency_samples.saturating_sub(active);
+                min_output[index] = min_input[index].saturating_add(fixed);
+                max_output[index] = max_input[index]
+                    .saturating_add(fixed)
+                    .saturating_add(maximum);
             }
         }
         let mut session_curve_nodes = Vec::new();
@@ -4735,6 +4813,9 @@ impl GraphBuilder {
         Ok(graph)
     }
 }
+
+#[cfg(test)]
+mod native_compensation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5616,51 +5697,6 @@ mod tests {
         let g = b.build().unwrap();
         assert_eq!(g.delay_for_route(1, 99), Some(0));
         assert_eq!(g.delay_for_route(2, 99), Some(64));
-    }
-
-    #[test]
-    fn flanger_swap_history_is_bounded_to_competing_audio_routes() {
-        use daw_core::{BuiltinEffect, BuiltinEffectKind};
-        let make = |with_flanger| {
-            let mut builder = GraphBuilder::new(96_000);
-            let mut affected = NodeSpec::audio(1, Source::Silence);
-            if with_flanger {
-                affected.effects =
-                    EffectRack::prepare(&[BuiltinEffect::new(BuiltinEffectKind::Flanger)], 96_000);
-            }
-            builder
-                .add_node(affected)
-                .add_node(NodeSpec::audio(2, Source::Silence))
-                .add_node(NodeSpec::audio(3, Source::Silence))
-                .add_node(NodeSpec::returns(4))
-                .add_node(NodeSpec::master(9));
-            builder
-                .route(1, 9, 1.0)
-                .route(2, 9, 1.0)
-                .route(3, 4, 1.0)
-                .route(4, 9, 1.0);
-            builder.build().unwrap()
-        };
-        for with_flanger in [false, true] {
-            let graph = make(with_flanger);
-            let expected = if with_flanger {
-                crate::beat_effects::flanger_reference_frames(96_000)
-            } else {
-                0
-            };
-            for edge in &graph.edges {
-                let from = graph.nodes[edge.source].id;
-                let to = graph.nodes[edge.destination].id;
-                assert_eq!(edge.delay.delay_samples(), 0);
-                assert!(
-                    edge.delay.taps.is_none(),
-                    "native-only graph has no dynamic tap planner"
-                );
-                let retained = if to == 9 { expected } else { 0 };
-                assert_eq!(edge.delay.buffer.len(), retained, "{from}→{to}");
-                assert_eq!(edge.delay.native_history, retained, "{from}→{to}");
-            }
-        }
     }
 
     #[test]
