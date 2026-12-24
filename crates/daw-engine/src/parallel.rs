@@ -16,9 +16,16 @@
 //! A worker that stalls mid-node stalls the audio thread, so workers run with
 //! real-time priority. [`RenderPool::start`] returns `None` when they cannot
 //! get it, and the engine then renders on the audio thread alone.
+//!
+//! A node that panics still counts as done, on a worker or on the audio
+//! thread. Only when the whole level is done does the panic continue on the
+//! audio thread, for the callback's guard to catch: the audio thread never
+//! waits for a node that cannot finish, and no worker still uses the graph
+//! while the audio thread unwinds.
 
 use std::{
     cell::UnsafeCell,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -65,6 +72,8 @@ struct Shared {
     claim: AtomicU64,
     /// Nodes of the current generation finished.
     done: AtomicUsize,
+    /// A node of the current level panicked. Published by `done`.
+    panicked: AtomicBool,
     quit: AtomicBool,
     task: UnsafeCell<Task>,
 }
@@ -98,7 +107,9 @@ impl Shared {
         }
     }
 
-    /// Render one claimed node of the current level.
+    /// Render one claimed node of the current level. A panic is recorded in
+    /// `panicked` and the node counts as done, so [`RenderPool::run_level`]
+    /// always sees the level finish.
     ///
     /// # Safety
     /// `slot` must come from a successful [`Self::claim`] of the current
@@ -111,7 +122,15 @@ impl Shared {
             // SAFETY: each slot is claimed once, so each node index of the
             // level is rendered by exactly one thread, and the level's inputs
             // finished in earlier levels (see `BlockJob::run_node`).
-            unsafe { job.run_node(*task.level.add(slot)) };
+            let rendered = catch_unwind(AssertUnwindSafe(|| unsafe {
+                job.run_node(*task.level.add(slot));
+            }));
+            if let Err(payload) = rendered {
+                // Dropping the payload could free on a real-time thread or
+                // panic again; leak it (the stream ends here).
+                std::mem::forget(payload);
+                self.panicked.store(true, Ordering::Relaxed);
+            }
         }
         self.done.fetch_add(1, Ordering::Release);
     }
@@ -148,6 +167,7 @@ impl RenderPool {
         let shared = Arc::new(Shared {
             claim: AtomicU64::new(0),
             done: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             task: UnsafeCell::new(Task {
                 job: None,
@@ -210,6 +230,9 @@ impl RenderPool {
     /// Render every node of `level` for `job`, on this thread and the workers,
     /// and return once all are done. Realtime-safe.
     ///
+    /// # Panics
+    /// If a node panicked on any thread, once the whole level is done.
+    ///
     /// # Safety
     /// `job` must be valid for the graph whose level this is, the level's
     /// nodes must be distinct, and every node they read must already have
@@ -240,6 +263,10 @@ impl RenderPool {
         }
         while self.shared.done.load(Ordering::Acquire) < level.len() {
             std::hint::spin_loop();
+        }
+        if self.shared.panicked.swap(false, Ordering::Relaxed) {
+            // The panic hook already ran on the thread that panicked.
+            resume_unwind(Box::new("a node panicked while rendering"));
         }
     }
 }
