@@ -21,7 +21,7 @@ Safety rules this tool keeps:
   licence evidence (a file in the download or archive.org's metadata) agrees.
   NC or ND wording anywhere in that evidence rejects it.
 - Downloads resume from a .part file. Each archive's SHA-256 is checked
-  against the publisher's checksum (see sha1_file) and then pinned in
+  against the publisher's own checksum, if any, and then pinned in
   sources.lock.json; a later mismatch is an error, never a silent update.
 - Nothing is uploaded anywhere.
 """
