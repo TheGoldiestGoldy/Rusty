@@ -5890,3 +5890,156 @@ fn midi_fx_poly_pressure_mapping_never_allocates() {
         event.channel == 1 && event.message == Some(LiveMidiMessage::PolyPressure(72, 70))
     }));
 }
+
+#[test]
+fn native_flanger_parallel_compensation_swap_retains_pcm_without_allocating_or_freeing() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+    for (rate, copies) in [(48_000, 1), (96_000, 1), (48_000, 2), (96_000, 2)] {
+        let frames: Arc<[StereoFrame]> = vec![
+            StereoFrame {
+                left: 0.25,
+                right: 0.125
+            };
+            8192
+        ]
+        .into();
+        let graph = |through_zero| {
+            let mut builder = GraphBuilder::new(rate);
+            let mut affected = NodeSpec::audio(1, Source::Silence);
+            let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            flanger.beat.flanger.through_zero = through_zero;
+            affected.effects = EffectRack::prepare(&[flanger], rate);
+            builder
+                .add_node(affected)
+                .add_node(NodeSpec::audio(
+                    2,
+                    Source::Samples {
+                        frames: frames.clone(),
+                        start_frame: 0,
+                    },
+                ))
+                .add_node(NodeSpec::master(9));
+            builder.route(1, 9, 1.0);
+            for _ in 0..copies {
+                builder.route(2, 9, 1.0 / copies as f32);
+            }
+            builder.build().unwrap()
+        };
+        let (mut control, mut engine) = create_engine(graph(false));
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 128 * 2];
+        assert_no_alloc(|| {
+            for _ in 0..16 {
+                engine.process_interleaved(&mut output, 2);
+            }
+        });
+        for (revision, through_zero) in [(1, false), (2, true), (3, false)] {
+            let candidate = graph(through_zero);
+            assert!(control.replace_graph_live(candidate, revision).is_ok());
+            assert_no_alloc(|| {
+                for _ in 0..8 {
+                    engine.process_interleaved(&mut output, 2);
+                    for frame in output.chunks_exact(2) {
+                        assert_eq!(frame, [0.25, 0.125]);
+                    }
+                }
+            });
+            control.collect_retired();
+        }
+    }
+}
+
+#[test]
+fn native_flanger_and_dynamic_worker_latency_adoption_never_allocates() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use daw_engine::live_plugin::{LIVE_DELAY, LivePluginEffect, PluginTiming, live_plugin_pair};
+    use std::{sync::Arc, time::Instant};
+    let rate = 96_000;
+    let samples: Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.0125,
+            right: 0.0125
+        };
+        48_000
+    ]
+    .into();
+    let graph = |through_zero: bool, mut effect: LivePluginEffect| {
+        let mut builder = GraphBuilder::new(rate);
+        let mut affected = NodeSpec::audio(1, Source::Silence);
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.through_zero = through_zero;
+        affected.effects = EffectRack::prepare(&[flanger], rate);
+        effect.set_runtime_key(77);
+        affected.effects.add_live(effect);
+        affected.latency_samples = LIVE_DELAY;
+        builder.add_node(affected);
+        for id in 2..=16 {
+            builder.add_node(NodeSpec::audio(
+                id,
+                Source::Samples {
+                    frames: samples.clone(),
+                    start_frame: 0,
+                },
+            ));
+            builder.route(id, 17, 1.0);
+        }
+        builder.add_node(NodeSpec::master(17)).route(1, 17, 1.0);
+        builder.build().unwrap()
+    };
+    let (effect, mut worker) = live_plugin_pair();
+    let (mut control, mut engine) = create_engine(graph(false, effect));
+    let (placeholder, _unused) = live_plugin_pair();
+    let mut next = Some(graph(true, placeholder));
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 128 * 2];
+    let mut steady = Vec::new();
+    let mut adoption = None;
+    let mut fade_min = f32::INFINITY;
+    let mut settled_min = f32::INFINITY;
+    for i in 0..180 {
+        if i == 100 {
+            assert!(control.replace_graph_live(next.take().unwrap(), 1).is_ok());
+        }
+        let start = Instant::now();
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if (80..100).contains(&i) {
+            steady.push(ms);
+        }
+        if i == 100 {
+            adoption = Some(ms);
+        }
+        if (100..102).contains(&i) {
+            fade_min = fade_min.min(pcm.iter().copied().fold(f32::INFINITY, f32::min));
+        }
+        if (120..180).contains(&i) {
+            settled_min = settled_min.min(pcm.iter().copied().fold(f32::INFINITY, f32::min));
+        }
+        while let Some(mut block) = worker.recv() {
+            block.timing = Some(PluginTiming {
+                latency: if i >= 32 { 256 } else { 0 },
+                tail: 0,
+            });
+            assert!(worker.send(block));
+        }
+    }
+    steady.sort_by(f64::total_cmp);
+    eprintln!(
+        "Q15 mixed dynamic+native: siblings=15 normal_median_ms={:.4} adoption_callback_ms={:.4} fade_min={fade_min} settled_min={settled_min} worker_missed={}",
+        steady[steady.len() / 2],
+        adoption.unwrap(),
+        worker.missed_blocks()
+    );
+    assert!(
+        (fade_min - 0.1875).abs() < 1e-5,
+        "unaffected siblings stay continuous through mixed fade: {fade_min}"
+    );
+    assert!(
+        (settled_min - 0.1875).abs() < 1e-5,
+        "unaffected siblings remain continuous after mixed transition: {settled_min}"
+    );
+    assert_eq!(worker.missed_blocks(), 0);
+}
