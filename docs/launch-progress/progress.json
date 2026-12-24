@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 23:06  /  LISBON",
-  "note": "Q06: pointer-targeted drops and native card hot-swap merged; desktop listening, master-strip drop behavior and remaining swap variants open.",
+  "asof": "24 DEC 2026 00:10  /  LISBON",
+  "note": "Q10: MIDI delivery rejection and restart integrity merged; paired install, physical clock/MPE/controller and listening acceptance remain open.",
   "groups": [
     [
       "First session",
@@ -171,15 +171,19 @@
             [
               3,
               25
+            ],
+            [
+              14,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open.",
+          "evidence": "24 Dec 00:10 UTC: #246 merged at c2223d5 after Rust checks and DevSkim succeeded on 7a9b123. Regressions cover grouped MIDI admission and rejection, bounded journal recovery, preserving accepted expression and held notes, release obligations and restart rebasing after tempo/rate changes. Earlier matched worker fixture evidence retained. Exact installed pair, real MIDI/MPE/clock, punch and listening qualification remain open; Link deferred.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/223",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/232",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/240",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/243"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/246",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51354348328",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/243",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/232"
           ]
         },
         {
@@ -1398,6 +1402,11 @@
       "23 DEC 23:06 · DROP/SWAP",
       "#8d9abf",
       "2026-12-23T23:06:19+00:00"
+    ],
+    [
+      "24 DEC 00:10 · MIDI",
+      "#8da5a2",
+      "2026-12-24T00:10:55+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1413,12 +1422,13 @@
     "#aab5e0",
     "#67b7a5",
     "#9e81cb",
+    "#8798d1",
     "#ff6a32",
     "#ffab68"
   ],
   "ember_session_indexes": [
-    12,
-    13
+    13,
+    14
   ],
-  "rendered_at": "2026-12-23T23:07:40.126150+00:00"
+  "rendered_at": "2026-12-24T00:12:40.437554+00:00"
 }
