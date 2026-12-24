@@ -3707,9 +3707,10 @@ impl Studio {
             } else {
                 &key_nodes
             };
-            let inactive_monitor = (source.kind == TrackKind::Audio && !self.input_monitors.live(source))
-                .then(|| Self::monitor_node(source.id))
-                .transpose()?;
+            let inactive_monitor = (source.kind == TrackKind::Audio
+                && !self.input_monitors.live(source))
+            .then(|| Self::monitor_node(source.id))
+            .transpose()?;
             for &node in nodes.get(&source.id).into_iter().flatten() {
                 if Some(node) == inactive_monitor {
                     continue;
@@ -3754,7 +3755,13 @@ impl Studio {
                     send_nodes.get(&track.id)
                 };
                 for &source in sources.into_iter().flatten() {
-                    let gain = Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, source);
+                    let gain = Self::send_route_gain(
+                        &self.project,
+                        &self.input_monitors,
+                        track,
+                        return_id,
+                        source,
+                    );
                     live_routes.push(LiveRoute {
                         from: source,
                         to: destination,
@@ -4720,14 +4727,13 @@ impl Studio {
                 .then(|| Self::monitor_node(track.id).ok())
                 .flatten()
                 .map(|node| {
-                    let monitor_gain =
-                        if !self.input_monitors.live(track) {
-                            0.0
-                        } else if Self::audio_uses_insert_bus(track) {
-                            1.0
-                        } else {
-                            gain
-                        };
+                    let monitor_gain = if !self.input_monitors.live(track) {
+                        0.0
+                    } else if Self::audio_uses_insert_bus(track) {
+                        1.0
+                    } else {
+                        gain
+                    };
                     let monitor_pan = if Self::audio_uses_insert_bus(track) {
                         0.0
                     } else {

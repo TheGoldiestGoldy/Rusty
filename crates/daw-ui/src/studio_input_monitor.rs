@@ -50,6 +50,7 @@ fn input_monitor_key(ui: &mut egui::Ui, salt: &'static str, track: &Track, on: b
 }
 
 impl Studio {
+    #[cfg(test)]
     fn input_monitored(&self, track_id: u64) -> bool {
         self.project.tracks.iter().any(|track| track.id == track_id && self.input_monitors.live(track))
     }
