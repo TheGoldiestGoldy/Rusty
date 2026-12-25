@@ -189,7 +189,7 @@ fn the_template_dialog_names_the_song_or_lists_the_templates() {
     assert_eq!(ui.mode, TemplateMode::New);
     assert_eq!(ui.name, "");
     assert_eq!(ui.entries.len(), 1);
-    assert_eq!(ui.entries[0].slug, "drums");
+    assert_eq!(ui.entries[0].slug, "Drums");
     assert_eq!(studio.template_scans, 2);
     fs::remove_dir_all(dir).unwrap();
 }
