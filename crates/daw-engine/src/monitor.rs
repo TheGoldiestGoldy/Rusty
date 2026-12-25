@@ -18,6 +18,16 @@ pub struct MonitorCursor {
     primed: bool,
 }
 
+impl MonitorCursor {
+    /// Size the cushion from the block the output device really uses, which
+    /// can differ from the requested setting. Unclocked cursors stay so.
+    pub(crate) fn cover_callback(&mut self, frames: usize) {
+        if self.output_buffer != 0 && frames != 0 {
+            self.output_buffer = frames.clamp(32, 2048) as u32;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RecordingMonitor {
     frames: Box<[AtomicU64]>,

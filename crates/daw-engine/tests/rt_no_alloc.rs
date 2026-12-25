@@ -1095,6 +1095,8 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     let mut stereo_input = 0.0_f32;
     assert_no_alloc(|| {
         for _ in 0..200 {
+            // The device block differs from the cursor's requested 128.
+            engine.note_device_callback(output.len() / 2 * 3);
             engine.process_interleaved(&mut output, 2);
             for frame in output.chunks_exact(2) {
                 peak = peak.max(frame[0].abs()).max(frame[1].abs());
