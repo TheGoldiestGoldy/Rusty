@@ -1,4 +1,6 @@
-nodes [990000, 1074671828, 3867391221, 2876306470, 2976572978, 930004, 930013, 930012, 1074671829, 4139494969, 2351010429, 3106381830, 930005, 500007, 500002, 3155168010, 4190291196, 2594137134, 2152319443, 3310368016, 1074241826, 500011, 870009, 10009, 850003, 1074591827, 4113529093, 2241003638, 2786671267, 2637956031, 870003, 10003, 870008, 10008, 10010, 870006, 10006, 1000008, 1000006, 900000]
+nodes [990000, 1074671828, 3867391221, 2876306470, 2976572978, 930004, 930013, 930012, 1074671829, 4139494969, 2351010429, 3106381830, 930005, 500007, 500002, 3155168010, 4190291196, 2594137134, 2152319443, 3310368016, 1074241826, 500011, 870009, 10009, 850003, 1074591827, 4113529093, 2241003638, 2786671267, 2637956031, 870003, 10003, 870008, 10008, 10010, 870006, 10006, 870015, 10015, 870014, 10014, 1000008, 1000006, 1000015, 1000014, 900000]
+870008>1000015 gain 1.0000 send None tap Some(8) pre false lane None session None
+870009>1000014 gain 0.0000 send None tap Some(9) pre false lane None session None
 930004>930012 gain 0.2500 send Some((4, 12)) tap None pre false lane None session None
 930004>1074671829 gain 0.0000 send Some((4, 5)) tap None pre false lane None session None
 500007>930012 gain 0.3000 send Some((7, 12)) tap None pre false lane None session None
@@ -25,6 +27,14 @@ nodes [990000, 1074671828, 3867391221, 2876306470, 2976572978, 930004, 930013, 9
 10006>930012 gain 0.0000 send Some((6, 12)) tap None pre false lane None session None
 870006>1074671829 gain 0.0000 send Some((6, 5)) tap None pre false lane None session None
 10006>1074671829 gain 0.0000 send Some((6, 5)) tap None pre false lane None session None
+870015>930012 gain 0.0000 send Some((15, 12)) tap None pre false lane None session None
+10015>930012 gain 0.0000 send Some((15, 12)) tap None pre false lane None session None
+870015>1074671829 gain 0.0000 send Some((15, 5)) tap None pre false lane None session None
+10015>1074671829 gain 0.0000 send Some((15, 5)) tap None pre false lane None session None
+870014>930012 gain 0.0000 send Some((14, 12)) tap None pre false lane None session None
+10014>930012 gain 0.0000 send Some((14, 12)) tap None pre false lane None session None
+870014>1074671829 gain 0.0000 send Some((14, 5)) tap None pre false lane None session None
+10014>1074671829 gain 0.0000 send Some((14, 5)) tap None pre false lane None session None
 930013>900000 gain 0.0000 send None tap None pre false lane None session None
 1074241826>900000 gain 0.0000 send None tap None pre false lane None session None
 500011>900000 gain 0.0000 send None tap None pre false lane None session None
@@ -35,6 +45,14 @@ nodes [990000, 1074671828, 3867391221, 2876306470, 2976572978, 930004, 930013, 9
 10010>900000 gain 0.0000 send None tap None pre false lane None session None
 870006>900000 gain 0.0000 send None tap None pre false lane None session None
 10006>900000 gain 0.0000 send None tap None pre false lane None session None
+870015>900000 gain 0.0000 send None tap None pre false lane None session None
+10015>900000 gain 0.0000 send None tap None pre false lane None session None
+870014>900000 gain 0.0000 send None tap None pre false lane None session None
+10014>900000 gain 0.0000 send None tap None pre false lane None session None
+key 870009>500007
+key 870009>4113529093
+key 10009>500007
+key 10009>4113529093
 sound -0.0030838 -0.0030650 0.0549809 0.0902191
 sound -0.0067789 -0.0076203 0.0684609 0.1141059
 sound -0.0062920 -0.0082234 0.0476974 0.0775354

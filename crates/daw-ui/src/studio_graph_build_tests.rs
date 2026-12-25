@@ -123,8 +123,9 @@ fn keyed_by_kick(uid: u64) -> BuiltinEffect {
 }
 
 /// Keys, a split instrument rack, drums with a pad output, two audio tracks
-/// (one keys compressors, flat and inside a rack), two tracks that listen to others, a frozen track, nested
-/// groups and two returns. Channels are deliberately not in ID order.
+/// (one keys compressors, flat and inside a rack), four tracks that listen to
+/// others, a frozen track, nested groups and two returns. Channels are
+/// deliberately not in ID order.
 fn full_project(dir: &Path) -> Studio {
     let (low, high) = (dir.join("low.wav"), dir.join("high.wav"));
     sine_wav(&low, 55.0, 0.5);
@@ -190,6 +191,19 @@ fn full_project(dir: &Path) -> Studio {
         stage: TrackTapStage::PreFx,
     });
 
+    // These two hear the live input of an audio track, which passes only while
+    // that track's own MON is on: off for the kick, on for the listener.
+    let mut kick_listener = Track::new(14, "Kick listener", TrackKind::Audio);
+    kick_listener.input_tap = Some(AudioInputTap::Track {
+        track_id: 9,
+        stage: TrackTapStage::PreFx,
+    });
+    let mut relay = Track::new(15, "Relay", TrackKind::Audio);
+    relay.input_tap = Some(AudioInputTap::Track {
+        track_id: 8,
+        stage: TrackTapStage::PostMixer,
+    });
+
     let mut frozen = Track::new(10, "Frozen", TrackKind::Audio);
     frozen.volume = 0.5;
     frozen.frozen = Some(daw_core::FrozenRender {
@@ -232,6 +246,8 @@ fn full_project(dir: &Path) -> Studio {
         listener,
         frozen,
         dry_listener,
+        relay,
+        kick_listener,
         echo,
         wide,
     ];
@@ -302,11 +318,23 @@ fn routes(live: &[LiveRoute], pads: &[LivePadRoute]) -> String {
     text
 }
 
+/// Every sidechain link, in node order.
+fn sidechains(graph: &daw_engine::AudioGraph) -> String {
+    let nodes: Vec<u32> = graph.node_ids().collect();
+    let mut text = String::new();
+    for &from in &nodes {
+        for &to in nodes.iter().filter(|&&to| graph.has_sidechain(from, to)) {
+            writeln!(text, "key {from}>{to}").unwrap();
+        }
+    }
+    text
+}
+
 fn realtime(studio: &mut Studio, view: View) -> Built {
     studio.view = view;
     let mut graph = studio.compiled_graph_with_live(true).unwrap();
     let nodes = graph.node_ids().collect();
-    let routes = routes(&studio.live_routes, &studio.live_pad_routes);
+    let routes = routes(&studio.live_routes, &studio.live_pad_routes) + &sidechains(&graph);
     let mut pcm = Vec::with_capacity(FRAMES * 2);
     if view == View::Session {
         let mut block = [daw_engine::StereoFrame::ZERO; BLOCK];
@@ -336,7 +364,7 @@ fn offline(studio: &mut Studio, channel: Option<u64>) -> Built {
     let compiled = studio.compiled_plugin_export_channel(channel).unwrap();
     assert_eq!(studio.live_routes, live, "an export changed live routes");
     let nodes = compiled.graph.node_ids().collect();
-    let routes = routes(&studio.offline_routes, &[]);
+    let routes = routes(&studio.offline_routes, &[]) + &sidechains(&compiled.graph);
     let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
     let mut pcm = Vec::with_capacity(FRAMES * 2);
     stream_export(compiled, &schedule, 0, FRAMES as u64, true, |block| {
@@ -347,8 +375,8 @@ fn offline(studio: &mut Studio, channel: Option<u64>) -> Built {
     Built { nodes, routes, pcm }
 }
 
-/// The first line holds node IDs, then the routes, then one line of sound for
-/// each stretch: a left and a right sample, and the energy of both sides.
+/// The first line holds node IDs, then the routes and sidechain links, then one
+/// line of sound for each stretch: a left and a right sample, and the energy of both sides.
 fn describe(built: &Built) -> String {
     let mut text = format!("nodes {:?}\n{}", built.nodes, built.routes);
     for stretch in built.pcm.chunks_exact(2 * 1_024) {

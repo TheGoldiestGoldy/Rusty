@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 20:36  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: buffer preference guard and calibration identity merged; transactional stream rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: opening-BPM wheel merged; cross-control matrix and desktop acceptance open. Q15: 96 kHz compensation repair merged; high-end timing and installed acceptance open.",
+  "asof": "25 DEC 2026 03:26  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: buffer preference guard and calibration identity merged; transactional stream rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo wheel and shared control/zoom ownership merged; full restored-value matrix and installed desktop acceptance open. Q15: 96 kHz compensation repair merged; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -329,15 +329,23 @@
             [
               27,
               50
+            ],
+            [
+              32,
+              20
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open.",
+          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open. 25 Dec 03:23 UTC: #313 merged at b60fbe5 after exact head e205f05 passed Rust/DevSkim/Speed and independent scoped review. Actual per-event Ctrl/Cmd zoom stays separate from ordinary and Shift-fine knob/fader changes; prior raw consumption honored, bounds and mixed events checked, real Mixer track ID/reorder/master ownership verified. Shared wheel ownership now substantially delivered. Full restored-value matrix, card discovery, physical wheel/playback and owner acceptance remain open; Q07 pitch-row zoom separate.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/299",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637026048",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637025995",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3435965b679ec2c9d86788c950ca9882f3d660/docs/agent-reports/2026-12-24-queue-14-tempo-wheel-report.md"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3435965b679ec2c9d86788c950ca9882f3d660/docs/agent-reports/2026-12-24-queue-14-tempo-wheel-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/313",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827901",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693828036",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827896"
           ]
         },
         {
@@ -1634,6 +1642,11 @@
       "24 DEC 20:36 · GRAPH MERGE",
       "#a0accb",
       "2026-12-24T20:36:56+00:00"
+    ],
+    [
+      "25 DEC 03:23 · WHEEL",
+      "#8aa55e",
+      "2026-12-25T03:23:54+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1665,16 +1678,14 @@
     "#9aaecf",
     "#84a4c7",
     "#8ca9ce",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17",
-    "#ff8739"
+    "#91abc8",
+    "#89b1c2",
+    "#7dc33c",
+    "#a0accb",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    28,
-    29,
-    30,
-    31
+    32
   ],
-  "rendered_at": "2026-12-24T20:37:42.618633+00:00"
+  "rendered_at": "2026-12-25T03:26:14.145685+00:00"
 }
