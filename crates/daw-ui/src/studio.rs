@@ -393,6 +393,10 @@ use studio_export_lame::*;
 mod studio_instruments;
 pub(crate) use studio_instruments::*;
 
+#[path = "studio_soundfont_library.rs"]
+mod studio_soundfont_library;
+use studio_soundfont_library::SoundFontLibrary;
+
 #[path = "studio_lnf1.rs"]
 mod studio_lnf1;
 
@@ -1045,13 +1049,9 @@ pub struct Studio {
     midi_routed_node: Option<u32>,
     midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
-    soundfont_banks: Vec<PathBuf>,
-    soundfonts: HashMap<String, SoundFontBank>,
-    soundfont_loads: HashMap<String, std::sync::mpsc::Receiver<Result<SoundFontBank, String>>>,
+    soundfont_library: SoundFontLibrary,
     soundfont_handles: HashMap<u32, SoundFontHandle>,
-    soundfont_error: Option<String>,
     soundfont_rebuild_pending: bool,
-    soundfont_ready: bool,
     keyboard_octave: i8,
     instrument_tones: HashMap<u64, SoundFontTone>,
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
@@ -1169,7 +1169,6 @@ pub struct Studio {
     midi_paths: Vec<PathBuf>,
     /// The plug-in scan, the inspected bundle and the offline render.
     plugin_catalog: PluginCatalog,
-    boot_soundfont_catalog: Option<BootCatalogJob>,
     track_print_job: Option<TrackPrintJob>,
     export_dialog: Option<ExportOptions>,
     export_summary: Option<Vec<(String, ExportMeasurement)>>,
@@ -1988,13 +1987,9 @@ impl Studio {
             pending_midi_expression: Vec::new(),
             midi_routed_node: None,
             midi_overdub: false,
-            soundfont_banks: Vec::new(),
-            soundfonts: HashMap::new(),
-            soundfont_loads: HashMap::new(),
+            soundfont_library: SoundFontLibrary::default(),
             soundfont_handles: HashMap::new(),
-            soundfont_error: None,
             soundfont_rebuild_pending: false,
-            soundfont_ready: false,
             keyboard_octave: computer_keys.octave,
             instrument_tones: HashMap::new(),
             lnf1_handles: HashMap::new(),
@@ -2097,7 +2092,6 @@ impl Studio {
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
             plugin_catalog: PluginCatalog::default(),
-            boot_soundfont_catalog: None,
             track_print_job: None,
             export_dialog: None,
             export_summary: None,
@@ -5095,7 +5089,7 @@ impl Studio {
         for handle in self.soundfont_handles.values_mut() {
             handle.reclaim_retired();
         }
-        if !self.soundfont_loads.is_empty() {
+        if self.soundfont_library.loading() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.poll_track_input(ctx);

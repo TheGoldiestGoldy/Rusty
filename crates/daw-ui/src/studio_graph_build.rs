@@ -478,10 +478,11 @@ impl Studio {
             spec.pan = track.pan;
             spec.session_fader_audible = self.project.track_audible(track);
             let legacy_syn1_cc74 = !self.midi_mpe_recording;
+            let (soundfonts, soundfont_error) = self.soundfont_library.build_sources();
             let mut sources = InstrumentSources {
                 sample_rate: self.sample_rate,
                 legacy_syn1_cc74,
-                soundfonts: &self.soundfonts,
+                soundfonts,
                 instrument_tones: &self.instrument_tones,
                 lnf1_handles: if enable_live {
                     &mut self.lnf1_handles
@@ -494,7 +495,7 @@ impl Studio {
                     &mut build.offline_native_handles
                 },
                 soundfont_handles: &mut self.soundfont_handles,
-                soundfont_error: &mut self.soundfont_error,
+                soundfont_error,
                 native_samples: &mut self.native_samples,
                 multi_samples: &mut self.multi_samples,
                 multi_handles: if enable_live {
@@ -839,7 +840,7 @@ impl Studio {
                 midi_source_state_key(
                     track,
                     &mut self.native_samples,
-                    &self.soundfonts,
+                    self.soundfont_library.loaded(),
                     &self.instrument_tones,
                     enable_live,
                 )

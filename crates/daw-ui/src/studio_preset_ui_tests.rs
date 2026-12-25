@@ -537,7 +537,7 @@ fn rack_preset_with_unavailable_instrument_files_does_not_change_the_project() {
         assert!(studio.presets.current.is_empty());
         assert_eq!(studio.fx_rebuild_pending, pending);
         assert_eq!(studio.graph_compiles, compiles);
-        assert!(studio.soundfont_loads.is_empty());
+        assert!(!studio.soundfont_library.loading());
         assert!(studio.multi_samples.slots.is_empty());
     }
 }

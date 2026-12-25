@@ -667,22 +667,24 @@ impl Boot {
         if self.seq.is_pending(stage) {
             self.seq.start(stage, now);
             self.soundfont_requested = None;
-            if self.studio.soundfont_ready {
+            if self.studio.soundfont_library.ready() {
                 return;
             }
             self.detail(stage, "FINDING .SF2 BANKS");
             match spawn_boot_worker("soundfonts", Studio::find_soundfont_banks) {
                 Ok(receiver) if self.launching_blank() => {
-                    self.studio.boot_soundfont_catalog = Some(BootCatalogJob {
-                        started: now,
-                        receiver,
-                    });
+                    self.studio
+                        .soundfont_library
+                        .wait_for_boot_search(BootCatalogJob {
+                            started: now,
+                            receiver,
+                        });
                     self.detail(stage, "FINDING BANKS IN THE BACKGROUND");
                     self.seq.finish(stage);
                 }
                 Ok(receiver) => self.soundfont_rx = Some(receiver),
                 Err(error) if self.launching_blank() => {
-                    self.studio.soundfont_error = Some(error);
+                    self.studio.soundfont_library.set_error(error);
                     self.seq.finish(stage);
                 }
                 Err(error) => self.seq.fail(stage, error),
@@ -753,7 +755,7 @@ impl Boot {
         }
         // Install once the SoundFont list is known, so the project's banks
         // resolve against real files instead of reporting them missing.
-        if self.studio.soundfont_ready
+        if self.studio.soundfont_library.ready()
             && let Some(loaded) = self.project_waiting.take()
         {
             let name = loaded
@@ -808,7 +810,7 @@ impl Boot {
     fn pump_soundfont_loads(&mut self) {
         let stage = BootStage::SoundFonts;
         if !self.seq.is_running(stage)
-            || !self.studio.soundfont_ready
+            || !self.studio.soundfont_library.ready()
             || !self.seq.resolved(BootStage::Project)
         {
             return;
@@ -841,27 +843,27 @@ impl Boot {
         let requested = self.soundfont_requested.as_deref().unwrap_or_default();
         let loaded = requested
             .iter()
-            .filter(|bank| self.studio.soundfonts.contains_key(*bank))
+            .filter(|bank| self.studio.soundfont_library.is_loaded(bank))
             .count();
         if !requested.is_empty() {
             self.seq
                 .advance(stage, 0.3 + 0.7 * loaded as f32 / requested.len() as f32);
         }
-        if !self.studio.soundfont_loads.is_empty() {
+        if self.studio.soundfont_library.loading() {
             let text = format!("PARSING {}/{} BANKS", loaded, requested.len());
             self.detail(stage, text);
             return;
         }
         let failed = requested
             .iter()
-            .filter(|bank| !self.studio.soundfonts.contains_key(*bank))
+            .filter(|bank| !self.studio.soundfont_library.is_loaded(bank))
             .cloned()
             .collect::<Vec<_>>();
         if failed.is_empty() {
             let text = if requested.is_empty() {
                 format!(
                     "{} BANKS · NONE NEEDED YET",
-                    self.studio.soundfont_banks.len()
+                    self.studio.soundfont_library.banks().len()
                 )
             } else {
                 format!("{loaded} BANK(S) READY")
@@ -871,8 +873,9 @@ impl Boot {
         } else {
             let reason = self
                 .studio
-                .soundfont_error
-                .clone()
+                .soundfont_library
+                .error()
+                .cloned()
                 .unwrap_or_else(|| "the file could not be parsed".into());
             self.seq.fail(
                 stage,
@@ -909,7 +912,7 @@ impl Boot {
             }
             BootStage::SoundFonts => {
                 self.soundfont_rx = None;
-                if !self.studio.soundfont_ready {
+                if !self.studio.soundfont_library.ready() {
                     self.studio.install_soundfont_banks(Vec::new());
                 }
             }
@@ -941,7 +944,7 @@ impl Boot {
             BootStage::SoundFonts => {
                 self.soundfont_rx = None;
                 // Drop half-finished loads so the banks are parsed again.
-                self.studio.soundfont_loads.clear();
+                self.studio.soundfont_library.cancel_loads();
             }
             BootStage::Fonts | BootStage::Ready => {}
         }
@@ -1143,17 +1146,16 @@ impl Studio {
                     Some("plug-in catalog did not finish. use Library rescan to retry.".into())
             }
         }
-        match BootCatalogJob::poll(&mut self.boot_soundfont_catalog, BootStage::SoundFonts, ctx) {
+        match self.soundfont_library.poll_boot_search(ctx) {
             Ok(Some(banks)) => {
                 self.install_soundfont_banks(banks);
                 // A different project can open while discovery is running.
                 self.load_project_soundfonts();
             }
             Ok(None) => {}
-            Err(()) => {
-                self.soundfont_error =
-                    Some("SoundFont search did not finish. use instrument rescan to retry.".into())
-            }
+            Err(()) => self.soundfont_library.set_error(
+                "SoundFont search did not finish. use instrument rescan to retry.".into(),
+            ),
         }
     }
 }

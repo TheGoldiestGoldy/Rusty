@@ -340,7 +340,7 @@ fn a_held_soundfont_child_survives_an_unrelated_live_graph_swap() {
         .join("../daw-engine/tests/fixtures")
         .join(bank);
     let parsed = daw_engine::instruments::load_sound_font(&fixture).unwrap();
-    studio.soundfonts.insert(bank.into(), parsed);
+    studio.soundfont_library.insert_loaded(bank, parsed);
     assert_held_rack_child_survives_swap(
         studio,
         BuiltinInstrument::new(bank, "Acoustic Grand Piano"),
