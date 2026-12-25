@@ -1332,8 +1332,7 @@ fn pitch_row_zoom_is_view_only_and_selected_notes_drag_one_zoomed_row() {
     let zoom_origin_pitch = pitches[pitches.len() / 2];
     let pitch_rows_from_origin =
         f32::from(i16::from(zoom_origin_pitch) - i16::from(before_notes[1].pitch));
-    let expected_y =
-        before_center.y + pitch_rows_from_origin * (PIANO_ZOOMED_ROW_H - PIANO_ROW_H);
+    let expected_y = before_center.y + pitch_rows_from_origin * (PIANO_ZOOMED_ROW_H - PIANO_ROW_H);
     assert!(
         (rects[1].center().y - expected_y).abs() < 0.5,
         "zoom must keep the anchored row position"
