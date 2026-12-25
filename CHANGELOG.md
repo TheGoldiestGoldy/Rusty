@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Piano pitch zoom
+
+- The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and holds the current pitch area in place.
+
 ## 24 December 2026 · Damaged files and a crash log
 
 - Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.
