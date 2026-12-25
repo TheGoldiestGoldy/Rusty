@@ -18,8 +18,9 @@
 //! * **Seek / loop wrap / restart**: the callback bumps a generation and posts
 //!   the new clip-relative position. Until the worker has primed there (pre-roll
 //!   plus discarding the start-up part, off the callback) the voice outputs
-//!   silence rather than stale audio. Realtime playback therefore has a short
-//!   dropout after a jump; offline rendering waits instead.
+//!   silence rather than stale audio. An Arrangement seek during playback
+//!   waits up to 100 ms for the voices at its target (see [`seek`]); any other
+//!   unprepared jump has a short dropout. Offline rendering waits instead.
 //! * **Adapter resets**: when the algorithm reports a reset (non-finite or
 //!   runaway output), the worker restarts it at the source position the
 //!   algorithm reports and does not publish the damaged chunk. That is a
@@ -56,6 +57,8 @@ use daw_stretch::GridStretcher;
 
 use super::{LaneClipPlacement, StereoFrame};
 use crate::media::{AssetId, BlockingReader, StreamedAsset};
+
+mod seek;
 
 /// Frames a streamed source window holds (256 KiB per voice).
 const STREAM_WINDOW: usize = 1 << 15;
@@ -302,6 +305,8 @@ struct Shared {
     /// `generation << 48 | frames ready`, written by the worker. Zero frames
     /// means not ready.
     seam_ready: AtomicU64,
+    /// Frames the current seam request wants, stored before the request.
+    seam_frames: AtomicU64,
 }
 
 struct Geometry {
@@ -586,6 +591,8 @@ struct Work {
     seam_adapter: GridStretcher,
     /// Seam request generation already handled.
     seam_generation: u64,
+    /// Set while `seam_adapter` can carry on from the end of the seam buffer.
+    seam_stream: Option<seek::SeamStream>,
     /// Last request handled.
     current: u64,
     generation: u64,
@@ -631,6 +638,9 @@ pub struct WarpedLaneClip {
     seam_generation: u64,
     /// `(generation, target)` while a jump plays from the seam buffer.
     seam_window: Option<(u64, u64)>,
+    seam_use: seek::SeamUse,
+    /// The loop entry to prepare whenever no seek needs the seam buffer.
+    loop_target: Option<u64>,
 }
 
 impl std::fmt::Debug for WarpedLaneClip {
@@ -797,6 +807,7 @@ impl WarpedLaneClip {
             seam_ring: (0..SEAM_FRAMES).map(|_| AtomicU64::new(0)).collect(),
             seam_request: AtomicU64::new(0),
             seam_ready: AtomicU64::new(0),
+            seam_frames: AtomicU64::new(SEAM_FRAMES as u64),
         });
         #[cfg(feature = "test-gates")]
         crate::media::test_gates::register_warp_underruns(Arc::clone(&shared.underruns));
@@ -820,6 +831,7 @@ impl WarpedLaneClip {
             reset_streak: 0,
             seam_adapter,
             seam_generation: 0,
+            seam_stream: None,
             current: u64::MAX,
             generation: 0,
             write: first,
@@ -881,6 +893,8 @@ impl WarpedLaneClip {
             last_block: None,
             seam_generation: 0,
             seam_window: None,
+            seam_use: seek::SeamUse::Loop,
+            loop_target: None,
         })
     }
 
@@ -946,19 +960,12 @@ impl WarpedLaneClip {
         else {
             return StereoFrame::ZERO;
         };
-        let shared = &self.job.shared;
         if position != self.expected_position {
-            self.seam_window = None;
-            let seam = shared.seam_request.load(Ordering::Acquire);
-            if seam >> GENERATION_SHIFT != 0 && seam & POSITION_MASK == relative {
-                let ready = shared.seam_ready.load(Ordering::Acquire);
-                if ready >> GENERATION_SHIFT == seam >> GENERATION_SHIFT
-                    && ready & POSITION_MASK > 0
-                {
-                    self.seam_window = Some((seam >> GENERATION_SHIFT, relative));
-                }
-            }
+            self.seam_window = self.ready_seam(relative).map(|seam| (seam, relative));
             self.request_restart(relative);
+        }
+        if self.last_block != Some(block) {
+            self.finish_seek();
         }
         let shared = &self.job.shared;
         self.expected_position = position.saturating_add(1);
@@ -1006,13 +1013,11 @@ impl WarpedLaneClip {
     }
 
     /// Restarts a voice left elsewhere by an earlier pass at the clip's first
-    /// frame, before the playhead gets there. A loop entry that already has a
-    /// prepared seam keeps it. Realtime safe: atomic loads and stores only.
+    /// frame, before the playhead gets there. An entry whose seam is ready
+    /// keeps it. Realtime safe: atomic loads and stores only.
     pub(super) fn cue_start(&mut self) {
         let start = self.placement.start_frame;
-        let seam = self.job.shared.seam_request.load(Ordering::Acquire);
-        let prepared = seam >> GENERATION_SHIFT != 0 && seam & POSITION_MASK == 0;
-        if self.expected_position == start || prepared {
+        if self.expected_position == start || self.ready_seam(0).is_some() {
             return;
         }
         self.seam_window = None;
@@ -1022,13 +1027,13 @@ impl WarpedLaneClip {
 
     /// Prepares a standby algorithm at clip-relative frame `target`, so a later
     /// jump to exactly that frame can play from the seam buffer at once instead
-    /// of waiting for priming. Control thread; does not allocate.
+    /// of waiting for priming. Waits while a seek uses the buffer. Does not allocate.
     pub fn prepare_jump_to(&mut self, target: u64) {
-        self.seam_generation = next_generation(self.seam_generation);
-        self.job.shared.seam_request.store(
-            pack(self.seam_generation, target.min(self.length())),
-            Ordering::Release,
-        );
+        let target = target.min(self.length());
+        self.loop_target = Some(target);
+        if self.seam_use == seek::SeamUse::Loop {
+            self.request_seam(target, SEAM_FRAMES);
+        }
     }
 
     /// The target of the seam request most recently stored by
@@ -1128,6 +1133,10 @@ impl Work {
             self.current = request;
             self.generation = request >> GENERATION_SHIFT;
             self.write = request & POSITION_MASK;
+            if self.continue_seam(shared) {
+                renders.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
             let first = self.timeline_source(self.write);
             if !self.prime(first) {
                 return self.fail(shared);
@@ -1254,6 +1263,7 @@ impl Work {
     /// and starts the crossfade. Its skip uses the new speed, which removes the
     /// start-up error that a fixed skip leaves after a speed change.
     fn begin_fade(&mut self, at: u64, speed: f64) -> bool {
+        self.seam_stream = None;
         let source = self.timeline_source(at);
         let skip = compensation_frames(&self.seam_adapter, speed);
         let mut params = self.geometry.params;
@@ -1371,85 +1381,6 @@ impl Work {
             }
         }
         MappedRender::Complete
-    }
-
-    /// Fills the seam buffer for `target` (clip-relative). Leaves it not ready
-    /// when the target is past the clip or the standby cannot start.
-    fn prime_seam(&mut self, shared: &Shared, generation: u64, target: u64) {
-        shared
-            .seam_ready
-            .store(pack(generation, 0), Ordering::Release);
-        let count = (SEAM_FRAMES as u64).min(self.geometry.length.saturating_sub(target)) as usize;
-        if count == 0 {
-            return;
-        }
-        let first = self.timeline_source(target);
-        let speed = self
-            .geometry
-            .map
-            .as_ref()
-            .map_or(self.geometry.params.speed, |map| {
-                map.speed_for_quantum(i128::from(target))
-            });
-        let skip = compensation_frames(&self.seam_adapter, speed);
-        let mut params = self.geometry.params;
-        params.speed = speed;
-        if !prime_adapter(
-            &mut self.seam_adapter,
-            &mut self.source,
-            params,
-            skip,
-            first,
-            &mut self.left,
-            &mut self.right,
-        ) {
-            return;
-        }
-        let resets = self.seam_adapter.resets();
-        let mut done = 0;
-        while done < count {
-            let n = CHUNK.min(count - done);
-            if let Some(map) = self.geometry.map.as_ref() {
-                let quantum_output = i128::from(target)
-                    + self.seam_adapter.pending_output_frames() as i128
-                    + done as i128;
-                let mut quantum_output = quantum_output;
-                let _ = self.seam_adapter.render_scheduled(
-                    &mut [&mut self.left[..n], &mut self.right[..n]],
-                    |_| {
-                        let speed = map.speed_for_quantum(quantum_output);
-                        quantum_output += daw_stretch::QUANTUM as i128;
-                        speed
-                    },
-                    |start, out| self.source.read(start, out),
-                );
-            } else {
-                let _ = self.seam_adapter.render(
-                    &mut [&mut self.left[..n], &mut self.right[..n]],
-                    |start, out| self.source.read(start, out),
-                );
-            }
-            if self.source.failed() {
-                return;
-            }
-            if self.seam_adapter.resets() != resets {
-                return;
-            }
-            self.source.mix_attacks(
-                target + done as u64,
-                &mut self.left[..n],
-                &mut self.right[..n],
-            );
-            for i in 0..n {
-                let bits =
-                    (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
-                shared.seam_ring[done + i].store(bits, Ordering::Relaxed);
-            }
-            done += n;
-        }
-        shared
-            .seam_ready
-            .store(pack(generation, count as u64), Ordering::Release);
     }
 
     fn fail(&mut self, shared: &Shared) -> bool {
@@ -1608,7 +1539,7 @@ mod tests {
         super::test_serial()
     }
 
-    fn placement(start: u64, length: u64, offset: u64) -> LaneClipPlacement {
+    pub(super) fn placement(start: u64, length: u64, offset: u64) -> LaneClipPlacement {
         LaneClipPlacement {
             start_frame: start,
             end_frame: start + length,
@@ -1623,7 +1554,7 @@ mod tests {
     }
 
     /// A 3 kHz burst, 6 ms long, Hann shaped, centred on `centre`.
-    fn burst_source(frames: usize, centre: usize) -> Arc<[StereoFrame]> {
+    pub(super) fn burst_source(frames: usize, centre: usize) -> Arc<[StereoFrame]> {
         let half = 144usize;
         (0..frames)
             .map(|i| {

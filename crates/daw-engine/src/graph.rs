@@ -401,6 +401,13 @@ impl ClipLane {
         self.clips.iter().any(LaneClipSource::warp_worker_failed)
     }
 
+    fn warps(&mut self) -> impl Iterator<Item = &mut WarpedLaneClip> {
+        self.clips.iter_mut().filter_map(|clip| match clip {
+            LaneClipSource::Warped(voice) => Some(&mut **voice),
+            _ => None,
+        })
+    }
+
     fn prepare_warp_jump(&mut self, (loop_start, loop_end): (u64, u64)) {
         for clip in self.clips.iter_mut() {
             if let LaneClipSource::Warped(voice) = clip {
@@ -2478,6 +2485,35 @@ impl AudioGraph {
             if let Source::ClipLane(lane) = &mut node.source {
                 lane.prepare_warp_jump(loop_range);
             }
+        }
+    }
+
+    fn warped_voices(&mut self) -> impl Iterator<Item = &mut WarpedLaneClip> {
+        self.nodes
+            .iter_mut()
+            .filter_map(|node| match &mut node.source {
+                Source::ClipLane(lane) => Some(lane.warps()),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// Prepares stretched clips for a seek to `target` and reports whether all
+    /// of them can start there without a gap. With `wrap_near`, clips keep the
+    /// loop entry they have prepared until the loop has wrapped. Realtime safe.
+    pub(crate) fn prepare_warp_seek(&mut self, target: u64, wrap_near: bool) -> bool {
+        let mut ready = true;
+        // Ask every voice, so that all of them prepare at the same time.
+        for voice in self.warped_voices() {
+            ready &= voice.prepare_seek(target, wrap_near);
+        }
+        ready
+    }
+
+    /// Tells stretched clips that the transport now stands at `target`.
+    pub(crate) fn warp_seek_to(&mut self, target: u64) {
+        for voice in self.warped_voices() {
+            voice.seek_to(target);
         }
     }
 
