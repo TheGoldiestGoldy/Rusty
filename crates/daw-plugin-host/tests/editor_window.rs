@@ -328,6 +328,9 @@ fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
 
 #[test]
 fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
+    // The tests share one display in CI, so another test's window must not
+    // match this title.
+    const SELF_CLOSE_TITLE: &str = "Self-close · Rusty DC Param";
     let Some(x) = x_server() else { return };
     let block_time = Duration::from_micros(BLOCK as u64 * 1_000_000 / u64::from(RATE));
     for mode in ["host-destroys", "already-destroyed"] {
@@ -346,7 +349,7 @@ fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
             notices
         };
         let open = || EditorCommand::Open {
-            title: TITLE.into(),
+            title: SELF_CLOSE_TITLE.into(),
         };
         let mut notices = play(Some(open()));
         let asked = Instant::now();
@@ -379,7 +382,10 @@ fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
             ),
             "{mode}: unexpected lifecycle {lifecycle:?}"
         );
-        assert!(!editor_window_mapped(&x.display, TITLE), "{mode}");
+        assert!(
+            !editor_window_mapped(&x.display, SELF_CLOSE_TITLE),
+            "{mode}"
+        );
 
         let mut notices = play(Some(open()));
         let asked = Instant::now();
@@ -390,7 +396,7 @@ fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
             );
             notices.extend(play(None));
         }
-        assert!(editor_window_mapped(&x.display, TITLE), "{mode}");
+        assert!(editor_window_mapped(&x.display, SELF_CLOSE_TITLE), "{mode}");
         assert_eq!(worker.child.id(), pid);
         assert!(worker.child.try_wait().unwrap().is_none(), "{mode}");
     }
