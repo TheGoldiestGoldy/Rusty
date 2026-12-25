@@ -264,6 +264,37 @@ impl PianoLaneState {
         self.gesture = None;
     }
 
+    pub(super) fn gesture_affects_clip(&self, target: u64) -> bool {
+        self.gesture
+            .as_ref()
+            .is_some_and(|(owner, gesture)| match gesture {
+                LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                    *owner == target || preview.iter().any(|(id, _)| id.clip == target)
+                }
+                LaneGesture::Paint { preview, .. } => {
+                    *owner == target || preview.keys().any(|id| id.clip == target)
+                }
+                LaneGesture::Controller { .. } => false,
+            })
+    }
+
+    pub(super) fn take_edit_for_clip(&mut self, target: u64) -> Option<(u64, PianoEdit)> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (clip, gesture) = self.gesture.take()?;
+        let edit = match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                PianoEdit::Velocities(preview)
+            }
+            LaneGesture::Paint { preview, .. } => {
+                PianoEdit::Velocities(preview.into_iter().collect())
+            }
+            LaneGesture::Controller { lane, .. } => PianoEdit::Controller(lane),
+        };
+        Some((clip, edit))
+    }
+
     /// Velocities the gesture on this clip is previewing.
     pub(super) fn velocity_preview(&self, clip_id: u64) -> BTreeMap<PianoNoteId, u8> {
         self.gesture

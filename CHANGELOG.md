@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 25 December 2026 · STEP edits during other gestures
+
+- Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
+- STEP edits to a clip being overdubbed are refused with a message; recording continues.
+
 ## 25 December 2026 · Tempo wheel outside 20-300 BPM
 
 - On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.

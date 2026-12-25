@@ -691,9 +691,27 @@ impl Studio {
         true
     }
 
+    /// Reject changes to the clip owned by an active MIDI overdub take.
+    fn step_overdub_blocks_edit(&mut self, clip_id: u64) -> bool {
+        let blocked = self.midi_take.as_ref().is_some_and(|take| {
+            take.overdub_clip == Some(clip_id)
+                || self.session_record_target.is_some_and(|target| {
+                    target.track == take.track_id && target.overdub == Some(clip_id)
+                })
+        });
+        if blocked {
+            self.error =
+                Some("can't edit steps while overdubbing this clip. stop recording first.".into());
+        }
+        blocked
+    }
+
     /// Apply one cell edit to the live project. Deleting notes shifts note
     /// indices, so the piano-roll selection is cleared.
     fn step_edit(&mut self, clip_id: u64, pitch: u8, start: i64, len: i64, op: StepOp) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -717,6 +735,9 @@ impl Studio {
     }
 
     fn step_half_fill(&mut self, clip_id: u64, pitch: u8, step_ticks: i64, odd: bool) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -754,6 +775,9 @@ impl Studio {
         len: i64,
         velocity: u8,
     ) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -781,6 +805,9 @@ impl Studio {
         tick: i64,
         performance: daw_core::StepPerformance,
     ) {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return;
+        }
         let Some(clip) = self
             .project
             .tracks
@@ -813,6 +840,9 @@ impl Studio {
         step_ticks: i64,
         count: i64,
     ) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(clip) = self
             .project
             .tracks
@@ -1448,6 +1478,11 @@ impl Studio {
                         {
                             self.finish_step_gestures(false);
                             if let Some((row, step)) = geometry.cell_at(pos) {
+                                if self.step_overdub_blocks_edit(clip.id) {
+                                    continue;
+                                }
+                                self.finish_conflicting_note_gestures(clip.id);
+                                let selection_before = self.editor_selection();
                                 let pitch = pads[row].0;
                                 let start = step as i64 * step_ticks;
                                 // The painting snapshot belongs to the frame, not
@@ -1462,10 +1497,6 @@ impl Studio {
                                 } else {
                                     StepOp::Clear
                                 };
-                                let selection_before = self.editor_selection();
-                                // Observe without committing any other active
-                                // gesture. Shared snapshot keeps the pre-stroke notes.
-                                self.history.observe(&mut self.project, selection_before.clone(), true);
                                 let before = self.history.last.clone();
                                 self.step_ui.selected_row = row;
                                 let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);

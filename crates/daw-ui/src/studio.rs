@@ -4486,6 +4486,12 @@ impl Studio {
 
     fn select_detail_tab(&mut self, tab: Detail, remember_view: bool) {
         let was_shown = self.displayed_detail();
+        if tab == Detail::DrumSequencer
+            && was_shown == Detail::Clip
+            && let DrumEntry::Ready { clip, .. } = self.drum_entry()
+        {
+            self.finish_conflicting_note_gestures(clip);
+        }
         self.detail = tab;
         if matches!(tab, Detail::Clip | Detail::DrumSequencer)
             && let DrumEntry::Ready { clip, .. } = self.drum_entry()

@@ -143,6 +143,68 @@ impl ProjectHistory {
         }
     }
 
+    /// Finish note edits on the affected clips as one gesture while other
+    /// pending project fields remain owned by their existing gestures.
+    /// A true map value includes a clip-length change from the same gesture.
+    pub(super) fn finish_pending_note_gesture(
+        &mut self,
+        source: &ProjectSnapshot,
+        clips: &BTreeMap<u64, bool>,
+    ) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let mut projected = pending.project.clone();
+        for track in source.tracks() {
+            for source_clip in track.all_clips() {
+                let Some(&include_duration) = clips.get(&source_clip.id) else {
+                    continue;
+                };
+                let ClipKind::Midi(source_midi) = &source_clip.kind else {
+                    continue;
+                };
+                let Some(existing) = projected
+                    .tracks()
+                    .find(|candidate| candidate.id == track.id)
+                    .and_then(|candidate| {
+                        candidate.all_clips().find(|clip| clip.id == source_clip.id)
+                    })
+                else {
+                    continue;
+                };
+                let ClipKind::Midi(existing_midi) = &existing.kind else {
+                    continue;
+                };
+                if existing_midi.notes == source_midi.notes
+                    && (!include_duration || existing.duration == source_clip.duration)
+                {
+                    continue;
+                }
+                let Some(clip) = projected
+                    .track_mut(track.id)
+                    .and_then(|track| track.all_clips_mut().find(|clip| clip.id == source_clip.id))
+                else {
+                    continue;
+                };
+                let ClipKind::Midi(midi) = &mut clip.kind else {
+                    continue;
+                };
+                if midi.notes != source_midi.notes {
+                    midi.notes.clone_from(&source_midi.notes);
+                }
+                if include_duration {
+                    clip.duration = source_clip.duration;
+                }
+            }
+        }
+        if projected.same_as(&pending.project) {
+            return;
+        }
+        let before = pending.clone();
+        pending.project = projected.clone();
+        self.record_edit(before, Some(&projected));
+    }
+
     /// Record a completed STEP paint independently of another held gesture.
     /// Project only the changed clip's MIDI notes onto the pending baseline,
     /// as for disjoint MIDI-mapped writes; leave unrelated tempo/text/controls
@@ -404,6 +466,26 @@ impl Studio {
             && self.midi_detail_open();
         self.piano_note_owned = owned;
         self.piano_keyboard_focus = owned;
+    }
+
+    /// Complete a conflicting piano preview before the STEP editor changes
+    /// note indices. Keep each completed multi-clip edit atomic in history.
+    pub(super) fn finish_conflicting_note_gestures(&mut self, clip_id: u64) {
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, true);
+        let previous = self.history.last.clone();
+        let affected = self.finish_piano_gestures(clip_id);
+        self.history.sync(&mut self.project);
+        if !affected.is_empty() {
+            self.history
+                .finish_pending_note_gesture(&previous, &affected);
+            let completed = self.history.last.clone();
+            self.history
+                .finish_pending_note_gesture(&completed, &affected);
+        }
+        let completed = self.history.last.clone();
+        self.history
+            .finish_pending_note_gesture(&completed, &BTreeMap::from([(clip_id, false)]));
     }
 
     /// MIDI runs before editor input. Group a burst in one frame, and keep a

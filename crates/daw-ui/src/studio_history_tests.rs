@@ -16,6 +16,64 @@ fn selection(track: u64, clip: u64, note: Option<usize>) -> EditorSelection {
 }
 
 #[test]
+fn finishing_clip_notes_keeps_unrelated_edit_pending() {
+    let mut project = Project::new("Separate note gesture", Tempo::default());
+    let mut track = Track::new(1, "Drums", TrackKind::Midi);
+    track.clips.push(Clip {
+        id: 2,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            expression: None,
+            step: Default::default(),
+            pitch: 60,
+            velocity: 60,
+            muted: false,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+        }])),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    });
+    project.tracks.push(track);
+    let initial = project.clone();
+    let mut history = ProjectHistory::new(&project);
+    let selected = selection(1, 2, Some(0));
+    history.observe(&mut project, selected.clone(), false);
+    project.tracks[0].name.push_str(" editing");
+    let ClipKind::Midi(midi) = &mut project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].velocity = 96;
+    history.observe(&mut project, selected.clone(), true);
+    let current = history.last.clone();
+    history.finish_pending_note_gesture(&current, &BTreeMap::from([(2, false)]));
+    assert_eq!(history.undo_len(), 1);
+    assert!(history.pending.is_some());
+    history.observe(&mut project, selected.clone(), false);
+    assert_eq!(history.undo_len(), 2);
+    history.undo(&mut project, selected.clone());
+    assert_eq!(project.tracks[0].name, "Drums");
+    let ClipKind::Midi(midi) = &project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    assert_eq!(midi.notes[0].velocity, 96);
+    history.undo(&mut project, selected.clone());
+    assert_eq!(project, initial);
+    history.redo(&mut project, selected.clone());
+    history.redo(&mut project, selected);
+    let ClipKind::Midi(midi) = &project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    assert_eq!(midi.notes[0].velocity, 96);
+    assert_eq!(project.tracks[0].name, "Drums editing");
+}
+
+#[test]
 fn dynamics_history_restores_insert_key_lookahead_and_bypass() {
     let mut project = Project::new("Gate history", Tempo::default());
     project.tracks.push(Track::new(1, "Pad", TrackKind::Audio));
