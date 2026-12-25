@@ -156,9 +156,10 @@ def problems(root):
         if not (root / name).is_file():
             found.append(f"{name}: is gone. Delete its limit from scripts/check-source-layout.py.")
     fields = studio_fields(root)
-    if fields is None:
+    # Small trees in the script tests have no interface crate at all.
+    if fields is None and (root / "crates/daw-ui/Cargo.toml").is_file():
         found.append("crates/daw-ui/src/studio.rs: cannot find `struct Studio`. If it moved, point `studio_fields` in scripts/check-source-layout.py at it.")
-    elif fields > STUDIO_FIELDS:
+    elif fields is not None and fields > STUDIO_FIELDS:
         found.append(f"crates/daw-ui/src/studio.rs: `Studio` has {fields} fields, the limit is {STUDIO_FIELDS}. Put new state in a type with private fields in its own module, inside a struct `Studio` already owns.")
     marks = studio_dirty(root)
     if marks > STUDIO_DIRTY:
