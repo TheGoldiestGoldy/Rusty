@@ -1032,7 +1032,8 @@ impl Studio {
                                     .help("MASTER FX", "effects on the whole mix, in order. click master to edit them.");
                             });
                         }).response.rect;
-                    note_file_drop_zone(ui, master_strip, None, None);
+                    // Audio cannot go on the master, so the selected track takes it.
+                    note_file_drop_zone(ui, master_strip, self.selected_track, None);
                     master_drop = library_drop_on(ui, master_strip, Some(TrackKind::Master));
                 });
             });
