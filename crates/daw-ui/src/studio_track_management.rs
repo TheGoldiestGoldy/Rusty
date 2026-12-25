@@ -647,12 +647,9 @@ impl Studio {
         let mut arm_click = None;
         let mut monitor_click = None;
         let mut select = None;
-        let meters = self.track_meters.clone();
-        let rms_meters = self.track_rms_meters.clone();
-        let clip_latches = self.track_clips.clone();
-        let master_meters = (self.master_meter_left, self.master_meter_right);
-        let loudness = self.master_loudness;
-        let master_clip = self.master_clip;
+        let master_meters = self.meters.master();
+        let loudness = self.meters.loudness();
+        let master_clip = self.meters.master_clipped();
         let mut master_clip_reset = false;
         let mut clip_reset = None;
         let mut action = None;
@@ -712,6 +709,7 @@ impl Studio {
             .iter()
             .map(|effect| effect.kind.label().to_uppercase())
             .collect::<Vec<_>>();
+        let meter_state = &self.meters;
         egui::ScrollArea::both()
             .id_salt("mixer_channel_strips")
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -737,9 +735,9 @@ impl Studio {
                         let id = track.id;
                         let group_id = track.group_id;
                         let color = eg_track_color_of(track, index);
-                        let meter = meters.get(&id).copied().unwrap_or_default();
-                        let rms = rms_meters.get(&id).copied().unwrap_or_default();
-                        let clipped = clip_latches.contains(&id);
+                        let meter = meter_state.track(id);
+                        let rms = meter_state.rms(id);
+                        let clipped = meter_state.clipped(id);
                         let strip = egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {

@@ -163,7 +163,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     studio.marker_rename = Some((1, "old marker".into()));
     studio.piano_keyboard_focus = true;
     studio.piano_note_owned = true;
-    studio.track_meters.insert(1, EgMeter::default());
+    studio.meters.set_track(1, EgMeter::default());
     let (_render_tx, render_rx) = std::sync::mpsc::channel();
     studio.plugin_job = Some(render_rx);
     studio.new_project_request(NewProjectTarget::Blank);
@@ -195,7 +195,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     assert_eq!(studio.selected_tracks, vec![1]);
     assert!(!studio.piano_keyboard_focus);
     assert!(!studio.piano_note_owned);
-    assert!(studio.track_meters.is_empty());
+    assert!(studio.meters.has_no_tracks());
     assert!(
         studio.plugin_job.is_none(),
         "old render cannot target the new project"
@@ -210,18 +210,18 @@ fn replacing_project_cancels_controller_preview_even_if_clip_id_is_reused() {
     let mut studio = midi_studio("swap-controller", TimeSignature::default());
     studio.create_empty_midi_clip_at(1, 0.0);
     let id = studio.selected_clip.unwrap();
-    studio.piano_lane_gesture = Some((
+    studio.piano_lanes.set_gesture(
         id,
         LaneGesture::Controller {
             lane: ControllerLane::new(ControllerTarget::Cc(1)),
             mode: CcGesture::Paint { last: (0, 0.5) },
         },
-    ));
+    );
     studio.piano_rubber = Some(Pos2::ZERO);
     let replacement = studio.project.clone();
     studio.install_project_at(None, replacement, HashMap::new(), vec![]);
     assert_eq!(studio.selected_clip, Some(id));
-    assert!(studio.piano_lane_gesture.is_none());
+    assert!(studio.piano_lanes.gesture().is_none());
     assert!(studio.piano_rubber.is_none());
 }
 

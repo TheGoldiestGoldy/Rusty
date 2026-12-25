@@ -151,7 +151,7 @@ fn learning_captures_the_next_remote_control_on_its_port_and_channel() {
             ..Default::default()
         },
     );
-    studio.midi_learn = Some(MidiLearnArm {
+    studio.midi_map.learn = Some(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Pan),
         edit: None,
         global: false,
@@ -163,7 +163,7 @@ fn learning_captures_the_next_remote_control_on_its_port_and_channel() {
     assert_eq!(mapping.channel, Some(5));
     assert_eq!(mapping.control, MidiControl::Cc(7));
     assert_eq!(mapping.target, MidiTarget::Param(AutomationTarget::Pan));
-    assert!(studio.midi_learn.is_none());
+    assert!(studio.midi_map.learn.is_none());
     // The learned control does not also write its target on the same message.
     assert_eq!(
         studio
@@ -187,7 +187,7 @@ fn a_transport_mapping_presses_once_per_button_edge() {
             ..Default::default()
         },
     );
-    studio.midi_global_mappings.push(MidiMapping {
+    studio.midi_map.global.push(MidiMapping {
         port: "Pads".into(),
         channel: None,
         control: MidiControl::Note(36),
@@ -263,7 +263,7 @@ fn disjoint_midi_frames_preserve_the_drag_and_earlier_save_snapshot() {
     let mut studio = studio();
     let id = selected_midi_track(&studio);
     studio.selected_track = Some(id);
-    studio.midi_global_mappings.clear();
+    studio.midi_map.global.clear();
     studio.midi_ports.insert(
         "Keys".into(),
         MidiPortSetting {
@@ -369,7 +369,7 @@ fn disjoint_midi_frames_preserve_the_drag_and_earlier_save_snapshot() {
 #[test]
 fn held_fader_still_owns_its_midi_mapping_after_crossing_the_start() {
     let mut studio = studio();
-    studio.midi_global_mappings.clear();
+    studio.midi_map.global.clear();
     studio.midi_ports.insert(
         "Keys".into(),
         MidiPortSetting {
@@ -570,7 +570,7 @@ fn learned_and_reconnected_controls_map_through_the_stable_identity() {
             ..Default::default()
         },
     );
-    studio.midi_learn = Some(MidiLearnArm {
+    studio.midi_map.learn = Some(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Pan),
         edit: None,
         global: false,
@@ -635,7 +635,7 @@ fn sustain_pedal_can_be_learned_and_drives_a_parameter_as_cc64() {
             ..Default::default()
         },
     );
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Volume),
         edit: None,
         global: false,
@@ -652,13 +652,7 @@ fn sustain_pedal_can_be_learned_and_drives_a_parameter_as_cc64() {
     assert_eq!(mapping.control, MidiControl::Cc(64));
     assert_eq!(mapping.port, "Pedals");
     assert_eq!(mapping.channel, Some(4));
-    assert!(
-        studio
-            .midi_learn_confirmed
-            .as_ref()
-            .unwrap()
-            .contains("CC64")
-    );
+    assert!(studio.midi_map.confirmed.as_ref().unwrap().contains("CC64"));
     // Newly learned project mappings take over by pickup.
     studio.midi_remote_event(
         "Pedals 12:0",
@@ -734,7 +728,7 @@ fn learning_a_used_control_requires_an_explicit_conflict_choice() {
         .project
         .midi_mappings
         .push(volume_mapping("Keys", None));
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Pan),
         edit: None,
         global: false,
@@ -749,10 +743,7 @@ fn learning_a_used_control_requires_an_explicit_conflict_choice() {
         studio.project.midi_mappings[0].target,
         MidiTarget::Param(AutomationTarget::Volume)
     );
-    let conflict = studio
-        .midi_learn_conflict
-        .clone()
-        .expect("conflict surfaced");
+    let conflict = studio.midi_map.conflict.clone().expect("conflict surfaced");
     assert_eq!(conflict.existing.len(), 1);
     assert!(!conflict.existing[0].0, "project mapping");
     assert_eq!(
@@ -760,10 +751,10 @@ fn learning_a_used_control_requires_an_explicit_conflict_choice() {
         MidiTarget::Param(AutomationTarget::Volume)
     );
     studio.midi_resolve_conflict(MidiConflictChoice::Cancel);
-    assert!(studio.midi_learn_conflict.is_none());
+    assert!(studio.midi_map.conflict.is_none());
     assert_eq!(studio.project.midi_mappings.len(), 1);
 
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Pan),
         edit: None,
         global: false,
@@ -786,16 +777,13 @@ fn learning_a_used_control_requires_an_explicit_conflict_choice() {
             .any(|m| m.target == MidiTarget::Param(AutomationTarget::Pan))
     );
 
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::MasterVolume),
         edit: None,
         global: false,
     });
     studio.midi_remote_event("Keys", cc(3, 64));
-    assert_eq!(
-        studio.midi_learn_conflict.as_ref().unwrap().existing.len(),
-        2
-    );
+    assert_eq!(studio.midi_map.conflict.as_ref().unwrap().existing.len(), 2);
     studio.midi_resolve_conflict(MidiConflictChoice::Replace);
     assert_eq!(studio.project.midi_mappings.len(), 1);
     assert_eq!(
@@ -838,13 +826,13 @@ fn replace_conflict_recomputes_rows_after_an_earlier_mapping_is_unlearned() {
         .project
         .midi_mappings
         .push(make(8, AutomationTarget::MasterVolume));
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Volume),
         edit: None,
         global: false,
     });
     studio.midi_remote_event("Keys", cc(3, 64));
-    assert!(studio.midi_learn_conflict.is_some());
+    assert!(studio.midi_map.conflict.is_some());
     // While the conflict is pending, unlearn the first row. A stored
     // index would now point at the unrelated CC8 MasterVolume mapping.
     studio.project.midi_mappings.remove(0);
@@ -918,7 +906,7 @@ fn duplicate_relearn_resolves_before_removing_conflicts_or_cancels_on_list_chang
                 global: false,
             };
             studio.midi_learn_capture(arm, "Keys", other.control, 2);
-            assert!(studio.midi_learn_conflict.is_some());
+            assert!(studio.midi_map.conflict.is_some());
             if changed {
                 studio.project.midi_mappings.remove(1);
             }
@@ -956,7 +944,7 @@ fn relearn_row_is_found_by_value_after_an_earlier_row_is_removed_while_waiting()
     second.target = MidiTarget::Param(AutomationTarget::Pan);
     studio.project.midi_mappings.push(first);
     studio.project.midi_mappings.push(second.clone());
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: second.target,
         edit: Some(MidiEditRow::capture(&studio.project.midi_mappings, 1)),
         global: false,
@@ -965,7 +953,7 @@ fn relearn_row_is_found_by_value_after_an_earlier_row_is_removed_while_waiting()
     // of range. The row is found by its original value and updated.
     studio.project.midi_mappings.remove(0);
     studio.midi_remote_event("Keys", cc(2, 100));
-    assert!(studio.midi_learn_conflict.is_none());
+    assert!(studio.midi_map.conflict.is_none());
     assert_eq!(studio.project.midi_mappings.len(), 1);
     let mapping = &studio.project.midi_mappings[0];
     assert_eq!(mapping.target, MidiTarget::Param(AutomationTarget::Pan));
@@ -987,7 +975,7 @@ fn global_transport_learn_saves_in_the_app_file_and_conflicts_across_scopes() {
             ..Default::default()
         },
     );
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Transport(TransportAction::Play),
         edit: None,
         global: true,
@@ -1001,18 +989,18 @@ fn global_transport_learn_saves_in_the_app_file_and_conflicts_across_scopes() {
         },
     );
     assert!(studio.project.midi_mappings.is_empty());
-    assert_eq!(studio.midi_global_mappings.len(), 1);
-    assert_eq!(studio.midi_global_mappings[0].port, "Pads");
+    assert_eq!(studio.midi_map.global.len(), 1);
+    assert_eq!(studio.midi_map.global[0].port, "Pads");
     assert_eq!(
-        studio.midi_global_mappings[0].target,
+        studio.midi_map.global[0].target,
         MidiTarget::Transport(TransportAction::Play)
     );
     assert_eq!(
         load_global_midi_mappings(Some(&dir)),
-        studio.midi_global_mappings
+        studio.midi_map.global
     );
 
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Param(AutomationTarget::Volume),
         edit: None,
         global: false,
@@ -1025,16 +1013,13 @@ fn global_transport_learn_saves_in_the_app_file_and_conflicts_across_scopes() {
             velocity: 100,
         },
     );
-    assert_eq!(
-        studio.midi_learn_conflict.as_ref().unwrap().existing.len(),
-        1
-    );
+    assert_eq!(studio.midi_map.conflict.as_ref().unwrap().existing.len(), 1);
     assert!(
-        studio.midi_learn_conflict.as_ref().unwrap().existing[0].0,
+        studio.midi_map.conflict.as_ref().unwrap().existing[0].0,
         "global mapping"
     );
     studio.midi_resolve_conflict(MidiConflictChoice::Replace);
-    assert!(studio.midi_global_mappings.is_empty());
+    assert!(studio.midi_map.global.is_empty());
     assert_eq!(load_global_midi_mappings(Some(&dir)), Vec::new());
     assert_eq!(studio.project.midi_mappings.len(), 1);
     assert_eq!(
@@ -1042,7 +1027,7 @@ fn global_transport_learn_saves_in_the_app_file_and_conflicts_across_scopes() {
         MidiTarget::Param(AutomationTarget::Volume)
     );
 
-    studio.midi_arm_target(MidiLearnArm {
+    studio.midi_map.arm(MidiLearnArm {
         target: MidiTarget::Transport(TransportAction::Stop),
         edit: None,
         global: true,
@@ -1055,13 +1040,13 @@ fn global_transport_learn_saves_in_the_app_file_and_conflicts_across_scopes() {
             velocity: 100,
         },
     );
-    assert_eq!(studio.midi_global_mappings.len(), 1);
+    assert_eq!(studio.midi_map.global.len(), 1);
     assert_eq!(
         load_global_midi_mappings(Some(&dir)),
-        studio.midi_global_mappings
+        studio.midi_map.global
     );
     studio.midi_unlearn_all(true);
-    assert!(studio.midi_global_mappings.is_empty());
+    assert!(studio.midi_map.global.is_empty());
     assert_eq!(
         studio.project.midi_mappings.len(),
         1,
@@ -1146,4 +1131,42 @@ fn project_mappings_survive_save_and_reload() {
     value.as_object_mut().unwrap().remove("midi_mappings");
     let old: Project = serde_json::from_value(value).unwrap();
     assert!(old.midi_mappings.is_empty());
+}
+
+#[test]
+fn a_new_project_keeps_the_whole_midi_map_state() {
+    let mut studio = studio();
+    let arm = MidiLearnArm {
+        target: MidiTarget::Param(AutomationTarget::Pan),
+        edit: None,
+        global: false,
+    };
+    studio.midi_map.arm(arm.clone());
+    studio.midi_map.conflict = Some(MidiLearnConflict {
+        arm,
+        port: "Keys".into(),
+        channel: 0,
+        control: MidiControl::Cc(7),
+        existing: Vec::new(),
+    });
+    studio.midi_map.confirmed = Some("learned".into());
+    studio.midi_map.toggle_panel();
+    studio
+        .midi_map
+        .states
+        .insert((true, 0), MidiMappingState::default());
+    studio.midi_map.global = vec![volume_mapping("Keys", None)];
+    let project = studio.project.clone();
+    studio.install_project(
+        std::path::PathBuf::from("next.rusty"),
+        project,
+        HashMap::new(),
+        Vec::new(),
+    );
+    assert!(studio.midi_map.panel_open());
+    assert!(studio.midi_map.armed().is_some());
+    assert!(studio.midi_map.conflict().is_some());
+    assert_eq!(studio.midi_map.confirmed(), Some("learned"));
+    assert_eq!(studio.midi_map.states.len(), 1);
+    assert_eq!(studio.midi_map.global().len(), 1);
 }
