@@ -98,7 +98,7 @@ impl TempoWheelPreview {
 }
 
 /// ctx-memory key of the frozen snap while a tempo point is being dragged.
-const TEMPO_DRAG_FROZEN: &str = "arrangement_tempo_drag_frozen";
+pub(super) const TEMPO_DRAG_FROZEN: &str = "arrangement_tempo_drag_frozen";
 
 pub(super) fn clear_tempo_drag_freeze(data: &mut egui::util::IdTypeMap) {
     data.remove::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN));
@@ -2114,6 +2114,7 @@ impl Studio {
 
     pub(super) fn studio_arrangement(&mut self, ui: &mut egui::Ui) {
         let mut marker_ui = MarkerUiState::load(ui.ctx());
+        let mut actions = ArrangementActions::default();
         marker_ui.begin_arrangement_frame(ui.ctx());
         let marker_wants_keyboard = ui.ctx().wants_keyboard_input();
         let marker_modal_open = self.settings.open
@@ -2141,7 +2142,6 @@ impl Studio {
             marker_ui.clear_marker_context();
         }
         let markers_visible = marker_ui.show;
-        let mut toggle_markers_visibility = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!(
                 "{:02} TRK · {:02} CLP", self.project.tracks.len(), self.clip_count()
@@ -2181,7 +2181,7 @@ impl Studio {
                     "show the song markers row to read and edit named locations."
                 });
             if toggle.clicked() {
-                toggle_markers_visibility = true;
+                actions.toggle_markers_visibility = true;
             }
         });
         ui.add_space(4.0);
@@ -2401,18 +2401,12 @@ impl Studio {
         let timeline_height = TIMELINE_TOP
             + if markers_visible { MARKER_STRIP_H } else { 0.0 }
             + if show_tempo { TEMPO_LANE_HEIGHT } else { 0.0 };
-        let mut tempo_edit = None;
         let master_lane_height = self.project.master.automation.len() as f32 * AUTOMATION_LANE_H;
         let height =
             (timeline_height + track_height.max(TRACK_ROW_H) + master_lane_height + TRACK_ROW_H)
                 .max(ui.available_height() - 4.0);
-        let mut clip_click = None;
-        let mut drag_selection = None;
-        let mut clicked_empty_lane = false;
         // Double-click on empty MIDI lane space: (track, x in the lane).
-        let mut midi_clip_request: Option<(u64, f32)> = None;
         // Deliberate empty-lane drag: (track, snapped start, snapped end).
-        let mut midi_clip_span_request: Option<(u64, i64, i64)> = None;
         let midi_drag_identity = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2429,11 +2423,6 @@ impl Studio {
             self.next_id,
             self.history.revision(),
         );
-        let mut selected_track = None;
-        let mut changed_tracks = Vec::new();
-        let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
-        let mut solo_click = None;
-        let mut drop_move = None;
         let move_preview = self.arrange_drag.move_preview().map_or(0.0, |(id, delta)| {
             if self.arrangement_clip_selected(id) {
                 self.arrangement_move_delta(delta) as f32 / PPQ as f32 * self.zoom
@@ -2441,25 +2430,11 @@ impl Studio {
                 0.0
             }
         });
-        let mut drop_trim: Option<(u64, ClipTrimEdge, f32)> = None;
-        let mut track_action: Option<TrackAction> = None;
-        let mut take_comp: Option<(u64, u64, i64, i64)> = None;
-        let mut clip_action: Option<ClipAction> = None;
-        let mut input_pick: Option<(u64, InputChoice)> = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
-        let mut arm_toggle: Option<u64> = None;
-        let mut monitor_toggle: Option<u64> = None;
-        let mut grid_choice: Option<GridChoice> = None;
-        let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
         let mut row_spans: Vec<(u64, f32, f32)> = Vec::new();
         let mut clip_rects: Vec<(u64, u64, Rect)> = Vec::new();
-        let mut header_click: Option<(u64, bool)> = None;
-        let mut header_drag: Option<u64> = None;
-        let mut fold_toggle = None;
-        let mut band_start: Option<Pos2> = None;
-        let mut gesture_done: Option<GestureDone> = None;
         let gesture = self.arrange_drag.gesture().cloned();
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
@@ -2499,10 +2474,6 @@ impl Studio {
         };
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
-        let mut open_channel = None;
-        let mut seek_to = None;
-        let mut automation_edit = None;
-        let mut automation_target = None;
         let automation_returns: Vec<_> = self
             .project
             .returns()
@@ -2518,9 +2489,6 @@ impl Studio {
             .ruler_snap()
             .unwrap_or_else(|| self.arrange_gesture_snap(0.0, 0.0));
         let ruler_bar_ticks = self.bar_ticks();
-        let mut loop_edit = None;
-        let mut punch_edit = None;
-        let mut loop_finished = false;
         let meter_changes = &self.project.meter_changes;
         let initial_meter = self.project.time_signature;
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
@@ -2532,27 +2500,13 @@ impl Studio {
         ui.input(|input| self.arrange_drag.note_pointer(input));
         let plain_click = self.arrange_drag.plain_press();
         let meters = &self.meters;
-        let mut zoom_result: Option<(f32, f32)> = None;
-        let mut follow_scroll: Option<f32> = None;
         let mut last_viewport: Option<(f32, f32)> = None;
-        let mut crossfade_commit = false;
-        let mut run_insert_time = false;
-        let mut run_delete_time = false;
-        let mut clear_time_selection = false;
-        let mut run_add_marker = false;
-        let mut run_loop_markers = false;
-        let mut open_markers_list = false;
-        let mut pending_marker_rename: Option<u64> = None;
-        let mut pending_marker_delete: Option<u64> = None;
-        let mut pending_marker_move: Option<(u64, i64)> = None;
-        let mut pending_marker_move_to_playhead: Option<u64> = None;
         let mut marker_lane_rect: Option<Rect> = None;
         let pending_scroll = self.pending_arrange_scroll.take();
         if !ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released()) {
             clear_midi_lane_drag_state(ui.ctx());
         }
 
-        let mut pending_seek_transport_change = false;
         let surface = egui::ScrollArea::both();
         let surface = match pending_scroll {
             Some(x) => surface.horizontal_scroll_offset(x),
@@ -2570,7 +2524,7 @@ impl Studio {
                 );
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
                     self.pending_empty_lane_seek = None;
-                    band_start = ui.input(|input| input.pointer.press_origin());
+                    actions.band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
                 if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Arrangement,
@@ -2580,7 +2534,7 @@ impl Studio {
                     let anchor_view_x = request.anchor_x
                         .filter(|x| *x >= view_left + TRACK_HEADER_W)
                         .map_or(TRACK_HEADER_W, |x| x - view_left);
-                    zoom_result = Some((new_zoom, zoom_anchor_offset(self.zoom, new_zoom,
+                    actions.zoom_result = Some((new_zoom, zoom_anchor_offset(self.zoom, new_zoom,
                         TRACK_HEADER_W, viewport.min.x, anchor_view_x)));
                 }
                 let viewport_clip = ui.clip_rect();
@@ -2680,15 +2634,15 @@ impl Studio {
                     help_at(ui, head_rect, "TRACK",
                         "click selects, shift adds, drag reorders. double-click opens its channel.");
                     if head_response.clicked() {
-                        header_click = Some((track.id, ui.input(|input|
+                        actions.header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
                     }
                     if head_response.double_clicked() {
-                        open_channel = Some(track.id);
+                        actions.open_channel = Some(track.id);
                     }
                     if head_response.drag_started_by(egui::PointerButton::Primary) {
                         self.pending_empty_lane_seek = None;
-                        header_drag = Some(track.id);
+                        actions.header_drag = Some(track.id);
                     }
                     painter.line_segment(
                         [Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
@@ -2766,7 +2720,7 @@ impl Studio {
                             };
                             store_midi_lane_drag_state(ui.ctx(), drag);
                         } else {
-                            band_start = press;
+                            actions.band_start = press;
                         }
                     }
                     help_at(ui, lane, "LANE", if recording {
@@ -2808,17 +2762,17 @@ impl Studio {
                                     )
                                     .clicked()
                                 {
-                                    midi_clip_request = Some((id, x_offset));
+                                    actions.midi_clip_request = Some((id, x_offset));
                                     ui.close();
                                 }
                                 ui.separator();
                             }
                         }
-                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
-                        grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut actions.track_action);
+                        grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                     });
                     if lane_response.clicked() {
-                        selected_track = Some(id);
+                        actions.selected_track = Some(id);
                         if let Some(pos) = lane_response.interact_pointer_pos() {
                             // The clip owns selection and seeking inside its body.
                             // Keep the lane fallback out of clip and trim hit targets.
@@ -2836,7 +2790,7 @@ impl Studio {
                                 self.arrange_drag.resize_edge(),
                             );
                             if !over_clip {
-                                clicked_empty_lane = true;
+                                actions.clicked_empty_lane = true;
                                 let now = ui.ctx().input(|input| input.time);
                                 // egui counts releases globally. The first
                                 // click must also belong to this same lane
@@ -2857,7 +2811,7 @@ impl Studio {
                                             "stop the current take before adding a midi clip.".into(),
                                         );
                                     } else {
-                                        midi_clip_request = Some((
+                                        actions.midi_clip_request = Some((
                                             id,
                                             pos.x - (canvas.left() + TRACK_HEADER_W),
                                         ));
@@ -2872,7 +2826,7 @@ impl Studio {
                                         // intent: cancel any queued auto-take now so
                                         // it cannot start before the double-click
                                         // deadline resolves or a finalizer finishes.
-                                        pending_seek_transport_change = true;
+                                        actions.pending_seek_transport_change = true;
                                         self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
                                             frame,
                                             deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
@@ -2883,7 +2837,7 @@ impl Studio {
                                             Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
                                         );
                                     } else {
-                                        seek_to = Some(frame);
+                                        actions.seek_to = Some(frame);
                                     }
                                 }
                             }
@@ -2918,7 +2872,7 @@ impl Studio {
                         });
                         if fold_button.help("GROUP FOLD", "show or hide this group’s tracks in arrangement.")
                             .clicked() {
-                            fold_toggle = Some(track.id);
+                            actions.fold_toggle = Some(track.id);
                         }
                     }
                     let track_name = track.name.clone();
@@ -2943,18 +2897,18 @@ impl Studio {
                     let title_response = title_response.help("TRACK NAME",
                         "Click selects, double-click opens its channel. Right-click to copy, rename or group.");
                     if title_response.clicked() {
-                        header_click = Some((track.id, ui.input(|input|
+                        actions.header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
                     }
                     if title_response.double_clicked() {
-                        open_channel = Some(track.id);
+                        actions.open_channel = Some(track.id);
                     }
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
                     title_response.context_menu(|ui| { eg_menu_body(ui);
-                        track_print_menu(ui, track, &mut track_action);
-                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
+                        track_print_menu(ui, track, &mut actions.track_action);
+                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut actions.track_action);
                     });
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
@@ -2972,7 +2926,7 @@ impl Studio {
                                 let picked = input_dropdown(ui, ("arrange-input", id), &view,
                                     input_devices.as_ref(), &tap_sources, input_editable);
                                 if let Some(choice) = picked {
-                                    input_pick = Some((id, choice));
+                                    actions.input_pick = Some((id, choice));
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
                             },
@@ -2993,7 +2947,7 @@ impl Studio {
                                 (true, _) => "armed: rec records into this track. click to disarm.",
                                 (false, _) => "arm this track so rec records into it.",
                             }).clicked() {
-                            arm_toggle = Some(track.id);
+                            actions.arm_toggle = Some(track.id);
                         }
                     }
                     let mut btn = |label: &str, x: f32, on: bool, title: &str, body: &str| {
@@ -3010,11 +2964,11 @@ impl Studio {
                         } else {
                             track.muted = !track.muted;
                         }
-                        changed_tracks.push(track.id);
+                        actions.changed_tracks.push(track.id);
                     }
                     if btn("S", 189.0, track.solo, "SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.") {
-                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
-                        changed_tracks.push(track.id);
+                        actions.solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
+                        actions.changed_tracks.push(track.id);
                     }
                     // Two Rusty knobs, volume and pan: drag, Shift-drag for
                     // fine, the mouse wheel, double-click resets. Each knob
@@ -3040,8 +2994,8 @@ impl Studio {
                         false
                     };
                     if volume_changed {
-                        changed_tracks.push(track.id);
-                        automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
+                        actions.changed_tracks.push(track.id);
+                        actions.automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
                     painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 46.0),
                         egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0),
@@ -3062,8 +3016,8 @@ impl Studio {
                         false
                     };
                     if pan_changed {
-                        changed_tracks.push(track.id);
-                        automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
+                        actions.changed_tracks.push(track.id);
+                        actions.automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
                     }
                     painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 46.0),
                         egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0),
@@ -3089,7 +3043,7 @@ impl Studio {
                                     track.id, track.live_inserts.get(index)?)?;
                                 (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
                             }) {
-                                automation_target = Some((track.id, target));
+                                actions.automation_target = Some((track.id, target));
                             }
                         });
                     }
@@ -3103,7 +3057,7 @@ impl Studio {
                         if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
                             input_monitor_key(ui, "arrange-monitor", track, on, monitor_rect.size())
                         }).inner {
-                            monitor_toggle = Some(track.id);
+                            actions.monitor_toggle = Some(track.id);
                         }
                         paint_input_meter(
                             ui,
@@ -3116,7 +3070,7 @@ impl Studio {
 
                     note_file_drop_zone(ui, row_seen, Some(track.id), None);
                     if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
-                        library_drop = Some((Some(track.id), item));
+                        actions.library_drop = Some((Some(track.id), item));
                     }
                     for clip in &track.clips {
                         let start = clip.start.ticks() as f32 / PPQ as f32;
@@ -3284,7 +3238,7 @@ impl Studio {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                         if response.clicked() {
-                            clip_click = Some((track.id, clip.id, ui.input(|input| input.modifiers.shift)));
+                            actions.clip_click = Some((track.id, clip.id, ui.input(|input| input.modifiers.shift)));
                             // egui resolves clicked on release and rejects a drag.
                             // Trim edges remain selection-only, even without movement.
                             if plain_click && let Some(pos) = pointer
@@ -3294,7 +3248,7 @@ impl Studio {
                                     press.x > clip_rect.left() + edge_width
                                     && press.x < clip_rect.right() - edge_width)
                             {
-                                seek_to = Some(timeline_seek_frame(pos.x, canvas.left(), self.zoom,
+                                actions.seek_to = Some(timeline_seek_frame(pos.x, canvas.left(), self.zoom,
                                     tempo_map, self.sample_rate));
                             }
                         }
@@ -3316,7 +3270,7 @@ impl Studio {
                                 });
                                 self.arrange_drag.start_clip(press_x, snap, edge);
                             }
-                            drag_selection = Some((track.id, clip.id,
+                            actions.drag_selection = Some((track.id, clip.id,
                                 self.arrange_drag.resize_edge().is_none() && is_selected));
                         }
                         if response.dragged_by(egui::PointerButton::Primary) {
@@ -3325,8 +3279,8 @@ impl Studio {
                         }
                         if response.drag_stopped_by(egui::PointerButton::Primary) {
                             match self.arrange_drag.release_clip(clip.id, pointer.map(|pos| pos.x)) {
-                                ClipRelease::Trim(trim) => drop_trim = trim,
-                                ClipRelease::Move(moved) => drop_move = moved,
+                                ClipRelease::Trim(trim) => actions.drop_trim = trim,
+                                ClipRelease::Move(moved) => actions.drop_move = moved,
                             }
                         }
                         // The clip itself covers most of the lane. Give it
@@ -3341,8 +3295,8 @@ impl Studio {
                                         ClipKind::Audio(audio) => Some(audio.crossfade_curve),
                                         ClipKind::Midi(_) => None,
                                     } }, &groups,
-                                &mut track_action, &mut clip_action);
-                            grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                                &mut actions.track_action, &mut actions.clip_action);
+                            grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                         });
                     }
                     if kind == TrackKind::Midi
@@ -3452,7 +3406,7 @@ impl Studio {
                     }
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
                         self.arrange_drag.end_crossfade();
-                        crossfade_commit = true;
+                        actions.crossfade_commit = true;
                     }
                 }
                 // Track lanes sit under their clip rows, master lanes below all tracks.
@@ -3491,7 +3445,7 @@ impl Studio {
                             &mut self.automation_drag, *parameter, &selected_points,
                             play_tick)
                         {
-                            automation_edit = Some(edit);
+                            actions.automation_edit = Some(edit);
                         }
                     }
                     // Loop-recorded take lanes follow the automation lanes.
@@ -3509,7 +3463,7 @@ impl Studio {
                         if let Some((take, start, end)) = take_lanes_ui(ui, &painter,
                             &self.project.tracks[index], &self.media, &geometry, &mut lane_y)
                         {
-                            take_comp = Some((owner, take, start, end));
+                            actions.take_comp = Some((owner, take, start, end));
                         }
                     }
                 }
@@ -3559,7 +3513,7 @@ impl Studio {
                         if released {
                             let insert_before = visible_tracks.get(index)
                                 .map_or(self.project.tracks.len(), |&(track_index, _)| track_index);
-                            gesture_done = Some(GestureDone::Move(ids.clone(), insert_before));
+                            actions.gesture_done = Some(GestureDone::Move(ids.clone(), insert_before));
                         }
                     }
                     (Some(ArrangeGesture::Band(origin)), Some(pos)) => {
@@ -3570,7 +3524,7 @@ impl Studio {
                         if released {
                             let clips = clip_rects.iter().filter(|(_, _, rect)| rect.intersects(band))
                                 .map(|(track, clip, _)| (*track, *clip)).collect();
-                            gesture_done = Some(GestureDone::Band(
+                            actions.gesture_done = Some(GestureDone::Band(
                                 tracks_in_band(&row_spans, band.top(), band.bottom()), clips));
                         }
                     }
@@ -3628,7 +3582,7 @@ impl Studio {
                                     .filter(|(_, _, rect)| rect.intersects(band))
                                     .map(|(track, clip, _)| (*track, *clip))
                                     .collect();
-                                gesture_done = Some(GestureDone::Band(
+                                actions.gesture_done = Some(GestureDone::Band(
                                     tracks_in_band(&row_spans, band.top(), band.bottom()),
                                     clips,
                                 ));
@@ -3674,7 +3628,7 @@ impl Studio {
                                 problem.is_none(),
                             );
                             if released {
-                                midi_clip_span_request = Some((drag.track, start, end));
+                                actions.midi_clip_span_request = Some((drag.track, start, end));
                                 clear_midi_lane_drag_state(ui.ctx());
                             } else {
                                 store_midi_lane_drag_state(ui.ctx(), drag);
@@ -3697,7 +3651,7 @@ impl Studio {
                 note_file_drop_zone(ui, empty_space, None, None);
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
-                    library_drop = Some((None, item));
+                    actions.library_drop = Some((None, item));
                 }
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
                     Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
@@ -3720,11 +3674,11 @@ impl Studio {
                     ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
                         ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
                             if ui.button("master volume").clicked() {
-                                automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
+                                actions.automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
                                 ui.close();
                             }
                             if let Some(target) = automation_effect_picker(ui, &self.project.master.effects, true) {
-                                automation_target = Some((MASTER_CHANNEL_KEY, target));
+                                actions.automation_target = Some((MASTER_CHANNEL_KEY, target));
                             }
                         });
                     });
@@ -3743,14 +3697,14 @@ impl Studio {
                     let view_left = viewport.min.x + TRACK_HEADER_W;
                     let view_right = viewport.min.x + viewport.width() - 48.0;
                     if play_content < view_left || play_content > view_right {
-                        follow_scroll = Some(
+                        actions.follow_scroll = Some(
                             (play_content - TRACK_HEADER_W - viewport.width() * 0.15).max(0.0));
                     }
                 }
 
                 canvas_response.context_menu(|ui| { eg_menu_body(ui);
-                    empty_track_context_menu(ui, &mut track_action);
-                    grid_menu(ui, grid_now, snap_now, &mut grid_choice);
+                    empty_track_context_menu(ui, &mut actions.track_action);
+                    grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                 });
                 ui.set_clip_rect(viewport_clip);
                 let ruler_painter = ui.painter_at(ruler_band);
@@ -3821,14 +3775,14 @@ impl Studio {
                         "this project is open read-only; markers can be viewed and jumped to, not edited."
                     });
                     if add_response.clicked() {
-                        run_add_marker = true;
+                        actions.run_add_marker = true;
                     }
                     let list_response = ui.scope_builder(egui::UiBuilder::new()
                         .id_salt("marker-list-key").max_rect(list_rect), |ui| {
                         eg_key(ui, "marker_list_key", list_rect.size(), "LIST", marker_ui.list_open, EgKeyStyle::Toggle)
                     }).inner.help("MARKER LIST (F4)", "show every marker location in order, including crowded or overlapping ones.");
                     if list_response.clicked() {
-                        open_markers_list = true;
+                        actions.open_markers_list = true;
                     }
                 }
                 if let Some(lane) = marker_lane {
@@ -3952,21 +3906,21 @@ impl Studio {
                                         egui::Button::new(format!("rename “{name}”")))
                                     .help("RENAME MARKER", "change this marker's name. key: F2 for the selected marker.")
                                     .clicked() {
-                                    pending_marker_rename = Some(id);
+                                    actions.pending_marker_rename = Some(id);
                                     ui.close();
                                 }
                                 if ui.add_enabled(marker_editable,
                                         egui::Button::new(format!("move “{name}” to playhead")))
                                     .help("MOVE MARKER", "move this marker to the playhead position, snapped to the grid when snap is on. key: ctrl+left / ctrl+right moves the selected marker one grid step.")
                                     .clicked() {
-                                    pending_marker_move_to_playhead = Some(id);
+                                    actions.pending_marker_move_to_playhead = Some(id);
                                     ui.close();
                                 }
                                 if ui.add_enabled(marker_editable,
                                         egui::Button::new(format!("delete “{name}”")))
                                     .help("DELETE MARKER", "remove this marker. undo brings it back with the same ID, name and position. key: ctrl+delete removes the selected marker.")
                                     .clicked() {
-                                    pending_marker_delete = Some(id);
+                                    actions.pending_marker_delete = Some(id);
                                     ui.close();
                                 }
                                 ui.separator();
@@ -3974,19 +3928,19 @@ impl Studio {
                             if ui.add_enabled(marker_editable, egui::Button::new("add marker at playhead"))
                                 .help("ADD MARKER", "add a marker at the playhead. key: m.")
                                 .clicked() {
-                                run_add_marker = true;
+                                actions.run_add_marker = true;
                                 ui.close();
                             }
                             if ui.button("loop between markers")
                                 .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead. rejected before the first or after the last marker.")
                                 .clicked() {
-                                run_loop_markers = true;
+                                actions.run_loop_markers = true;
                                 ui.close();
                             }
                             if ui.button("marker list")
                                 .help("MARKER LIST", "show every marker location in order. key: F4.")
                                 .clicked() {
-                                open_markers_list = true;
+                                actions.open_markers_list = true;
                                 ui.close();
                             }
                         });
@@ -3997,7 +3951,7 @@ impl Studio {
                             {
                                 marker_ui.focus_marker(id);
                                 if marker_editable {
-                                    pending_marker_rename = Some(id);
+                                    actions.pending_marker_rename = Some(id);
                                 } else {
                                     self.error = Some("this project is open read-only".into());
                                 }
@@ -4058,7 +4012,7 @@ impl Studio {
                             && let Some(drag) = marker_ui.drag.take()
                         {
                             marker_ui.focus_marker(drag.id);
-                            pending_marker_move = Some((drag.id, drag.preview_tick));
+                            actions.pending_marker_move = Some((drag.id, drag.preview_tick));
                         }
                     }
                 }
@@ -4094,7 +4048,7 @@ impl Studio {
                         else { "click to seek. drag the top edge to draw the loop." });
                 if ruler_response.clicked() && plain_click && !marker_editing
                     && let Some(pos) = ruler_response.interact_pointer_pos() {
-                    seek_to = Some(timeline_seek_frame(
+                    actions.seek_to = Some(timeline_seek_frame(
                         pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate,
                     ));
                 }
@@ -4118,36 +4072,36 @@ impl Studio {
                     if ui.add_enabled(has_selection, egui::Button::new("insert silence"))
                         .help("INSERT SILENCE", "shift the selected range to the right across clips, automation, tempo and markers.")
                         .clicked() {
-                        run_insert_time = true;
+                        actions.run_insert_time = true;
                         ui.close();
                     }
                     if ui.add_enabled(has_selection, egui::Button::new("delete time"))
                         .help("DELETE TIME", "remove the selected range from clips, automation, tempo and markers.")
                         .clicked() {
-                        run_delete_time = true;
+                        actions.run_delete_time = true;
                         ui.close();
                     }
                     if ui.add_enabled(has_selection, egui::Button::new("clear time selection")).clicked() {
-                        clear_time_selection = true;
+                        actions.clear_time_selection = true;
                         ui.close();
                     }
                     ui.separator();
                     if ui.add_enabled(marker_editable, egui::Button::new("add marker at playhead"))
                         .help("ADD MARKER", "add a marker at the playhead. key: m.")
                         .clicked() {
-                        run_add_marker = true;
+                        actions.run_add_marker = true;
                         ui.close();
                     }
                     if ui.button("loop between markers")
                         .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead.")
                         .clicked() {
-                        run_loop_markers = true;
+                        actions.run_loop_markers = true;
                         ui.close();
                     }
                     if ui.button("marker list")
                         .help("MARKER LIST", "show every marker location in order. key: F4.")
                         .clicked() {
-                        open_markers_list = true;
+                        actions.open_markers_list = true;
                         ui.close();
                     }
                 });
@@ -4175,10 +4129,10 @@ impl Studio {
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.arrangement_loop, ruler_rect, lanes_left, ruler_snap.px_per_quarter,
                     snap_beat, adjacent_beat, self.arrange_drag.loop_drag_mut(), false, !recording);
-                loop_edit = next_loop;
-                loop_finished = finished;
+                actions.loop_edit = next_loop;
+                actions.loop_finished = finished;
                 let punch_ruler = ruler_rect.translate(Vec2::new(0.0, TIMELINE_TOP - LOOP_ZONE_H));
-                (punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
+                (actions.punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.punch_range, punch_ruler, lanes_left, ruler_snap.px_per_quarter,
                     snap_beat, adjacent_beat, self.arrange_drag.punch_drag_mut(), true, !recording);
                 self.arrange_drag.sync_ruler(RulerGesture { snap: ruler_snap, before: ruler_before });
@@ -4187,445 +4141,21 @@ impl Studio {
                         Pos2::new(canvas.left(), ruler_selection_bottom),
                         Vec2::new(canvas.width(), TEMPO_LANE_HEIGHT),
                     );
-                    tempo_edit = tempo_lane_ui(ui, lane, self.zoom, tempo_map, (initial_meter, meter_changes),
+                    actions.tempo_edit = tempo_lane_ui(ui, lane, self.zoom, tempo_map, (initial_meter, meter_changes),
                         (grid_now, snap_now), !recording && self.read_only.is_none());
                 }
             });
-        if pending_seek_transport_change && self.note_explicit_transport_change() {
-            self.status = "queued recording canceled • resolving lane click".into();
-        }
-        if crossfade_commit {
-            self.restart_for_edit();
-        }
-        if let Some(viewport) = last_viewport {
-            self.arrangement_viewport = Some(viewport);
-        }
-        if let Some(scroll) = follow_scroll {
-            self.pending_arrange_scroll = Some(scroll);
-            ui.ctx().request_repaint();
-        }
-        if clear_time_selection {
-            self.time_selection = None;
-        }
-        // Focus lifecycle after layout: a press outside the marker lane,
-        // another keyboard/modal owner or a hidden row clears marker context.
-        marker_ui.last_lane = marker_lane_rect;
-        if let Some(pos) = marker_press
-            && self.marker_rename.is_none()
-            && marker_lane_rect.is_none_or(|lane| !lane.contains(pos))
-        {
-            marker_ui.clear_marker_context();
-        }
-        if marker_external_keyboard_owner(self, ui.ctx())
-            && !marker_ui.rename_closed_this_frame(ui.ctx())
-        {
-            marker_ui.clear_marker_context();
-        }
-        if !marker_ui.show {
-            marker_ui.clear_marker_context();
-        }
-        if run_add_marker {
-            let before: Vec<u64> = self
-                .project
-                .markers
-                .iter()
-                .map(|marker| marker.id)
-                .collect();
-            self.add_marker_at_playhead();
-            if let Some(id) = self
-                .project
-                .markers
-                .iter()
-                .find(|marker| !before.contains(&marker.id))
-                .map(|marker| marker.id)
-            {
-                marker_ui.focus_marker(id);
-                marker_ui.drag = None;
-                marker_ui.pending_jump = None;
-            }
-        }
-        if run_loop_markers {
-            self.loop_between_markers();
-        }
-        if toggle_markers_visibility {
-            marker_ui.show = !marker_ui.show;
-            marker_ui.clear_marker_context();
-            self.status = if marker_ui.show {
-                "markers shown".into()
-            } else {
-                "markers hidden".into()
-            };
-            ui.ctx().request_repaint();
-        }
-        if open_markers_list {
-            marker_ui.list_open = true;
-        }
-        if let Some(id) = pending_marker_rename {
-            self.begin_marker_rename(id, &mut marker_ui);
-        }
-        if let Some((id, tick)) = pending_marker_move {
-            self.move_marker(id, tick);
-        }
-        if let Some(id) = pending_marker_move_to_playhead {
-            let tick = self.tick_at_frame(self.playhead_frame);
-            let snapped = snap_timeline_tick(
-                self.project.time_signature,
-                &self.project.meter_changes,
-                grid_now,
-                snap_now,
-                tick,
-            );
-            self.move_marker(id, snapped);
-        }
-        if let Some(id) = pending_marker_delete
-            && self.delete_marker(id)
-        {
-            if marker_ui.selected == Some(id) {
-                marker_ui.clear_marker_context();
-            } else if marker_ui.context_target == Some(id) {
-                marker_ui.context_target = None;
-            }
-        }
-        if marker_ui.list_open {
-            let mut open = marker_ui.list_open;
-            let jumped = marker_list_window(ui.ctx(), &self.project, marker_ui.selected, &mut open);
-            marker_ui.list_open = open;
-            if let Some(id) = jumped {
-                let tick = self
-                    .project
-                    .markers
-                    .iter()
-                    .find(|marker| marker.id == id)
-                    .map(|marker| marker.at.ticks());
-                if let Some(tick) = tick {
-                    marker_ui.focus_marker(id);
-                    marker_ui.drag = None;
-                    marker_ui.pending_jump = None;
-                    self.jump_to_marker_tick(tick);
-                    if !self.audio_take_active()
-                        && let Some(name) = self
-                            .project
-                            .markers
-                            .iter()
-                            .find(|marker| marker.id == id)
-                            .map(|marker| marker_display_name(marker).to_string())
-                    {
-                        let readout = marker_readout(
-                            tick,
-                            self.project.time_signature,
-                            &self.project.meter_changes,
-                            &self.project.tempo_map,
-                            self.sample_rate,
-                        );
-                        self.status = format!("marker {name} · {readout}");
-                    }
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
-        marker_ui.last_lane = marker_ui.show.then_some(marker_lane_rect).flatten();
-        if !marker_ui.show {
-            marker_ui.focused = None;
-        }
-        marker_ui.save(ui.ctx());
-        if run_insert_time {
-            self.insert_time_selection();
-        }
-        if run_delete_time {
-            self.delete_time_selection();
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape))
-            && let Some(gesture) = self.arrange_drag.cancel_ruler()
-        {
-            let before = (self.project.arrangement_loop, self.project.punch_range);
-            (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
-            if before != (self.project.arrangement_loop, self.project.punch_range) {
-                self.note_recording_plan_changed();
-            }
-            loop_edit = None;
-            punch_edit = None;
-            loop_finished = false;
-            self.refresh_arrangement_schedule();
-        }
-        if let Some(edit) = tempo_edit {
-            self.apply_tempo_lane_edit(edit);
-        }
-        if let Some(range) = punch_edit
-            && self.project.punch_range != range
-        {
-            self.project.punch_range = range;
-            self.dirty = true;
-            self.note_recording_plan_changed();
-        }
-        if let Some(range) = loop_edit {
-            self.set_arrangement_loop(range, loop_finished);
-        } else if loop_finished {
-            self.refresh_arrangement_schedule();
-        }
-        if let Some(edit) = automation_edit {
-            self.apply_automation_edit(edit);
-        }
-        if let Some((owner, target)) = automation_target {
-            self.show_automation_target(ui.ctx(), owner, target);
-        }
-
-        if let Some(id) = selected_track {
-            self.master_focus = None;
-            self.selected_track = Some(id);
-            self.selected_tracks.retain(|track| *track == id);
-            self.edit_focus = EditFocus::Clips;
-        }
-        // Moving onto a lane selects that channel, but never while a gesture,
-        // take, menu, text field or floating window owns the pointer. The row
-        // (not each control) is the target, so crossing its widgets cannot
-        // flicker the selection.
-        if let Some(pointer) = ui.ctx().input(|input| input.pointer.hover_pos())
-            && ui.max_rect().contains(pointer)
-            && hover_channel_selection_allowed(self, ui.ctx())
-            && ui
-                .ctx()
-                .layer_id_at(pointer)
-                .is_none_or(|layer| layer.order == egui::Order::Background)
-            && let Some((track_id, _, _)) = row_spans
-                .iter()
-                .find(|(_, top, bottom)| pointer.y >= *top && pointer.y < *bottom)
-                .copied()
-            && self.selected_track != Some(track_id)
-        {
-            self.select_hovered_arrangement_track(ui.ctx(), track_id);
-            ui.ctx().request_repaint();
-        }
-        if let Some((track, start, end)) = midi_clip_span_request {
-            self.pending_empty_lane_seek = None;
-            self.create_midi_clip_span(track, start, end);
-        } else if let Some((track, x)) = keyboard_clip_request {
-            self.create_midi_clip_from_lane(track, x);
-        } else if let Some((track, x)) = midi_clip_request {
-            self.pending_empty_lane_seek = None;
-            self.create_midi_clip_from_lane(track, x);
-        } else if let Some((track, clip, toggle)) = clip_click {
-            self.pending_empty_lane_seek = None;
-            self.select_arrangement_clip(track, clip, toggle, false);
-        } else if let Some((track, clip, keep_group)) = drag_selection {
-            self.pending_empty_lane_seek = None;
-            self.select_arrangement_clip(track, clip, false, keep_group);
-        } else if clicked_empty_lane {
-            self.clear_arrangement_selection();
-        }
-        if let Some(choice) = grid_choice {
-            self.apply_grid_choice(choice);
-        }
-        // A zoom that arrives during a clip drag waits until the drag ends.
-        let tempo_dragging = ui.ctx().data(|data| {
-            data.get_temp::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN))
-                .is_some()
-        });
-        let zoom_result = if self.arrange_drag.timing_drag_active()
-            || tempo_dragging
-            || midi_lane_drag_active(ui.ctx())
-        {
-            if zoom_result.is_some() {
-                self.queued_arrange_zoom = zoom_result;
-            }
-            None
-        } else {
-            zoom_result.or(self.queued_arrange_zoom.take())
+        let frame = ArrangementFrame {
+            marker_ui,
+            marker_press,
+            marker_lane_rect,
+            last_viewport,
+            row_spans,
+            keyboard_clip_request,
+            grid_now,
+            snap_now,
         };
-        if let Some((zoom, scroll_x)) = zoom_result
-            && (zoom - self.zoom).abs() > f32::EPSILON
-        {
-            self.zoom = zoom;
-            self.pending_arrange_scroll = Some(scroll_x);
-            ui.ctx().request_repaint();
-        }
-        if let Some((target, item)) = library_drop {
-            self.apply_library_drop(target, item);
-        }
-        if let Some(id) = fold_toggle {
-            if !self.folded_arrangement_groups.remove(&id) {
-                self.folded_arrangement_groups.insert(id);
-            }
-            ui.ctx().request_repaint();
-        }
-        if let Some((id, add)) = header_click {
-            self.pending_empty_lane_seek = None;
-            self.click_track_header(id, add);
-        }
-        if let Some(id) = open_channel {
-            self.open_channel(id);
-        }
-        match gesture_done {
-            Some(GestureDone::Move(ids, index)) => {
-                self.arrange_drag.end_gesture();
-                self.finish_track_move(&ids, index);
-            }
-            Some(GestureDone::Band(tracks, clips)) => {
-                self.arrange_drag.end_gesture();
-                let add = ui.input(|input| input.modifiers.shift || input.modifiers.command);
-                self.finish_band_selection(tracks, clips, add);
-            }
-            None => {}
-        }
-        if let Some(id) = header_drag {
-            let mut moving = if self.selected_tracks.contains(&id) {
-                self.project
-                    .tracks
-                    .iter()
-                    .map(|track| track.id)
-                    .filter(|track| self.selected_tracks.contains(track))
-                    .collect()
-            } else {
-                self.click_track_header(id, false);
-                vec![id]
-            };
-            moving.dedup();
-            self.arrange_drag
-                .start_gesture(ArrangeGesture::MoveTracks(moving));
-        } else if let Some(origin) = band_start
-            && !self.arrange_drag.clip_claims_pointer()
-        {
-            self.arrange_drag
-                .start_gesture(ArrangeGesture::Band(origin));
-        }
-        if self.arrange_drag.gesture().is_some()
-            && !ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released())
-        {
-            self.arrange_drag.end_gesture(); // released outside, or Escape
-        }
-        if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
-            self.status = "stop to change input".into();
-        } else if let Some(track) = arm_toggle {
-            self.toggle_arm(track);
-            let armed = self
-                .project
-                .tracks
-                .iter()
-                .find(|t| t.id == track)
-                .filter(|t| t.armed)
-                .map(|t| t.name.clone());
-            self.status = armed.map_or_else(
-                || "record arm off".into(),
-                |name| format!("{name} armed • press rec to record"),
-            );
-        }
-        if let Some((track, choice)) = input_pick {
-            self.apply_track_input(track, choice);
-        }
-        if let Some(track) = monitor_toggle {
-            self.toggle_input_monitor(track);
-        }
-        if let Some((id, additive)) = solo_click {
-            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
-                self.status =
-                    "end arrangement recording before changing solo on a routed drum mix".into();
-            } else {
-                self.project.toggle_track_solo(id, additive);
-            }
-        }
-        // Knob reports feed the automation gesture recorder before the mixer
-        // reacts, so a touch can bypass or write into the lane it concerns.
-        for (track, target, value) in automation_changes.drain(..) {
-            self.automation_knob_change(track, target, value);
-        }
-        if !changed_tracks.is_empty() {
-            self.volume_changed(changed_tracks[0]);
-        }
-        let gesture_done = drop_trim.is_some() || drop_move.is_some();
-        if let Some((id, edge, delta)) = drop_trim {
-            let frozen = self.current_gesture_snap();
-            let raw_ticks = frozen.raw_ticks(delta);
-            let tick_delta = if raw_ticks == 0 {
-                0
-            } else if self.project.meter_changes.is_empty() {
-                snapped_tick_delta(
-                    raw_ticks,
-                    frozen.enabled,
-                    frozen.grid.ticks(self.bar_ticks()),
-                )
-            } else if let Some(clip) = self
-                .project
-                .tracks
-                .iter()
-                .flat_map(|t| &t.clips)
-                .find(|clip| clip.id == id)
-            {
-                let start = clip.start.ticks();
-                let anchor = match edge {
-                    ClipTrimEdge::Left => start,
-                    ClipTrimEdge::Right => start.saturating_add(clip.duration.ticks()),
-                };
-                snap_timeline_tick(
-                    self.project.time_signature,
-                    &self.project.meter_changes,
-                    frozen.grid,
-                    frozen.enabled,
-                    anchor.saturating_add(raw_ticks),
-                ) - anchor
-            } else {
-                raw_ticks
-            };
-            self.apply_clip_trim(id, edge, tick_delta);
-        }
-        if let Some((id, delta)) = drop_move
-            && self.arrangement_clip_selected(id)
-        {
-            self.move_arrangement_selection(self.arrangement_move_delta(delta));
-        }
-        if gesture_done {
-            self.arrange_drag.release_clip_snap();
-        }
-        if let Some(frame) = seek_to {
-            self.seek_to_frame(frame);
-            ui.ctx().request_repaint();
-        }
-        if let Some(action) = track_action {
-            self.apply_track_action(action);
-        }
-        if let Some((track, take, start, end)) = take_comp
-            && let Err(error) = self.comp_select(track, take, start, end)
-        {
-            self.error = Some(error);
-        }
-        if let Some(action) = clip_action {
-            self.apply_clip_action(action);
-        }
-        // Resolve an expired click only after this frame's other gestures
-        // have had a chance to cancel it. A held press may still become a
-        // competing click or drag on a later frame.
-        if self.transport_take_active()
-            || self.session_performance.is_some()
-            || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
-            || egui::Popup::is_any_open(ui.ctx())
-            || ui.input(|input| {
-                input.pointer.secondary_pressed() || input.pointer.secondary_released()
-            })
-        {
-            self.pending_empty_lane_seek = None;
-        }
-        if egui::Popup::is_any_open(ui.ctx())
-            || ui.input(|input| {
-                input.pointer.secondary_pressed() || input.pointer.secondary_released()
-            })
-        {
-            clear_midi_lane_drag_state(ui.ctx());
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.pending_empty_lane_seek = None;
-            clear_midi_lane_drag_state(ui.ctx());
-        }
-        if let Some(PendingEmptyLaneSeek {
-            frame, deadline, ..
-        }) = self.pending_empty_lane_seek
-        {
-            let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
-            if now < deadline {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(deadline - now));
-            } else if !primary_down {
-                self.seek_to_frame(frame);
-                ui.ctx().request_repaint();
-            }
-        }
+        self.apply_arrangement(ui, actions, frame);
     }
 }
 
@@ -4699,7 +4229,7 @@ impl Studio {
             format!("marker {name} added. drag to move; F2 renames; list shows every location.");
     }
 
-    fn begin_marker_rename(&mut self, id: u64, marker_ui: &mut MarkerUiState) {
+    pub(super) fn begin_marker_rename(&mut self, id: u64, marker_ui: &mut MarkerUiState) {
         if self.marker_edit_blocked() {
             return;
         }
@@ -4827,7 +4357,7 @@ impl Studio {
         }
     }
 
-    fn loop_between_markers(&mut self) {
+    pub(super) fn loop_between_markers(&mut self) {
         let tick = self.tick_at_frame(self.playhead_frame);
         let Some((start, end)) = self.project.marker_loop_around(tick) else {
             // A rejected pair must not touch the current transport loop.
@@ -5118,7 +4648,7 @@ mod marker_navigation_tests {
     }
 
     #[test]
-    fn loop_between_markers_rejects_without_touching_the_transport() {
+    pub(super) fn loop_between_markers_rejects_without_touching_the_transport() {
         let mut studio = studio_with_markers();
         studio.project.arrangement_loop = None;
         studio.playhead_frame = studio.tick_to_frame(2 * PPQ);
