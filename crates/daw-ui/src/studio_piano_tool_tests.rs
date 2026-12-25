@@ -1284,8 +1284,9 @@ fn folded_phrase_studio() -> (Studio, u64, egui::Context) {
     (studio, clip_id, ctx)
 }
 
-/// Selected note bodies carry the existing ember fill, independent of
-/// toolbar chrome and the width of the current time zoom.
+const PIANO_ZOOMED_ROW_H: f32 = PIANO_ROW_H + 4.0;
+
+/// Selected note bodies carry the existing ember fill at the given row height.
 fn zoomed_selected_note_rects(output: &egui::FullOutput, row_height: f32) -> Vec<Rect> {
     output
         .shapes
@@ -1293,8 +1294,7 @@ fn zoomed_selected_note_rects(output: &egui::FullOutput, row_height: f32) -> Vec
         .filter_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
                 if rect.fill == EG_EMBER
-                    && (rect.rect.height() - (row_height - 3.0)).abs() < 0.1
-                    && rect.rect.width() > 6.0 =>
+                    && (rect.rect.height() - (row_height - 3.0)).abs() < 0.1 =>
             {
                 Some(rect.rect)
             }
@@ -1320,13 +1320,24 @@ fn pitch_row_zoom_is_view_only_and_selected_notes_drag_one_zoomed_row() {
     click_at(&mut studio, &ctx, zoom_in);
     prime_editor(&mut studio, &ctx);
     let zoomed = editor_frame(&mut studio, &ctx, vec![]);
-    let height = PIANO_ROW_H + 4.0;
+    let height = PIANO_ZOOMED_ROW_H;
     let rects = zoomed_selected_note_rects(&zoomed, height);
     assert_eq!(rects.len(), 3, "all selected notes still visible");
     assert_eq!(studio.project, before, "zoom must not edit the project");
     assert_eq!(studio.piano_selection, selection);
     assert_eq!(studio.history.undo_len(), 0, "zoom is not an edit");
-    assert!((rects[1].center().y - before_center.y).abs() < 100.0);
+    // Match the editor's median-pitch scroll origin and descending row order.
+    let mut pitches: Vec<_> = before_notes.iter().map(|note| note.pitch).collect();
+    pitches.sort_unstable();
+    let zoom_origin_pitch = pitches[pitches.len() / 2];
+    let pitch_rows_from_origin =
+        f32::from(i16::from(zoom_origin_pitch) - i16::from(before_notes[1].pitch));
+    let expected_y =
+        before_center.y + pitch_rows_from_origin * (PIANO_ZOOMED_ROW_H - PIANO_ROW_H);
+    assert!(
+        (rects[1].center().y - expected_y).abs() < 0.5,
+        "zoom must keep the anchored row position"
+    );
 
     let note = rects[0].center();
     drag_band(&mut studio, &ctx, note, note - Vec2::new(0.0, height));
@@ -1356,13 +1367,13 @@ fn pitch_row_zoom_out_restores_the_default_without_moving_time_or_notes() {
     let time_zoom = studio.piano_zoom;
     let initial = editor_frame(&mut studio, &ctx, vec![]);
     let original = zoomed_selected_note_rects(&initial, PIANO_ROW_H);
-    assert!(!original.is_empty(), "selected notes in folded rows");
+    assert_eq!(original.len(), 3, "all selected notes in folded rows");
     let zoom_in = text_shape_center(&initial, "PITCH +").expect("pitch zoom-in control");
     click_at(&mut studio, &ctx, zoom_in);
     prime_editor(&mut studio, &ctx);
     let enlarged = editor_frame(&mut studio, &ctx, vec![]);
     assert_eq!(
-        zoomed_selected_note_rects(&enlarged, PIANO_ROW_H + 4.0).len(),
+        zoomed_selected_note_rects(&enlarged, PIANO_ZOOMED_ROW_H).len(),
         original.len()
     );
     let zoom_out = text_shape_center(&enlarged, "PITCH -").expect("pitch zoom-out control");
