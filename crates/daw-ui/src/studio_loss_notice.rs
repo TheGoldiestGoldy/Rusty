@@ -130,7 +130,7 @@ impl Studio {
             self.audio_health.loss = None;
             return;
         }
-        if notice.kept.is_some() || self.recorder.is_some() {
+        if notice.kept.is_some() || self.audio_take_present() {
             return;
         }
         let kept = self

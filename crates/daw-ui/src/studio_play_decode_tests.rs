@@ -243,14 +243,14 @@ fn record_and_its_count_in_wait_for_audio() {
     studio.project.tracks.push(keys);
     studio.toggle_recording();
     assert!(studio.plugin_starts.pending() == Some(StartRequest::Record));
-    assert!(!studio.playing && studio.midi_take.is_none());
+    assert!(!studio.playing && !studio.midi_take_present());
     // A second press calls it off.
     studio.toggle_recording();
     assert!(studio.plugin_starts.pending().is_none());
     assert_eq!(studio.status, "recording not started");
 
     studio.toggle_recording();
-    assert!(studio.midi_take.is_none());
+    assert!(!studio.midi_take_present());
     gate.release();
     finish_wait(&mut studio);
     assert!(studio.playing, "{:?}", studio.error);
@@ -362,5 +362,5 @@ fn a_rate_that_moved_before_record_resumes_does_not_report_a_failed_take() {
         assert_ne!(studio.status, "recording not started");
     }
     assert_eq!(studio.sample_rate, 44_100);
-    assert!(studio.midi_take.is_some(), "{:?}", studio.error);
+    assert!(studio.midi_take_present(), "{:?}", studio.error);
 }

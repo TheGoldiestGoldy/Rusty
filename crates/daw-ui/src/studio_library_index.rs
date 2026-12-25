@@ -1083,8 +1083,8 @@ impl Studio {
             .map(PathBuf::from)
             .filter(|path| {
                 over && !self.playing
-                    && self.recorder.is_none()
-                    && self.midi_take.is_none()
+                    && !self.audio_take_present()
+                    && !self.midi_take_present()
                     && matches!(
                         self.browser_section,
                         BrowserSection::All | BrowserSection::Samples

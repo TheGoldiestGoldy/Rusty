@@ -446,8 +446,8 @@ impl Studio {
             return;
         };
         if !track_accepts_native_rack_groups(track)
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return;
         }
@@ -479,7 +479,7 @@ impl Studio {
         let Some(rack) = track.racks.iter().find(|rack| rack.uid == rack_uid) else {
             return;
         };
-        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let editing = !self.audio_take_present() && !self.midi_take_present();
         let controls_enabled = editing && track.frozen.is_none();
         let can_ungroup = editing && rack.transparent_audio_chain().is_some();
         let mut ungroup = false;

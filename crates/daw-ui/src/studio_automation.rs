@@ -1252,7 +1252,7 @@ impl Studio {
         device_uid: u64,
         param: u16,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         let target = if owner == MASTER_CHANNEL_KEY {
@@ -1311,7 +1311,7 @@ impl Studio {
         device_uid: u64,
         param: u16,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         let target = AutomationTarget::DeviceParam { device_uid, param };
@@ -1390,7 +1390,7 @@ impl Studio {
         device_uid: u64,
         param: u16,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         let target = AutomationTarget::DeviceParam { device_uid, param };
@@ -1434,8 +1434,8 @@ impl Studio {
             return Some(pass);
         }
         if self.playback_view != View::Arrangement
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return None;
         }
@@ -1816,7 +1816,7 @@ impl Studio {
         if !self.playing || self.playback_view != View::Arrangement {
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         self.observe_clock_adoption();
@@ -1929,7 +1929,7 @@ impl Studio {
     }
 
     pub(super) fn add_automation_lane(&mut self, track_id: u64, target: AutomationTarget) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         let playhead = self.tick_at_frame(self.playhead_frame);

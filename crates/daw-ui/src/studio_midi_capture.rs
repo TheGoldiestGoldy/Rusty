@@ -337,7 +337,7 @@ impl Studio {
     }
 
     pub(super) fn capture_recent_midi(&mut self, now_ns: u64) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish the active take before using capture midi".into());
             return;
         }

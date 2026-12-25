@@ -138,8 +138,8 @@ impl Studio {
     }
 
     pub(super) fn set_hardware_output(&mut self, track: Option<u64>, pair: Option<usize>) {
-        if self.recorder.is_some()
-            || self.midi_take.is_some()
+        if self.audio_take_present()
+            || self.midi_take_present()
             || self.settings.calibration_job.is_some()
         {
             self.error = Some("stop recording before changing physical outputs".into());

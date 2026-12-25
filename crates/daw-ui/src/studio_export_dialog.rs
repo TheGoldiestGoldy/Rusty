@@ -125,8 +125,8 @@ impl Studio {
     pub(super) fn open_arrangement_export(&mut self) {
         if self.export_job.is_some()
             || self.track_print_job.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             self.error = Some("finish recording or the current render first".into());
             return;
@@ -429,8 +429,8 @@ impl Studio {
     ) -> Result<(), String> {
         if self.export_job.is_some()
             || self.track_print_job.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return Err("finish recording or the current render first".into());
         }
