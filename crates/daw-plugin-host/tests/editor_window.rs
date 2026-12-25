@@ -183,6 +183,15 @@ fn exchange(
     command: Option<EditorCommand>,
     control: bool,
 ) -> (Vec<Notice>, Duration) {
+    let (notices, elapsed, _) = audio_exchange(worker, command, control);
+    (notices, elapsed)
+}
+
+fn audio_exchange(
+    worker: &mut Worker,
+    command: Option<EditorCommand>,
+    control: bool,
+) -> (Vec<Notice>, Duration, [u8; AUDIO_BYTES]) {
     let mut packet = vec![0_u8];
     if control {
         packet[0] |= OPCODE_CONTROL;
@@ -200,8 +209,8 @@ fn exchange(
     let mut status = [0_u8; 1];
     worker.output.read_exact(&mut status).unwrap();
     assert_eq!(status[0] & STATUS_CONTROL != 0, control);
+    let mut audio = [0_u8; AUDIO_BYTES];
     if !control {
-        let mut audio = [0_u8; AUDIO_BYTES];
         worker.output.read_exact(&mut audio).unwrap();
     }
     let took = started.elapsed();
@@ -211,7 +220,7 @@ fn exchange(
     } else {
         Vec::new()
     };
-    (notices, took)
+    (notices, took, audio)
 }
 
 /// Is a top-level window titled `title` mapped, with the plug-in's child
@@ -315,6 +324,76 @@ fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
         slowest < BLOCK_DEADLINE,
         "slowest block reply {slowest:?} would have missed the bridge deadline {BLOCK_DEADLINE:?}"
     );
+}
+
+#[test]
+fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
+    let Some(x) = x_server() else { return };
+    let block_time = Duration::from_micros(BLOCK as u64 * 1_000_000 / u64::from(RATE));
+    for mode in ["host-destroys", "already-destroyed"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+        command.env("RUSTY_TEST_CLAP_GUI_SELF_CLOSE", mode);
+        let mut worker = spawn_from(command, &x.display);
+        let pid = worker.child.id();
+        let mut play = |command| {
+            let (notices, elapsed, pcm) = audio_exchange(&mut worker, command, false);
+            assert!(elapsed < BLOCK_DEADLINE, "{mode}: {elapsed:?}");
+            assert!(
+                pcm.chunks_exact(4).all(|s| s == 0.25_f32.to_le_bytes()),
+                "{mode}: expected wet fixture PCM"
+            );
+            std::thread::sleep(block_time.saturating_sub(elapsed));
+            notices
+        };
+        let open = || EditorCommand::Open {
+            title: TITLE.into(),
+        };
+        let mut notices = play(Some(open()));
+        let asked = Instant::now();
+        while !notices.iter().any(|n| n.kind == notice::EDITOR_CLOSED) {
+            assert!(
+                asked.elapsed() < Duration::from_secs(1),
+                "{mode}: missing self-close"
+            );
+            notices.extend(play(None));
+        }
+        for _ in 0..10 {
+            notices.extend(play(None));
+        }
+        let lifecycle: Vec<_> = notices
+            .iter()
+            .map(|n| n.kind)
+            .filter(|kind| {
+                matches!(
+                    *kind,
+                    notice::EDITOR_OPEN | notice::EDITOR_CLOSED | notice::EDITOR_FAILED
+                )
+            })
+            .collect();
+        // An embedded editor can close before the host observes its X11 map.
+        // In that case the worker reports only the close.
+        assert!(
+            matches!(
+                lifecycle.as_slice(),
+                [notice::EDITOR_CLOSED] | [notice::EDITOR_OPEN, notice::EDITOR_CLOSED]
+            ),
+            "{mode}: unexpected lifecycle {lifecycle:?}"
+        );
+        assert!(!editor_window_mapped(&x.display, TITLE), "{mode}");
+
+        let mut notices = play(Some(open()));
+        let asked = Instant::now();
+        while !notices.iter().any(|n| n.kind == notice::EDITOR_OPEN) {
+            assert!(
+                asked.elapsed() < Duration::from_secs(1),
+                "{mode}: did not reopen"
+            );
+            notices.extend(play(None));
+        }
+        assert!(editor_window_mapped(&x.display, TITLE), "{mode}");
+        assert_eq!(worker.child.id(), pid);
+        assert!(worker.child.try_wait().unwrap().is_none(), "{mode}");
+    }
 }
 
 #[test]
