@@ -44,7 +44,7 @@ LONG_FILES = {
     "crates/daw-ui/src/studio_midi_input.rs": 6900,
     "crates/daw-ui/src/studio_recorder_tests.rs": 19600,
     "crates/daw-ui/src/studio_recording.rs": 9400,
-    "crates/daw-ui/src/studio_views.rs": 3850,
+    "crates/daw-ui/src/studio_views.rs": 2850,
 }
 # How many waiting calls a file may have. These run on their own thread or
 # stop after a short limit. Never raise a number for a call that doesn't.
