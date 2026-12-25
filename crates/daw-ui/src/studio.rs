@@ -201,6 +201,10 @@ use studio_arrangement::*;
 mod studio_ruler;
 use studio_ruler::*;
 
+#[cfg(test)]
+#[path = "studio_arrange_row_tests.rs"]
+mod arrange_row_tests;
+
 #[path = "studio_views.rs"]
 mod studio_views;
 use studio_views::*;
