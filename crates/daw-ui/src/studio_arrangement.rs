@@ -17,7 +17,10 @@ pub(super) struct ArrangementActions {
     /// Deliberate empty-lane drag: (track, snapped start, snapped end).
     pub(super) midi_clip_span_request: Option<(u64, i64, i64)>,
     pub(super) selected_track: Option<u64>,
+    pub(super) mute_click: Option<u64>,
+    /// Tracks whose mute, solo, volume or pan was used.
     pub(super) changed_tracks: Vec<u64>,
+    /// New volume and pan values: (track, `Volume` or `Pan`, value).
     pub(super) automation_changes: Vec<(u64, AutomationTarget, f32)>,
     pub(super) solo_click: Option<(u64, bool)>,
     pub(super) drop_move: Option<(u64, f32)>,
@@ -44,6 +47,8 @@ pub(super) struct ArrangementActions {
     pub(super) loop_finished: bool,
     pub(super) zoom_result: Option<(f32, f32)>,
     pub(super) follow_scroll: Option<f32>,
+    /// Crossfade length while its handle is dragged: (clip, milliseconds).
+    pub(super) crossfade_edit: Option<(u64, Option<u32>)>,
     pub(super) crossfade_commit: bool,
     pub(super) run_insert_time: bool,
     pub(super) run_delete_time: bool,
@@ -73,6 +78,46 @@ pub(super) struct ArrangementFrame {
 }
 
 impl Studio {
+    /// A performance is recording a routed drum mix, which mute and solo
+    /// would change.
+    pub(super) fn routed_mix_locked(&self) -> bool {
+        self.session_performance.is_some() && !self.live_pad_routes.is_empty()
+    }
+
+    /// Store what the rows already show: mute, volume, pan and crossfades.
+    fn store_row_edits(&mut self, actions: &ArrangementActions) {
+        if let Some(id) = actions.mute_click {
+            if self.routed_mix_locked() {
+                self.status =
+                    "end arrangement recording before changing mute on a routed drum mix".into();
+            } else if let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == id) {
+                track.muted = !track.muted;
+            }
+        }
+        for &(id, target, value) in &actions.automation_changes {
+            let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == id) else {
+                continue;
+            };
+            match target {
+                AutomationTarget::Volume => track.volume = value,
+                AutomationTarget::Pan => track.pan = value,
+                _ => {}
+            }
+        }
+        if let Some((id, ms)) = actions.crossfade_edit
+            && let Some(clip) = self
+                .project
+                .tracks
+                .iter_mut()
+                .flat_map(|track| &mut track.clips)
+                .find(|clip| clip.id == id)
+            && let ClipKind::Audio(audio) = &mut clip.kind
+        {
+            audio.crossfade_in_ms = ms;
+            self.dirty = true;
+        }
+    }
+
     /// Apply one frame's actions. The order matters: later steps read what
     /// earlier ones changed.
     pub(super) fn apply_arrangement(
@@ -81,6 +126,8 @@ impl Studio {
         actions: ArrangementActions,
         frame: ArrangementFrame,
     ) {
+        // First: every later step expects the values on screen.
+        self.store_row_edits(&actions);
         let ArrangementActions {
             toggle_markers_visibility,
             tempo_edit,
@@ -90,6 +137,7 @@ impl Studio {
             midi_clip_request,
             midi_clip_span_request,
             selected_track,
+            mute_click: _,
             changed_tracks,
             mut automation_changes,
             solo_click,
@@ -117,6 +165,7 @@ impl Studio {
             mut loop_finished,
             zoom_result,
             follow_scroll,
+            crossfade_edit: _,
             crossfade_commit,
             run_insert_time,
             run_delete_time,
@@ -428,7 +477,7 @@ impl Studio {
             self.toggle_input_monitor(track);
         }
         if let Some((id, additive)) = solo_click {
-            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+            if self.routed_mix_locked() {
                 self.status =
                     "end arrangement recording before changing solo on a routed drum mix".into();
             } else {

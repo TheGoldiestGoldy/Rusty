@@ -201,6 +201,10 @@ use studio_arrangement::*;
 mod studio_ruler;
 use studio_ruler::*;
 
+#[path = "studio_arrange_row.rs"]
+mod studio_arrange_row;
+use studio_arrange_row::*;
+
 #[path = "studio_views.rs"]
 mod studio_views;
 use studio_views::*;

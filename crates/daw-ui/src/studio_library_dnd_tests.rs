@@ -16330,6 +16330,52 @@ fn a_desktop_file_lands_on_the_track_under_the_pointer() {
 }
 
 #[test]
+fn a_desktop_file_on_the_master_strip_goes_to_the_selected_track() {
+    let dir = std::env::temp_dir().join(format!("rusty-460-master-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let wav = dir.join("take.wav");
+    write_test_wav(&wav, 2_400, 48_000);
+    for master_selected in [false, true] {
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut studio, other) = audio_drop_studio(View::Arrangement, true);
+        let other = other.unwrap();
+        studio.add_audio_track();
+        let selected = studio.selected_track.unwrap();
+        studio.detail = Detail::Mixer;
+        studio.detail_height = 320.0;
+        if master_selected {
+            // Selecting MASTER opens CHANNEL, so go back to the mixer.
+            studio.select_master();
+            studio.detail = Detail::Mixer;
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        for _ in 0..3 {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        }
+
+        // MASTER is painted after every strip in the mixer panel.
+        let mixer = studio.detail_rect;
+        let at = ctx
+            .data_mut(|data| {
+                data.get_temp_mut_or_default::<FileDropZones>(egui::Id::NULL)
+                    .zones
+                    .iter()
+                    .rev()
+                    .find(|zone| mixer.contains(zone.rect.center()))
+                    .map(|zone| zone.rect.center())
+            })
+            .expect("the master strip is painted");
+        drop_file_at(&ctx, &mut studio, &mut frame, &wav, at);
+
+        assert_eq!(studio.project.tracks.len(), 2, "no new track");
+        assert_eq!(track_clip_sources(&studio, selected), vec![wav.clone()]);
+        assert!(track_clip_sources(&studio, other).is_empty());
+    }
+}
+
+#[test]
 fn a_desktop_file_lands_in_the_session_slot_under_the_pointer() {
     let dir = std::env::temp_dir().join(format!("rusty-460-slot-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

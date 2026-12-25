@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · Audio files dropped on the MASTER strip
+
+- An audio file dropped from your file manager on the mixer's MASTER strip now goes to the selected audio track, not to a new track. If the selected track cannot hold audio, you still get a new track.
+
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
