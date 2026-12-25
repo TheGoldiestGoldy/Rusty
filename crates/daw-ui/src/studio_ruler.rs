@@ -66,16 +66,25 @@ fn tempo_lane_ui(
     );
     let painter = painter.with_clip_rect(graph.intersect(ui.clip_rect()));
     let tick_x = |t: MusicalTime| left + t.ticks() as f32 * zoom / PPQ as f32;
+    // 20-300 BPM, widened to hold every point, as on the TEMPO display. The
+    // map only changes on release, so the scale holds still during a drag.
+    let (low, high) = map
+        .changes()
+        .fold((20.0_f64, 300.0_f64), |(low, high), (_, tempo)| {
+            (low.min(tempo.bpm()), high.max(tempo.bpm()))
+        });
     let bpm_y = |bpm: f64| {
-        lane.bottom() - 9.0 - (lane.height() - 18.0) * ((bpm - 20.0) / 280.0).clamp(0.0, 1.0) as f32
+        let height = ((bpm - low) / (high - low)).clamp(0.0, 1.0) as f32;
+        lane.bottom() - 9.0 - (lane.height() - 18.0) * height
     };
     let point_at = |pos: Pos2| {
         let raw_tick = ((pos.x - left) * PPQ as f32 / point_zoom).round() as i64;
         let tick = snap_timeline_tick(meters.0, meters.1, grid, snap, raw_tick);
-        let bpm = (20.0
-            + 280.0 * f64::from((lane.bottom() - 9.0 - pos.y) / (lane.height() - 18.0)))
-        .clamp(20.0, 300.0);
-        (MusicalTime::from_ticks(tick), (bpm * 10.0).round() / 10.0)
+        let height = f64::from((lane.bottom() - 9.0 - pos.y) / (lane.height() - 18.0));
+        let bpm = low + (high - low) * height;
+        // Rounded before the bounds, so a bound keeps the stored tempo exact.
+        let bpm = ((bpm * 10.0).round() / 10.0).clamp(low, high);
+        (MusicalTime::from_ticks(tick), bpm)
     };
 
     let background = ui.interact(graph, egui::Id::new("arrangement_tempo_lane"), Sense::click())
