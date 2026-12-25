@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-12-24 / review fixes for PR 298
 
 > **Status:** Implemented; needs independent review.
-> **Workspace:** `/home/johnny/Projects/Rusty-wt/fuzz-tests`
+> **Workspace:** the `fuzz-tests` worktree of this repository
 > **Agent and date:** Claude Code writer, 24 December 2026 UTC
 
 ## 1. What I implemented
