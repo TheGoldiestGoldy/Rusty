@@ -468,6 +468,13 @@ use studio_loss_notice::*;
 mod studio_hardware_output;
 use studio_hardware_output::*;
 
+#[path = "studio_graph_build.rs"]
+mod studio_graph_build;
+
+#[cfg(test)]
+#[path = "studio_graph_build_tests.rs"]
+mod graph_build_tests;
+
 #[path = "studio_plugins_menu.rs"]
 mod studio_plugins_menu;
 use studio_plugins_menu::*;
@@ -2785,14 +2792,7 @@ impl Studio {
             .media_budget_bytes()
             .saturating_sub(media)
             .saturating_sub(self.spatial_ui.held_graph_bytes());
-        let mut spatial_budget = SpatialBuildBudget::new(available);
-        // Offline nodes for a track share a graph-private parameter bank.
-        // They must never publish into the live UI/audio handles.
-        let mut offline_lnf1_handles = HashMap::new();
-        let mut offline_native_handles = HashMap::new();
-        let mut offline_drum_handles = HashMap::new();
-        let mut offline_sampler_handles = HashMap::new();
-        let mut offline_multi_handles = HashMap::new();
+        let spatial_budget = SpatialBuildBudget::new(available);
         self.graph_compiles += 1;
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
@@ -2916,197 +2916,15 @@ impl Studio {
             self.session_meters.clear();
             self.session_trace_readers.clear();
         }
-        let mut trace_readers = Vec::new();
-        let mut builder = GraphBuilder::new(self.sample_rate);
-        let click_source = builder
-            .project_timeline(
-                &self.project.tempo_map,
-                self.project.time_signature,
-                &self.project.meter_changes,
-            )
-            .map_err(|err| format!("cannot compile project timeline: {err:?}"))?;
-        let bpm = self
-            .project
-            .tempo_map
-            .tempo_at(MusicalTime::ZERO)
-            .map_or(120.0, |tempo| tempo.bpm());
-        // DELAY and FILTER LFO sync to the opening tempo; a tempo change
-        // rebuilds the graph.
-        let opening_meter = self.opening_time_signature();
-        let rack_tempo = daw_engine::beat_effects::RackTempo {
-            bpm: bpm as f32,
-            quarters_per_bar: opening_meter.numerator as f32 * 4.0
-                / opening_meter.denominator.max(1) as f32,
-        };
-        let mut click = NodeSpec::audio(METRONOME_ID, click_source);
-        click.gain = if self.project.metronome_enabled {
-            self.project.metronome_volume.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        builder.add_node(click);
-        let mut routes = vec![(METRONOME_ID, MASTER_ID)];
-        // Nodes carrying each track's effect rack: sidechain sources and targets.
-        let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
-        // External inserts live on a different node than built-in effects on
-        // some audio tracks; their keys need their own target list.
-        let mut plugin_key_nodes = HashMap::<u64, Vec<u32>>::new();
-        let mut rack_key_routes = Vec::new();
-        // Mixed audio racks run on the shared bus. Keep separate source
-        // nodes for pre-FX input taps, but route sidechain keys via the rack.
-        let mut shared_effect_nodes = HashMap::<u64, Vec<u32>>::new();
-        // Post-fader endpoints for each channel. Audio tracks may have two
-        // source nodes (clip/session lane and input monitor) or one shared
-        // plug-in bus; both cases feed returns without duplicating sound.
-        let mut send_nodes = HashMap::<u64, Vec<u32>>::new();
-        // In project order: route order decides the graph's node order.
-        let mut return_nodes = Vec::<(u64, u32)>::new();
-        // Keep the original fader ID for sends, meters and selection. Bus
-        // inputs route through the device chain before reaching that fader.
-        let mut pad_output_routes = Vec::new();
-        let mut rack_bus_inputs = HashMap::<u32, u32>::new();
-        // Group buses and return channels compile alike: a bus node with the
-        // channel's effects and plug-ins, routed to a parent bus or master.
-        for group in self
-            .project
-            .tracks
-            .iter()
-            .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
-        {
-            let node_id = if group.kind == TrackKind::Return {
-                Self::return_node(group.id)?
-            } else {
-                Self::group_node(group.id)?
-            };
-            let mut bus = NodeSpec::returns(node_id);
-            bus.gain = self.project.source_gain(group);
-            bus.pan = group.pan;
-            let expanded_rack = rack_uses_expanded_graph(group);
-            let serial_effects = (!group.racks.is_empty() && !expanded_rack)
-                .then(|| flatten_native_rack_chain(group));
-            if expanded_rack {
-                let input = compile_native_rack_bus(
-                    &mut builder,
-                    group,
-                    &mut self.effect_params,
-                    self.sample_rate,
-                    rack_tempo,
-                    enable_live,
-                    node_id,
-                    &mut spatial_budget,
-                    &mut RackPluginBuild {
-                        mode: plugin_mode,
-                        rate: self.sample_rate,
-                        adopt,
-                        primary: true,
-                        keys: &mut rack_key_routes,
-                        warm: &mut self.plugin_starts,
-                        planned: &mut self.planned_live_adoptions,
-                        previous: &mut previous_runtimes,
-                        runtimes: &mut self.live_plugin_runtimes,
-                        controls: &mut self.live_plugin_controls,
-                        manager: &mut self.plugin_manager,
-                        error: &mut self.error,
-                    },
-                )?;
-                rack_bus_inputs.insert(node_id, input);
-            } else {
-                bus.effects = effect_rack(
-                    &mut self.effect_params,
-                    enable_live,
-                    group.id,
-                    serial_effects.as_deref().unwrap_or(&group.effects),
-                    self.sample_rate,
-                    rack_tempo,
-                    &mut spatial_budget,
-                )?;
-            }
-            if enable_plugins {
-                let mut latency = 0;
-                for (index, insert) in group.live_inserts.iter().enumerate() {
-                    if !insert.enabled
-                        || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
-                    {
-                        continue;
-                    }
-                    let prepared = if plugin_mode == PluginGraphMode::Offline {
-                        Self::prepare_offline_insert(
-                            insert,
-                            group.id,
-                            index,
-                            node_id,
-                            false,
-                            self.sample_rate,
-                        )
-                    } else {
-                        Self::prepare_live_insert(
-                            &mut self.plugin_starts,
-                            &mut previous_runtimes,
-                            insert,
-                            group.id,
-                            index,
-                            node_id,
-                            false,
-                            self.sample_rate,
-                            adopt,
-                        )
-                    };
-                    match prepared {
-                        Ok((mut effect, _, runtime)) => {
-                            latency += effect.declared_latency_samples();
-                            Self::register_live_insert(
-                                &mut self.live_plugin_runtimes,
-                                &mut self.live_plugin_controls,
-                                group.id,
-                                index,
-                                runtime,
-                                true,
-                            );
-                            if insert.sidechain.is_some()
-                                && let Some(slot) = plugin_key_slot(group, index)
-                            {
-                                effect.set_sidechain_slot(slot);
-                            }
-                            bus.effects.add_live(effect);
-                        }
-                        Err(err) => {
-                            if plugin_mode == PluginGraphMode::Offline {
-                                return Err(format!(
-                                    "offline export could not load plug-in on '{}': {err}",
-                                    group.name
-                                ));
-                            }
-                            eprintln!("Rusty skipped unavailable group plug-in: {err}");
-                            self.plugin_manager
-                                .record_activation_failure(&insert.bundle, &err);
-                            self.live_plugin_errors
-                                .insert((group.id, insert.uid), err.message);
-                        }
-                    }
-                }
-                bus.latency_samples = latency;
-            }
-            if serial_effects.is_none()
-                && let Some(chain) = &group.device_chain
-            {
-                bus.effects.reorder_effects(&chain.effects);
-            }
-            builder.add_node(bus);
-            key_nodes.entry(group.id).or_default().push(node_id);
-            plugin_key_nodes.entry(group.id).or_default().push(node_id);
-            if group.kind == TrackKind::Return {
-                return_nodes.push((group.id, node_id));
-            } else {
-                send_nodes.insert(group.id, vec![node_id]);
-            }
-            let destination = self
-                .project
-                .group_of(group)
-                .map(|parent| Self::group_node(parent.id))
-                .transpose()?
-                .unwrap_or(MASTER_ID);
-            routes.push((node_id, destination));
-        }
+        let mut build = self.begin_graph(
+            plugin_mode,
+            adopt,
+            session,
+            spatial_budget,
+            previous_runtimes,
+            clock,
+        )?;
+        self.build_buses(&mut build)?;
         for (lane, track) in self.project.tracks.iter().enumerate() {
             let destination = self
                 .project
@@ -3149,10 +2967,10 @@ impl Studio {
                 let mut spec = NodeSpec::audio(node_id, Source::prepared_clip_lane(vec![source]));
                 spec.gain = self.project.source_gain(track);
                 spec.pan = track.pan;
-                builder.add_node(spec);
-                key_nodes.insert(track.id, vec![node_id]);
-                send_nodes.insert(track.id, vec![node_id]);
-                routes.push((node_id, destination));
+                build.builder.add_node(spec);
+                build.key_nodes.insert(track.id, vec![node_id]);
+                build.send_nodes.insert(track.id, vec![node_id]);
+                build.routes.push((node_id, destination));
                 continue;
             }
             match track.kind {
@@ -3162,7 +2980,7 @@ impl Studio {
                     // of the track with one instrument and one effect chain.
                     let mut nodes = vec![(Self::track_midi_node(track.id)?, None)];
                     if session
-                        && let Some(clock) = &clock
+                        && let Some(clock) = &build.clock
                         && !track.session_slots.is_empty()
                     {
                         let pads = track_pad_grooves(track);
@@ -3193,10 +3011,12 @@ impl Studio {
                             self.project.follow_seed(),
                         );
                         if enable_live {
-                            trace_readers.push((track.id, session_lane.enable_performance_trace()));
+                            build
+                                .trace_readers
+                                .push((track.id, session_lane.enable_performance_trace()));
                         }
                         nodes.push((Self::session_midi_node(track.id)?, Some(session_lane)));
-                    } else if let Some(clock) = &clock
+                    } else if let Some(clock) = &build.clock
                         && !session
                     {
                         let clips = self.performance_clips(track);
@@ -3242,10 +3062,10 @@ impl Studio {
                                     &track.midi_effects,
                                     self.project.midi_fx_seed(),
                                     self.sample_rate,
-                                    rack_tempo.bpm,
+                                    build.rack_tempo.bpm,
                                     self.project.global_scale,
                                 )
-                                .with_time_signature(opening_meter),
+                                .with_time_signature(build.opening_meter),
                             ));
                         }
                         spec.gain = self.project.source_gain(track);
@@ -3261,12 +3081,12 @@ impl Studio {
                             lnf1_handles: if enable_live {
                                 &mut self.lnf1_handles
                             } else {
-                                &mut offline_lnf1_handles
+                                &mut build.offline_lnf1_handles
                             },
                             native_handles: if enable_live {
                                 &mut self.native_handles
                             } else {
-                                &mut offline_native_handles
+                                &mut build.offline_native_handles
                             },
                             soundfont_handles: &mut self.soundfont_handles,
                             soundfont_error: &mut self.soundfont_error,
@@ -3275,17 +3095,17 @@ impl Studio {
                             multi_handles: if enable_live {
                                 &mut self.multi_handles
                             } else {
-                                &mut offline_multi_handles
+                                &mut build.offline_multi_handles
                             },
                             drum_rack_handles: if enable_live {
                                 &mut self.drum_rack_handles
                             } else {
-                                &mut offline_drum_handles
+                                &mut build.offline_drum_handles
                             },
                             sampler_handles: if enable_live {
                                 &mut self.sampler_handles
                             } else {
-                                &mut offline_sampler_handles
+                                &mut build.offline_sampler_handles
                             },
                         };
                         if let Some(rack) = rack {
@@ -3301,22 +3121,22 @@ impl Studio {
                                 sources.instrument_tones,
                                 enable_live,
                             );
-                            builder.add_node(spec);
+                            build.builder.add_node(spec);
                             let rack_plugins = std::cell::RefCell::new(RackPluginBuild {
                                 mode: plugin_mode,
                                 rate: self.sample_rate,
                                 adopt,
                                 primary,
-                                keys: &mut rack_key_routes,
+                                keys: &mut build.rack_key_routes,
                                 warm: &mut self.plugin_starts,
                                 planned: &mut self.planned_live_adoptions,
-                                previous: &mut previous_runtimes,
+                                previous: &mut build.previous_runtimes,
                                 runtimes: &mut self.live_plugin_runtimes,
                                 controls: &mut self.live_plugin_controls,
                                 manager: &mut self.plugin_manager,
                                 error: &mut self.error,
                             });
-                            let expanded = builder.add_instrument_rack(
+                            let expanded = build.builder.add_instrument_rack(
                                 id,
                                 rack,
                                 &mut |instrument, node_id| match instrument {
@@ -3335,11 +3155,13 @@ impl Studio {
                                             && let Some(rack) = &device.drum_rack
                                             && matches!(node.source, Source::SoundFont { .. })
                                         {
-                                            pad_output_routes.extend(rack.pad_outputs.iter().map(
-                                                |(&pad, &destination)| {
-                                                    (node_id, pad, track.id, destination)
-                                                },
-                                            ));
+                                            build.pad_output_routes.extend(
+                                                rack.pad_outputs.iter().map(
+                                                    |(&pad, &destination)| {
+                                                        (node_id, pad, track.id, destination)
+                                                    },
+                                                ),
+                                            );
                                         }
                                         Ok(node)
                                     }
@@ -3363,8 +3185,8 @@ impl Studio {
                                         track.id,
                                         std::slice::from_ref(effect),
                                         self.sample_rate,
-                                        rack_tempo,
-                                        &mut spatial_budget,
+                                        build.rack_tempo,
+                                        &mut build.spatial_budget,
                                     )?;
                                     Ok(node)
                                 },
@@ -3372,19 +3194,20 @@ impl Studio {
                             let mut rack_plugins = rack_plugins.into_inner();
                             rack_plugins.record_keys(track, rack, &expanded);
                             let output = compile_native_rack_chain(
-                                &mut builder,
+                                &mut build.builder,
                                 track,
                                 &mut self.effect_params,
                                 self.sample_rate,
-                                rack_tempo,
+                                build.rack_tempo,
                                 enable_live,
                                 id,
                                 expanded.output,
-                                &mut spatial_budget,
+                                &mut build.spatial_budget,
                                 &mut rack_plugins,
                             )?;
                             let fader_id = fader.id;
-                            builder
+                            build
+                                .builder
                                 .add_node(fader)
                                 .route(output, fader_id, 1.0)
                                 .gate_with_midi_rack(id, fader_id);
@@ -3397,7 +3220,8 @@ impl Studio {
                                         })
                                 }) {
                                 let tap = GraphBuilder::rack_instrument_pre_fx_node(id, rack.uid);
-                                builder
+                                build
+                                    .builder
                                     .add_node(NodeSpec::returns(tap))
                                     .route(expanded.output, tap, 1.0)
                                     .gate_with_midi_rack(id, tap);
@@ -3405,10 +3229,10 @@ impl Studio {
                             } else {
                                 expanded.output
                             };
-                            rack_bus_inputs.insert(fader_id, pre_fx);
-                            key_nodes.entry(track.id).or_default().push(fader_id);
-                            send_nodes.entry(track.id).or_default().push(fader_id);
-                            routes.push((fader_id, destination));
+                            build.rack_bus_inputs.insert(fader_id, pre_fx);
+                            build.key_nodes.entry(track.id).or_default().push(fader_id);
+                            build.send_nodes.entry(track.id).or_default().push(fader_id);
+                            build.routes.push((fader_id, destination));
                             continue;
                         }
                         spec.effects = effect_rack(
@@ -3417,8 +3241,8 @@ impl Studio {
                             track.id,
                             &track.effects,
                             self.sample_rate,
-                            rack_tempo,
-                            &mut spatial_budget,
+                            build.rack_tempo,
+                            &mut build.spatial_budget,
                         )?;
                         let mut uses_live_instrument = false;
                         let instrument_index = track.live_instrument_index();
@@ -3440,7 +3264,7 @@ impl Studio {
                             } else {
                                 Self::prepare_live_insert(
                                     &mut self.plugin_starts,
-                                    &mut previous_runtimes,
+                                    &mut build.previous_runtimes,
                                     insert,
                                     track.id,
                                     index,
@@ -3506,7 +3330,7 @@ impl Studio {
                                 } else {
                                     Self::prepare_live_insert(
                                         &mut self.plugin_starts,
-                                        &mut previous_runtimes,
+                                        &mut build.previous_runtimes,
                                         insert,
                                         track.id,
                                         index,
@@ -3552,7 +3376,7 @@ impl Studio {
                                 }
                             }
                         }
-                        plugin_key_nodes.entry(track.id).or_default().push(id);
+                        build.plugin_key_nodes.entry(track.id).or_default().push(id);
                         if let Some(chain) = &track.device_chain {
                             spec.effects.reorder_effects(&chain.effects);
                         }
@@ -3594,7 +3418,7 @@ impl Studio {
                             .and_then(|device| device.drum_rack.as_ref())
                             && matches!(spec.source, Source::SoundFont { .. })
                         {
-                            pad_output_routes.extend(
+                            build.pad_output_routes.extend(
                                 rack.pad_outputs
                                     .iter()
                                     .map(|(&pad, &destination)| (id, pad, track.id, destination)),
@@ -3627,10 +3451,10 @@ impl Studio {
                                 enable_live,
                             )
                         };
-                        builder.add_node(spec);
-                        key_nodes.entry(track.id).or_default().push(id);
-                        send_nodes.entry(track.id).or_default().push(id);
-                        routes.push((id, destination));
+                        build.builder.add_node(spec);
+                        build.key_nodes.entry(track.id).or_default().push(id);
+                        build.send_nodes.entry(track.id).or_default().push(id);
+                        build.routes.push((id, destination));
                     }
                 }
                 TrackKind::Audio => {
@@ -3660,10 +3484,10 @@ impl Studio {
                                 track.id,
                                 &track.effects,
                                 self.sample_rate,
-                                rack_tempo,
-                                &mut spatial_budget,
+                                build.rack_tempo,
+                                &mut build.spatial_budget,
                             )?;
-                            shared_effect_nodes.insert(track.id, vec![node_id]);
+                            build.shared_effect_nodes.insert(track.id, vec![node_id]);
                         }
                         for (index, insert) in track
                             .live_inserts
@@ -3688,7 +3512,7 @@ impl Studio {
                             } else {
                                 Self::prepare_live_insert(
                                     &mut self.plugin_starts,
-                                    &mut previous_runtimes,
+                                    &mut build.previous_runtimes,
                                     insert,
                                     track.id,
                                     index,
@@ -3736,27 +3560,27 @@ impl Studio {
                         {
                             bus.effects.reorder_effects(&chain.effects);
                         }
-                        builder.add_node(bus);
-                        routes.push((node_id, destination));
+                        build.builder.add_node(bus);
+                        build.routes.push((node_id, destination));
                         audio_destination = if expanded_rack {
                             compile_native_rack_bus(
-                                &mut builder,
+                                &mut build.builder,
                                 track,
                                 &mut self.effect_params,
                                 self.sample_rate,
-                                rack_tempo,
+                                build.rack_tempo,
                                 enable_live,
                                 node_id,
-                                &mut spatial_budget,
+                                &mut build.spatial_budget,
                                 &mut RackPluginBuild {
                                     mode: plugin_mode,
                                     rate: self.sample_rate,
                                     adopt,
                                     primary: true,
-                                    keys: &mut rack_key_routes,
+                                    keys: &mut build.rack_key_routes,
                                     warm: &mut self.plugin_starts,
                                     planned: &mut self.planned_live_adoptions,
-                                    previous: &mut previous_runtimes,
+                                    previous: &mut build.previous_runtimes,
                                     runtimes: &mut self.live_plugin_runtimes,
                                     controls: &mut self.live_plugin_controls,
                                     manager: &mut self.plugin_manager,
@@ -3767,8 +3591,12 @@ impl Studio {
                             node_id
                         };
                         post_fader_bus = Some(node_id);
-                        send_nodes.insert(track.id, vec![node_id]);
-                        plugin_key_nodes.entry(track.id).or_default().push(node_id);
+                        build.send_nodes.insert(track.id, vec![node_id]);
+                        build
+                            .plugin_key_nodes
+                            .entry(track.id)
+                            .or_default()
+                            .push(node_id);
                     }
                     // Input monitoring: always present, gated by MON. The
                     // node runs the track's own effects, fader, pan and group,
@@ -3818,20 +3646,28 @@ impl Studio {
                         track.id,
                         source_effects,
                         self.sample_rate,
-                        rack_tempo,
-                        &mut spatial_budget,
+                        build.rack_tempo,
+                        &mut build.spatial_budget,
                     )?;
                     if serial_effects.is_none()
                         && let Some(chain) = &track.device_chain
                     {
                         node.effects.reorder_effects(&chain.effects);
                     }
-                    builder.add_node(node);
-                    key_nodes.entry(track.id).or_default().push(monitor_id);
+                    build.builder.add_node(node);
+                    build
+                        .key_nodes
+                        .entry(track.id)
+                        .or_default()
+                        .push(monitor_id);
                     if post_fader_bus.is_none() {
-                        send_nodes.entry(track.id).or_default().push(monitor_id);
+                        build
+                            .send_nodes
+                            .entry(track.id)
+                            .or_default()
+                            .push(monitor_id);
                     }
-                    routes.push((monitor_id, audio_destination));
+                    build.routes.push((monitor_id, audio_destination));
                     if !session {
                         // Arrangement: one node per track plays all its clips, so
                         // the track's effects run once and clips add no nodes.
@@ -4003,7 +3839,7 @@ impl Studio {
                         }
                         let id = Self::track_audio_node(track.id)?;
                         let mut spec = NodeSpec::audio(id, Source::prepared_clip_lane(lane));
-                        if let Some(clock) = &clock {
+                        if let Some(clock) = &build.clock {
                             let clips = self.performance_clips(track);
                             if !clips.is_empty() {
                                 let voices = clips
@@ -4042,25 +3878,25 @@ impl Studio {
                             track.id,
                             source_effects,
                             self.sample_rate,
-                            rack_tempo,
-                            &mut spatial_budget,
+                            build.rack_tempo,
+                            &mut build.spatial_budget,
                         )?;
                         if serial_effects.is_none()
                             && let Some(chain) = &track.device_chain
                         {
                             spec.effects.reorder_effects(&chain.effects);
                         }
-                        builder.add_node(spec);
-                        key_nodes.entry(track.id).or_default().push(id);
+                        build.builder.add_node(spec);
+                        build.key_nodes.entry(track.id).or_default().push(id);
                         if post_fader_bus.is_none() {
-                            send_nodes.entry(track.id).or_default().push(id);
+                            build.send_nodes.entry(track.id).or_default().push(id);
                         }
-                        routes.push((id, audio_destination));
+                        build.routes.push((id, audio_destination));
                         continue;
                     }
                     // Session: one lane node plays every slot clip of the
                     // track, so the track's effects run once.
-                    let Some(clock) = &clock else { continue };
+                    let Some(clock) = &build.clock else { continue };
                     if track.session_slots.is_empty() {
                         continue;
                     }
@@ -4126,7 +3962,9 @@ impl Studio {
                         self.project.follow_seed(),
                     );
                     if enable_live {
-                        trace_readers.push((track.id, session_lane.enable_performance_trace()));
+                        build
+                            .trace_readers
+                            .push((track.id, session_lane.enable_performance_trace()));
                     }
                     spec.session = Some(session_lane);
                     spec.effects = effect_rack(
@@ -4135,285 +3973,27 @@ impl Studio {
                         track.id,
                         source_effects,
                         self.sample_rate,
-                        rack_tempo,
-                        &mut spatial_budget,
+                        build.rack_tempo,
+                        &mut build.spatial_budget,
                     )?;
                     if serial_effects.is_none()
                         && let Some(chain) = &track.device_chain
                     {
                         spec.effects.reorder_effects(&chain.effects);
                     }
-                    builder.add_node(spec);
-                    key_nodes.entry(track.id).or_default().push(id);
+                    build.builder.add_node(spec);
+                    build.key_nodes.entry(track.id).or_default().push(id);
                     if post_fader_bus.is_none() {
-                        send_nodes.entry(track.id).or_default().push(id);
+                        build.send_nodes.entry(track.id).or_default().push(id);
                     }
-                    routes.push((id, audio_destination));
+                    build.routes.push((id, audio_destination));
                 }
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
         }
-        let mut live_routes = Vec::new();
-        for track in &self.project.tracks {
-            if !session && track.frozen.is_some() {
-                continue;
-            }
-            let Some(AudioInputTap::Track { track_id, stage }) = track.input_tap else {
-                continue;
-            };
-            let tap_node = Self::tap_input_node(track.id)?;
-            builder.add_node(NodeSpec::returns(tap_node));
-            let Some(source) = self
-                .project
-                .tracks
-                .iter()
-                .find(|source| source.id == track_id)
-            else {
-                continue; // An unresolved saved source stays silent.
-            };
-            let monitor = Self::monitor_node(track.id)?;
-            builder.route(tap_node, monitor, 1.0);
-            let mixed = stage == TrackTapStage::PostMixer
-                || (stage == TrackTapStage::PostFx
-                    && source.kind == TrackKind::Audio
-                    && Self::audio_uses_insert_bus(source));
-            let nodes = if mixed && source.kind != TrackKind::Return {
-                &send_nodes
-            } else {
-                &key_nodes
-            };
-            // The live input of a tapped track passes only while its own MON
-            // is on. The route always exists, so MON moves a gain here too and
-            // a running graph never needs a rebuild to go silent.
-            let monitor_source = (source.kind == TrackKind::Audio)
-                .then(|| Self::monitor_node(source.id))
-                .transpose()?;
-            for &node in nodes.get(&source.id).into_iter().flatten() {
-                let inlet = if stage == TrackTapStage::PreFx {
-                    rack_bus_inputs.get(&node).copied().unwrap_or(node)
-                } else {
-                    node
-                };
-                let mut gain = 1.0;
-                if Some(node) == monitor_source {
-                    gain = f32::from(self.input_monitors.live(source));
-                    live_routes.push(LiveRoute {
-                        from: inlet,
-                        to: tap_node,
-                        send: None,
-                        tap_source: Some(source.id),
-                        gain,
-                        pre_fader: false,
-                        automation_audible: None,
-                        session_audible: None,
-                    });
-                }
-                match stage {
-                    TrackTapStage::PreFx => builder.route_pre_fx_gain(inlet, tap_node, gain),
-                    TrackTapStage::PostFx => builder.route_pre_fader(node, tap_node, gain),
-                    TrackTapStage::PostMixer => builder.route(node, tap_node, gain),
-                };
-            }
-        }
-        // Every channel that can send gets a route to every return, silent
-        // until its send knob is turned, so knob moves never recompile
-        // (SetRouteGain ramps them). A pre-fader send taps the post-effects,
-        // pre-fader signal of the nodes that carry the track's effects.
-        for track in &self.project.tracks {
-            if !sends_to_returns(track.kind) {
-                continue;
-            }
-            for &(return_id, destination) in &return_nodes {
-                let destination = rack_bus_inputs
-                    .get(&destination)
-                    .copied()
-                    .unwrap_or(destination);
-                let pre_fader = track
-                    .sends
-                    .iter()
-                    .any(|send| send.return_id == return_id && send.pre_fader);
-                let sources = if pre_fader
-                    && !(track.kind == TrackKind::Audio && Self::audio_uses_insert_bus(track))
-                {
-                    key_nodes.get(&track.id)
-                } else {
-                    send_nodes.get(&track.id)
-                };
-                for &source in sources.into_iter().flatten() {
-                    let gain = Self::send_route_gain(
-                        &self.project,
-                        &self.input_monitors,
-                        track,
-                        return_id,
-                        source,
-                    );
-                    live_routes.push(LiveRoute {
-                        from: source,
-                        to: destination,
-                        send: Some((track.id, return_id)),
-                        tap_source: None,
-                        gain,
-                        pre_fader,
-                        automation_audible: None,
-                        session_audible: None,
-                    });
-                    if pre_fader {
-                        builder.route_pre_fader(source, destination, gain);
-                    } else {
-                        builder.route(source, destination, gain);
-                    }
-                }
-            }
-        }
-        let mut master = NodeSpec::master(MASTER_ID);
-        master.gain = master_gain(&self.project.master);
-        master.effects = effect_rack(
-            &mut self.effect_params,
-            enable_live,
-            MASTER_CHANNEL_KEY,
-            &self.project.master.effects,
-            self.sample_rate,
-            rack_tempo,
-            &mut spatial_budget,
-        )?;
-        builder.add_node(master);
-        let hardware_nodes = if enable_live {
-            self.hardware_outputs
-                .compile(&mut builder, &send_nodes, &return_nodes)
-        } else {
-            HashMap::new()
-        };
-        // A soloed return (and no soloed track) cuts the channels' direct
-        // path to the master; their sends keep feeding the return.
-        let cut = self.project.direct_outputs_cut();
-        let exported_nodes = export_channel.map(|id| {
-            return_nodes
-                .iter()
-                .find(|&&(track, _)| track == id)
-                .map(|&(_, node)| vec![node])
-                .unwrap_or_else(|| send_nodes.get(&id).cloned().unwrap_or_default())
-        });
-        if let Some(nodes) = &exported_nodes {
-            for &node in nodes {
-                if !routes.contains(&(node, MASTER_ID)) {
-                    routes.push((node, MASTER_ID));
-                }
-            }
-        }
-        for (from, destination) in routes {
-            let to = hardware_nodes.get(&from).copied().unwrap_or(destination);
-            let direct = (to == MASTER_ID || to != destination)
-                && from != METRONOME_ID
-                && !return_nodes.iter().any(|&(_, node)| node == from);
-            let gain = match &exported_nodes {
-                Some(nodes) if to == MASTER_ID => {
-                    f32::from(nodes.contains(&from) && !(cut && direct))
-                }
-                _ if cut && direct => 0.0,
-                _ => 1.0,
-            };
-            if direct {
-                live_routes.push(LiveRoute {
-                    from,
-                    to,
-                    send: None,
-                    tap_source: None,
-                    gain,
-                    pre_fader: false,
-                    automation_audible: None,
-                    session_audible: None,
-                });
-            }
-            let inlet = rack_bus_inputs.get(&to).copied().unwrap_or(to);
-            builder.route(from, inlet, gain);
-        }
-        let mut live_pad_routes = Vec::new();
-        for (from, pad, source, destination) in pad_output_routes {
-            if usize::from(pad) >= daw_core::drum_rack::DRUM_TOTAL_PADS {
-                continue;
-            }
-            let Some(track) = self
-                .project
-                .tracks
-                .iter()
-                .find(|track| track.id == destination)
-            else {
-                continue;
-            };
-            let bus = match track.kind {
-                TrackKind::Group => Self::group_node(track.id)?,
-                TrackKind::Return => Self::return_node(track.id)?,
-                _ => continue,
-            };
-            let inlet = rack_bus_inputs.get(&bus).copied().unwrap_or(bus);
-            let audible = self
-                .project
-                .tracks
-                .iter()
-                .find(|track| track.id == source)
-                .is_some_and(|source| self.project.drum_pad_output_audible(source, track));
-            builder.route_drum_pad(from, pad, inlet, f32::from(audible));
-            live_pad_routes.push(LivePadRoute {
-                from,
-                pad,
-                source,
-                destination,
-                audible,
-            });
-        }
-        key_nodes.extend(shared_effect_nodes);
-        add_sidechain_routes(
-            &mut builder,
-            &self.project,
-            &key_nodes,
-            &plugin_key_nodes,
-            rack_key_routes,
-        );
-        let mut graph = builder
-            .build()
-            .map_err(|err| format!("cannot compile audio graph: {err:?}"))?;
-        if session {
-            for route in &mut live_routes {
-                if route.send.is_some() && route.pre_fader {
-                    let audible = route.send_audible(&self.project, &self.input_monitors);
-                    graph.set_session_send_audible(route.from, route.to, audible);
-                    route.session_audible = Some(audible);
-                }
-            }
-        }
-        if self.view == View::Arrangement {
-            for route in &mut live_routes {
-                if route.send_lane(&self.project).is_some() {
-                    let audible = route.send_audible(&self.project, &self.input_monitors);
-                    graph.gate_route(route.from, route.to, audible);
-                    route.automation_audible = Some(audible);
-                }
-            }
-        }
-        if let Some((_, error)) = graph.impulse_response_error() {
-            if plugin_mode == PluginGraphMode::Offline {
-                return Err(error.to_string());
-            }
-            if enable_live {
-                self.error = Some(error.to_string());
-            }
-        }
-        graph.set_spatial_reservation(spatial_budget.reserved);
-        if enable_live {
-            self.session_trace_readers = trace_readers;
-            self.session_mix_reader = session.then(|| graph.enable_session_mix_trace());
-            self.live_routes = live_routes;
-            self.live_pad_routes = live_pad_routes;
-        } else {
-            self.offline_routes = live_routes;
-        }
-        if stream_live
-            && self.media_loader.streaming_enabled()
-            && let Some((_, transport)) = &self.media_transport
-        {
-            graph.set_media_underruns(transport.underrun_counter());
-        }
-        Ok(graph)
+        self.build_input_taps(&mut build)?;
+        self.build_sends(&mut build);
+        self.finish_graph(build, export_channel)
     }
 
     fn compiled_midi_events(&self) -> Vec<(u64, EngineCommand)> {
