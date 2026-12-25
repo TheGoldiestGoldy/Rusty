@@ -1870,3 +1870,110 @@ fn a_wheel_turn_that_stop_interrupts_is_one_undo_step() {
         assert_eq!(studio.history.position(), steps + 1);
     });
 }
+
+/// A clip envelope in the Session moves the plug-in. Taking its state then needs
+/// a second worker, which can take seconds: not something Stop may wait for.
+#[test]
+fn stop_starts_no_second_worker_for_a_held_knob() {
+    for stop in [Studio::stop_playback, Studio::pause_playback] {
+        with_stopped(Place::Channel, |studio, folder| {
+            let wav = folder.0.join("loop.wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+            for _ in 0..24_000 {
+                writer.write_sample(0_i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            let mut lane = AutomationLane::new(AutomationTarget::PluginParam {
+                insert_uid: 42,
+                param_id: 21,
+            });
+            lane.set_point(MusicalTime::ZERO, 0.0);
+            studio.view = View::Session;
+            studio.project.session = Some(daw_core::session::Session {
+                scenes: vec![30],
+                ..Default::default()
+            });
+            studio.project.tracks[0].session_slots.insert(
+                30,
+                Clip {
+                    id: 4,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Audio(AudioClip::new(wav)),
+                    scale_override: None,
+                    envelopes: vec![daw_core::ClipEnvelope {
+                        lane,
+                        loop_ticks: None,
+                    }],
+                    session_capture: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                },
+            );
+            press_play(studio);
+            folder.release();
+            wait_for_plugin_starts(studio);
+            assert!(studio.playing, "{:?}", studio.error);
+            let control = studio.plugin_control(1, 0).unwrap();
+            wait_until("the envelope never reached the plug-in", || {
+                control.has_session_automation()
+            });
+            let ctx = egui::Context::default();
+            studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, 0.9));
+            let started = folder.pids().len();
+            stop(studio);
+            assert_eq!(folder.pids().len(), started, "Stop started a worker");
+            assert!(studio.has_unsaved_plugin_values() && studio.dirty);
+        });
+    }
+}
+
+/// The take ends when Stop has run, so Stop must not wait for a plug-in first.
+#[test]
+fn stop_does_not_wait_for_a_held_knob_while_recording() {
+    with_stopped(Place::Channel, |studio, folder| {
+        press_play(studio);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        studio.recorder = Some(ActiveRecording {
+            input_stream: None,
+            #[cfg(feature = "native-pipewire")]
+            native: None,
+            tap: None,
+            timing: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            path: folder.0.join("take.wav"),
+            track_id: 1,
+            start_frame: 0,
+            arm_frame: 0,
+            armed_ns: 0,
+            clock: Arc::new(CaptureClock::default()),
+            calibration: None,
+            output_delay_frames: 0,
+            preview: Arc::new(CapturePreview::new()),
+            alignment: RecordingAlignment::default(),
+            progress_frames: 0,
+            progress_at: Instant::now(),
+            passes: None,
+        });
+        let ctx = egui::Context::default();
+        let control = studio.plugin_control(1, 0).unwrap();
+        studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, 0.9));
+        studio.stop_playback();
+        assert!(studio.recorder.is_none());
+        assert_level(project_level(&studio.project), 0.2, "asked for a state");
+        assert!(studio.has_unsaved_plugin_values() && studio.dirty);
+        fs::write(folder.hold(), "").unwrap();
+        plays_and_saves(studio, folder, 0.9);
+    });
+}

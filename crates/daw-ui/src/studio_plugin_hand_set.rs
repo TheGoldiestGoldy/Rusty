@@ -250,13 +250,16 @@ impl Studio {
     }
 
     /// Before Stop or Pause: store what a held knob has done so far. After it,
-    /// the plug-in gets no values, and letting go would store nothing.
+    /// the plug-in gets no values, and letting go would store nothing. A value
+    /// that cannot be stored soon stays unsaved.
     pub(super) fn finish_held_plugin_knobs(&mut self) {
         let callback = self.running_callback();
         let held = |runtime: &LivePluginRuntime| runtime.hand_set.borrow().held.is_some();
         if callback.is_none() || !self.live_plugin_runtimes.values().any(held) {
             return;
         }
+        // A take that still runs would grow by the time spent here.
+        let recording = self.audio_capture_active() || self.session_performance.is_some();
         let rate = self.sample_rate;
         let mut warnings = Vec::new();
         for track in &mut self.project.tracks {
@@ -269,16 +272,19 @@ impl Studio {
                         return Ok(());
                     };
                     self.dirty = true;
-                    // A plug-in that does not answer must not hold up Stop. Its
-                    // value stays unsaved.
-                    if !runtime.has_taken_values(callback) {
+                    if recording
+                        || runtime.control.has_session_automation()
+                        || !runtime.has_taken_values(callback)
+                    {
                         return Ok(());
                     }
+                    let starts = &mut self.plugin_starts;
+                    capture_insert_with(starts, insert, rate, runtime, callback, false)?;
                     // Both belong to one undo step.
                     if runtime.rack_uid.is_none() {
                         insert.last_touched = Some(param);
                     }
-                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                    Ok(())
                 },
             ));
         }
@@ -306,7 +312,9 @@ impl Studio {
             runtime.control.resend_params();
         }
         let due = |runtime: &LivePluginRuntime| {
-            runtime.hand_set.borrow().capture_due && runtime.control.params_delivered()
+            let hand_set = runtime.hand_set.borrow();
+            // Letting go of a held knob captures it, as one undo step.
+            hand_set.capture_due && hand_set.held.is_none() && runtime.control.params_delivered()
         };
         let tracks: BTreeSet<u64> = self
             .live_plugin_controls

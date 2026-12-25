@@ -342,7 +342,7 @@ use studio_plugin_hand_set::*;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_insert_with, capture_track, plugin_identity,
 };
 
 #[path = "studio_play_decode.rs"]

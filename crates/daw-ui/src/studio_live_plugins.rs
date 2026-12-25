@@ -475,10 +475,13 @@ pub(super) fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+/// With Session automation the state needs a second worker, which can take
+/// seconds to start. Without `second_worker` that is an error instead.
 pub(super) fn capture_running_insert(
     insert: &mut ClapLiveInsert,
     rate: u32,
     runtime: &LivePluginRuntime,
+    second_worker: bool,
 ) -> Result<(), String> {
     if runtime.bridge.is_finished() {
         return Err("worker stopped".into());
@@ -490,14 +493,23 @@ pub(super) fn capture_running_insert(
     };
     let control = &runtime.control;
     control.take_params_dirty();
-    let bytes = capture_project_insert_state(
-        insert,
-        rate,
-        control,
-        format,
-        &runtime.class_id,
-        runtime.instrument,
-    )?;
+    let bytes = if second_worker {
+        capture_project_insert_state(
+            insert,
+            rate,
+            control,
+            format,
+            &runtime.class_id,
+            runtime.instrument,
+        )?
+    } else {
+        let bytes = control.capture_state(STATE_TIMEOUT)?;
+        // Asked last: the audio thread can start the automation at any time.
+        if control.has_session_automation() {
+            return Err("a session clip moves the plug-in".into());
+        }
+        bytes
+    };
     let state = if bytes.is_empty() {
         None
     } else {
@@ -513,6 +525,8 @@ pub(super) fn capture_running_insert(
     Ok(())
 }
 
+const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
 /// initialized with the freshly captured opaque state. A live modulation value can
@@ -525,7 +539,7 @@ fn capture_project_insert_state(
     class_id: &str,
     instrument: bool,
 ) -> Result<Vec<u8>, String> {
-    let timeout = Duration::from_millis(1_200);
+    let timeout = STATE_TIMEOUT;
     let opaque = live.capture_state(timeout)?;
     if !live.has_session_automation() {
         return Ok(opaque);

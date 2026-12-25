@@ -15,8 +15,15 @@ Two follow-ups from the review of pull request 334. Both were real.
 | --- | --- | --- | --- |
 | Delivery | `crates/daw-engine/src/live_plugin.rs`, `crates/daw-ui/src/studio_live_plugins.rs` | Each value set by hand has a serial number. A block carries the newest one, and the bridge confirms it after the plug-in has processed that block | Working in tests |
 | Saved mark | `studio_plugin_hand_set.rs`, `studio_plugin_start.rs` | The fixed sleep is gone. A value counts as saved only if it was confirmed before the capture. A late one is captured in a later frame, once confirmed | Working in tests |
-| Stop and Pause | `studio.rs`, `studio_plugin_hand_set.rs`, `studio_plugin_params.rs`, `studio_rack_editor.rs` | A knob still held on Rusty's card is stored before the stream parks, as one undo step | Working in tests |
-| Tests | `live_plugin.rs`, `studio_plugin_start_tests.rs` | Seven new tests | Passed |
+| Stop and Pause | `studio.rs`, `studio_plugin_hand_set.rs`, `studio_plugin_params.rs`, `studio_rack_editor.rs` | A knob still held on Rusty's card is stored before the stream parks, as one undo step. Not during a recording or Session take, and not when a Session clip has automated the plug-in | Working in tests |
+| Tests | `live_plugin.rs`, `studio_plugin_start_tests.rs` | Nine new tests | Passed |
+
+An independent review of `99046b649` found two faults in the Stop part, both fixed here test-first:
+
+- With Session automation on the plug-in, taking its state starts a second worker, which could hold Stop for seconds with audio playing. Stop and Pause never start one now.
+- Stop waited for the knob before it ended a recording, so the take could grow. It no longer waits while one runs.
+
+A late capture also waits until a new drag of the same plug-in ends, so it cannot split that drag into two undo steps. This has no test of its own.
 
 The audio thread copies one more number per value and per block. It allocates and locks nothing new.
 
@@ -29,9 +36,10 @@ No visual change.
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Before the fix | the two new engine tests and five new interface tests on the old code | All seven failed. With the worker held back 100 ms: "the project holds Some(0.2) and calls it saved". Held through Stop or Pause: 0.2 instead of 0.9 |
+| Review faults, before their fix | `stop_starts_no_second_worker_for_a_held_knob`, `stop_does_not_wait_for_a_held_knob_while_recording` | Both failed: a third worker was started; the state was fetched during the recording |
 | Engine tests | `scripts/test-local.py -p daw-engine -- live_plugin` | 42 passed, 0 failed |
-| Interface tests | `scripts/test-local.py -p daw-ui -- plugin history knob wheel rack export` | 484 passed, 0 failed. The first run had 1 failure, a mistake in a new test's own setup, corrected since |
-| Repeats | `scripts/test-local.py -p daw-ui -- plugin_start_tests` | 53 passed, 0 failed, in each of 5 runs |
+| Interface tests | `scripts/test-local.py -p daw-ui -- plugin history knob wheel rack export stop_ session_performance`, with `main` at `f085eb2` merged | 529 passed, 0 failed |
+| Repeats | `scripts/test-local.py -p daw-ui -- plugin_start_tests` | 53 passed, 0 failed, in each of 5 runs before the review. After it: 55 passed, 0 failed, in each of 2 runs |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 92 passed, 1 ignored |
 | Clippy | `clippy -p daw-engine -p daw-ui -p daw-plugin-host --all-targets --locked -- -D warnings` | Passed |
 | Format, source layout | `cargo fmt --all -- --check`, `scripts/check-source-layout.py` | Passed |
@@ -40,7 +48,9 @@ No visual change.
 ## 4. Known issues and limitations
 
 - Turning a knob further after Stop still reaches the project only at the next Play. An export before that uses the value the knob had at Stop.
-- Letting go of a knob, Save, Export and Stop still wait on the interface thread for the plug-in, as knob release and Save did before. The wait for a value has the old limit, 40 ms or two callbacks, without the extra sleep. Stop waits only when a knob is held, and skips a plug-in that does not confirm in that time; its value stays unsaved. Fetching the state after that has the existing 1.2 s limit.
+- Letting go of a knob, Save, Export and Stop still wait on the interface thread for the plug-in, as knob release and Save did before. The wait for a value has the old limit, 40 ms or two callbacks, without the extra sleep. Stop waits only when a knob is held and nothing records, and skips a plug-in that does not confirm in that time; its value stays unsaved. Fetching the state after that has the existing 1.2 s limit.
+- After Stop during a recording, or with Session automation on the plug-in, a held knob's value stays unsaved until the next Play.
+- If a worker marks a block's audio as substituted, the next good block confirms that block's values too. No worker in this repository sends that mark.
 - A value moved in the plug-in's own window during playback is not stored at Stop. Storing it there would add an undo step after the user's last edit, which an existing test forbids.
 - If a busy plug-in has not confirmed a knob that was let go just before Stop, the value stays unsaved until the next Play, and the project says so.
 - A value stored in a later frame can become its own undo step.
