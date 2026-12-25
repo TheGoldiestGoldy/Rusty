@@ -224,8 +224,10 @@ impl ProjectSnapshot {
                     // Inserting or removing neighbors shifts positions; only a
                     // change of order among surviving clips is a reorder.
                     let rank = |list: &[crate::Clip], other: &[crate::Clip]| {
+                        let survivors: std::collections::BTreeSet<u64> =
+                            other.iter().map(|c| c.id).collect();
                         list.iter()
-                            .filter(|c| other.iter().any(|o| o.id == c.id))
+                            .filter(|c| survivors.contains(&c.id))
                             .position(|c| c.id == clip)
                     };
                     if old.is_some()
