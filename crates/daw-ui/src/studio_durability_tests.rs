@@ -331,11 +331,11 @@ fn the_recover_window_lists_autosaves_and_opens_the_chosen_one() {
     let newest = write_autosave(&dir, &bytes, unix_now(), AUTOSAVE_KEEP_DEFAULT).unwrap();
     write_autosave(&dir, &bytes, unix_now() - 600, AUTOSAVE_KEEP_DEFAULT).unwrap();
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.recover_list = Some(list_autosaves(&dir));
+    studio.recovery.offer_autosaves(list_autosaves(&dir));
     let ctx = eg_test_context();
     let mut labels = Vec::new();
     let _ = ctx.run(egui::RawInput::default(), |ctx| studio.recover_window(ctx));
-    for entry in studio.recover_list.as_ref().unwrap() {
+    for entry in studio.recovery.recover_list().unwrap() {
         labels.push(age_label(entry.written, unix_now()));
     }
     assert_eq!(

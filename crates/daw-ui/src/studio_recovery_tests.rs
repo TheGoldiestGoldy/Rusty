@@ -13,7 +13,7 @@ fn root(name: &str) -> PathBuf {
 
 fn studio_in(root: &Path) -> Studio {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(root.join("state"));
+    studio.recovery.state_root = Some(root.join("state"));
     studio.settings.config_dir = Some(root.join("config"));
     studio
 }
@@ -38,25 +38,25 @@ fn session(dir: PathBuf, name: &str) -> StaleSession {
 fn a_new_project_restarts_the_autosave_clock_and_keeps_what_outlives_a_project() {
     let dir = root("reset");
     let mut studio = studio_in(&dir);
-    studio.templates_root = Some(dir.join("Templates"));
+    studio.templates.set_root(dir.join("Templates"));
     let entry = AutosaveEntry {
         path: dir.join("a.rusty"),
         written: 1,
         bytes: 1,
         preview: None,
     };
-    studio.recover_list = Some(vec![entry.clone()]);
-    studio.pending_sessions = vec![session(dir.join("s"), "S")];
-    studio.show_sessions = true;
-    studio.session_saved_as = Some(dir.join("s"));
-    studio.deferred_instance_cleanup = vec![dir.join("later")];
+    studio.recovery.recover_list = Some(vec![entry.clone()]);
+    studio.recovery.pending_sessions = vec![session(dir.join("s"), "S")];
+    studio.recovery.show_sessions = true;
+    studio.recovery.session_saved_as = Some(dir.join("s"));
+    studio.recovery.deferred_instance_cleanup = vec![dir.join("later")];
     studio.open_template_save();
     let instance = dir.join("Templates/.instances/old");
     fs::create_dir_all(&instance).unwrap();
-    studio.template_instance = Some(instance.clone());
-    studio.autosaved_revision = 99;
+    studio.recovery.template_instance = Some(instance.clone());
+    studio.recovery.autosaved_revision = 99;
     let before = Instant::now() - Duration::from_secs(3600);
-    studio.last_autosave = before;
+    studio.recovery.last_autosave = before;
 
     assert!(studio.install_project(
         dir.join("next.rusty"),
@@ -65,19 +65,28 @@ fn a_new_project_restarts_the_autosave_clock_and_keeps_what_outlives_a_project()
         Vec::new()
     ));
 
-    assert_eq!(studio.autosaved_revision, studio.history.revision());
-    assert!(studio.last_autosave > before);
-    assert_eq!(studio.template_instance, None);
+    assert_eq!(
+        studio.recovery.autosaved_revision,
+        studio.history.revision()
+    );
+    assert!(studio.recovery.last_autosave > before);
+    assert_eq!(studio.recovery.template_instance, None);
     assert!(!instance.exists());
 
-    assert_eq!(studio.state_root, Some(dir.join("state")));
-    assert_eq!(studio.templates_root, Some(dir.join("Templates")));
-    assert_eq!(studio.recover_list, Some(vec![entry]));
-    assert_eq!(studio.pending_sessions.len(), 1);
-    assert!(studio.show_sessions);
-    assert_eq!(studio.session_saved_as, Some(dir.join("s")));
-    assert_eq!(studio.deferred_instance_cleanup, [dir.join("later")]);
-    assert!(studio.template_ui.is_some());
+    assert_eq!(studio.recovery.state_root, Some(dir.join("state")));
+    assert_eq!(
+        studio.templates.root(),
+        Some(dir.join("Templates").as_path())
+    );
+    assert_eq!(studio.recovery.recover_list, Some(vec![entry]));
+    assert_eq!(studio.recovery.pending_sessions.len(), 1);
+    assert!(studio.recovery.show_sessions);
+    assert_eq!(studio.recovery.session_saved_as, Some(dir.join("s")));
+    assert_eq!(
+        studio.recovery.deferred_instance_cleanup,
+        [dir.join("later")]
+    );
+    assert!(studio.templates.dialog_open());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -86,39 +95,45 @@ fn an_autosave_waits_for_a_change_and_for_a_minute() {
     let dir = root("due");
     let mut studio = studio_in(&dir);
     let ctx = egui::Context::default();
-    studio.last_autosave = Instant::now() - Duration::from_secs(61);
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
 
     studio.poll_autosave(&ctx);
-    assert!(studio.autosave_job.is_none(), "a saved song");
+    assert!(studio.recovery.autosave_job.is_none(), "a saved song");
 
     studio.dirty = true;
-    studio.autosaved_revision = studio.history.revision();
+    studio.recovery.autosaved_revision = studio.history.revision();
     studio.poll_autosave(&ctx);
-    assert!(studio.autosave_job.is_none(), "nothing new to save");
+    assert!(
+        studio.recovery.autosave_job.is_none(),
+        "nothing new to save"
+    );
 
-    studio.autosaved_revision = studio.history.revision().wrapping_add(1);
-    studio.last_autosave = Instant::now();
+    studio.recovery.autosaved_revision = studio.history.revision().wrapping_add(1);
+    studio.recovery.last_autosave = Instant::now();
     studio.poll_autosave(&ctx);
-    assert!(studio.autosave_job.is_none(), "too soon");
+    assert!(studio.recovery.autosave_job.is_none(), "too soon");
 
-    studio.last_autosave = Instant::now() - Duration::from_secs(61);
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
     studio.poll_autosave(&ctx);
     let revision = studio.history.revision();
     assert_eq!(
-        studio.autosave_job.as_ref().unwrap().revision,
+        studio.recovery.autosave_job.as_ref().unwrap().revision,
         Some(revision)
     );
-    assert!(studio.last_autosave.elapsed() < Duration::from_secs(60));
+    assert!(studio.recovery.last_autosave.elapsed() < Duration::from_secs(60));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while studio.autosave_job.is_some() {
+    while studio.recovery.autosave_job.is_some() {
         assert!(Instant::now() < deadline, "autosave did not finish");
         std::thread::sleep(Duration::from_millis(5));
         studio.poll_autosave(&ctx);
     }
     assert!(studio.error.is_none(), "{:?}", studio.error);
-    assert_eq!(studio.autosaved_revision, revision);
+    assert_eq!(studio.recovery.autosaved_revision, revision);
     assert_eq!(list_autosaves(&studio.autosave_dir()).len(), 1);
-    assert_eq!(studio.current_lock_dir, Some(studio.autosave_dir()));
+    assert_eq!(
+        studio.recovery.current_lock_dir,
+        Some(studio.autosave_dir())
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -148,7 +163,7 @@ fn moving_the_lock_removes_only_the_lock_this_window_left_behind() {
     assert_ne!(first, second);
     assert!(!first.join("session.lock").exists());
     assert!(second.join("session.lock").is_file());
-    assert_eq!(studio.current_lock_dir, Some(second));
+    assert_eq!(studio.recovery.current_lock_dir, Some(second));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -156,16 +171,17 @@ fn moving_the_lock_removes_only_the_lock_this_window_left_behind() {
 fn a_finished_recovered_copy_removes_only_its_own_session_row() {
     let dir = root("saved-as");
     let mut studio = studio_in(&dir);
-    studio.pending_sessions = vec![session(dir.join("a"), "A"), session(dir.join("b"), "B")];
-    studio.show_sessions = true;
-    studio.session_saved_as = Some(dir.join("b"));
+    studio.recovery.pending_sessions =
+        vec![session(dir.join("a"), "A"), session(dir.join("b"), "B")];
+    studio.recovery.show_sessions = true;
+    studio.recovery.session_saved_as = Some(dir.join("b"));
     let ctx = eg_test_context();
     let _ = ctx.run(egui::RawInput::default(), |ctx| studio.sessions_window(ctx));
-    assert_eq!(studio.session_saved_as, None);
-    assert_eq!(studio.pending_sessions.len(), 1);
-    assert_eq!(studio.pending_sessions[0].lock.project, "A");
+    assert_eq!(studio.recovery.session_saved_as, None);
+    assert_eq!(studio.recovery.pending_sessions.len(), 1);
+    assert_eq!(studio.recovery.pending_sessions[0].lock.project, "A");
     assert!(
-        !studio.show_sessions,
+        !studio.recovery.show_sessions,
         "a recovered copy returns to the editor"
     );
     fs::remove_dir_all(dir).unwrap();
@@ -175,21 +191,21 @@ fn a_finished_recovered_copy_removes_only_its_own_session_row() {
 fn the_template_dialog_names_the_song_or_lists_the_templates() {
     let dir = root("dialog");
     let mut studio = studio_in(&dir);
-    studio.templates_root = Some(dir.join("Templates"));
+    studio.templates.set_root(dir.join("Templates"));
     studio.project.name = "Beat".into();
     studio.open_template_save();
-    let ui = studio.template_ui.clone().unwrap();
+    let ui = studio.templates.dialog().unwrap();
     assert_eq!(ui.mode, TemplateMode::Save);
     assert_eq!(ui.name, "Beat template");
-    assert_eq!(studio.template_scans, 0);
+    assert_eq!(studio.templates.scans(), 0);
 
     studio.save_as_template("Drums").unwrap();
-    studio.open_template_new();
-    let ui = studio.template_ui.clone().unwrap();
+    studio.templates.open_new();
+    let ui = studio.templates.dialog().unwrap();
     assert_eq!(ui.mode, TemplateMode::New);
     assert_eq!(ui.name, "");
     assert_eq!(ui.entries.len(), 1);
     assert_eq!(ui.entries[0].slug, "Drums");
-    assert_eq!(studio.template_scans, 2);
+    assert_eq!(studio.templates.scans(), 2);
     fs::remove_dir_all(dir).unwrap();
 }

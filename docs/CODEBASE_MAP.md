@@ -25,6 +25,8 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Project fields | `daw-core/src/model.rs` |
 | Opening old or damaged projects | `daw-core/src/migrate.rs`, `daw-core/tests/hostile_files.rs` |
 | Saving | `daw-core/src/snapshot.rs`, `daw-ui/src/studio_persistence.rs` |
+| Autosave, session lock, recovery offers | `daw-ui/src/studio_recovery.rs` |
+| Templates and their dialog state | `daw-ui/src/studio_templates.rs` |
 | Imported and recorded media | `daw-ui/src/project_media.rs`, `daw-engine/src/media/` |
 | Audio graph and nodes | `daw-engine/src/graph.rs`, `graph/` |
 | Turning a project into a graph | `daw-ui/src/studio_graph_build.rs`; `compiled_export_routing` in `studio.rs` prepares and runs it |

@@ -5,29 +5,29 @@ use super::*;
 fn autosave_marks_only_success_and_ignores_a_previous_project() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.dirty = true;
-    studio.last_autosave = Instant::now();
+    studio.recovery.restart_autosave_clock();
     let ctx = egui::Context::default();
 
     let (tx, rx) = autosave_mpsc::channel();
     tx.send(Err("disk full".into())).unwrap();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 0);
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(studio.recovery.autosaved_revision(), 0);
+    assert!(studio.recovery.autosave_job().is_none());
     assert!(studio.error.as_deref().unwrap().contains("disk full"));
 
     let (tx, rx) = autosave_mpsc::channel();
     drop(tx);
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 0);
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(studio.recovery.autosaved_revision(), 0);
+    assert!(studio.recovery.autosave_job().is_none());
     assert!(
         studio
             .error
@@ -38,15 +38,15 @@ fn autosave_marks_only_success_and_ignores_a_previous_project() {
 
     let (tx, rx) = autosave_mpsc::channel();
     tx.send(Ok(PathBuf::from("autosave.rusty"))).unwrap();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 7);
+    assert_eq!(studio.recovery.autosaved_revision(), 7);
 
     let (tx, rx) = autosave_mpsc::channel();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(8),
         rx,
     });
@@ -58,11 +58,14 @@ fn autosave_marks_only_success_and_ignores_a_previous_project() {
         HashMap::new(),
         Vec::new(),
     );
-    assert!(studio.autosave_job.as_ref().unwrap().revision.is_none());
+    assert!(studio.recovery.autosave_job().unwrap().revision.is_none());
     tx.send(Ok(PathBuf::from("old-song.rusty"))).unwrap();
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, studio.history.revision());
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(
+        studio.recovery.autosaved_revision(),
+        studio.history.revision()
+    );
+    assert!(studio.recovery.autosave_job().is_none());
 }
 
 #[test]
