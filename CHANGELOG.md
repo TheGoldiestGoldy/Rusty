@@ -42,6 +42,12 @@
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
 
+## 25 December 2026 · A waiting note edit stays within reach
+
+- Retry and cancel for a waiting note edit show on every editor tab, and shortcuts that don't change notes or history keep working.
+- Retry needs only the clips the edit changes, and keeps waiting if one of its notes is trimmed away or its track is frozen.
+- Splitting several clips on one track is its own undo step even while another change is in progress. When an edit truly can't be separated, Rusty says so.
+
 ## 25 December 2026 · Waiting and rejected piano edits
 
 - Dragging a note so its clip would grow over a trimmed note says why nothing moved.

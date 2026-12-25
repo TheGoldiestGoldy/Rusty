@@ -557,6 +557,101 @@ fn retry_applies_a_waiting_velocity_edit_while_another_clip_is_open() {
     assert!(!studio.piano_lanes.preview_refused);
 }
 
+/// A velocity-lane preview on `id` that the history budget has refused.
+fn refuse_velocity(studio: &mut Studio, id: PianoNoteId, velocity: u8) {
+    studio.history.set_memory_limit(1);
+    let roll = studio.piano_roll(studio.piano_clip(id.clip).unwrap());
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+    studio.piano_lanes.set_gesture(
+        id.clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(id, velocity)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(id.clip).is_err());
+    studio.history.set_memory_limit(usize::MAX);
+}
+
+#[test]
+fn retry_ignores_clips_the_waiting_edit_does_not_change() {
+    let mut studio = studio_with_open_clips();
+    refuse_velocity(&mut studio, FIRST, 33);
+    studio.selected_clip = Some(2);
+    studio.arrangement_selection = vec![2];
+    assert!(studio.finish_piano_gestures(2).is_ok());
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 33);
+}
+
+#[test]
+fn retry_keeps_waiting_while_a_note_it_changes_is_trimmed_away() {
+    let (mut studio, clip, _ctx) = phrase_studio();
+    let id = PianoNoteId { clip, index: 3 };
+    refuse_velocity(&mut studio, id, 33);
+    let full = studio.project.tracks[0].clips[0].duration;
+    studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(4000);
+    assert!(studio.finish_piano_gestures(clip).is_err());
+    assert!(studio.piano_lanes.preview_refused);
+
+    studio.project.tracks[0].clips[0].duration = full;
+    assert!(studio.finish_piano_gestures(clip).is_ok());
+    assert_eq!(studio.piano_note(id).unwrap().velocity, 33);
+}
+
+#[test]
+fn a_waiting_edit_can_be_retried_from_another_editor_tab() {
+    let (mut studio, clip, ctx) = phrase_studio();
+    let id = PianoNoteId { clip, index: 0 };
+    refuse_velocity(&mut studio, id, 33);
+    studio.detail = Detail::Channel;
+    let _ = detail_frame(&mut studio, &ctx, vec![]);
+    let output = detail_frame(&mut studio, &ctx, vec![]);
+    let retry = text_shape_center(&output, "retry").expect("retry is shown on every tab");
+    for pressed in [true, false] {
+        let _ = detail_frame(
+            &mut studio,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(retry),
+                egui::Event::PointerButton {
+                    pos: retry,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(studio.piano_note(id).unwrap().velocity, 33);
+    assert!(studio.error.is_none(), "{:?}", studio.error);
+}
+
+#[test]
+fn shortcuts_keep_working_while_a_note_drag_waits() {
+    let (mut studio, _, ctx) = phrase_studio();
+    studio.piano_snap = false;
+    studio.piano_zoom = 480.0;
+    prime_editor(&mut studio, &ctx);
+    let id = PianoNoteId {
+        clip: studio.selected_clip.unwrap(),
+        index: 0,
+    };
+    studio.history.set_memory_limit(1);
+    let roll = studio.piano_roll(studio.piano_clip(id.clip).unwrap());
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+    let start = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0].center();
+    drag_band(&mut studio, &ctx, start, start + Vec2::new(10.0, 0.0));
+    assert!(studio.piano_lanes.preview_refused);
+
+    let view = studio.view;
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![note_key(egui::Key::Tab, egui::Modifiers::NONE)],
+    );
+    assert!(studio.view != view, "tab still switches views");
+}
+
 #[test]
 fn rejected_and_unchanged_piano_edits_preserve_redo() {
     let mut studio = studio_with_open_clips();
@@ -1818,6 +1913,7 @@ fn editor_frame_with_modifiers(
         },
         |ctx| {
             studio.editor_shortcuts(ctx);
+            studio.waiting_edit_bar(ctx);
             if let Some(clip) = studio.piano_editable_clip().cloned() {
                 egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
             } else {
@@ -1857,6 +1953,7 @@ fn detail_frame(
         },
         |ctx| {
             studio.editor_shortcuts(ctx);
+            studio.waiting_edit_bar(ctx);
             studio.detail_panel(ctx);
         },
     )

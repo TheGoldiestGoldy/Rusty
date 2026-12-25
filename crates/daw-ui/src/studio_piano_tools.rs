@@ -114,6 +114,18 @@ pub(super) enum PianoToolDialog {
     },
 }
 
+impl PianoEdit {
+    /// Existing notes a pointer preview addresses; other edits are never held.
+    pub(super) fn note_ids(&self) -> Vec<PianoNoteId> {
+        match self {
+            Self::Positions(notes) => notes.iter().map(|&(id, ..)| id).collect(),
+            Self::Velocities(notes) => notes.iter().map(|&(id, _)| id).collect(),
+            Self::Resize(id, _) => vec![*id],
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum PianoEdit {
     Insert(u64, Vec<MidiNote>),

@@ -221,10 +221,17 @@ impl ProjectSnapshot {
                     {
                         return Err("clip baseline differs");
                     }
+                    // Inserting or removing neighbors shifts positions; only a
+                    // change of order among surviving clips is a reorder.
+                    let rank = |list: &[crate::Clip], other: &[crate::Clip]| {
+                        list.iter()
+                            .filter(|c| other.iter().any(|o| o.id == c.id))
+                            .position(|c| c.id == clip)
+                    };
                     if old.is_some()
                         && new.is_some()
-                        && baseline.clips.iter().position(|c| c.id == clip)
-                            != new_track.clips.iter().position(|c| c.id == clip)
+                        && rank(&baseline.clips, &new_track.clips)
+                            != rank(&new_track.clips, &baseline.clips)
                     {
                         return Err("clip reorder is not representable");
                     }
@@ -1094,6 +1101,27 @@ mod tests {
         assert!(footprint.contains(&SnapshotObject::Scene(9)));
         assert!(footprint.contains(&SnapshotObject::ArrangementClip { track: 1, clip: 20 }));
         assert!(footprint.contains(&SnapshotObject::SessionClip { track: 2, scene: 9 }));
+        assert!(
+            before
+                .project_objects(&before, &after, &footprint)
+                .unwrap()
+                .same_as(&after)
+        );
+    }
+
+    #[test]
+    fn inserts_between_existing_clips_are_not_a_reorder() {
+        let mut baseline = project();
+        baseline.tracks[0].clips = vec![midi_clip(20), midi_clip(21)];
+        let before = ProjectSnapshot::new(&baseline);
+        // What splitting both clips on one track leaves behind: each original
+        // shortened, its right half inserted after it.
+        baseline.tracks[0].clips = vec![midi_clip(20), midi_clip(22), midi_clip(21), midi_clip(23)];
+        for original in [0, 2] {
+            baseline.tracks[0].clips[original].duration = crate::MusicalTime::from_ticks(480);
+        }
+        let after = ProjectSnapshot::new(&baseline);
+        let footprint = ProjectSnapshot::structural_footprint(&before, &after).unwrap();
         assert!(
             before
                 .project_objects(&before, &after, &footprint)
