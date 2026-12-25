@@ -315,7 +315,8 @@ impl Studio {
         // Detected tempo is a proposal. Only "apply beats" writes markers.
         let proposals = self.warp_beat_proposals(clip.id);
         let selected_marker = self
-            .warp_marker_selected
+            .audio_editor
+            .selected_marker()
             .filter(|(id, _)| *id == clip.id)
             .map(|(_, source_frame)| source_frame);
         ui.horizontal_wrapped(|ui| {
@@ -348,7 +349,7 @@ impl Studio {
                 .clicked()
                 && let Some(source_frame) = selected_marker
                 && self.warp_set_downbeat(clip.id, source_frame) {
-                self.warp_marker_selected = None;
+                self.audio_editor.select_marker(None);
             }
             if ui.add_enabled(selected_marker.is_some(), egui::Button::new("warp from here"))
                 .help("WARP FROM HERE", "keep the selected marker and everything before it, and play the rest straight to the end of the clip.")
@@ -359,7 +360,7 @@ impl Studio {
         });
         ui.separator();
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
-        let pending_scroll = self.pending_audio_scroll.take();
+        let pending_scroll = self.audio_editor.take_pending_scroll();
         let mut zoom_result: Option<(f32, f32)> = None;
         let mut warp_event: Option<(WarpEditorGeometry, WarpPointer)> = None;
         match self.media.get(&audio.source) {
@@ -368,7 +369,7 @@ impl Studio {
                 // 1x the clip fits the panel; larger values scroll sideways.
                 let fit_width = ui.available_width().max(120.0);
                 let height = ui.available_height().clamp(36.0, 310.0);
-                let audio_zoom = self.audio_zoom;
+                let audio_zoom = self.audio_editor.zoom();
                 let wave_scroll = egui::ScrollArea::horizontal()
                     .id_salt(("audio_wave_scroll", clip.id))
                     .auto_shrink([false, true])
@@ -419,7 +420,7 @@ impl Studio {
                 };
                 // A marker being dragged is drawn where it would land, through
                 // the same map that playback compiles.
-                let resolved_map = resolved_map.map(|map| self.warp_preview_map(clip.id, &map));
+                let resolved_map = resolved_map.map(|map| self.audio_editor.preview_map(clip.id, &map));
                 let mapped = resolved_map.as_ref();
                 let audible_frames = if mapped.is_some() {
                     clip_frames
@@ -511,7 +512,7 @@ impl Studio {
                 if response.drag_stopped_by(primary) {
                     warp_event = Some((geometry, WarpPointer::DragEnd));
                 }
-                if self.warp_marker_drag.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                if self.audio_editor.marker_drag().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     warp_event = Some((geometry, WarpPointer::DragCancel));
                 }
                 });
@@ -539,10 +540,8 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((zoom, scroll_x)) = zoom_result
-            && (zoom - self.audio_zoom).abs() > f32::EPSILON
+            && self.audio_editor.apply_zoom(zoom, scroll_x)
         {
-            self.audio_zoom = zoom;
-            self.pending_audio_scroll = Some(scroll_x);
             ui.ctx().request_repaint();
         }
     }

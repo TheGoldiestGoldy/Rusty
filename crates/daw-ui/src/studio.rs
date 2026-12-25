@@ -305,6 +305,9 @@ use studio_beat_fx::*;
 
 #[path = "studio_audio_editor.rs"]
 mod studio_audio_editor;
+#[path = "studio_audio_editor_state.rs"]
+mod studio_audio_editor_state;
+use studio_audio_editor_state::AudioEditorState;
 
 #[path = "studio_warp_markers.rs"]
 mod studio_warp_markers;
@@ -1207,23 +1210,15 @@ pub struct Studio {
     /// Tracks selected by modifier clicks or a rubber band, besides
     /// `selected_track` (the focused one).
     selected_tracks: Vec<u64>,
-    /// Piano roll pixels per beat and audio editor magnification.
+    /// Piano roll pixels per beat.
     piano_zoom: f32,
-    audio_zoom: f32,
     /// Zoom waiting for its editor to apply it, plus scroll offsets that
     /// keep the zoom anchored on the next frame.
     zoom_request: Option<ZoomRequest>,
     pending_arrange_scroll: Option<f32>,
     pending_piano_scroll: Option<f32>,
-    pending_audio_scroll: Option<f32>,
-    /// Loop tempo of prepared sources, analysed off the UI thread.
-    tempo_analyses: TempoAnalyses,
-    /// File whose detected tempo is announced once its analysis finishes.
-    import_tempo_notice: Option<PathBuf>,
-    /// Warp marker selected in the audio editor: clip id and source frame.
-    warp_marker_selected: Option<(u64, u64)>,
-    /// Warp marker drag in progress; the project changes on release.
-    warp_marker_drag: Option<WarpMarkerDrag>,
+    /// Audio clip editor zoom, warp marker selection and tempo analyses.
+    audio_editor: AudioEditorState,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
     detail_rect: Rect,
     folded_arrangement_groups: HashSet<u64>,
@@ -2168,15 +2163,10 @@ impl Studio {
             arrange_grid_mode,
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
-            audio_zoom: 1.0,
             zoom_request: None,
             pending_arrange_scroll: None,
             pending_piano_scroll: None,
-            pending_audio_scroll: None,
-            tempo_analyses: TempoAnalyses::new(),
-            import_tempo_notice: None,
-            warp_marker_selected: None,
-            warp_marker_drag: None,
+            audio_editor: Default::default(),
             detail_rect: Rect::NOTHING,
             folded_arrangement_groups: HashSet::new(),
             queued_arrange_zoom: None,
@@ -2322,7 +2312,7 @@ impl Studio {
         let rate = prepared.asset.id().sample_rate.get();
         if rate == self.sample_rate {
             if let Some(replaced) = self.media.get(path) {
-                self.tempo_analyses.forget(replaced.asset.id());
+                self.audio_editor.forget_tempo(replaced.asset.id());
             }
             self.media.insert(path.to_path_buf(), prepared);
         } else if let Some((cached_rate, media)) = self.media_other_rate.as_mut()
@@ -2350,7 +2340,7 @@ impl Studio {
         // Measure the tempo in the background and say what was found. The
         // estimate is shown only; the clip and the project stay as imported.
         if self.media.contains_key(&path) {
-            self.import_tempo_notice = Some(path);
+            self.audio_editor.set_import_tempo_notice(Some(path));
             self.poll_import_tempo();
         }
     }
@@ -5789,8 +5779,7 @@ impl Studio {
         self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
-        self.warp_marker_selected = None;
-        self.warp_marker_drag = None;
+        self.audio_editor.reset_for_project();
         self.time_selection = None;
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;

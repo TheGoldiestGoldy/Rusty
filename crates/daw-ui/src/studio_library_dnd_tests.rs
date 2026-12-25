@@ -5104,7 +5104,7 @@ fn delayed_audio_import_restores_tempo_notice() {
         1
     );
     assert_eq!(
-        studio.import_tempo_notice,
+        studio.audio_editor.import_tempo_notice(),
         Some(wav.clone()),
         "ordinary audio import tempo notice is restored"
     );
