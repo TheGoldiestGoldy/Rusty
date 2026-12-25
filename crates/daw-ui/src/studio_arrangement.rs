@@ -454,7 +454,7 @@ impl Studio {
         {
             self.arrange_drag.end_gesture(); // released outside, or Escape
         }
-        if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
+        if arm_toggle.is_some() && (self.audio_take_present() || self.midi_take_present()) {
             self.status = "stop to change input".into();
         } else if let Some(track) = arm_toggle {
             self.toggle_arm(track);

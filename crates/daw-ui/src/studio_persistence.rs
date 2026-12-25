@@ -1499,7 +1499,7 @@ impl Studio {
             AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
             AutosavePoll::Idle => {}
         }
-        if !self.dirty || self.recorder.is_some() {
+        if !self.dirty || self.audio_take_present() {
             return;
         }
         match self.recovery.autosave_due(self.history.revision()) {
@@ -2076,7 +2076,7 @@ impl Studio {
     }
 
     pub(super) fn collect_all_and_save(&mut self) {
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.error = Some("finish the wav take before collecting project media.".into());
             return;
         }

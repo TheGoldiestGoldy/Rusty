@@ -653,7 +653,7 @@ impl Studio {
     /// Write a drop-down choice to the track, exactly as the Devices window
     /// does: input id, label and channel selection.
     pub(super) fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.status = "stop to change input".into();
             return;
         }
@@ -968,7 +968,7 @@ impl Studio {
             &view,
             devices.as_ref(),
             &tap_sources,
-            self.recorder.is_none(),
+            !self.audio_take_present(),
         ) {
             self.apply_track_input(track_id, choice);
         }

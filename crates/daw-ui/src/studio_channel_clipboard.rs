@@ -240,7 +240,7 @@ impl Studio {
     }
 
     fn can_add_channel(&mut self, source: &Track) -> bool {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before adding channels".into();
             return false;
         }

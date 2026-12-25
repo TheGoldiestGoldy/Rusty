@@ -727,7 +727,7 @@ fn snapshot(studio: &Studio) -> TransportState {
             .map(|range| (range.start.ticks(), range.end.ticks(), range.enabled)),
         playhead: studio.playhead_frame,
         playing: studio.playing,
-        midi_take: studio.midi_take.is_some(),
+        midi_take: studio.midi_take_present(),
         status: studio.status.clone(),
         dirty: studio.dirty,
     }
@@ -1389,7 +1389,7 @@ fn disabled_recording_cells_do_not_click_through_to_neighbors_or_record() {
                     }
                 );
                 assert!(
-                    harness.studio.midi_take.is_some(),
+                    harness.studio.midi_take_present(),
                     "{context}: recording fixture active"
                 );
                 for disabled in [TransportKeyId::Count, TransportKeyId::Punch] {
@@ -1449,7 +1449,7 @@ fn enabled_edges_and_corners_keep_their_action_beside_disabled_cells() {
                     }
                 );
                 assert!(
-                    harness.studio.midi_take.is_some(),
+                    harness.studio.midi_take_present(),
                     "{context}: recording fixture active"
                 );
                 let targets: Vec<TransportKeyId> = if matches!(view, View::Arrangement) {
@@ -2253,7 +2253,7 @@ fn tempo_lcd_wheel_keeps_pointer_off_and_recording_locked() {
         let locked_pos = tempo_lcd_center(&h);
         tempo_wheel_at(&mut h, locked_pos, egui::MouseWheelUnit::Line, 3.0, true);
         assert_bpm(&h, 120.0);
-        assert!(h.studio.midi_take.is_some());
+        assert!(h.studio.midi_take_present());
         assert!(!h.studio.dirty);
         h.studio.midi_take = None;
         h.settle();
@@ -2421,7 +2421,7 @@ fn tempo_lcd_wheel_burst_external_record_keeps_committed_clock() {
     h.time += 0.3;
     h.raw(vec![]);
     assert_bpm(&h, 120.0);
-    assert!(h.studio.midi_take.is_some());
+    assert!(h.studio.midi_take_present());
 }
 
 #[test]
@@ -2560,4 +2560,16 @@ fn tempo_lcd_wheel_burst_external_play_stop_cancel_stale_preview() {
     assert_bpm(&h, 120.0);
     assert_eq!(h.studio.playback_instance, instance + 2);
     assert!(h.studio.status.contains("tempo scroll preview canceled"));
+}
+
+#[test]
+fn take_presence_questions_follow_the_take_fields() {
+    let mut h = TransportHarness::new(View::Arrangement, 1540.0, 1.0);
+    assert!(!h.studio.audio_take_present());
+    assert!(!h.studio.midi_take_present());
+    install_recording_fixture(&mut h);
+    assert!(h.studio.midi_take_present());
+    assert_eq!(h.studio.midi_take_present(), h.studio.midi_take.is_some());
+    h.studio.midi_take = None;
+    assert!(!h.studio.midi_take_present());
 }

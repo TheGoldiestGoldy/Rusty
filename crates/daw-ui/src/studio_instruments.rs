@@ -232,7 +232,7 @@ impl Studio {
         if self.playing
             || self.driver.is_some()
             || self.session_performance.is_some()
-            || self.recorder.is_some()
+            || self.audio_take_present()
         {
             return;
         }

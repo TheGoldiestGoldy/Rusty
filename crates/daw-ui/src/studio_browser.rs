@@ -471,7 +471,7 @@ impl Studio {
                                     continue;
                                 }
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let idle = !self.audio_take_present() && !self.midi_take_present();
                                 let row = eg_list_row(ui, EgGlyph::Keys, &marked_name(&self.library.marks, &id, device.name), "DRAG", is_selected, idle)
                                     .on_hover_text(format!("{} select it, then drag it onto a midi track or empty space to load it.", device.summary))
                                     .on_disabled_hover_text("finish the active take to change instruments.");
@@ -549,7 +549,7 @@ impl Studio {
                             for kind in matching {
                                 let id = format!("midi-fx:{}", kind.label());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let idle = !self.audio_take_present() && !self.midi_take_present();
                                 let row = eg_list_row(ui, EgGlyph::Dots, &marked_name(&self.library.marks, &id, kind.label()), "DRAG", is_selected, idle)
                                     .help(kind.label(), "midi processor. drag it before a midi instrument.")
                                     .on_disabled_hover_text("finish the active take to add midi effects.");

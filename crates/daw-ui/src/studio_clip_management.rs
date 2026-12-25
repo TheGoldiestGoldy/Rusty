@@ -1410,7 +1410,7 @@ impl Studio {
         if !self.arrangement_tracks_editable([track]) {
             return Err("unfreeze the track before consolidating".into());
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish recording before consolidating".into());
         }
         let mut clips: Vec<Clip> = self

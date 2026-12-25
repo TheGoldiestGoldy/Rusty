@@ -569,7 +569,17 @@ pub(super) struct AudioHealthState {
 
 impl Studio {
     pub(super) fn audio_take_active(&self) -> bool {
-        self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        self.audio_take_present() || self.midi_take_present() || self.session_performance.is_some()
+    }
+
+    /// True while an audio recording take exists (`recorder` is set).
+    pub(super) fn audio_take_present(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// True while a MIDI take exists (`midi_take` is set).
+    pub(super) fn midi_take_present(&self) -> bool {
+        self.midi_take.is_some()
     }
 
     pub(super) fn driver_config(&self) -> DriverConfig {
@@ -1276,7 +1286,7 @@ impl Studio {
                 backend,
                 jack_route: info.jack_route.clone(),
             };
-            let had_take = self.recorder.is_some() || self.session_performance.is_some();
+            let had_take = self.audio_take_present() || self.session_performance.is_some();
             self.note_output_loss(lost.label.clone(), had_take);
             self.stop_after_stream_failure();
             let outcome = if had_take {
@@ -1370,7 +1380,7 @@ impl Studio {
             self.deferred_publication_refresh = None;
         }
         self.clear_publication_failure();
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.finish_recording();
         }
         self.finish_midi_take();
@@ -1416,7 +1426,7 @@ impl Studio {
         // A parked stream alone does not need polling. While its routes are
         // visible, update them on the slower device-discovery interval.
         let monitoring = self.playing
-            || self.recorder.is_some()
+            || self.audio_take_present()
             || self.any_audio_input_wanted()
             || !self.midi_connections.is_empty();
         let routes_visible = self.settings.open || self.show_devices;
@@ -1440,7 +1450,7 @@ impl Studio {
             || self.audio_health.missing_jack_capture.is_some()
             || jack_active
             || list_outputs
-            || (self.backend == Backend::PulseAudio && !self.playing && self.recorder.is_none());
+            || (self.backend == Backend::PulseAudio && !self.playing && !self.audio_take_present());
         #[cfg(feature = "native-pipewire")]
         let wanted = wanted || self.settings.open;
         if !wanted || cfg!(test) {
@@ -1695,7 +1705,7 @@ impl Studio {
             telemetry.health.reset_xruns();
             self.audio_health.logged_xruns = 0;
         }
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             ui.label(
                 egui::RichText::new(format!("INPUT XRUN {input_xruns}"))
                     .small()

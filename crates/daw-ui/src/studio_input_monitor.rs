@@ -130,7 +130,7 @@ impl Studio {
             }
         }
         let tapped = self.input_is_tapped(track_id);
-        if tapped && self.recorder.is_some() {
+        if tapped && self.audio_take_present() {
             self.status = "stop the take before changing its source monitoring".into();
             return;
         }
@@ -199,8 +199,8 @@ impl Studio {
     /// a running take or Session performance; keep the refresh pending.
     pub(super) fn refresh_monitor_input_graph(&mut self) {
         if !self.input_monitors.1
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
         {
             return;

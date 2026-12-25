@@ -297,7 +297,7 @@ fn record_waits_before_arming_and_a_second_press_calls_it_off() {
     studio.toggle_recording();
     assert!(started.elapsed() < Duration::from_millis(200));
     assert!(studio.plugin_starts.pending().is_some());
-    assert!(!studio.playing && studio.recorder.is_none() && studio.midi_take.is_none());
+    assert!(!studio.playing && !studio.audio_take_present() && !studio.midi_take_present());
     // A monitor refresh does not replace the take the user asked for.
     studio.start_monitor_driver();
     assert!(studio.plugin_starts.pending() == Some(StartRequest::Record));
@@ -508,7 +508,7 @@ fn a_session_take_starts_once_while_automation_moves_a_running_plugin() {
         });
         folder.release();
         frames_until(&mut studio, "the take never started", |studio| {
-            studio.midi_take.is_some()
+            studio.midi_take_present()
         });
         assert_eq!(folder.pids().len(), 2, "a worker was started again");
         assert!(studio.plugin_starts.pending().is_none());
@@ -568,7 +568,7 @@ fn a_generic_state_notice_during_automation_restarts_at_most_once_and_keeps_the_
         folder.release();
         wait_until("the take never started", || {
             automated_notice_frame(&mut studio, &ctx);
-            studio.midi_take.is_some()
+            studio.midi_take_present()
         });
         assert_eq!(folder.pids().len(), 3, "one conservative replacement");
         assert_eq!(studio.session_record_ticket, ticket + 1);
@@ -675,7 +675,7 @@ fn an_edit_neither_replaces_a_waiting_take_nor_gets_lost_with_it() {
         frames_until(&mut studio, "the edit was never heard", |studio| {
             studio.graph_compiles > compiles
         });
-        assert!(studio.playing && studio.midi_take.is_none());
+        assert!(studio.playing && !studio.midi_take_present());
     });
     assert!(ran);
 }
@@ -736,7 +736,7 @@ fn a_clock_start_takes_over_a_waiting_request_and_its_workers() {
             }
             assert_eq!(studio.graph_compiles, compiles);
             assert_eq!(folder.pids().len(), 1);
-            assert!(studio.recorder.is_none());
+            assert!(!studio.audio_take_present());
         }
     });
     assert!(ran);
@@ -781,7 +781,7 @@ fn changing_the_view_calls_off_a_waiting_recording() {
         studio.poll_plugin_starts(&egui::Context::default());
         assert!(studio.plugin_starts.slots.is_empty());
         assert_eq!(studio.graph_compiles, 0);
-        assert!(studio.session_performance.is_none() && studio.recorder.is_none());
+        assert!(studio.session_performance.is_none() && !studio.audio_take_present());
         assert_eq!(studio.status, "recording not started");
         assert!(studio.error.is_some(), "the person was not told");
     }
@@ -1003,7 +1003,7 @@ fn set_by_hand_while_waiting(by_hand: ByHand, record: bool) {
         }
         assert_level(Some(worker_level(&control)), 0.9, "after a while");
         assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert_eq!(studio.midi_take.is_some(), record);
+        assert_eq!(studio.midi_take_present(), record);
         studio.stop_playback();
     });
     assert!(ran);
@@ -1216,7 +1216,7 @@ fn knobs_on_a_duplicated_channel_stay_on_their_own_channel_while_a_recording_wai
         move_level(&studio, copy, 0, 0.9);
         folder.release();
         frames_until(&mut studio, "the recording never started", |studio| {
-            studio.midi_take.is_some()
+            studio.midi_take_present()
         });
         for (track, level) in [(1, 0.1), (copy, 0.9)] {
             let control = studio.plugin_control(track, 0).unwrap();
@@ -1245,7 +1245,7 @@ fn duplicating_a_channel_while_a_recording_waits_keeps_a_value_set_by_hand() {
         studio.poll_plugin_starts(&ctx);
         folder.release();
         frames_until(&mut studio, "the take never started", |studio| {
-            studio.midi_take.is_some()
+            studio.midi_take_present()
         });
         for track in [1, copy] {
             let control = studio.plugin_control(track, 0).unwrap();
@@ -1289,7 +1289,7 @@ fn saving_after_an_undo_while_a_take_waits_keeps_the_undo() {
         }
         folder.release();
         frames_until(&mut studio, "the take never started", |studio| {
-            studio.midi_take.is_some()
+            studio.midi_take_present()
         });
         let control = studio.plugin_control(1, 0).unwrap();
         assert_level(Some(worker_level(&control)), 0.9, "in the take");
@@ -1549,7 +1549,7 @@ fn a_knob_turned_after_an_undo_in_a_waiting_take(turns: &[f64]) {
         assert!(studio.status.contains("not saved"), "{}", studio.status);
         folder.release();
         frames_until(&mut studio, "the value never reached the project", |s| {
-            s.midi_take.is_some()
+            s.midi_take_present()
                 && project_level(&s.project).is_some_and(|found| (found - level).abs() < 0.01)
         });
         let other = &studio.project.tracks[0].live_inserts[1];
@@ -1970,7 +1970,7 @@ fn stop_does_not_wait_for_a_held_knob_while_recording() {
         let control = studio.plugin_control(1, 0).unwrap();
         studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, 0.9));
         studio.stop_playback();
-        assert!(studio.recorder.is_none());
+        assert!(!studio.audio_take_present());
         assert_level(project_level(&studio.project), 0.2, "asked for a state");
         assert!(studio.has_unsaved_plugin_values() && studio.dirty);
         fs::write(folder.hold(), "").unwrap();

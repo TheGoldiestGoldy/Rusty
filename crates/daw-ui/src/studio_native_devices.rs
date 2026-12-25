@@ -74,7 +74,7 @@ impl Studio {
     /// Put `kind` with factory preset `preset` on the selected MIDI track, or
     /// on a new MIDI track when none is selected.
     pub(super) fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing instruments".into();
             return;
         }
@@ -158,7 +158,7 @@ impl Studio {
         visible: &mut Vec<(String, LibraryItem)>,
     ) {
         let query = query.to_lowercase();
-        let idle = self.recorder.is_none() && self.midi_take.is_none();
+        let idle = !self.audio_take_present() && !self.midi_take_present();
         for kind in BuiltinKind::ALL {
             let Some(device) = daw_core::native_device(kind.bank()) else {
                 continue;

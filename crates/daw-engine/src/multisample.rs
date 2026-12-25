@@ -48,6 +48,10 @@ const SILENT: f32 = 1.0e-4;
 const MAX_CC_AMPLITUDE: f32 = 1_000_000.0;
 /// Largest sample accepted: 10 minutes at 96 kHz.
 const MAX_SAMPLE_FRAMES: usize = 10 * 60 * 96_000;
+/// Largest file the plain WAV fallback reads into memory: the longest sample
+/// in stereo 64-bit float, plus 1 MiB for headers and metadata. It caps file
+/// bytes, so a long file with more channels can be refused.
+const MAX_PLAIN_WAV_BYTES: u64 = MAX_SAMPLE_FRAMES as u64 * 16 + 1024 * 1024;
 /// Starting value of the realtime random generator. `reset` restores it so a
 /// saved performance renders the same audio every time.
 const RNG_SEED: u32 = 0x1234_5678;
@@ -300,19 +304,56 @@ pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
         let is_wav = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        if is_wav {
-            decode_plain_wav(path).map_err(|_| error)
-        } else {
-            Err(error)
+        if !is_wav {
+            return Err(error);
         }
+        decode_plain_wav(path).map_err(|fallback| match fallback {
+            PlainWavError::TooLarge => format!(
+                "{}: sample file too large (limit {} MiB)",
+                path.display(),
+                MAX_PLAIN_WAV_BYTES >> 20
+            ),
+            // Any other failure: Symphonia's error says more.
+            PlainWavError::Other => error,
+        })
     })
+}
+
+#[derive(Debug)]
+enum PlainWavError {
+    TooLarge,
+    Other,
+}
+
+/// Read a whole file of at most `limit` bytes. The reported length refuses
+/// early; the read is bounded too, as a file can grow and a device reports 0.
+fn read_capped(source: impl Read, reported: u64, limit: u64) -> Result<Vec<u8>, PlainWavError> {
+    if reported > limit {
+        return Err(PlainWavError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    source
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PlainWavError::Other)?;
+    if bytes.len() as u64 > limit {
+        return Err(PlainWavError::TooLarge);
+    }
+    Ok(bytes)
 }
 
 /// Fallback for WAV files with a non-standard header that symphonia rejects
 /// (for example a 20-byte PCM `fmt ` chunk, common in VCSL). Reads PCM
 /// 8/16/24/32-bit and 32/64-bit float, mono or more channels (first two kept).
-fn decode_plain_wav(path: &Path) -> Result<ZoneSample, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+fn decode_plain_wav(path: &Path) -> Result<ZoneSample, PlainWavError> {
+    let other = |_: std::io::Error| PlainWavError::Other;
+    let file = File::open(path).map_err(other)?;
+    let reported = file.metadata().map_err(other)?.len();
+    let bytes = read_capped(file, reported, MAX_PLAIN_WAV_BYTES)?;
+    parse_plain_wav(path, &bytes).map_err(|_| PlainWavError::Other)
+}
+
+fn parse_plain_wav(path: &Path, bytes: &[u8]) -> Result<ZoneSample, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a RIFF WAVE file".into());
     }
@@ -1583,6 +1624,48 @@ mod tests {
             (1, 44_100, 4)
         );
         assert_eq!(sample.data[1], 16_384);
+    }
+
+    #[test]
+    fn oversized_plain_wav_is_refused_before_it_is_read() {
+        // A sparse file one byte over the limit, with the 20-byte fmt chunk
+        // that sends it to the plain WAV fallback.
+        let mut head = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        head.extend_from_slice(&20_u32.to_le_bytes());
+        head.extend_from_slice(&[1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+        head.extend_from_slice(&[0; 4]);
+        let path = std::env::temp_dir().join(format!("rusty-huge-{}.wav", std::process::id()));
+        std::fs::write(&path, &head).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_SAMPLE_FRAMES as u64 * 16 + 1024 * 1024 + 1)
+            .unwrap();
+        let result = decode_zone_sample(&path);
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = result else {
+            panic!("an oversized file must not load");
+        };
+        assert!(error.contains("sample file too large"), "{error}");
+        assert!(error.contains("rusty-huge-"), "{error}");
+    }
+
+    #[test]
+    fn read_stops_at_the_limit_when_the_reported_length_is_wrong() {
+        // A device or a growing file: it reports nothing and keeps coming.
+        let mut source = std::io::repeat(0).take(1_000);
+        assert!(matches!(
+            read_capped(&mut source, 0, 10),
+            Err(PlainWavError::TooLarge)
+        ));
+        assert_eq!(source.limit(), 1_000 - 11, "read more than limit + 1");
+        let exact = read_capped(std::io::repeat(0).take(10), 0, 10);
+        assert_eq!(exact.unwrap().len(), 10);
+        assert!(matches!(
+            read_capped(std::io::empty(), 11, 10),
+            Err(PlainWavError::TooLarge)
+        ));
     }
 
     #[test]

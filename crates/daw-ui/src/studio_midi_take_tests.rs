@@ -16,7 +16,7 @@ fn brief201_midi_record_and_publication_reject_frozen_arrangement_target() {
     let before = studio.project.clone();
 
     studio.start_midi_take(1);
-    assert!(studio.midi_take.is_none());
+    assert!(!studio.midi_take_present());
     let start_error = studio.error.take();
 
     let mut take = MidiTake::new(1, 0, studio.sample_rate, studio.project.tempo_map.clone());

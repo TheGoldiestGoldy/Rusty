@@ -489,7 +489,9 @@ impl Studio {
     }
 
     pub(super) fn plugin_graph_editable(&self) -> bool {
-        self.recorder.is_none() && self.midi_take.is_none() && self.session_performance.is_none()
+        !self.audio_take_present()
+            && !self.midi_take_present()
+            && self.session_performance.is_none()
     }
 
     fn set_plugin_bundle_enabled(&mut self, path: &Path, enabled: bool) {

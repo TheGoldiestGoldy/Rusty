@@ -1639,7 +1639,7 @@ impl eframe::App for RustyApp {
             studio.pending_after_save = None;
             // Finalize/join any active or draining take before releasing the
             // window lock so no writer is stranded with an unfinished partial.
-            let recording = studio.recorder.is_some();
+            let recording = studio.audio_take_present();
             studio.wait_for_recording_finalization();
             if let Some(driver) = studio.driver.as_mut() {
                 driver.fade_out();

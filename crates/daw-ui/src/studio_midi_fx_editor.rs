@@ -74,7 +74,7 @@ impl Studio {
         let Some(track_id) = self.selected_track else {
             return;
         };
-        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let editing = !self.audio_take_present() && !self.midi_take_present();
         let midi_uids: Vec<u64> = self
             .project
             .tracks
@@ -207,7 +207,7 @@ impl Studio {
     }
 
     fn apply_midi_fx_edit(&mut self, track_id: u64, uid: u64, edit: MidiFxEdit) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return;
         }
         self.presets.current.remove(&(track_id, uid));

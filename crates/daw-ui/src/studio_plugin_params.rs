@@ -309,7 +309,7 @@ impl Studio {
         let ctx = ui.ctx().clone();
         self.flush_wheel_gesture(&ctx, false);
         let Some(control) = self.plugin_control(track_id, index) else {
-            if !enabled || self.playing || self.recorder.is_some() || self.driver.is_some() {
+            if !enabled || self.playing || self.audio_take_present() || self.driver.is_some() {
                 return;
             }
             // Parameters come from the running plug-in. An idle engine starts

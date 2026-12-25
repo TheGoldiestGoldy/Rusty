@@ -564,8 +564,8 @@ impl Studio {
 
     fn begin_input_calibration(&mut self, source: CaptureSource, channels: InputChannelMap) {
         if self.playing
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.any_audio_input_wanted()
             || self.settings.calibration_job.is_some()
         {
@@ -746,7 +746,8 @@ impl Studio {
                         display(reported)
                     ));
                 }
-                let editable = !self.playing && self.recorder.is_none() && self.midi_take.is_none();
+                let editable =
+                    !self.playing && !self.audio_take_present() && !self.midi_take_present();
                 if uses_default_audio_route(&source, info)
                     && entry.offset().is_some()
                     && !self.settings.confirmed_input_calibrations.contains(&key)
@@ -784,7 +785,7 @@ impl Studio {
             }
             let armed = self.any_audio_input_wanted();
             let idle =
-                !self.playing && self.recorder.is_none() && self.midi_take.is_none() && !armed;
+                !self.playing && !self.audio_take_present() && !self.midi_take_present() && !armed;
             if armed {
                 ui.label("disarm the audio tracks and turn mon off for the loopback test.");
             } else {

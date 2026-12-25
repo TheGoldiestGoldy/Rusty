@@ -4,6 +4,14 @@
 
 - If the audio output does not open with a new buffer size, or does not offer that size, Rusty now puts your previous size back, reopens the output, resumes playback if it was playing and tells you why. Before, the new size stayed saved and the output stayed closed or ran at another size.
 
+## 25 December 2026 · Input monitoring on a different device buffer
+
+- When the audio device used a larger block than your buffer setting, a monitored input could drop out over and over. A smaller block could leave it later than needed. Rusty now sizes the monitor from the block the device really uses.
+
+## 25 December 2026 · Very large WAV samples with unusual headers
+
+- A WAV sample with an unusual header is now refused with "sample file too large" when the file is over 879 MiB, instead of being read whole into memory. The limit is on file size, so a long file with more than two channels and such a header can be refused.
+
 ## 25 December 2026 · A plug-in render that stops without answering
 
 - If an offline plug-in render ended without reporting a result, Rusty kept waiting for it and refused every further render. Rusty now says that the render failed, leaves your clips as they were and lets you render again.

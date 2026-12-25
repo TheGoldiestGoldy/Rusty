@@ -1152,7 +1152,7 @@ impl Studio {
     ) -> Result<(), String> {
         preset.validate()?;
         let payload = preset.rack.as_ref().ok_or("the preset needs a rack")?;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish the take before inserting a rack".into());
         }
         let track_id = self
