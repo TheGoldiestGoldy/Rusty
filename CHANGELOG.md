@@ -1,8 +1,13 @@
 # Rusty changelog
 
+## 25 December 2026 · Jumping into a stretched clip
+
+- Jumping into a time-stretched clip during Arrangement playback, or to just before one, no longer starts it with a short silence. Rusty gets the clip ready first and keeps playing where it was for that moment, usually well under a tenth of a second. If the computer is too busy to be ready within 0.1 seconds, the jump happens anyway and a short gap can remain.
+
 ## 25 December 2026 · Tempo wheel outside 20-300 BPM
 
 - On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.
+- The tempo lane now shows points above 300 or below 20 BPM at their own height, and dragging one no longer pulls it back to the limit.
 
 ## 25 December 2026 · A buffer size that does not work is undone
 

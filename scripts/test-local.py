@@ -7,7 +7,8 @@
     python3 scripts/test-local.py -p daw-ui -- midi  # only tests named so
 
 It builds once and runs up to three test programs side by side when xvfb-run
-can reserve a display, otherwise one at a time. Each uses a private X server
+can reserve a display, otherwise one at a time. Programs that pace audio work
+against the clock (ALONE) run afterwards with no other test program. Each uses a private X server
 without access to sound devices or the desktop's sound server.
 Tests with a time limit can miss it under this load, so each failure runs once
 more alone; only a test that fails twice counts. Needs bubblewrap and Xvfb.
@@ -38,6 +39,9 @@ ENV = {
 }
 QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
 AUTO_SERVER_LOCK = threading.Lock()
+# These time their own work against the audio clock in an unoptimized build,
+# so other test programs beside them make their worker threads fall behind.
+ALONE = {"warp_16_voice_workload"}
 
 
 def check_storage():
@@ -92,6 +96,16 @@ def run(program, *arguments):
         return code, printed
 
 
+def run_all(programs, *arguments):
+    """Run up to three programs side by side, then each of ALONE by itself."""
+    alone = [program for program in programs if Path(program[0]).name.rsplit("-", 1)[0] in ALONE]
+    together = [program for program in programs if program not in alone]
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(lambda program: run(program, *arguments), together))
+    results += [run(program, *arguments) for program in alone]
+    return list(zip(together + alone, results))
+
+
 def main():
     arguments = sys.argv[1:]
     if {"-h", "--help"} & set(arguments):
@@ -110,9 +124,7 @@ def main():
     # Start with the longest.
     programs.sort(key=lambda program: "/daw_ui-" not in program[0])
     passed, broken = 0, []
-    with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(lambda program: run(program, *filters), programs))
-    for program, (code, output) in zip(programs, results):
+    for program, (code, output) in run_all(programs, *filters):
         passed += sum(map(int, re.findall(r"^test result: .*?(\d+) passed", output, re.M)))
         if not code:
             continue

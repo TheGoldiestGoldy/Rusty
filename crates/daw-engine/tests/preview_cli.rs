@@ -1473,6 +1473,9 @@ fn check_dry_run_and_refused_render_are_read_only_for_pending_transactions() {
 
 #[test]
 fn concurrent_writer_and_checker_respect_live_transaction_lock() {
+    // One re-rendered pack is enough to hold the lock at each gate. Rendering
+    // the kit as well more than doubled the CPU time spent before "ready".
+    const GATED_RENDER: [&str; 6] = ["--set", "accepted", "--yes", "--force", "--pack", "ganjo"];
     for stage in ["before-journal", "before-manifest"] {
         let root = preview_root(&format!("concurrent-{stage}"));
         write_ganjo_pack(&root, false);
@@ -1499,7 +1502,7 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
         let mut first = Command::new(env!("CARGO_BIN_EXE_render-previews"))
             .arg("--root")
             .arg(&root)
-            .args(["--set", "accepted", "--yes", "--force"])
+            .args(GATED_RENDER)
             .env("RUSTY_PREVIEW_TEST_GATE", &gate)
             .env("RUSTY_PREVIEW_TEST_GATE_STAGE", stage)
             .stdout(Stdio::piped())
@@ -1522,7 +1525,7 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
         let mut second = Command::new(env!("CARGO_BIN_EXE_render-previews"))
             .arg("--root")
             .arg(&root)
-            .args(["--set", "accepted", "--yes", "--force"])
+            .args(GATED_RENDER)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
