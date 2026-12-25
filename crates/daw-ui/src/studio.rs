@@ -184,6 +184,9 @@ mod first_song_tests;
 #[path = "studio_audio_health.rs"]
 mod studio_audio_health;
 use studio_audio_health::*;
+#[path = "studio_buffer_change.rs"]
+mod studio_buffer_change;
+use studio_buffer_change::*;
 
 #[path = "studio_persistence.rs"]
 mod studio_persistence;
@@ -3352,6 +3355,7 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.cancel_plugin_starts("playback was paused while plug-ins started");
+        self.stop_during_buffer_trial();
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -3405,6 +3409,7 @@ impl Studio {
         } else {
             "the project changed while plug-ins started"
         });
+        self.stop_during_buffer_trial();
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -5005,6 +5010,7 @@ impl Studio {
         self.collect_retired_graphs();
         flush_pending_media_retirements();
         self.poll_audio_health(ctx);
+        self.settle_buffer_trial();
         self.settings_shortcuts(ctx);
         self.midi_map.learn_shortcut(ctx);
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));

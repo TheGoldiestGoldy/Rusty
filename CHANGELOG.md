@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · A buffer size that does not work is undone
+
+- If the audio output does not open with a new buffer size, or does not offer that size, Rusty now puts your previous size back, reopens the output, resumes playback if it was playing and tells you why. Before, the new size stayed saved and the output stayed closed or ran at another size.
+
 ## 25 December 2026 · Input monitoring on a different device buffer
 
 - When the audio device used a larger block than your buffer setting, a monitored input could drop out over and over. A smaller block could leave it later than needed. Rusty now sizes the monitor from the block the device really uses.

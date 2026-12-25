@@ -131,6 +131,8 @@ impl Studio {
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
         if let Some(lost) = &self.audio_health.lost_device {
+            // A missing output is not the new buffer's fault.
+            self.audio_health.buffer_trial = None;
             return Err(format!(
                 "waiting for playback output {}. reconnect it or choose another audio route.",
                 lost.label
@@ -189,7 +191,8 @@ impl Studio {
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
-        let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+        let opened = start_stream(graph, config);
+        let driver = self.judge_buffer_trial(config, opened)?;
         // A fresh, open stream supersedes a previous stall or panic report.
         self.audio_health.engine_failed = false;
         self.audio_health.stream_stalled = false;
