@@ -178,10 +178,8 @@ impl Studio {
                 && let Some(instrument) = track.instrument.as_mut()
             {
                 instrument.lnf1_params = Some(*params.values());
-                self.lnf1_handles
-                    .entry((track_id, instrument.uid))
-                    .or_insert_with(|| daw_engine::Lnf1ParamStore::new(params))
-                    .set_params(params);
+                self.instrument_handles
+                    .publish_lnf1((track_id, instrument.uid), params);
             }
             self.dirty = true;
             // Maker a moved encoder a confirmed gesture: write its lane.

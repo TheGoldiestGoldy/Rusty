@@ -70,9 +70,10 @@ fn loading_a_drum_rack_builds_a_playable_graph_and_survives_a_missing_file() {
     assert!(graph.is_ok(), "{:?}", graph.err());
     // Offline graph compilation must not create a handle in the live map.
     assert!(
-        !studio
-            .drum_rack_handles
-            .contains_key(&studio.instrument_key(track_id).unwrap())
+        studio
+            .instrument_handles
+            .drum_rack(&studio.instrument_key(track_id).unwrap())
+            .is_none()
     );
     let labels = studio.drum_pad_labels(track_id).unwrap();
     assert_eq!(labels.len(), DRUM_PADS);
@@ -210,9 +211,27 @@ fn undo_restores_a_pad_edit_in_the_live_handle() {
         .history
         .observe(&mut studio.project, selection, false);
     let key = studio.instrument_key(track_id).unwrap();
-    assert_eq!(studio.drum_rack_handles[&key].params().pads[0].gain, 0.25);
+    assert_eq!(
+        studio
+            .instrument_handles
+            .drum_rack(&key)
+            .unwrap()
+            .params()
+            .pads[0]
+            .gain,
+        0.25
+    );
     studio.history_step(false);
-    assert_eq!(studio.drum_rack_handles[&key].params().pads[0].gain, 1.0);
+    assert_eq!(
+        studio
+            .instrument_handles
+            .drum_rack(&key)
+            .unwrap()
+            .params()
+            .pads[0]
+            .gain,
+        1.0
+    );
 }
 
 #[test]
@@ -303,7 +322,10 @@ fn knob_edits_reach_the_handle_without_a_rebuild() {
     studio.soundfont_rebuild_pending = false;
     studio.edit_drum_rack(track_id, false, |rack| rack.pads[2].tune_st = 5.0);
     assert!(!studio.soundfont_rebuild_pending);
-    let handle = &studio.drum_rack_handles[&studio.instrument_key(track_id).unwrap()];
+    let handle = &studio
+        .instrument_handles
+        .drum_rack(&studio.instrument_key(track_id).unwrap())
+        .unwrap();
     assert_eq!(handle.params().pads[2].tune_st, 5.0);
 }
 

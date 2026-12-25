@@ -20,26 +20,26 @@ fn stores(studio: &Studio) -> [Vec<(InstrumentKey, *const u8)>; 5] {
         ids
     }
     [
-        ids(&studio.lnf1_handles),
-        ids(&studio.native_handles),
-        ids(&studio.drum_rack_handles),
-        ids(&studio.sampler_handles),
-        ids(&studio.multi_handles),
+        ids(&studio.instrument_handles.keyed.lnf1),
+        ids(&studio.instrument_handles.keyed.native),
+        ids(&studio.instrument_handles.keyed.drum_rack),
+        ids(&studio.instrument_handles.keyed.sampler),
+        ids(&studio.instrument_handles.keyed.multi),
     ]
 }
 
 fn soundfont_nodes(studio: &Studio) -> usize {
-    studio.soundfont_handles.len()
+    studio.instrument_handles.soundfont.len()
 }
 
 fn tones(studio: &Studio) -> usize {
-    studio.instrument_tones.len()
+    studio.instrument_handles.tones.len()
 }
 
 fn set_tone(studio: &mut Studio, track: u64) {
     studio
-        .instrument_tones
-        .insert(track, SoundFontTone::default());
+        .instrument_handles
+        .set_tone(track, SoundFontTone::default());
 }
 
 fn counts(studio: &Studio) -> [usize; 5] {
@@ -108,12 +108,15 @@ fn a_rebuild_keeps_the_stores_the_audio_graph_reads() {
     assert_eq!(counts(&studio), [1, 2, 1, 1, 1]);
     assert_eq!(soundfont_nodes(&studio), 1);
     let held: Vec<_> = stores(&studio).into_iter().flatten().collect();
-    let piano = studio.native_handles[&studio.instrument_key(2).unwrap()].clone();
+    let piano = studio.instrument_handles.keyed.native[&studio.instrument_key(2).unwrap()].clone();
     // The map, this clone and the node of the graph.
     assert!(Arc::strong_count(&piano) >= 3);
     drop(graph);
     let _next = studio.compiled_graph_with_live(true).unwrap();
-    assert_eq!(stores(&studio).into_iter().flatten().collect::<Vec<_>>(), held);
+    assert_eq!(
+        stores(&studio).into_iter().flatten().collect::<Vec<_>>(),
+        held
+    );
 }
 
 #[test]
@@ -131,7 +134,7 @@ fn only_a_live_build_drops_what_the_song_no_longer_names() {
     let _live = studio.compiled_graph_with_live(true).unwrap();
     // The instrument inside the rack is still named.
     assert_eq!(counts(&studio), [0, 1, 0, 0, 0]);
-    assert!(studio.native_handles.contains_key(&(7, RACK_CHILD)));
+    assert!(studio.instrument_handles.native(&(7, RACK_CHILD)).is_some());
     assert_eq!(soundfont_nodes(&studio), 0);
 }
 

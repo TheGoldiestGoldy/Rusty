@@ -45,11 +45,7 @@ pub(super) struct GraphBuild {
     previous_runtimes: HashMap<u64, LivePluginRuntime>,
     // Offline nodes for a track share a graph-private parameter bank.
     // They must never publish into the live UI/audio handles.
-    offline_multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
-    offline_sampler_handles: HashMap<InstrumentKey, SamplerHandle>,
-    offline_drum_handles: HashMap<InstrumentKey, DrumRackHandle>,
-    offline_native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
-    offline_lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
+    offline_handles: KeyedHandles,
     spatial_budget: SpatialBuildBudget,
     opening_meter: TimeSignature,
     rack_tempo: daw_engine::beat_effects::RackTempo,
@@ -120,11 +116,7 @@ impl Studio {
             trace_readers: Vec::new(),
             clock,
             previous_runtimes,
-            offline_multi_handles: HashMap::new(),
-            offline_sampler_handles: HashMap::new(),
-            offline_drum_handles: HashMap::new(),
-            offline_native_handles: HashMap::new(),
-            offline_lnf1_handles: HashMap::new(),
+            offline_handles: KeyedHandles::default(),
             spatial_budget,
             opening_meter,
             rack_tempo,
@@ -479,40 +471,19 @@ impl Studio {
             spec.session_fader_audible = self.project.track_audible(track);
             let legacy_syn1_cc74 = !self.midi_mpe_recording;
             let (soundfonts, soundfont_error) = self.soundfont_library.build_sources();
+            let offline = (!enable_live).then_some(&mut build.offline_handles);
+            let (instrument_tones, soundfont_handles, keyed) =
+                self.instrument_handles.for_build(offline);
             let mut sources = InstrumentSources {
                 sample_rate: self.sample_rate,
                 legacy_syn1_cc74,
                 soundfonts,
-                instrument_tones: &self.instrument_tones,
-                lnf1_handles: if enable_live {
-                    &mut self.lnf1_handles
-                } else {
-                    &mut build.offline_lnf1_handles
-                },
-                native_handles: if enable_live {
-                    &mut self.native_handles
-                } else {
-                    &mut build.offline_native_handles
-                },
-                soundfont_handles: &mut self.soundfont_handles,
+                instrument_tones,
+                soundfont_handles,
                 soundfont_error,
                 native_samples: &mut self.native_samples,
                 multi_samples: &mut self.multi_samples,
-                multi_handles: if enable_live {
-                    &mut self.multi_handles
-                } else {
-                    &mut build.offline_multi_handles
-                },
-                drum_rack_handles: if enable_live {
-                    &mut self.drum_rack_handles
-                } else {
-                    &mut build.offline_drum_handles
-                },
-                sampler_handles: if enable_live {
-                    &mut self.sampler_handles
-                } else {
-                    &mut build.offline_sampler_handles
-                },
+                keyed,
             };
             if let Some(rack) = rack {
                 let mut fader = NodeSpec::returns(Self::rack_midi_fader_node(track, id));
@@ -841,7 +812,7 @@ impl Studio {
                     track,
                     &mut self.native_samples,
                     self.soundfont_library.loaded(),
-                    &self.instrument_tones,
+                    self.instrument_handles.tones(),
                     enable_live,
                 )
             };

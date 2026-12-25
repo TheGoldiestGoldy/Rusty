@@ -1050,15 +1050,11 @@ pub struct Studio {
     midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_library: SoundFontLibrary,
-    soundfont_handles: HashMap<u32, SoundFontHandle>,
+    instrument_handles: InstrumentHandles,
     soundfont_rebuild_pending: bool,
     keyboard_octave: i8,
-    instrument_tones: HashMap<u64, SoundFontTone>,
-    /// Lock-free UI-to-audio parameter bridges keyed by track ID.
-    lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
-    /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
-    native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
+    /// Panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
@@ -1066,9 +1062,6 @@ pub struct Studio {
     factory: FactoryUi,
     /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
     multi_samples: MultiSampleCache,
-    multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
-    drum_rack_handles: HashMap<InstrumentKey, DrumRackHandle>,
-    sampler_handles: HashMap<InstrumentKey, SamplerHandle>,
     drum_ui: DrumRackUi,
     /// Step sequencer view state (studio_steps.rs).
     step_ui: StepUi,
@@ -1988,20 +1981,14 @@ impl Studio {
             midi_routed_node: None,
             midi_overdub: false,
             soundfont_library: SoundFontLibrary::default(),
-            soundfont_handles: HashMap::new(),
+            instrument_handles: InstrumentHandles::default(),
             soundfont_rebuild_pending: false,
             keyboard_octave: computer_keys.octave,
-            instrument_tones: HashMap::new(),
-            lnf1_handles: HashMap::new(),
             lnf1_page: Lnf1Page::Tune,
-            native_handles: HashMap::new(),
             native_panels: HashMap::new(),
             native_samples: NativeSampleCache::default(),
             factory: FactoryUi::default(),
             multi_samples: MultiSampleCache::default(),
-            multi_handles: HashMap::new(),
-            drum_rack_handles: HashMap::new(),
-            sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
             step_ui: StepUi {
                 duration,
@@ -2841,7 +2828,7 @@ impl Studio {
             self.live_plugin_controls.clear();
         }
         if enable_live {
-            self.soundfont_handles.clear();
+            self.instrument_handles.forget_soundfont_nodes();
         }
         let has_performance = self
             .project
@@ -4309,8 +4296,7 @@ impl Studio {
         self.audio_health.loss = None;
         self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
-        self.instrument_tones.clear();
-        self.clear_instrument_handles();
+        self.instrument_handles.reset_for_project();
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
@@ -5086,9 +5072,7 @@ impl Studio {
         }
         self.poll_soundfont_loads();
         self.poll_impulse_load(ctx);
-        for handle in self.soundfont_handles.values_mut() {
-            handle.reclaim_retired();
-        }
+        self.instrument_handles.reclaim_retired();
         if self.soundfont_library.loading() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

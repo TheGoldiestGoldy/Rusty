@@ -138,10 +138,7 @@ impl Studio {
     }
 
     fn instrument_tone(&self, track_id: u64) -> SoundFontTone {
-        self.instrument_tones
-            .get(&track_id)
-            .copied()
-            .unwrap_or_default()
+        self.instrument_handles.tone(track_id)
     }
 
     fn midi_node_ids_for_track(&self, track: &Track) -> Vec<u32> {
@@ -196,7 +193,7 @@ impl Studio {
         let tone = self.instrument_tone(track_id);
         let mut rebuild = node_ids.is_empty();
         for node in &node_ids {
-            if let Some(handle) = self.soundfont_handles.get_mut(node) {
+            if let Some(handle) = self.instrument_handles.soundfont_mut(*node) {
                 match build_synth_with_tone(
                     &sound_font,
                     self.sample_rate,
@@ -516,7 +513,7 @@ impl Studio {
         tone.sustain = if sustain { 127 } else { 0 };
 
         if changed {
-            self.instrument_tones.insert(track_id, tone);
+            self.instrument_handles.set_tone(track_id, tone);
             self.send_instrument_cc(track_id, 7, tone.volume);
             self.send_instrument_cc(track_id, 10, tone.pan);
             self.send_instrument_cc(track_id, 1, tone.modulation);

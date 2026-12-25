@@ -4688,7 +4688,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
         let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
         let handle = self
             .instrument_key(track_id)
-            .and_then(|key| self.multi_handles.get(&key));
+            .and_then(|key| self.instrument_handles.multi(&key));
         let voices = handle.map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));

@@ -676,18 +676,16 @@ impl Studio {
             return;
         };
         if let Some(values) = &instrument.native_params {
-            self.native_handles
-                .entry((track_id, instrument.uid))
-                .or_insert_with(|| daw_engine::NativeParamStore::new(values))
-                .set_values(values);
+            self.instrument_handles
+                .publish_native((track_id, instrument.uid), values);
         }
         if let Some(values) = instrument.lnf1_params
-            && let Some(handle) = self.lnf1_handles.get(&(track_id, instrument.uid))
+            && let Some(handle) = self.instrument_handles.lnf1(&(track_id, instrument.uid))
         {
             handle.set_params(daw_engine::Lnf1Params::from_values(values));
         }
         if let Some(state) = &instrument.multisampler
-            && let Some(handle) = self.multi_handles.get(&(track_id, instrument.uid))
+            && let Some(handle) = self.instrument_handles.multi(&(track_id, instrument.uid))
         {
             handle.set(state);
         }
