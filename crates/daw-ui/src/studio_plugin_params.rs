@@ -161,6 +161,7 @@ impl Studio {
                 };
                 if runtime.control.take_dirty_notice() {
                     self.dirty = true;
+                    runtime.state_announced();
                     self.plugin_starts.state_announced((track.id, insert.uid));
                 }
                 if let Some((sequence, id)) = runtime.control.take_touched_notice() {
@@ -169,9 +170,12 @@ impl Studio {
             }
             for rack in &track.racks {
                 rack.visit_plugins(&mut |insert, _instrument| {
-                    if !running(insert).is_some_and(|runtime| runtime.control.take_dirty_notice()) {
+                    let Some(runtime) =
+                        running(insert).filter(|runtime| runtime.control.take_dirty_notice())
+                    else {
                         return;
-                    }
+                    };
+                    runtime.state_announced();
                     self.dirty = true;
                     self.plugin_starts.state_announced((track.id, insert.uid));
                     self.presets.current.remove(
@@ -556,8 +560,11 @@ impl Studio {
         }
     }
 
-    /// Capture this insert's native state even while the transport is stopped
-    /// and its driver is parked: the worker's control exchange stays alive.
+    /// Capture this insert's native state after a gesture on its card. While
+    /// the stream is parked the worker cannot take the gesture's value: it stays
+    /// unsaved (see `HandSet`). A capture then would store only what the worker
+    /// took late, as an undo step newer than the user's last edit. A state the
+    /// plug-in announced is still stored, because nothing else holds it.
     fn capture_plugin_param_state(&mut self, track_id: u64, index: usize) {
         let rate = self.sample_rate;
         let callback = self.running_callback();
@@ -585,6 +592,10 @@ impl Studio {
             return;
         };
         if !insert.enabled || runtime.bridge.is_finished() {
+            return;
+        }
+        let parked = self.driver.is_none() && self.parked_driver.is_some();
+        if parked && !runtime.has_announced_state() {
             return;
         }
         if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)

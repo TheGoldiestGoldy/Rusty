@@ -1677,6 +1677,51 @@ fn an_unrelated_undo_keeps_a_turned_knob() {
     });
 }
 
+/// A busy computer, or the plug-in's own window, can move the plug-in after its
+/// state was last captured. That older value is not what the user did last.
+#[test]
+fn an_unrelated_undo_ignores_a_value_the_plugin_took_late() {
+    each_place_and_wait(|studio, folder, place, waiting| {
+        edit_while_playing(studio, folder, waiting, |studio| {
+            turn_knob(studio, place, &[0.3]);
+            let control = studio.live_plugin_runtimes.values().next().unwrap();
+            let control = control.control.clone();
+            control.set_param(7, 0.5);
+            wait_until("the plug-in never took the value", || {
+                (worker_level(&control) - 0.5).abs() < 0.01
+            });
+            note_history(studio);
+            studio.project.tracks[0].name = "Renamed".into();
+            note_history(studio);
+        });
+        turn_knob(studio, place, &[0.9]);
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].name, "Audio", "{place:?}");
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+/// A preset loaded in the plug-in's window is known only to its worker, so the
+/// next knob still stores it after Stop.
+#[test]
+fn a_knob_turned_while_stopped_stores_an_announced_state() {
+    with_stopped(Place::Channel, |studio, folder| {
+        edit_while_playing(studio, folder, false, |studio| {
+            let control = studio.plugin_control(1, 0).unwrap();
+            control.set_param(7, 0.6);
+            wait_until("the plug-in never took the value", || {
+                (worker_level(&control) - 0.6).abs() < 0.01
+            });
+            control.mark_state_dirty();
+            studio.poll_native_plugin_edits();
+        });
+        assert_level(project_level(&studio.project), 0.2, "before the knob");
+        turn_knob(studio, Place::Channel, &[0.9]);
+        assert_level(project_level(&studio.project), 0.6, "the announced state");
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
 #[test]
 fn redo_wins_over_a_knob_turned_before_it() {
     each_place_and_wait(|studio, folder, place, waiting| {

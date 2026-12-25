@@ -176,6 +176,7 @@ pub(super) fn capture_insert(
         (starts.announced.get(&at) == Some(&true)).then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime)?;
+    runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
     starts.state_captured(at, &before, &insert.state, &unsaved);
     if taken {
