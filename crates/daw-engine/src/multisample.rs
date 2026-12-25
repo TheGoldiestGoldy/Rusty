@@ -48,6 +48,9 @@ const SILENT: f32 = 1.0e-4;
 const MAX_CC_AMPLITUDE: f32 = 1_000_000.0;
 /// Largest sample accepted: 10 minutes at 96 kHz.
 const MAX_SAMPLE_FRAMES: usize = 10 * 60 * 96_000;
+/// Largest file the plain WAV fallback reads into memory: the longest sample
+/// in stereo 64-bit float, plus 1 MiB for headers and metadata.
+const MAX_PLAIN_WAV_BYTES: u64 = MAX_SAMPLE_FRAMES as u64 * 16 + 1024 * 1024;
 /// Starting value of the realtime random generator. `reset` restores it so a
 /// saved performance renders the same audio every time.
 const RNG_SEED: u32 = 0x1234_5678;
@@ -300,10 +303,16 @@ pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
         let is_wav = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        if is_wav {
-            decode_plain_wav(path).map_err(|_| error)
-        } else {
+        if !is_wav {
             Err(error)
+        } else if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_PLAIN_WAV_BYTES) {
+            Err(format!(
+                "{}: sample file too large (limit {} MiB)",
+                path.display(),
+                MAX_PLAIN_WAV_BYTES >> 20
+            ))
+        } else {
+            decode_plain_wav(path).map_err(|_| error)
         }
     })
 }
@@ -312,7 +321,14 @@ pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
 /// (for example a 20-byte PCM `fmt ` chunk, common in VCSL). Reads PCM
 /// 8/16/24/32-bit and 32/64-bit float, mono or more channels (first two kept).
 fn decode_plain_wav(path: &Path) -> Result<ZoneSample, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // Bounded too: a file can grow, and a device reports no length.
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_PLAIN_WAV_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PLAIN_WAV_BYTES {
+        return Err("sample file too large".into());
+    }
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a RIFF WAVE file".into());
     }
@@ -1583,6 +1599,31 @@ mod tests {
             (1, 44_100, 4)
         );
         assert_eq!(sample.data[1], 16_384);
+    }
+
+    #[test]
+    fn oversized_plain_wav_is_refused_before_it_is_read() {
+        // A sparse file one byte over the limit, with the 20-byte fmt chunk
+        // that sends it to the plain WAV fallback.
+        let mut head = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        head.extend_from_slice(&20_u32.to_le_bytes());
+        head.extend_from_slice(&[1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+        head.extend_from_slice(&[0; 4]);
+        let path = std::env::temp_dir().join(format!("rusty-huge-{}.wav", std::process::id()));
+        std::fs::write(&path, &head).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_SAMPLE_FRAMES as u64 * 16 + 1024 * 1024 + 1)
+            .unwrap();
+        let result = decode_zone_sample(&path);
+        std::fs::remove_file(&path).unwrap();
+        let Err(error) = result else {
+            panic!("an oversized file must not load");
+        };
+        assert!(error.contains("sample file too large"), "{error}");
+        assert!(error.contains("rusty-huge-"), "{error}");
     }
 
     #[test]
