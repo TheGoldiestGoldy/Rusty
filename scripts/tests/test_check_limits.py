@@ -62,7 +62,7 @@ class CheckLimitsTests(unittest.TestCase):
             self.assertEqual(self.raised('{"a.rs": 4000}', '{"a.rs": 4000, "%s": 4500}' % name), [], name)
 
     def test_reports_writes_through_another_name(self):
-        for extra in ['t = LONG_FILES\nt["b.rs"] = 99999\n', 'globals()["STUDIO_FIELDS"] = 999\n']:
+        for extra in ['t = LONG_FILES\nt["b.rs"] = 99999\n', '(t := LONG_FILES)\n', 'for t in [LONG_FILES]:\n    pass\n', 'def f(t=LONG_FILES):\n    pass\n', 'take(MAY_WAIT)\n', 'globals()["STUDIO_FIELDS"] = 999\n']:
             self.assertTrue(limits.raised(BASE, BASE + extra), extra)
 
     def test_reads_the_real_script(self):

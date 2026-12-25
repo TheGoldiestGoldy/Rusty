@@ -44,11 +44,25 @@ def read(source):
                 target = node.func.value
         if isinstance(target, ast.Name) and target.id in NUMBERS + TABLES:
             unclear.add(target.id)
-        # A second name for a table, or names reached as strings, hide a write.
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in TABLES:
-            unclear.add(node.value.id)
+        # Names reached as strings hide a write.
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("globals", "vars", "exec", "eval", "setattr"):
             unclear.update(NUMBERS + TABLES)
+    # A table may only be read in place. Anything else could hand it a second name.
+    reads = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in ("get", "items"):
+            reads.add(node.value)
+        elif isinstance(node, ast.Compare):
+            reads.update(node.comparators)
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            reads.add(node.iter)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("set", "sorted"):
+            reads.update(node.args)
+    unclear.update(
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in TABLES and node not in reads
+    )
     unclear.update(name for name in NUMBERS + TABLES if name not in values)
     return values, unclear
 
