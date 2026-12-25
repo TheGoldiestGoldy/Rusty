@@ -335,6 +335,7 @@ use studio_warp_markers::*;
 
 #[path = "studio_plugin_catalog.rs"]
 mod studio_plugin_catalog;
+use studio_plugin_catalog::PluginCatalog;
 
 #[path = "studio_plugin_discovery.rs"]
 mod studio_plugin_discovery;
@@ -1166,18 +1167,9 @@ pub struct Studio {
     sample_paths: Vec<PathBuf>,
     /// .mid / .midi files found in the Library folders.
     midi_paths: Vec<PathBuf>,
-    plugin_paths: Vec<PathBuf>,
-    /// Canonical identity per discovered bundle, resolved once per scan so
-    /// library filtering never touches the filesystem.
-    plugin_identities: HashMap<PathBuf, PathBuf>,
-    boot_plugin_catalog: Option<BootCatalogJob>,
+    /// The plug-in scan, the inspected bundle and the offline render.
+    plugin_catalog: PluginCatalog,
     boot_soundfont_catalog: Option<BootCatalogJob>,
-    plugin_selected: Option<PathBuf>,
-    plugin_classes: Vec<PluginClass>,
-    selected_class_id: Option<String>,
-    plugin_scan_job: Option<(PathBuf, mpsc::Receiver<PluginScanResult>)>,
-    plugin_scan_error: Option<String>,
-    plugin_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     track_print_job: Option<TrackPrintJob>,
     export_dialog: Option<ExportOptions>,
     export_summary: Option<Vec<(String, ExportMeasurement)>>,
@@ -2104,16 +2096,8 @@ impl Studio {
             .collect(),
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
-            plugin_paths: Vec::new(),
-            plugin_identities: HashMap::new(),
-            boot_plugin_catalog: None,
+            plugin_catalog: PluginCatalog::default(),
             boot_soundfont_catalog: None,
-            plugin_selected: None,
-            plugin_classes: Vec::new(),
-            selected_class_id: None,
-            plugin_scan_job: None,
-            plugin_scan_error: None,
-            plugin_job: None,
             track_print_job: None,
             export_dialog: None,
             export_summary: None,
@@ -4288,7 +4272,7 @@ impl Studio {
         // A finished plug-in render would call add_audio on whatever project
         // is current, so the old job is dropped with its receiver. Its WAV
         // stays in Music/Rusty Plugin Renders; it is never added here.
-        self.plugin_job = None;
+        self.plugin_catalog.reset_for_project();
         self.meters.reset_for_project();
         self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
@@ -5137,8 +5121,8 @@ impl Studio {
         if !self.midi_connections.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        if self.plugin_scan_job.is_some()
-            || self.plugin_job.is_some()
+        if self.plugin_catalog.scanning()
+            || self.plugin_catalog.rendering()
             || self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()

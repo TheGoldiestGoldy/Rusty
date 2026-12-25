@@ -25,9 +25,10 @@ fn library_drop_before_a_native_card_round_trips_and_undoes_in_signal_order() {
     // Library class-selection path as an actual asynchronous drop.
     studio.selected_track = Some(1);
     let bundle = PathBuf::from("second.clap");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes =
-        vec![PluginClass::parse("format=clap\tid=fx\tname=FX\tfeatures=audio-effect").unwrap()];
+    studio.plugin_catalog.select(bundle.clone());
+    studio.plugin_catalog.set_classes(vec![
+        PluginClass::parse("format=clap\tid=fx\tname=FX\tfeatures=audio-effect").unwrap(),
+    ]);
     studio.apply_library_drop_at(
         Some(1),
         LibraryItem::Plugin(bundle),
@@ -189,9 +190,10 @@ fn picker_effect_preserves_a_native_instrument_and_external_instrument_removal_p
     studio.project.tracks.push(track);
     studio.selected_track = Some(1);
     let bundle = PathBuf::from("test.clap");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes =
-        vec![PluginClass::parse("format=clap\tid=effect\tname=FX\tfeatures=audio-effect").unwrap()];
+    studio.plugin_catalog.select(bundle.clone());
+    studio.plugin_catalog.set_classes(vec![
+        PluginClass::parse("format=clap\tid=effect\tname=FX\tfeatures=audio-effect").unwrap(),
+    ]);
     studio.request_plugin_insert(bundle.clone());
     let track = &studio.project.tracks[0];
     assert!(track.instrument.is_some());
@@ -201,9 +203,9 @@ fn picker_effect_preserves_a_native_instrument_and_external_instrument_removal_p
         [ChannelCard::Instrument, ChannelCard::Plugin(0)]
     );
     let effect_uid = track.live_inserts[0].uid;
-    studio.plugin_classes = vec![
+    studio.plugin_catalog.set_classes(vec![
         PluginClass::parse("format=clap\tid=instrument\tname=Synth\tfeatures=instrument").unwrap(),
-    ];
+    ]);
     studio.request_plugin_insert(bundle);
     let track = &mut studio.project.tracks[0];
     assert_eq!(track.live_instrument_index(), Some(1));

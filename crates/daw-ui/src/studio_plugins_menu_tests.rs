@@ -80,14 +80,16 @@ fn end_gap_only_offers_effect_classes_on_a_midi_track() {
     studio.project.tracks = vec![track];
     studio.selected_track = Some(1);
     let bundle = PathBuf::from("mixed.clap");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = [
-        "format=clap\tid=synth\tname=Synth\tfeatures=instrument",
-        "format=clap\tid=fx\tname=FX\tfeatures=audio-effect",
-    ]
-    .into_iter()
-    .map(|class| PluginClass::parse(class).unwrap())
-    .collect();
+    studio.plugin_catalog.select(bundle.clone());
+    studio.plugin_catalog.set_classes(
+        [
+            "format=clap\tid=synth\tname=Synth\tfeatures=instrument",
+            "format=clap\tid=fx\tname=FX\tfeatures=audio-effect",
+        ]
+        .into_iter()
+        .map(|class| PluginClass::parse(class).unwrap())
+        .collect(),
+    );
     studio.apply_library_drop_at(
         Some(1),
         LibraryItem::Plugin(bundle),
@@ -107,8 +109,10 @@ fn end_gap_only_offers_effect_classes_on_a_midi_track() {
 fn lv2_capture_rejects_direct_library_drop_before_mutation() {
     let (mut studio, audio, midi) = studio_with_tracks();
     let bundle = PathBuf::from("balance.lv2");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("balance", false)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("balance", false)]);
     start_session_capture(&mut studio);
     let before = daw_core::project_to_json(&studio.project, false).unwrap();
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
@@ -121,7 +125,7 @@ fn lv2_capture_rejects_deferred_inspection_before_mutation() {
     let (mut studio, audio, _) = studio_with_tracks();
     let bundle = PathBuf::from("balance.lv2");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
     assert!(studio.plugin_windows.pending_insert.is_some());
     start_session_capture(&mut studio);
@@ -142,7 +146,7 @@ fn lv2_capture_blocks_picker_requests_and_deferred_class_choices() {
     let (mut studio, audio, _) = studio_with_tracks();
     let bundle = PathBuf::from("suite.lv2");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
     start_session_capture(&mut studio);
     let before = daw_core::project_to_json(&studio.project, false).unwrap();
@@ -159,8 +163,10 @@ fn lv2_capture_blocks_picker_requests_and_deferred_class_choices() {
 fn lv2_capture_rejects_class_confirmation_after_record_starts() {
     let (mut studio, audio, _) = studio_with_tracks();
     let bundle = PathBuf::from("suite.lv2");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("one", false), class("two", false)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("one", false), class("two", false)]);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
     let target = studio.plugin_windows.class_choice.take().unwrap();
     start_session_capture(&mut studio);
@@ -174,16 +180,18 @@ fn lv2_queued_disabled_bundle_reports_recovery_and_allows_retry() {
     let (mut studio, audio, _) = studio_with_tracks();
     let bundle = PathBuf::from("balance.lv2");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some(("earlier.clap".into(), receiver));
+    studio
+        .plugin_catalog
+        .scan_started("earlier.clap".into(), receiver);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
     assert!(studio.plugin_windows.pending_insert.is_some());
     studio.plugin_manager.disabled.insert(bundle.clone());
     sender.send(Ok(vec![class("earlier", false)])).unwrap();
     studio.poll_plugin_scan();
-    assert!(studio.plugin_windows.pending_insert.is_none() && studio.plugin_scan_job.is_none());
+    assert!(studio.plugin_windows.pending_insert.is_none() && !studio.plugin_catalog.scanning());
     assert!(studio.project.tracks[0].live_inserts.is_empty());
     assert_eq!(
-        studio.plugin_scan_error.as_deref(),
+        studio.plugin_catalog.scan_error(),
         Some("disabled in plug-in manager")
     );
     assert!(
@@ -193,7 +201,7 @@ fn lv2_queued_disabled_bundle_reports_recovery_and_allows_retry() {
     );
     studio.plugin_manager.disabled.remove(&bundle);
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.request_plugin_insert(bundle);
     sender.send(Ok(vec![class("balance", false)])).unwrap();
     studio.poll_plugin_scan();
@@ -245,8 +253,10 @@ fn lv2_project_install_dismisses_picker_even_with_matching_rack_ids() {
 fn ordinary_lv2_library_drop_inserts_one_effect_card() {
     let (mut studio, audio, _) = studio_with_tracks();
     let bundle = PathBuf::from("balance.lv2");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("balance", false), class("synth", true)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("balance", false), class("synth", true)]);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
     let track = &studio.project.tracks[0];
     assert_eq!(
@@ -267,7 +277,7 @@ fn lv2_inspection_keeps_the_drop_track_and_gap_and_consumes_one_request() {
     studio.project.track_mut(audio).unwrap().effects.push(eq);
     let bundle = PathBuf::from("balance.lv2");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.apply_library_drop_at(
         Some(audio),
         LibraryItem::Plugin(bundle),
@@ -295,7 +305,7 @@ fn lv2_inspection_reports_deleted_target_and_failed_scan_without_redirecting() {
     let (mut studio, audio, midi) = studio_with_tracks();
     let bundle = PathBuf::from("suite.lv2");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
     studio.project.tracks.retain(|t| t.id != audio);
     studio.selected_track = Some(midi);
@@ -305,7 +315,7 @@ fn lv2_inspection_reports_deleted_target_and_failed_scan_without_redirecting() {
     assert!(studio.plugin_windows.pending_insert.is_none());
 
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.request_plugin_insert(bundle.clone());
     sender
         .send(Err(PluginScanFailure::error("broken fixture")))
@@ -317,7 +327,7 @@ fn lv2_inspection_reports_deleted_target_and_failed_scan_without_redirecting() {
     assert!(studio.project.tracks[0].live_inserts.is_empty());
 
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.request_plugin_insert(bundle);
     sender
         .send(Ok(vec![class("one", false), class("two", false)]))
@@ -337,8 +347,10 @@ fn lv2_class_choice_rechecks_anchor_and_bundle_policy() {
     let before = TrackEffectRef::Builtin(eq.uid);
     studio.project.track_mut(audio).unwrap().effects.push(eq);
     let bundle = PathBuf::from("suite.lv2");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("one", false), class("two", false)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("one", false), class("two", false)]);
     studio.apply_library_drop_at(
         Some(audio),
         LibraryItem::Plugin(bundle.clone()),
@@ -359,8 +371,10 @@ fn a_single_fitting_class_is_inserted_directly() {
     let (mut studio, audio, _) = studio_with_tracks();
     studio.selected_track = Some(audio);
     let bundle = PathBuf::from("/usr/lib/clap/Comp.clap");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("org.comp", false), class("org.synth", true)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("org.comp", false), class("org.synth", true)]);
     studio.request_plugin_insert(bundle.clone());
     let insert = studio
         .project
@@ -418,8 +432,10 @@ fn several_fitting_classes_ask_which_one() {
     let (mut studio, _, midi) = studio_with_tracks();
     studio.selected_track = Some(midi);
     let bundle = PathBuf::from("/usr/lib/clap/Suite.clap");
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_classes = vec![class("org.a", true), class("org.b", true)];
+    studio.plugin_catalog.select(bundle.clone());
+    studio
+        .plugin_catalog
+        .set_classes(vec![class("org.a", true), class("org.b", true)]);
     studio.request_plugin_insert(bundle);
     assert_eq!(
         studio.plugin_windows.class_choice,
@@ -443,8 +459,8 @@ fn inspection_result_completes_a_pending_insert() {
     studio.selected_track = Some(audio);
     let bundle = PathBuf::from("/usr/lib/clap/Delay.clap");
     let (sender, receiver) = mpsc::channel();
-    studio.plugin_selected = Some(bundle.clone());
-    studio.plugin_scan_job = Some((bundle.clone(), receiver));
+    studio.plugin_catalog.select(bundle.clone());
+    studio.plugin_catalog.scan_started(bundle.clone(), receiver);
     studio.plugin_windows.pending_insert = Some(PluginInsertTarget::on_track(audio));
     sender.send(Ok(vec![class("org.delay", false)])).unwrap();
     studio.poll_plugin_scan();

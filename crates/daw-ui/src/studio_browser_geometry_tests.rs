@@ -140,10 +140,10 @@ fn browser_does_not_grow_over_idle_frames() {
     let creation = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut studio = Studio::new(&creation, None);
     studio.browser_ready = true;
-    studio.plugin_paths = vec![PathBuf::from(format!(
+    studio.plugin_catalog.set_paths(vec![PathBuf::from(format!(
         "{}.clap",
         "LongBundleName".repeat(16)
-    ))];
+    ))]);
     studio.sample_paths = vec![PathBuf::from(format!("{}.wav", "Loop".repeat(35)))];
     studio.browser_section = BrowserSection::All;
     for (side, width, height) in [

@@ -309,11 +309,7 @@ impl Studio {
     /// Install a finished plug-in scan. Canonical identities are resolved
     /// here, once, so filtering a redraw never touches the filesystem.
     pub(super) fn install_plugin_scan(&mut self, paths: Vec<PathBuf>) {
-        self.plugin_identities = paths
-            .iter()
-            .map(|path| (path.clone(), PluginManager::key(path)))
-            .collect();
-        self.plugin_paths = paths;
+        self.plugin_catalog.set_scan(paths, PluginManager::key);
         // The separate bundle's identity follows the same aliases as the
         // scan, from the home resolved at load, so a bundle installed later
         // in this run is still excluded.
@@ -323,27 +319,21 @@ impl Studio {
             .clone()
             .map(|home| home.join(".clap").join("Autonatural.clap"))
             .map(|installed| {
-                self.plugin_identities
-                    .get(&installed)
+                self.plugin_catalog
+                    .known_identity(&installed)
                     .cloned()
                     .unwrap_or_else(|| PluginManager::key(&installed))
             });
     }
 
-    /// Cached exact identity of a discovered bundle. Never canonicalizes.
-    fn plugin_identity<'a>(&'a self, path: &'a Path) -> &'a Path {
-        self.plugin_identities
-            .get(path)
-            .map_or(path, PathBuf::as_path)
-    }
-
     /// Discovered bundles that appear in the Library and the plug-in
-    /// pickers. Hidden bundles stay in `plugin_paths` for the manager and for
+    /// pickers. Hidden bundles stay in the catalog for the manager and for
     /// projects that already use them.
     pub(super) fn visible_plugin_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.plugin_paths
-            .iter()
-            .filter(|path| self.plugin_manager.visible(self.plugin_identity(path)))
+        self.plugin_catalog.paths().iter().filter(|path| {
+            self.plugin_manager
+                .visible(self.plugin_catalog.identity(path))
+        })
     }
 
     /// Every bundle the manager can act on: the installed scan, bundles a
@@ -352,9 +342,9 @@ impl Studio {
     /// presented as installed.
     fn plugin_manager_bundles(&self) -> BTreeMap<PathBuf, PathBuf> {
         let mut bundles = BTreeMap::new();
-        for path in &self.plugin_paths {
+        for path in self.plugin_catalog.paths() {
             bundles
-                .entry(self.plugin_identity(path).to_owned())
+                .entry(self.plugin_catalog.identity(path).to_owned())
                 .or_insert_with(|| path.clone());
         }
         for path in self.project_plugin_bundles() {
@@ -493,7 +483,7 @@ impl Studio {
             self.plugin_manager.rebuild_pending = false;
             self.restart_for_edit();
         }
-        if !self.live_plugin_runtimes.is_empty() || self.plugin_scan_job.is_some() {
+        if !self.live_plugin_runtimes.is_empty() || self.plugin_catalog.scanning() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -607,7 +597,7 @@ impl Studio {
                     ui.horizontal_wrapped(|ui| {
                         let enabled = !self.plugin_manager.disabled.contains(selected);
                         let unblocked = self.plugin_manager.blocked_reason(selected).is_none();
-                        let can_inspect = unblocked && self.plugin_scan_job.is_none()
+                        let can_inspect = unblocked && !self.plugin_catalog.scanning()
                             && matches!(plugin_format(bundle), Some("CLAP" | "VST3"));
                         if ui.add_enabled(can_inspect, egui::Button::new("inspect"))
                             .help("INSPECT", "read the bundle’s metadata in the isolated worker.").clicked()
@@ -652,7 +642,7 @@ impl Studio {
             });
         self.plugin_manager.open = open;
         if let Some(path) = inspect {
-            self.plugin_selected = Some(path);
+            self.plugin_catalog.select(path);
             self.plugin_windows.pending_insert = None;
             self.plugin_windows.class_choice = None;
             self.plugin_manager.inspect_only = true;
