@@ -496,7 +496,12 @@ impl Studio {
         if self.insert_lock_reason().is_some() || Some(effect) == before {
             return false;
         }
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return false;
         };
         if self.view == View::Arrangement && track.frozen.is_some() {
@@ -519,8 +524,11 @@ impl Studio {
         }
         order.effects.remove(index);
         order.insert_effect(effect, before);
-        track.device_chain = Some(order);
-        self.dirty = true;
+        self.edit_project(|project| {
+            if let Some(track) = project.track_mut(track_id) {
+                track.device_chain = Some(order);
+            }
+        });
         if !self.playing && self.driver.is_some() {
             self.capture_live_plugin_states(Some(track_id));
             let _ = self.park_driver();
@@ -862,14 +870,14 @@ impl Studio {
             self.plugin_param_section(ui, track_id, index, saved.enabled);
         });
         if key_changed {
-            if let Some(insert) = self
-                .project
-                .track_mut(track_id)
-                .and_then(|t| t.live_inserts.get_mut(index))
-            {
-                insert.sidechain = sidechain;
-            }
-            self.dirty = true;
+            self.edit_project(|project| {
+                if let Some(insert) = project
+                    .track_mut(track_id)
+                    .and_then(|t| t.live_inserts.get_mut(index))
+                {
+                    insert.sidechain = sidechain;
+                }
+            });
             self.restart_for_edit();
         }
         match action {
@@ -879,23 +887,34 @@ impl Studio {
                 if saved.enabled {
                     self.capture_live_plugin_states(Some(track_id));
                 }
-                if let Some(insert) = self
+                let found = self
                     .project
-                    .track_mut(track_id)
-                    .and_then(|t| t.live_inserts.get_mut(index))
-                {
-                    insert.enabled = !insert.enabled;
-                    self.dirty = true;
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .is_some_and(|track| track.live_inserts.get(index).is_some());
+                if found {
+                    self.edit_project(|project| {
+                        if let Some(insert) = project
+                            .track_mut(track_id)
+                            .and_then(|t| t.live_inserts.get_mut(index))
+                        {
+                            insert.enabled = !insert.enabled;
+                        }
+                    });
                     self.restart_for_edit();
                 }
             }
             Some("remove") => {
                 self.capture_live_plugin_states(Some(track_id));
-                if let Some(track) = self.project.track_mut(track_id) {
-                    track.remove_live_insert(index);
+                if self.project.tracks.iter().any(|track| track.id == track_id) {
+                    self.edit_project(|project| {
+                        if let Some(track) = project.track_mut(track_id) {
+                            track.remove_live_insert(index);
+                        }
+                    });
                     self.live_plugin_errors
                         .retain(|(track, _), _| *track != track_id);
-                    self.dirty = true;
                     self.status = "plug-in removed".into();
                     self.restart_for_edit();
                 }

@@ -308,60 +308,80 @@ impl Studio {
         } else {
             0.0
         };
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return;
         };
         if !sends_to_returns(track.kind) {
             return;
         }
-        match track
+        let index = track
             .sends
             .iter()
-            .position(|send| send.return_id == return_id)
-        {
-            // An off post-fader send is no send at all.
-            Some(index) if level == 0.0 && !track.sends[index].pre_fader => {
-                track.sends.remove(index);
-            }
-            Some(index) => track.sends[index].level = level,
-            None if level > 0.0 => track
-                .sends
-                .push(daw_core::TrackSend::post_fader(return_id, level)),
-            None => return,
+            .position(|send| send.return_id == return_id);
+        if index.is_none() && level <= 0.0 {
+            return;
         }
+        self.edit_project(|project| {
+            let Some(track) = project.track_mut(track_id) else {
+                return;
+            };
+            match index {
+                // An off post-fader send is no send at all.
+                Some(index) if level == 0.0 && !track.sends[index].pre_fader => {
+                    track.sends.remove(index);
+                }
+                Some(index) => track.sends[index].level = level,
+                None => track
+                    .sends
+                    .push(daw_core::TrackSend::post_fader(return_id, level)),
+            }
+        });
         self.automation_knob_change(track_id, AutomationTarget::Send { return_id }, level);
-        self.dirty = true;
         self.push_mixer_routes();
     }
 
     /// Switch one send between post-fader and pre-fader. The route changes
     /// shape, so the graph rebuilds (other nodes keep their state).
     pub(super) fn toggle_send_pre_fader(&mut self, track_id: u64, return_id: u64) {
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return;
         };
         if !sends_to_returns(track.kind) {
             return;
         }
-        match track
-            .sends
-            .iter()
-            .position(|send| send.return_id == return_id)
-        {
-            Some(index) => {
-                let send = &mut track.sends[index];
-                send.pre_fader = !send.pre_fader;
-                if !send.pre_fader && send.level == 0.0 {
-                    track.sends.remove(index);
+        self.edit_project(|project| {
+            let Some(track) = project.track_mut(track_id) else {
+                return;
+            };
+            match track
+                .sends
+                .iter()
+                .position(|send| send.return_id == return_id)
+            {
+                Some(index) => {
+                    let send = &mut track.sends[index];
+                    send.pre_fader = !send.pre_fader;
+                    if !send.pre_fader && send.level == 0.0 {
+                        track.sends.remove(index);
+                    }
                 }
+                None => track.sends.push(daw_core::TrackSend {
+                    return_id,
+                    level: 0.0,
+                    pre_fader: true,
+                }),
             }
-            None => track.sends.push(daw_core::TrackSend {
-                return_id,
-                level: 0.0,
-                pre_fader: true,
-            }),
-        }
-        self.dirty = true;
+        });
         self.restart_for_edit();
     }
 
@@ -386,12 +406,13 @@ impl Studio {
         let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
         reverb.wet = 1.0;
         channel.effects.push(reverb);
-        self.project.tracks.push(channel);
-        self.project.keep_returns_last();
+        self.edit_project(|project| {
+            project.tracks.push(channel);
+            project.keep_returns_last();
+        });
         self.selected_track = Some(id);
         self.selected_tracks = vec![id];
         self.master_focus = None;
-        self.dirty = true;
         self.status = format!("added {name}. turn a channel's send knob to feed it.");
         self.restart_for_edit();
     }
@@ -508,8 +529,7 @@ impl Studio {
                     |v| format!("{:.0}%", v * 100.0),
                     "master fader. 100% is unity gain. double-click resets.",
                 ) {
-                    self.project.master.volume = volume;
-                    self.dirty = true;
+                    self.edit_project(|project| project.master.volume = volume);
                     self.push_mixer_routes();
                     self.automation_knob_change(
                         MASTER_CHANNEL_KEY,
