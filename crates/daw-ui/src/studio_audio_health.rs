@@ -546,6 +546,8 @@ pub(super) struct AudioHealthState {
     pub(super) stream_stalled: bool,
     /// The stall was already reported for this stream.
     pub(super) logged_stall: bool,
+    /// A buffer change waiting for its first stream.
+    pub(super) buffer_trial: Option<BufferTrial>,
     /// Set after a caught render panic until the user restarts audio.
     pub(super) engine_failed: bool,
     /// The output that disappeared; cleared when it is back.
@@ -681,6 +683,7 @@ impl Studio {
         }
         // Do not tear down a working route or cancel an intent if the
         // preference could not be committed. The previous file is atomic.
+        let previous_saved = saved_buffer_frames(preference);
         if let Err(error) = save_buffer_frames(preference, frames) {
             self.error = Some(format!("could not save the buffer size: {error}"));
             return;
@@ -688,6 +691,7 @@ impl Studio {
         let previous_status = self.status.clone();
         let rewarm_stopped =
             !self.playing && self.driver.is_none() && self.plugin_starts.pending().is_none();
+        self.begin_buffer_trial(frames, preference, previous_saved);
         self.note_output_clock_reconfiguration("the audio buffer changed.");
         self.input_probes.clear();
         self.buffer_frames = frames;
@@ -717,6 +721,8 @@ impl Studio {
                 buffer_latency_ms(frames, self.sample_rate)
             );
         }
+        // A restart above may already have failed to open.
+        self.settle_buffer_trial();
     }
 
     /// Follow the sound server to a new rate. Media decoded at the old rate

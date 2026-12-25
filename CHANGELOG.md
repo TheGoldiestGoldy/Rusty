@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · A buffer size that does not work is undone
+
+- If the audio output does not open with a new buffer size, or does not offer that size, Rusty now puts your previous size back, reopens the output, resumes playback if it was playing and tells you why. Before, the new size stayed saved and the output stayed closed or ran at another size.
+
 ## 25 December 2026 · A plug-in render that stops without answering
 
 - If an offline plug-in render ended without reporting a result, Rusty kept waiting for it and refused every further render. Rusty now says that the render failed, leaves your clips as they were and lets you render again.

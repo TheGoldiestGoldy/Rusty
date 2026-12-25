@@ -12,7 +12,10 @@ fn open_studio(tag: &str) -> (Studio, PathBuf) {
     studio.settings.alsa_output = None;
     studio.settings.config_dir = Some(dir.clone());
     studio.warm_output_once();
-    assert!(studio.parked_driver.is_some(), "private output did not open");
+    assert!(
+        studio.parked_driver.is_some(),
+        "private output did not open"
+    );
     (studio, dir)
 }
 
@@ -87,12 +90,56 @@ fn a_change_while_playing_that_cannot_open_resumes_with_the_old_buffer() {
     studio.playhead_frame = 12_000;
     reject(&[256]);
     studio.set_buffer_frames(256);
-    assert!(studio.playing, "playback did not resume: {:?}", studio.error);
+    assert!(
+        studio.playing,
+        "playback did not resume: {:?}",
+        studio.error
+    );
     assert!(studio.driver.is_some());
     assert_stream_at(&studio, 128);
     assert!(studio.playhead_frame >= 12_000);
     assert_eq!(saved(&dir), None);
     assert_told(&studio, 256);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stop_during_a_delayed_reopen_keeps_the_restore_stopped() {
+    let (mut studio, dir) = open_studio("delayed-stop");
+    studio.start_playback();
+    assert!(studio.playing, "{:?}", studio.error);
+    reject(&[256]);
+    // A publication still in flight holds the restart back.
+    studio.publication_rebuild_needed = true;
+    studio.set_buffer_frames(256);
+    assert!(studio.current_audio_driver().is_none());
+    studio.stop_playback();
+    frames(&mut studio);
+    assert!(!studio.playing, "playback restarted after stop");
+    assert_stream_at(&studio, 128);
+    assert_told(&studio, 256);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backend_that_does_not_take_the_size_is_a_failed_change() {
+    use daw_engine::driver::BufferSelection;
+    let (studio, dir) = open_studio("shortfall");
+    let mut info = studio.current_audio_driver().unwrap().info().clone();
+    info.buffer_selection = BufferSelection::Fixed;
+    assert_eq!(shortfall(&info, None), None);
+    info.buffer_selection = BufferSelection::Unsupported {
+        requested: 32,
+        min: 64,
+        max: 1024,
+    };
+    assert!(shortfall(&info, None).unwrap().contains("64-1024"));
+    info.buffer_selection = BufferSelection::Fixed;
+    assert!(
+        shortfall(&info, Some("no server"))
+            .unwrap()
+            .contains("no server")
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
