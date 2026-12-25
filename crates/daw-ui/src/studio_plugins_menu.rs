@@ -346,13 +346,13 @@ impl Studio {
         self.plugin_manager.inspect_only = false;
         self.plugin_windows.pending_insert = Some(target);
         self.plugin_windows.class_choice = None;
-        let already_inspected = self.plugin_selected.as_ref() == Some(&path)
-            && self.plugin_scan_job.is_none()
-            && !self.plugin_classes.is_empty();
+        let already_inspected = self.plugin_catalog.selected() == Some(&path)
+            && !self.plugin_catalog.scanning()
+            && !self.plugin_catalog.classes().is_empty();
         if already_inspected {
             self.finish_pending_plugin_insert();
         } else {
-            self.plugin_selected = Some(path);
+            self.plugin_catalog.select(path);
             self.status = "inspecting plug-in…".into();
             self.inspect_plugin_bundle();
         }
@@ -376,11 +376,12 @@ impl Studio {
             self.status = PluginInsertTarget::MISSING_TRACK.into();
             return;
         };
-        let Some(bundle) = self.plugin_selected.clone() else {
+        let Some(bundle) = self.plugin_catalog.selected().cloned() else {
             return;
         };
         let fits: Vec<_> = self
-            .plugin_classes
+            .plugin_catalog
+            .classes()
             .iter()
             .filter(|class| target.fits(track, class))
             .cloned()
@@ -446,7 +447,7 @@ impl Studio {
             ) {
                 Ok(_) => {
                     self.capture_live_plugin_state(target.track_id);
-                    self.selected_class_id = Some(class.id.clone());
+                    self.plugin_catalog.choose_class(class.id.clone());
                     self.presets.current.remove(
                         &PresetTarget::Rack {
                             track: target.track_id,
@@ -487,7 +488,7 @@ impl Studio {
             return;
         }
         self.capture_live_plugin_states(Some(target.track_id));
-        self.selected_class_id = Some(class.id.clone());
+        self.plugin_catalog.choose_class(class.id.clone());
         let uid = daw_core::model::fresh_effect_uid();
         let insert = ClapLiveInsert {
             uid,
@@ -632,7 +633,8 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.label("this plug-in has several parts. which one goes on the track?");
                     for class in self
-                        .plugin_classes
+                        .plugin_catalog
+                        .classes()
                         .iter()
                         .filter(|class| target.fits(track, class))
                     {
@@ -651,7 +653,7 @@ impl Studio {
                     }
                 });
             if let Some(class) = chosen
-                && let Some(bundle) = self.plugin_selected.clone()
+                && let Some(bundle) = self.plugin_catalog.selected().cloned()
             {
                 self.insert_plugin_class(target, bundle, &class);
                 open = false;

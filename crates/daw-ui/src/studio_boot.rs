@@ -620,10 +620,12 @@ impl Boot {
             let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
             match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
                 Ok(receiver) if self.launching_blank() => {
-                    self.studio.boot_plugin_catalog = Some(BootCatalogJob {
-                        started: now,
-                        receiver,
-                    });
+                    self.studio
+                        .plugin_catalog
+                        .wait_for_boot_scan(BootCatalogJob {
+                            started: now,
+                            receiver,
+                        });
                     self.detail(stage, "INDEXING IN THE BACKGROUND");
                     self.seq.finish(stage);
                     self.mark_browser_ready();
@@ -1133,7 +1135,7 @@ impl BootCatalogJob {
 
 impl Studio {
     pub(super) fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
-        match BootCatalogJob::poll(&mut self.boot_plugin_catalog, BootStage::PluginScan, ctx) {
+        match self.plugin_catalog.poll_boot_scan(ctx) {
             Ok(Some(paths)) => self.install_plugin_scan(paths),
             Ok(None) => {}
             Err(()) => {

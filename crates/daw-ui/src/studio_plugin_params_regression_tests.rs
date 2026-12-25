@@ -600,7 +600,8 @@ impl SearchCards {
 
     fn text(&self, track: u64, uid: u64) -> &str {
         self.studio
-            .param_search
+            .plugin_params
+            .search
             .get(&(track, uid))
             .map_or("", |search| search.text.as_str())
     }
@@ -677,7 +678,14 @@ fn param_search_normalizes_missing_and_duplicate_uids_before_keying() {
     let uids: HashSet<u64> = cards.inserts(1).iter().map(|insert| insert.uid).collect();
     assert_eq!(uids.len(), 4, "every device has its own uid");
     assert!(!uids.contains(&0));
-    assert!(cards.studio.param_search.keys().all(|key| key.1 != 0));
+    assert!(
+        cards
+            .studio
+            .plugin_params
+            .search
+            .keys()
+            .all(|key| key.1 != 0)
+    );
 }
 
 #[test]
@@ -750,7 +758,7 @@ fn param_search_is_not_inherited_after_removal_or_replacement() {
     cards.inserts_mut(1).remove(0);
     cards.connect();
     assert_eq!(cards.frame(&[(1, 0)], Vec::new()), ["3 / 3"]);
-    assert!(!cards.studio.param_search.contains_key(&(1, 11)));
+    assert!(!cards.studio.plugin_params.search.contains_key(&(1, 11)));
 
     // A new device replaces the neighbour in the same place.
     cards.type_into(&[(1, 0)], (1, 0), "balance");
@@ -758,14 +766,14 @@ fn param_search_is_not_inherited_after_removal_or_replacement() {
     cards.connect();
     assert_eq!(cards.frame(&[(1, 0)], Vec::new()), ["3 / 3"]);
     assert_eq!(cards.text(1, cards.uid((1, 0))), "");
-    assert!(!cards.studio.param_search.contains_key(&(1, 22)));
+    assert!(!cards.studio.plugin_params.search.contains_key(&(1, 22)));
 
     // The app's frame poll forgets a removed device with no card drawn.
     cards.type_into(&[(1, 0)], (1, 0), "thresh");
     cards.inserts_mut(1).clear();
     cards.connect();
     cards.studio.poll_native_plugin_edits();
-    assert!(cards.studio.param_search.is_empty());
+    assert!(cards.studio.plugin_params.search.is_empty());
 }
 
 #[test]
@@ -823,7 +831,7 @@ fn param_search_is_cleared_for_a_project_with_the_same_ids() {
         HashMap::new(),
         Vec::new(),
     ));
-    assert!(cards.studio.param_search.is_empty());
+    assert!(cards.studio.plugin_params.search.is_empty());
     cards.connect();
     assert_eq!(cards.frame(&card, Vec::new()), ["3 / 3"]);
     assert_eq!(cards.text(1, 11), "");
@@ -988,11 +996,11 @@ fn param_search_stays_local_with_two_real_worker_cards() {
             ctx.memory(|memory| memory.focused()),
             Some(param_search_id(1, 22))
         );
-        assert_eq!(studio.param_search[&(1, 11)].text, "lev");
-        assert_eq!(studio.param_search[&(1, 22)].text, "missing");
+        assert_eq!(studio.plugin_params.search[&(1, 11)].text, "lev");
+        assert_eq!(studio.plugin_params.search[&(1, 22)].text, "missing");
         frame(&mut studio, &both, vec![egui::Event::Text("!".into())]);
-        assert_eq!(studio.param_search[&(1, 22)].text, "missing!");
-        assert_eq!(studio.param_search[&(1, 11)].text, "lev");
+        assert_eq!(studio.plugin_params.search[&(1, 22)].text, "missing!");
+        assert_eq!(studio.plugin_params.search[&(1, 11)].text, "lev");
         eprintln!("two worker PIDs {pids:?}; independent search, actual reorder, reopen verified");
     }));
 }

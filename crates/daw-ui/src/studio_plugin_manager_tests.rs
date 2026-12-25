@@ -142,7 +142,7 @@ fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {
         // leaves out exactly the separate identity.
         for path in [&separate, &similar, &other] {
             assert!(
-                studio.plugin_paths.contains(path),
+                studio.plugin_catalog.paths().contains(path),
                 "scan keeps {}",
                 path.display()
             );
@@ -159,7 +159,7 @@ fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {
         // manager lists no phantom row for it.
         fs::remove_file(&separate).unwrap();
         studio.refresh_library();
-        assert!(!studio.plugin_paths.contains(&separate));
+        assert!(!studio.plugin_catalog.paths().contains(&separate));
         assert!(visible(&studio).contains(&similar));
         assert!(visible(&studio).contains(&other));
         assert!(
@@ -178,7 +178,7 @@ fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {
             "late install stays excluded"
         );
         // Show then Hide persist across a restart.
-        let identity = studio.plugin_identity(&separate).to_owned();
+        let identity = studio.plugin_catalog.identity(&separate).to_owned();
         studio.plugin_manager.set_hidden(&identity, false);
         studio.save_plugin_visibility();
         let mut restarted = open(&config);
@@ -186,7 +186,7 @@ fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {
             visible(&restarted).contains(&separate),
             "Show survives a restart"
         );
-        let identity = restarted.plugin_identity(&separate).to_owned();
+        let identity = restarted.plugin_catalog.identity(&separate).to_owned();
         restarted.plugin_manager.set_hidden(&identity, true);
         restarted.save_plugin_visibility();
         let hidden_again = open(&config);
@@ -339,7 +339,7 @@ fn hiding_a_bundle_keeps_its_neighbours_and_its_saved_projects() {
         similar_name.clone(),
         unrelated.clone(),
     ]);
-    let identity = studio.plugin_identity(&separate).to_owned();
+    let identity = studio.plugin_catalog.identity(&separate).to_owned();
     studio.plugin_manager.set_hidden(&identity, true);
     // Exclusion is the exact bundle identity, never a name substring.
     assert_eq!(
@@ -391,7 +391,9 @@ fn installed_scan_identities_are_cached_and_survive_a_removed_alias() {
     ]);
     let identity = real.join(".clap/Autonatural.clap").canonicalize().unwrap();
     assert_eq!(
-        studio.plugin_identity(&via_link.join("Autonatural.clap")),
+        studio
+            .plugin_catalog
+            .identity(&via_link.join("Autonatural.clap")),
         identity
     );
     studio.plugin_manager.hidden.insert(identity);
@@ -459,7 +461,7 @@ fn scan_exit_records_a_bundle_failure_and_only_blocks_a_crash_or_timeout() {
     assert!(studio.plugin_manager.blocked_reason(&crashed).is_some());
     assert!(studio.plugin_manager.blocked_reason(&timed_out).is_some());
     assert!(
-        studio.plugin_scan_error.is_none(),
+        studio.plugin_catalog.scan_error().is_none(),
         "a stale scan leaves the current selection alone"
     );
 }
