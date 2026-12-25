@@ -16673,7 +16673,11 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    for _ in 0..3 {
+    // The teardown thread reports completion after the stream is dropped, so
+    // the writers stop on a later poll.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut polls_after_stop = 0;
+    while polls_after_stop < 3 {
         let started = Instant::now();
         studio.poll_recording_input();
         assert!(
@@ -16683,14 +16687,16 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
         );
         assert!(studio.recorder_is_finalizing());
         assert!(!writer_done.load(Ordering::Acquire));
+        if retained_work(&studio).stop {
+            polls_after_stop += 1;
+        } else {
+            assert_eq!(polls_after_stop, 0, "writer stop was withdrawn");
+            assert!(
+                Instant::now() < deadline,
+                "writers were not stopped after callback retirement"
+            );
+        }
         std::thread::sleep(Duration::from_millis(2));
-    }
-    {
-        let work = retained_work(&studio);
-        assert!(
-            work.stop,
-            "writers were not stopped after callback retirement"
-        );
     }
     {
         let (lock, cvar) = &*writer_gate;
