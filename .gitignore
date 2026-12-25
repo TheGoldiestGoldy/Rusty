@@ -28,6 +28,8 @@ core.*
 *.m4a
 # The tour site's previews and drum-kit voices are published media.
 !site/media/**/*.mp3
+# Recorded drum kits that are compiled into the program.
+!crates/daw-engine/assets/drums/**/*.flac
 *.als
 *.rpp
 *.project.json

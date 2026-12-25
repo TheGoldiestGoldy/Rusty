@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Factory drum voices synthesized in memory, so the DRUM RACK can ship kits
-//! with no sample files and no sample licensing.
+//! Factory drum kits for the DRUM RACK. Most are synthesized in memory, with
+//! no sample files; the recorded ones come from [`crate::recorded_drums`].
 //!
 //! Contract used by the DRUM RACK (keep these signatures stable):
 //! - [`factory_kits`] lists kits; each names up to 16 voices with their MIDI
@@ -8,17 +8,38 @@
 //! - [`render_factory_voice`] renders one voice to a stereo one-shot at the
 //!   project sample rate. It allocates and must run off the audio thread.
 //!
-//! Kits are coloured variations of one original voice engine in
+//! Synthesized kits are coloured variations of one original voice engine in
 //! [`crate::native::drums`]; every kit fills all 16 pads (GM notes 36-51).
 
 use crate::graph::StereoFrame;
 use crate::native::drums::{DrumKitTone, DrumVoice, render_drum_voice};
+use crate::recorded_drums::{BIG_RUSTY, RecordedKit, VIRTUOSITY, recorded_kit};
 
 /// A factory kit: a name plus `(voice name, MIDI note)` pairs in pad order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactoryKit {
     pub name: &'static str,
     pub voices: &'static [(&'static str, u8)],
+    /// Recorded from real drums instead of synthesized.
+    pub recorded: bool,
+}
+
+impl FactoryKit {
+    const fn synthesized(name: &'static str) -> Self {
+        Self {
+            name,
+            voices: FULL_KIT,
+            recorded: false,
+        }
+    }
+
+    const fn recorded(kit: &RecordedKit) -> Self {
+        Self {
+            name: kit.name,
+            voices: kit.voices,
+            recorded: true,
+        }
+    }
 }
 
 /// Every voice of the full 16-pad layout, GM notes 36 to 51.
@@ -162,42 +183,17 @@ const KIT_TONES: &[(&str, DrumKitTone, &str)] = &[
 ];
 
 const KITS: &[FactoryKit] = &[
-    FactoryKit {
-        name: "Boom Kit",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Punch Kit",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Tight Kit",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Dust Kit",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Steel Kit",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Studio Rock",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Tape Room",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Dry Break",
-        voices: FULL_KIT,
-    },
-    FactoryKit {
-        name: "Live House",
-        voices: FULL_KIT,
-    },
+    FactoryKit::synthesized("Boom Kit"),
+    FactoryKit::synthesized("Punch Kit"),
+    FactoryKit::synthesized("Tight Kit"),
+    FactoryKit::synthesized("Dust Kit"),
+    FactoryKit::synthesized("Steel Kit"),
+    FactoryKit::synthesized("Studio Rock"),
+    FactoryKit::synthesized("Tape Room"),
+    FactoryKit::synthesized("Dry Break"),
+    FactoryKit::synthesized("Live House"),
+    FactoryKit::recorded(&BIG_RUSTY),
+    FactoryKit::recorded(&VIRTUOSITY),
 ];
 
 /// Every factory kit, in Library order.
@@ -207,6 +203,9 @@ pub fn factory_kits() -> &'static [FactoryKit] {
 
 /// One line describing a factory kit, for the Library and hover help.
 pub fn factory_kit_summary(kit: &str) -> Option<&'static str> {
+    if let Some(recorded) = recorded_kit(kit) {
+        return Some(recorded.summary);
+    }
     KIT_TONES
         .iter()
         .find(|(name, _, _)| *name == kit)
@@ -223,6 +222,9 @@ pub fn factory_voice_is_hat(voice: &str) -> bool {
 pub fn render_factory_voice(kit: &str, voice: &str, sample_rate: u32) -> Option<Vec<StereoFrame>> {
     if sample_rate == 0 {
         return None;
+    }
+    if let Some(recorded) = recorded_kit(kit) {
+        return recorded.decode(voice, sample_rate);
     }
     let factory = KITS.iter().find(|candidate| candidate.name == kit)?;
     factory.voices.iter().find(|(name, _)| *name == voice)?;
@@ -241,7 +243,7 @@ mod tests {
     #[test]
     fn acoustic_kit_kicks_have_distinct_native_tails_and_render_deterministically() {
         let mut lengths = Vec::new();
-        for kit in &factory_kits()[5..] {
+        for kit in &factory_kits()[5..9] {
             let kick = render_factory_voice(kit.name, "Kick", 48_000).unwrap();
             let repeat = render_factory_voice(kit.name, "Kick", 48_000).unwrap();
             assert!(
@@ -272,6 +274,7 @@ mod tests {
             }
         }
         assert!(render_factory_voice("Boom Kit", "Triangle", 48_000).is_none());
+        assert!(render_factory_voice("Virtuosity Drums", "Rim", 48_000).is_none());
         assert!(
             KITS.iter()
                 .all(|kit| factory_kit_summary(kit.name).is_some())

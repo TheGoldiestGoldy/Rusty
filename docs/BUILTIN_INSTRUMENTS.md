@@ -1,6 +1,6 @@
 # Built-in instruments
 
-Rusty ships four playable instruments and five drum kits that need no SoundFont, plug-in or sample download. They appear at the top of the Library's **Instr** category under **BUILT-IN INSTRUMENTS**, and on the **Devices → Built-in** tab.
+Rusty ships four playable instruments and eleven drum kits that need no SoundFont, plug-in or sample download. They appear at the top of the Library's **Instr** category under **BUILT-IN INSTRUMENTS**, and on the **Devices → Built-in** tab.
 
 ![SYN-1 panel](screenshots/builtin-syn1-panel.png)
 
@@ -10,14 +10,15 @@ Rusty ships four playable instruments and five drum kits that need no SoundFont,
 | **EPN-1** electric piano | Tine electric piano with tremolo/auto-pan and overdrive | 5 | 32 | mda ePiano (MIT) |
 | **SYN-1** analog poly synth | Two-oscillator poly synth with resonant filter, glide and mono modes | 52 | 8 | mda JX10 (MIT) |
 | **FM-1** FM synth | Two-operator FM with modulator envelope and vibrato | 32 | 8 | mda DX10 (MIT) |
-| **Drum kits** Boom, Punch, Tight, Dust, Steel | 16 synthesised pads in GM order (notes 36 to 51) for the Drum Rack | 5 kits | 16 pads | Original Rusty code |
+| **Drum kits** Boom, Punch, Tight, Dust, Steel, Studio Rock, Tape Room, Dry Break, Live House | 16 synthesised pads in GM order (notes 36 to 51) for the Drum Rack | 9 kits | 16 pads | Original Rusty code |
+| **Recorded kits** Big Rusty Drums, Virtuosity Drums | 16 recorded hits in the same pad order | 2 kits | 16 pads | CC0 recordings, [credits](../crates/daw-engine/assets/drums) |
 
 ## Using them
 
 - Click **ADD** on a row to put the device on the selected MIDI track, or drag a row or one of its presets onto a track.
 - The panel has a dot-matrix preset display (‹ › steps through presets, an amber **EDITED** tag shows unsaved tweaks), page buttons, eight knobs per page and a keyboard strip. Shift-drag for fine control, double-click a knob to reset it.
 - Knob values are saved with the project (`native_params` on the track's instrument) and reach the audio thread through lock-free atomics, so turning a knob never rebuilds the graph or allocates in the audio callback.
-- Drum kits load through the Drum Rack. Hats share a choke group by default.
+- Drum kits load through the Drum Rack or the DRUM SEQUENCER's kit menu. Hats share a choke group by default, and each pad starts at its place in the kit's mix (`crates/daw-engine/src/drum_mix.rs`). After changing a voice or a kit, run `cargo run --release -p daw-engine --example measure_drum_levels -- crates/daw-engine/src/drum_levels.json`.
 
 ## Credits
 

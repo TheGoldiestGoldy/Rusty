@@ -82,14 +82,17 @@
       "license": "CC0-1.0",
       "status": "ships",
       "files": [
-        "site/media/kits/big-rusty-drums-kit/*.mp3"
+        "site/media/kits/big-rusty-drums-kit/*.mp3",
+        "crates/daw-engine/assets/drums/big-rusty/*.flac"
       ],
       "source_files": [
         "site/media/kits/big-rusty-drums-kit/ATTRIBUTION.md",
-        "site/media/kits/big-rusty-drums-kit/LICENSE.txt"
+        "site/media/kits/big-rusty-drums-kit/LICENSE.txt",
+        "crates/daw-engine/assets/drums/big-rusty/ATTRIBUTION.md",
+        "crates/daw-engine/assets/drums/big-rusty/LICENSE.txt"
       ],
       "license_evidence": "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/blob/f07ce00df34a46b6b08375be56fe116cf15782bc/LICENSE",
-      "notes": "Sixteen original acoustic recordings selected for the website. Gain adjusted, long tails faded and encoded as stereo MP3. See the attribution file for exact source paths and processing."
+      "notes": "Sixteen original acoustic recordings. The website plays them as gain-adjusted stereo MP3; the DRUM RACK kit holds the same hits as stereo FLAC. Long tails are faded. See the attribution files for exact source paths and processing."
     },
     {
       "id": "website-virtuosity-drums",
@@ -99,14 +102,17 @@
       "license": "CC0-1.0",
       "status": "ships",
       "files": [
-        "site/media/kits/virtuosity-drums-kit/*.mp3"
+        "site/media/kits/virtuosity-drums-kit/*.mp3",
+        "crates/daw-engine/assets/drums/virtuosity/*.flac"
       ],
       "source_files": [
         "site/media/kits/virtuosity-drums-kit/ATTRIBUTION.md",
-        "site/media/kits/virtuosity-drums-kit/LICENSE.txt"
+        "site/media/kits/virtuosity-drums-kit/LICENSE.txt",
+        "crates/daw-engine/assets/drums/virtuosity/ATTRIBUTION.md",
+        "crates/daw-engine/assets/drums/virtuosity/LICENSE.txt"
       ],
       "license_evidence": "https://github.com/sfzinstruments/virtuosity_drums/blob/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/LICENSE",
-      "notes": "Sixteen original acoustic recordings selected for the website. Gain adjusted, long tails faded and encoded as stereo MP3. See the attribution file for exact source paths and processing."
+      "notes": "Sixteen original acoustic recordings. The website plays them as gain-adjusted stereo MP3; the DRUM RACK kit holds the same hits as stereo FLAC. Long tails are faded. See the attribution files for exact source paths and processing."
     },
     {
       "id": "afterburn-showcase",

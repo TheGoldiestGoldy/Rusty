@@ -10,6 +10,7 @@ pub mod dither;
 pub mod driver;
 #[cfg(feature = "native-pipewire")]
 pub mod driver_pipewire;
+pub mod drum_mix;
 pub mod drum_rack;
 pub mod drum_synth;
 pub mod effects;
@@ -38,6 +39,7 @@ pub mod plugin_params;
 pub mod plugin_sandbox;
 pub mod preview_render;
 pub mod realtime;
+mod recorded_drums;
 pub mod sampler;
 pub mod sequencer;
 pub mod session;

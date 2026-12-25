@@ -279,60 +279,6 @@ pub(super) fn project_native_samples(project: &Project) -> Vec<SampleRef> {
     samples
 }
 
-// ---------------------------------------------------------------- kits
-
-/// A rack loaded with a factory kit. Each voice goes to the pad whose note
-/// matches its General MIDI note (so GM drum parts play the right sound);
-/// voices outside the 16 pads fill the first free pad. Hi-hats share choke
-/// group 1 so an open hat is cut by a closed one.
-pub(super) fn drum_rack_from_kit(kit: &daw_engine::drum_synth::FactoryKit) -> DrumRackState {
-    let mut rack = DrumRackState {
-        kit: Some(kit.name.to_string()),
-        ..DrumRackState::default()
-    };
-    let mut pending = Vec::new();
-    for (voice, note) in kit.voices {
-        match rack.pad_for_note(*note) {
-            Some(pad) if rack.pads[pad].sample.is_none() => {
-                rack.pads[pad].sample = Some(SampleRef::Factory {
-                    kit: kit.name.to_string(),
-                    voice: (*voice).to_string(),
-                });
-            }
-            _ => pending.push(*voice),
-        }
-    }
-    for voice in pending {
-        if let Some(pad) = rack.pads.iter_mut().find(|pad| pad.sample.is_none()) {
-            pad.sample = Some(SampleRef::Factory {
-                kit: kit.name.to_string(),
-                voice: voice.to_string(),
-            });
-        }
-    }
-    for pad in &mut rack.pads {
-        if let Some(SampleRef::Factory { voice, .. }) = &pad.sample {
-            pad.choke = default_choke_for_factory_voice(voice);
-        }
-    }
-    rack
-}
-
-/// Default choke group for a factory voice: every hi-hat (closed, pedal,
-/// open) shares group 1. Swap the body for `drum_synth::factory_voice_is_hat`
-/// once that exists.
-fn default_choke_for_factory_voice(voice: &str) -> Option<u8> {
-    daw_engine::drum_synth::factory_voice_is_hat(voice).then_some(1)
-}
-
-/// The rack a new DRUM RACK starts with: the first factory kit, or empty.
-pub(super) fn default_drum_rack() -> DrumRackState {
-    daw_engine::drum_synth::factory_kits()
-        .first()
-        .map(drum_rack_from_kit)
-        .unwrap_or_default()
-}
-
 fn drum_pad_name(rack: &DrumRackState, pad: usize) -> String {
     rack.pads
         .get(pad)
@@ -1485,7 +1431,7 @@ impl Studio {
         let mut press_nav = false;
         let mut click_nav = false;
         let mut visible_pad_rects = [Rect::NOTHING; DRUM_PADS];
-        let mut kit_choice: Option<Option<&'static daw_engine::drum_synth::FactoryKit>> = None;
+        let mut kit_choice = None;
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
         let loaded = pads
@@ -1506,27 +1452,8 @@ impl Studio {
                     .font(eg_mono(9.0)).color(EG_ASH));
                 ui.add_space(14.0);
                 ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(EG_ASH));
-                egui::ComboBox::from_id_salt(("drum-kit", track_id))
-                    .width(150.0)
-                    .selected_text(rack.kit.clone().unwrap_or_else(|| "custom".into()))
-                    .show_ui(ui, |ui| { eg_menu_body(ui);
-                        for kit in daw_engine::drum_synth::factory_kits() {
-                            if ui.selectable_label(rack.kit.as_deref() == Some(kit.name), kit.name)
-                                .on_hover_text("load this factory kit onto the pads. synthesized in memory, no sample files.")
-                                .clicked()
-                            {
-                                kit_choice = Some(Some(kit));
-                            }
-                        }
-                        if ui.selectable_label(false, "empty")
-                            .on_hover_text(format!("clear the 16 pads in bank {bank:?}."))
-                            .clicked()
-                        {
-                            kit_choice = Some(None);
-                        }
-                    })
-                    .response
-                    .on_hover_text("choose a factory kit for the pads, or empty.");
+                kit_choice = drum_kit_picker(ui, ("drum-kit", track_id), &rack, bank, &pads,
+                    self.factory.library.as_deref());
                 // Owner addendum: the live output scope belongs to the rack
                 // header, never to the STEP grid.
                 ui.add_space(10.0);
@@ -1816,8 +1743,9 @@ impl Studio {
                             0.0..=2.0, 0.0, |v| if v <= 0.0 { "FULL".into() } else { format!("{:.0} ms", v * 1000.0) },
                             "how long the pad rings. full plays the whole sample.");
                         knob_changed |= chassis_knob(ui, ("pad-gain", selected), "GAIN", &mut edited.gain,
-                            0.0..=2.0, 1.0, |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
-                            "level of this pad. velocity scales it further.");
+                            0.0..=2.0, pad_reset_gain(&pads, selected),
+                            |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
+                            "level of this pad. a kit sets it to fit the mix, and double-click returns to that. velocity scales it further.");
                         knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
                             -1.0..=1.0, 0.0, |v| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) },
                             "stereo position of this pad.");
@@ -2081,24 +2009,7 @@ impl Studio {
             });
         }
         if let Some(choice) = kit_choice {
-            let state = choice.map(drum_rack_from_kit).unwrap_or_default();
-            self.edit_drum_rack(track_id, true, |rack| {
-                if bank == DrumBank::A {
-                    rack.pads = state.pads;
-                    rack.kit = state.kit;
-                } else {
-                    for (slot, mut pad) in state.pads.into_iter().enumerate() {
-                        if let Some(dest) = rack.pad_mut(bank, slot) {
-                            pad.note = bank.note(slot).expect("slot is within the bank");
-                            *dest = pad;
-                        }
-                    }
-                }
-            });
-            self.status = match choice {
-                Some(kit) => format!("drum kit loaded: {}", kit.name),
-                None => "drum rack cleared".into(),
-            };
+            self.load_drum_kit(track_id, bank, &choice);
         }
     }
 }

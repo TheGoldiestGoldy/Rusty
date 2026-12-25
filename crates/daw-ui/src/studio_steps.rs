@@ -75,11 +75,17 @@ pub(super) struct StepGeometry {
     pub(super) steps: usize,
     pub(super) step_ticks: i64,
     vel_top: f32,
+    /// Row of each pad, for tests that point at a drum. 255 is not shown.
+    #[cfg(test)]
+    pub(super) row_of_pad: [u8; DRUM_PADS],
 }
 
 impl StepGeometry {
+    /// The cell of a pad's step, wherever its row is.
     #[cfg(test)]
-    pub(super) fn cell_center(&self, row: usize, step: usize) -> Pos2 {
+    pub(super) fn cell_center(&self, pad: usize, step: usize) -> Pos2 {
+        let row = self.row_of_pad[pad];
+        assert_ne!(row, u8::MAX, "pad {pad} is not shown");
         Pos2::new(
             self.origin.x + (step as f32 + 0.5) * self.cell_w,
             self.origin.y + (row as f32 + 0.5) * self.row_h,
@@ -108,7 +114,9 @@ impl StepGeometry {
 #[derive(Debug)]
 pub(super) struct StepUi {
     pub(super) duration: StepDivision,
-    pub(super) selected_row: usize,
+    pub(super) lanes: StepLanes,
+    /// Pad slot whose velocities the strip shows.
+    pub(super) selected_pad: usize,
     /// Bars that fit the view: the 1-4 page keys.
     pub(super) page_bars: u32,
     pub(super) paint: Option<StepPaint>,
@@ -128,7 +136,8 @@ impl Default for StepUi {
     fn default() -> Self {
         Self {
             duration: StepDivision::default(),
-            selected_row: 0,
+            lanes: StepLanes::default(),
+            selected_pad: 0,
             page_bars: 2,
             paint: None,
             vel_drag: None,
@@ -229,7 +238,14 @@ pub(super) fn step_bar_color(clip_bar: u64) -> Color32 {
 }
 
 /// A rotary pad level with the STEP keyboard and wheel contract.
-fn step_pad_gain_knob(ui: &mut egui::Ui, voice: &str, gain: &mut f32, diameter: f32) {
+/// Double-click returns to `reset`, the drum's place in the kit's mix.
+fn step_pad_gain_knob(
+    ui: &mut egui::Ui,
+    voice: &str,
+    gain: &mut f32,
+    reset: impl FnOnce() -> f32,
+    diameter: f32,
+) {
     let (_, mut response) =
         ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
     let mut next = *gain;
@@ -237,7 +253,7 @@ fn step_pad_gain_knob(ui: &mut egui::Ui, voice: &str, gain: &mut f32, diameter: 
         response.request_focus();
     }
     if response.double_clicked() {
-        next = 1.0;
+        next = reset();
     } else if response.dragged() {
         next -= response.drag_delta().y
             * if ui.input(|input| input.modifiers.shift) {
@@ -1085,6 +1101,12 @@ impl Studio {
         }
     }
 
+    fn save_step_drum_count(&mut self) {
+        if let Err(error) = self.step_ui.lanes.count.save(&self.settings) {
+            self.error = Some(format!("could not remember the drum count: {error}"));
+        }
+    }
+
     fn step_meter_timeline(
         &self,
         track_id: u64,
@@ -1153,29 +1175,12 @@ impl Studio {
             || self.step_ui.vel_drag.is_some()
             || self.step_ui.audition.is_some();
         let mut bank = self.drum_ui.bank;
-        let bank_picked = ui
-            .add_enabled_ui(!editing, |ui| {
-                drum_bank_picker(ui, ("step-bank", track_id), &mut bank)
-            })
-            .inner;
-        self.drum_ui.bank = bank;
-        if bank_picked {
-            self.note_pad_selection_navigation();
-        }
-        let bank_pads = editable_bank(&rack, bank);
-        let pads: Vec<(u8, String, bool)> = bank_pads
-            .iter()
-            .enumerate()
-            .map(|(index, pad)| (pad.note, pad_display_name(pad, index), pad.muted))
-            .collect();
-        let rows = pads.len();
-        if rows == 0 {
-            return;
-        }
-        self.step_ui.selected_row = self.step_ui.selected_row.min(rows - 1);
         let (meters, origin, bpm) = self.step_meter_timeline(track_id, clip);
         let (first_bar, first_bar_start, meter) = meters.bar_at_tick(origin);
         let mut duration = self.step_ui.duration;
+        let mut kit_choice = None;
+        let mut bank_picked = false;
+        let mut count_picked = false;
         let mut mute_pad: Option<usize> = None;
         let mut half_fill: Option<(usize, bool)> = None;
         let mut pad_gain_change = None;
@@ -1183,12 +1188,13 @@ impl Studio {
         // ---- toolbar
         ui.horizontal_wrapped(|ui| {
             eg_heading(ui, "STEP SEQUENCER", eg_display(13.0), EG_PHOSPHOR);
-            let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
-            ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
-                .help("NOTES", "number of notes in this clip.");
-            ui.label(egui::RichText::new(format!("{bpm:.1} bpm · {}/{}", meter.numerator, meter.denominator))
-                .font(eg_mono(9.5)).color(EG_ASH))
-                .help("CLIP TEMPO AND METER", "tempo and meter at the start of this clip.");
+            ui.add_enabled_ui(!editing, |ui| {
+                let pads = editable_bank(&rack, bank);
+                kit_choice = drum_kit_picker(ui, ("step-kit", track_id), &rack, bank, &pads,
+                    self.factory.library.as_deref());
+                bank_picked = drum_bank_picker(ui, ("step-bank", track_id), &mut bank);
+                count_picked = self.step_ui.lanes.picker(ui);
+            });
             ui.add_space(EG_GRID);
             ui.add_enabled_ui(!editing, |ui| {
                 egui::ComboBox::from_label("STEP")
@@ -1215,8 +1221,45 @@ impl Studio {
             ui.add_space(EG_GRID);
             self.clip_groove_section(ui, clip);
         });
-        ui.label(egui::RichText::new("CLICK TO TOGGLE · DRAG TO PAINT · SHIFT-CLICK ACCENTS · CLICK A PAD NAME TO HEAR IT · DRAG THE VELOCITY BARS")
-            .font(eg_mono(8.5)).color(EG_SMOKE));
+        ui.horizontal(|ui| {
+            let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
+            ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(8.5)).color(EG_ASH))
+                .help("NOTES", "number of notes in this clip.");
+            ui.label(egui::RichText::new(format!("{bpm:.1} bpm · {}/{}", meter.numerator, meter.denominator))
+                .font(eg_mono(8.5)).color(EG_ASH))
+                .help("CLIP TEMPO AND METER", "tempo and meter at the start of this clip.");
+            ui.label(egui::RichText::new("CLICK TO TOGGLE · DRAG TO PAINT · SHIFT-CLICK ACCENTS · CLICK A PAD NAME TO HEAR IT · DRAG THE VELOCITY BARS")
+                .font(eg_mono(8.5)).color(EG_SMOKE));
+        });
+
+        self.drum_ui.bank = bank;
+        if bank_picked {
+            self.note_pad_selection_navigation();
+        }
+        if count_picked {
+            self.save_step_drum_count();
+        }
+        if let Some(choice) = kit_choice {
+            self.load_drum_kit(track_id, bank, &choice);
+        }
+        let bank_pads = editable_bank(&rack, bank);
+        let lanes = self
+            .step_ui
+            .lanes
+            .update(clip.id, bank, &bank_pads, &notes, editing)
+            .to_vec();
+        // One entry per row, top to bottom. `lanes` gives the row's pad slot.
+        let pads: Vec<(u8, String, bool)> = lanes
+            .iter()
+            .map(|&slot| {
+                let pad = &bank_pads[slot];
+                (pad.note, pad_display_name(pad, slot), pad.muted)
+            })
+            .collect();
+        let rows = pads.len();
+        if rows == 0 {
+            return;
+        }
 
         if duration != self.step_ui.duration {
             self.set_step_division(duration);
@@ -1227,7 +1270,7 @@ impl Studio {
         // ---- sizes
         let grid_h =
             (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 22.0);
-        let row_h = (grid_h / rows as f32).clamp(22.0, 28.0);
+        let row_h = (grid_h / rows as f32).clamp(22.0, 32.0);
         let view_w = (ui.available_width() - STEP_HEADER_W).max(120.0);
         let page_end = meters
             .start_tick(first_bar + u64::from(self.step_ui.page_bars))
@@ -1238,7 +1281,10 @@ impl Studio {
         let playhead = self
             .step_playhead_tick(clip)
             .map(|tick| (tick / step_ticks) as usize);
-        let selected_row = self.step_ui.selected_row;
+        let selected_row = lanes
+            .iter()
+            .position(|&slot| slot == self.step_ui.selected_pad)
+            .unwrap_or(0);
 
         let draw_rows = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1248,13 +1294,14 @@ impl Studio {
             let painter = ui.painter_at(header);
             painter.rect_filled(header, 0.0, EG_VOID);
             for (row, (note, name, muted)) in pads.iter().enumerate() {
+                let slot = lanes[row];
                 let y = header.top() + row as f32 * row_h;
                 let name_rect = Rect::from_min_size(
                     Pos2::new(header.left(), y),
                     Vec2::new(STEP_HEADER_W - 146.0, row_h - 1.0),
                 );
-                let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, row)), Sense::click_and_drag())
-                    .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", row + 1));
+                let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, slot)), Sense::click_and_drag())
+                    .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", slot + 1));
                 let selected = row == selected_row;
                 painter.rect_filled(
                     name_rect,
@@ -1282,25 +1329,26 @@ impl Studio {
                 );
                 if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
                 {
-                    self.step_ui.selected_row = row;
+                    self.step_ui.selected_pad = slot;
                     if self.step_ui.audition.is_none() {
                         self.step_ui.audition =
                             self.start_audition_note_velocity(*note, STEP_VELOCITY);
                     }
                 }
-                let initial_gain = bank_pads[row].gain;
+                let initial_gain = bank_pads[slot].gain;
                 let mut gain = initial_gain;
                 let mut knob_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .id_salt(("step-pad-gain", row))
+                        .id_salt(("step-pad-gain", slot))
                         .max_rect(Rect::from_min_size(
                             Pos2::new(header.right() - 140.0, y),
                             Vec2::splat(row_h),
                         )),
                 );
-                step_pad_gain_knob(&mut knob_ui, name, &mut gain, row_h - 6.0);
+                let reset = || pad_reset_gain(&bank_pads, slot);
+                step_pad_gain_knob(&mut knob_ui, name, &mut gain, reset, row_h - 6.0);
                 if gain != initial_gain {
-                    pad_gain_change = Some((row, gain));
+                    pad_gain_change = Some((slot, gain));
                 }
                 painter.text(
                     Pos2::new(header.right() - 94.0, y + row_h * 0.5),
@@ -1340,7 +1388,7 @@ impl Studio {
                     };
                     if eg_key(
                         &mut half_ui,
-                        ("step-half", row, odd),
+                        ("step-half", slot, odd),
                         Vec2::new(width, (row_h - 3.0).max(10.0)),
                         label,
                         lit,
@@ -1354,7 +1402,7 @@ impl Studio {
                 }
                 if eg_key(
                     &mut key_ui,
-                    ("step-mute", row),
+                    ("step-mute", slot),
                     Vec2::new(22.0, (row_h - 3.0).max(10.0)),
                     "M",
                     *muted,
@@ -1366,7 +1414,7 @@ impl Studio {
                 )
                 .clicked()
                 {
-                    mute_pad = Some(row);
+                    mute_pad = Some(slot);
                 }
             }
             let vel_rect = Rect::from_min_size(
@@ -1420,6 +1468,9 @@ impl Studio {
                 let geometry = StepGeometry {
                     origin: rect.min, cell_w, row_h, rows, steps, step_ticks,
                     vel_top: rect.top() + rows as f32 * row_h + STEP_VEL_GAP,
+                    #[cfg(test)]
+                    row_of_pad: std::array::from_fn(|pad| lanes.iter()
+                        .position(|&slot| slot == pad).map_or(u8::MAX, |row| row as u8)),
                 };
                 self.step_ui.geometry = geometry;
                 help_at(ui, Rect::from_min_size(rect.min, Vec2::new(width, rows as f32 * row_h)), "STEP GRID",
@@ -1585,7 +1636,7 @@ impl Studio {
                                     StepOp::Clear
                                 };
                                 let before = self.history.last.clone();
-                                self.step_ui.selected_row = row;
+                                self.step_ui.selected_pad = lanes[row];
                                 let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
                                 self.step_ui.paint = Some(StepPaint {
                                     clip: clip.id, track: track_id, before, selection_before,
@@ -1675,9 +1726,9 @@ impl Studio {
                 ui.horizontal_top(draw_rows);
             });
 
-        if let Some((row, gain)) = pad_gain_change {
+        if let Some((slot, gain)) = pad_gain_change {
             self.edit_drum_rack(track_id, false, |rack| {
-                if let Some(pad) = rack.pad_mut(bank, row) {
+                if let Some(pad) = rack.pad_mut(bank, slot) {
                     pad.gain = gain;
                 }
             });
@@ -1689,7 +1740,7 @@ impl Studio {
                     .find(|track| track.id == track_id)
                     .and_then(|track| track.instrument.as_ref())
                     .map(|instrument| instrument.uid)
-                && let Some(info) = daw_core::rack_params::DrumField::Gain.info(row)
+                && let Some(info) = daw_core::rack_params::DrumField::Gain.info(slot)
             {
                 self.automation_knob_change(
                     track_id,
@@ -1709,13 +1760,13 @@ impl Studio {
             if self.recorded_step_edit(clip.id, max_notes, |studio| {
                 studio.step_half_fill(clip.id, pads[row].0, step_ticks, odd)
             }) {
-                self.step_ui.selected_row = row;
+                self.step_ui.selected_pad = lanes[row];
                 self.restart_for_edit();
             }
         }
-        if let Some(row) = mute_pad {
+        if let Some(slot) = mute_pad {
             self.edit_drum_rack(track_id, false, |rack| {
-                if let Some(pad) = rack.pad_mut(bank, row) {
+                if let Some(pad) = rack.pad_mut(bank, slot) {
                     pad.muted = !pad.muted;
                 }
             });

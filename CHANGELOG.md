@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 25 December 2026 · Drum kits in the step sequencer, recorded kits and mixed volumes
+
+- The DRUM SEQUENCER has the kit menu next to the bank menu, so you can change kits while you work on a beat. Your steps stay. The menu also lists the drum kits of your installed content packs, here and in the drum rack.
+- The step grid starts with the eight drums of a classic kit: kick, snare, closed hat, open hat, high tom, low tom, crash and ride. A menu next to the bank shows 4 to 16 drums, and Rusty remembers your choice. A drum with steps in the open clip always stays in view, and your own samples come before empty pads.
+- Two recorded kits are built in: Big Rusty Drums and Virtuosity Drums, the same CC0 recordings as on the website, in lossless quality.
+- A kit now loads mixed. Each drum starts at the volume it would have on a miked kit, with hats, ride and small percussion well below the kick and snare, instead of every pad at 100%. The volumes come from the measured loudness of each sound, for the built-in kits and for the kits of the Octal, Phazite and Stargate packs. Double-click a pad's volume to return to its mixed level. Racks in saved projects keep their volumes.
+
 ## 25 December 2026 · Jumping into a stretched clip
 
 - Jumping into a time-stretched clip during Arrangement playback, or to just before one, no longer starts it with a short silence. Rusty gets the clip ready first and keeps playing where it was for that moment, usually well under a tenth of a second. If the computer is too busy to be ready within 0.1 seconds, the jump happens anyway and a short gap can remain.

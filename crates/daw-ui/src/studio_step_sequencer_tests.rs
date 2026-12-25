@@ -9,6 +9,8 @@ fn drum_studio() -> (Studio, egui::Context, u64, u64) {
     let ctx = eg_test_context();
     let mut studio = Studio::with_sample_rate(48_000);
     studio.view = View::Arrangement;
+    // These tests are about steps, so every pad has a row.
+    studio.step_ui.lanes.count = StepDrumCount::ALL_PADS;
     studio.load_native_device(None, DRUM_RACK_BANK);
     let track_id = studio.selected_track.unwrap();
     let clip_id = 77_001;
@@ -697,8 +699,8 @@ fn half_fill_keys_in_the_pad_row_fill_the_clip_and_undo_in_one_step() {
     let none = egui::Modifiers::NONE;
     frame(&ctx, &mut studio, vec![], none);
     let g = studio.step_ui.geometry;
-    let key_y = g.origin.y + 2.5 * g.row_h;
-    // Row 3 (note 38): the ON key, then the OFF key.
+    let key_y = g.cell_center(2, 0).y;
+    // The snare's row (note 38): the ON key, then the OFF key.
     click(&ctx, &mut studio, Pos2::new(g.origin.x - 76.0, key_y), none);
     let on = notes(&studio, clip_id);
     assert_eq!(on.len(), 16, "two bars of 1/16 = 32 steps, half lit");
@@ -1092,7 +1094,7 @@ fn velocity_strip_drag_sets_the_selected_pads_steps_in_one_undo_step() {
     click(&ctx, &mut studio, g.cell_center(0, 0), none);
     click(&ctx, &mut studio, g.cell_center(0, 1), none);
     observe(&mut studio);
-    assert_eq!(studio.step_ui.selected_row, 0);
+    assert_eq!(studio.step_ui.selected_pad, 0);
     let bottom = g.vel_top + STEP_VEL_H;
     let low = Pos2::new(g.cell_center(0, 0).x, bottom - 4.0);
     frame(&ctx, &mut studio, vec![Event::PointerMoved(low)], none);
@@ -1155,7 +1157,7 @@ fn m_key_mutes_the_drum_rack_pad_and_a_pad_click_selects_its_row() {
         Pos2::new(header_right - STEP_HEADER_W + 30.0, g.cell_center(6, 0).y),
         none,
     );
-    assert_eq!(studio.step_ui.selected_row, 6);
+    assert_eq!(studio.step_ui.selected_pad, 6);
     assert!(
         studio.step_ui.audition.is_none(),
         "audition ends when the pointer lifts"
@@ -1341,6 +1343,9 @@ fn step_row_volume_reaches_pad_from_wheel_keys_double_click_and_undo() {
     let (mut studio, ctx, track, _) = drum_studio();
     let none = egui::Modifiers::NONE;
     let shift = egui::Modifiers::SHIFT;
+    let mixed = default_drum_rack().pads[0].gain;
+    studio.edit_drum_rack(track, false, |rack| rack.pads[0].gain = 1.0);
+    observe(&mut studio);
     frame(&ctx, &mut studio, vec![], none);
     let g = studio.step_ui.geometry;
     let pos = Pos2::new(g.origin.x - 132.0, g.cell_center(0, 0).y);
@@ -1421,7 +1426,7 @@ fn step_row_volume_reaches_pad_from_wheel_keys_double_click_and_undo() {
     }
     click(&ctx, &mut studio, pos, none);
     click(&ctx, &mut studio, pos, none);
-    expect(&studio, 1.0);
+    expect(&studio, mixed);
     studio.edit_drum_rack(track, false, |rack| rack.pads[0].gain = 1.50);
     frame(
         &ctx,
@@ -1466,6 +1471,9 @@ fn step_row_volume_wheel_stops_at_its_bounds_and_survives_reopen() {
     }
 }
 
+/// The pad at the bottom of a grid that shows all 16: the second snare.
+const LAST_ROW: usize = 4;
+
 #[test]
 fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
     for height in [420.0, 250.0] {
@@ -1484,7 +1492,7 @@ fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
         };
         draw(&mut studio, vec![]);
         let before = studio.step_ui.geometry.vel_top;
-        let point = studio.step_ui.geometry.cell_center(1, 1);
+        let point = studio.step_ui.geometry.cell_center(0, 1);
         draw(&mut studio, vec![Event::PointerMoved(point)]);
         for _ in 0..7 {
             draw(
@@ -1509,7 +1517,7 @@ fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
             "velocity lane must be fully reachable at {height} px"
         );
         assert!(
-            after.cell_center(15, 0).y > studio.detail_rect.top(),
+            after.cell_center(LAST_ROW, 0).y > studio.detail_rect.top(),
             "last pad remains in reach at {height} px"
         );
     }
@@ -1533,7 +1541,7 @@ fn step_drag_skips_clipped_rows_after_scrolling_and_finishes_on_hidden_release()
     };
 
     draw(&mut studio, vec![]);
-    let point = studio.step_ui.geometry.cell_center(1, 1);
+    let point = studio.step_ui.geometry.cell_center(0, 1);
     draw(&mut studio, vec![Event::PointerMoved(point)]);
     for _ in 0..7 {
         draw(
@@ -1547,8 +1555,8 @@ fn step_drag_skips_clipped_rows_after_scrolling_and_finishes_on_hidden_release()
     }
     draw(&mut studio, vec![]);
     let g = studio.step_ui.geometry;
-    let start = g.cell_center(15, 0);
-    let end = g.cell_center(15, 3);
+    let start = g.cell_center(LAST_ROW, 0);
+    let end = g.cell_center(LAST_ROW, 3);
     let hidden = g.cell_center(0, 4);
     assert!(studio.detail_rect.contains(start));
     assert!(hidden.y < studio.detail_rect.top());
@@ -1565,7 +1573,7 @@ fn step_drag_skips_clipped_rows_after_scrolling_and_finishes_on_hidden_release()
     assert!(studio.step_ui.paint.is_none());
     let painted = notes(&studio, clip);
     assert!(
-        painted.iter().all(|note| note.pitch == 51),
+        painted.iter().all(|note| note.pitch == 40),
         "no edits to the hidden pad"
     );
     assert_eq!(
