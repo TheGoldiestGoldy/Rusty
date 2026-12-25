@@ -162,6 +162,18 @@ pub(super) fn capture_insert(
     runtime: &LivePluginRuntime,
     callback: Option<Duration>,
 ) -> Result<(), String> {
+    capture_insert_with(starts, insert, rate, runtime, callback, true)
+}
+
+/// As `capture_insert`; `second_worker` is that of `capture_running_insert`.
+pub(super) fn capture_insert_with(
+    starts: &mut PluginStarts,
+    insert: &mut ClapLiveInsert,
+    rate: u32,
+    runtime: &LivePluginRuntime,
+    callback: Option<Duration>,
+    second_worker: bool,
+) -> Result<(), String> {
     let at = (runtime.track, insert.uid);
     let unsaved = runtime.unsaved_values();
     // Without a stream too: a parked worker never plays what undo restored.
@@ -175,14 +187,19 @@ pub(super) fn capture_insert(
     let untaken =
         (starts.announced.get(&at) == Some(&true)).then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
-    capture_running_insert(insert, rate, runtime)?;
+    capture_running_insert(insert, rate, runtime, second_worker)?;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
     starts.state_captured(at, &before, &insert.state, &unsaved);
     if taken {
         runtime.values_saved();
-    } else if let Some(untaken) = untaken {
+        return Ok(());
+    }
+    if let Some(untaken) = untaken {
         runtime.values_saved_except(&untaken);
+    }
+    if callback.is_some() && !unsaved.is_empty() {
+        runtime.capture_later();
     }
     Ok(())
 }
@@ -552,7 +569,7 @@ impl Studio {
                     return Ok(());
                 }
                 let moved = runtime.control.with_params(|table| table.dirty);
-                let captured = capture_running_insert(insert, self.sample_rate, runtime);
+                let captured = capture_running_insert(insert, self.sample_rate, runtime, true);
                 if moved == Some(true) {
                     runtime.control.update_params(|table| table.dirty = true);
                 }
