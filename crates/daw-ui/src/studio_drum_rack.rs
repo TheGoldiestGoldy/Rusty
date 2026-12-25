@@ -444,7 +444,8 @@ fn draw_pad_sample_editor(
     let id = ui.make_persistent_id(identity);
     let mut changed = false;
     ui.push_id(id, |ui| {
-        ui.collapsing("sample editor", |ui| {
+        let header = egui::CollapsingHeader::new("sample editor").default_open(true);
+        header.show(ui, |ui| {
             let [fade_in, fade_out] = ui
                 .horizontal(|ui| {
                     changed |= ui.toggle_value(&mut edited.reversed, "reverse").changed();
@@ -671,6 +672,10 @@ pub(super) fn midi_note_name(note: u8) -> String {
 }
 
 // ---------------------------------------------------------- chassis widgets
+
+/// Pads beside the selected pad's knobs.
+const RACK_FACE_WIDTH: f32 = 752.0;
+const PAD_SIDE_WIDTH: f32 = 300.0;
 
 pub(super) const CHASSIS_KEY: Color32 = Color32::from_rgb(245, 244, 240);
 pub(super) const CHASSIS_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
@@ -1309,7 +1314,6 @@ impl Studio {
             ui.weak("native instruments live on midi tracks. select or add a midi track.");
             return;
         }
-        self.native_instrument_automation_menu(ui, track_id);
         if self.native_device_of(track_id).is_some() {
             self.drum_ui.clear_pad_drop_geometry();
             // PNO-1, EPN-1, SYN-1 or FM-1 (studio_native_devices.rs).
@@ -1384,22 +1388,24 @@ impl Studio {
                 self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
             }
         }
-        let mut bank = self.drum_ui.bank;
-        let bank_picked = drum_bank_picker(ui, ("rack-bank", track_id), &mut bank);
+        // The pad's sample, layers and output sit beside the rack when they fit.
+        let area = ui.available_rect_before_wrap();
+        let mut side = (area.width() >= RACK_FACE_WIDTH + PAD_SIDE_WIDTH).then(|| {
+            let left = area.left() + RACK_FACE_WIDTH + BOX_PAD;
+            ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("pad-side")
+                    .max_rect(area.with_min_x(left))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            )
+        });
+        if side.is_some() {
+            ui.set_max_width(RACK_FACE_WIDTH);
+        }
+        let bank = self.drum_ui.bank;
         let offset = bank as usize * DRUM_PADS;
-        if bank != self.drum_ui.bank {
-            self.drum_ui.bank = bank;
-            self.drum_ui.lit_until.fill(0.0);
-            self.drum_ui.seen_hits = self
-                .instrument_key(track_id)
-                .and_then(|key| self.instrument_handles.drum_rack(&key))
-                .map_or([0; DRUM_PADS], |handle| {
-                    std::array::from_fn(|pad| handle.hits(offset + pad))
-                });
-        }
-        if bank_picked {
-            self.note_pad_selection_navigation();
-        }
+        let mut next_bank = bank;
+        let mut bank_picked = false;
         let pads = editable_bank(&rack, bank);
         let now = ui.input(|input| input.time);
         if let Some(handle) = self
@@ -1445,13 +1451,14 @@ impl Studio {
                 let (led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 eg_led(ui.painter(), led.center(), self.drum_ui.lit_until.iter().any(|until| *until > now), EG_EMBER);
                 ui.label(egui::RichText::new("DRUM RACK").font(eg_display(15.0)).color(EG_BONE));
-                ui.label(egui::RichText::new(format!("16 PADS · {loaded:02} LOADED · NATIVE"))
+                ui.label(egui::RichText::new(format!("{loaded:02} OF 16 PADS"))
                     .font(eg_mono(9.0)).color(EG_ASH));
                 ui.add_space(14.0);
                 ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(EG_ASH));
                 let free = !self.audio_take_active();
                 kit_choice = ui.add_enabled_ui(free, |ui| drum_kit_picker(ui, ("drum-kit", track_id),
                     &rack, bank, &pads, self.factory.library.as_deref())).inner;
+                bank_picked = drum_bank_picker(ui, ("rack-bank", track_id), &mut next_bank);
                 // Owner addendum: the live output scope belongs to the rack
                 // header, never to the STEP grid.
                 ui.add_space(10.0);
@@ -1494,7 +1501,7 @@ impl Studio {
                 );
                 let grid_id = ui.id().with(("drum-pad-grid", track_id));
                 self.drum_ui.grid_id = Some(grid_id);
-                let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
+                let clip_rect = to_screen(ui, ui.clip_rect()).intersect(ui.ctx().content_rect());
                 // A real widget so the grid can own keyboard focus; the pads
                 // drawn over it take their own pointer hits first.
                 let grid_response = ui.interact(grid, grid_id, Sense::click());
@@ -1507,8 +1514,9 @@ impl Studio {
                     );
                     let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
                         Sense::click_and_drag());
-                    self.drum_ui.pad_rects[pad] = rect;
-                    let visible = rect.intersect(clip_rect);
+                    let on_screen = to_screen(ui, rect);
+                    self.drum_ui.pad_rects[pad] = on_screen;
+                    let visible = on_screen.intersect(clip_rect);
                     visible_pad_rects[pad] = if visible.is_positive() {
                         visible
                     } else {
@@ -1639,7 +1647,7 @@ impl Studio {
                         detail_height: self.detail_height,
                         detail_rect: self.detail_rect,
                         clip_rect,
-                        layer_id: grid_response.layer_id,
+                        layer_id: ui.layer_id(),
                         visible_pad_rects,
                         #[cfg(test)]
                         test_fixture: false,
@@ -1808,12 +1816,24 @@ impl Studio {
                         }
                     });
                 });
-                self.drum_ui.editor_rect = editor.response.rect;
+                self.drum_ui.editor_rect = to_screen(ui, editor.response.rect);
             });
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR")
-                .font(eg_mono(8.5)).color(EG_ASH));
         });
+
+        if next_bank != bank {
+            self.drum_ui.bank = next_bank;
+            self.drum_ui.lit_until.fill(0.0);
+            self.drum_ui.seen_hits = self
+                .instrument_key(track_id)
+                .and_then(|key| self.instrument_handles.drum_rack(&key))
+                .map_or([0; DRUM_PADS], |handle| {
+                    std::array::from_fn(|pad| handle.hits(next_bank as usize * DRUM_PADS + pad))
+                });
+            ui.ctx().request_repaint();
+        }
+        if bank_picked {
+            self.note_pad_selection_navigation();
+        }
 
         // ---- apply edits.
         if let Some(pad) = select {
@@ -1923,6 +1943,8 @@ impl Studio {
                 replace_pad_sound(rack, bank, pad, sample);
             });
         }
+        let under = &mut *ui;
+        let ui = side.as_mut().unwrap_or(under);
         let pad = &pads[selected];
         if !selected_sample_replaced && pad.audible_sample().is_some() {
             let sample = pad
@@ -1987,7 +2009,10 @@ impl Studio {
         if let Some(choice) = output {
             self.set_drum_pad_output(track_id, bank, selected, choice);
         }
-        if let Some(layers) = edit_pad_layers(ui, track_id, bank, selected, &pads[selected]) {
+        let layers = edit_pad_layers(ui, track_id, bank, selected, &pads[selected]);
+        if layers.is_some() && self.audio_take_active() {
+            self.status = "finish the take before changing pad samples".into();
+        } else if let Some(layers) = layers {
             self.native_samples.retry_failed();
             for layer in layers
                 .iter()

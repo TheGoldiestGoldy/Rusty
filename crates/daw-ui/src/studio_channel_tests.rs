@@ -125,8 +125,8 @@ fn channel_tab_renders_headless_for_0_1_and_4_devices() {
                     }
                 })
                 .unwrap();
-            // Exercise the chain strip rather than the independently scrolling face.
-            let viewport = Pos2::new(750.0, input.y - 35.0);
+            // Over the header row, away from the faces.
+            let viewport = Pos2::new(750.0, input.y);
             let wheel = |delta| {
                 vec![
                     egui::Event::PointerMoved(viewport),
@@ -207,20 +207,9 @@ fn focused_device_grip_reorders_without_moving_an_arrangement_clip_or_switching_
         )
     };
     frame(&mut studio, Vec::new());
-    let output = frame(&mut studio, Vec::new());
-    let grip = output
-        .shapes
-        .iter()
-        .find_map(|clipped| {
-            if let egui::Shape::Text(text) = &clipped.shape
-                && text.galley.text() == "↔"
-            {
-                Some(text.visual_bounding_rect().center())
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    frame(&mut studio, Vec::new());
+    let id = egui::Id::new(("grip", expected[1]));
+    let grip = ctx.data(|data| data.get_temp::<Rect>(id)).unwrap().center();
     let button = |pressed| egui::Event::PointerButton {
         pos: grip,
         button: egui::PointerButton::Primary,

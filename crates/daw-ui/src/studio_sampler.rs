@@ -268,6 +268,10 @@ fn set_sampler_marker(state: &mut SamplerState, marker: SamplerMarker, value: f3
     state.loop_end = state.loop_end.clamp(state.loop_start, state.end);
 }
 
+/// Room for the sample, and for two blocks of six knobs beside it.
+const SAMPLER_WAVE_WIDTH: f32 = 300.0;
+const SAMPLER_KNOBS_WIDTH: f32 = 700.0;
+
 impl Studio {
     pub(super) fn edit_sampler(
         &mut self,
@@ -662,7 +666,7 @@ impl Studio {
         let mut slice = false;
         let mut key_target: Option<u8> = None;
         let mut zone_raw = None;
-        let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
+        let clip_rect = to_screen(ui, ui.clip_rect()).intersect(ui.ctx().content_rect());
         let pass_nr = ui.ctx().cumulative_pass_nr();
         let content_rect = ui.ctx().content_rect();
         let playhead = self
@@ -737,9 +741,14 @@ impl Studio {
                 }
             });
             ui.add_space(6.0);
+            // The sample and its keys, beside the knobs and the zone map.
             ui.horizontal_top(|ui| {
+            let wide = ui.available_width() >= SAMPLER_WAVE_WIDTH + SAMPLER_KNOBS_WIDTH;
+            let wave_width = if wide { ui.available_width() - SAMPLER_KNOBS_WIDTH } else { 300.0 };
+            ui.vertical(|ui| {
+                ui.set_width(wave_width);
                 // ---- waveform with markers.
-                let width = (ui.available_width() - 340.0).clamp(300.0, 560.0);
+                let width = ui.available_width();
                 let (lcd, response) = ui.allocate_exact_size(Vec2::new(width, 142.0), Sense::click_and_drag());
                 let response = response.on_hover_text(
                     "drag the s and e flags to set where playback starts and ends. with loop on, drag the l flags to set the sustain loop.");
@@ -816,11 +825,59 @@ impl Studio {
                 if response.drag_stopped() {
                     self.sampler_ui.dragging = None;
                 }
-                ui.add_space(10.0);
-
+            ui.add_space(6.0);
+            // ---- two-octave keyboard from the root's octave.
+            let base = (edited.root_note / 12).saturating_sub(1) * 12;
+            let whites: [u8; 15] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
+            let width = ui.available_width().min(620.0);
+            let key_width = width / whites.len() as f32;
+            let (area, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+            let painter = ui.painter_at(area);
+            let held = self.sampler_ui.pressed.map(|(_, note)| note);
+            let mut blacks = Vec::new();
+            for (index, semitone) in whites.iter().enumerate() {
+                let note = base.saturating_add(*semitone).min(127);
+                let rect = Rect::from_min_size(Pos2::new(area.left() + index as f32 * key_width, area.top()),
+                    Vec2::new(key_width - 2.0, 30.0));
+                if matches!(semitone % 12, 0 | 2 | 5 | 7 | 9) && *semitone < 24 {
+                    let x = rect.right() + 1.0 - key_width * 0.23;
+                    blacks.push((Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(key_width * 0.46, 17.0)),
+                        note + 1));
+                }
+                painter.rect_filled(rect, 3.0, if held == Some(note) { EG_EMBER.gamma_multiply(0.7) } else { CHASSIS_KEY });
+                painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, CHASSIS_EDGE), egui::StrokeKind::Inside);
+                if note == edited.root_note {
+                    painter.rect_filled(Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, 3.0),
+                        Vec2::new(rect.width(), 3.0)), 0.0, EG_EMBER);
+                }
+                if semitone % 12 == 0 {
+                    painter.text(rect.center_bottom() - Vec2::new(0.0, 7.0), egui::Align2::CENTER_CENTER,
+                        midi_note_name(note), eg_mono(8.5), CHASSIS_DIM);
+                }
+            }
+            for (rect, note) in &blacks {
+                painter.rect_filled(*rect, 2.0, if held == Some(*note) { EG_EMBER } else { EG_CHASSIS_INK });
+            }
+            let response = ui.interact(area, ui.id().with(("sampler-keys", track_id)), Sense::click_and_drag())
+                .on_hover_text("click or drag along the keys to play the sampler. the orange bar marks the root key.");
+            if response.is_pointer_button_down_on()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                key_target = blacks.iter().find(|(rect, _)| rect.contains(pos)).map(|(_, note)| *note)
+                    .or_else(|| {
+                        let index = ((pos.x - area.left()) / key_width).floor();
+                        (0.0..whites.len() as f32).contains(&index)
+                            .then(|| base.saturating_add(whites[index as usize]).min(127))
+                    });
+            }
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
                 // ---- knob rows.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                    ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         let mut root = f32::from(edited.root_note);
                         if chassis_knob(ui, "smp-root", "ROOT", &mut root, 0.0..=127.0, 60.0,
@@ -870,6 +927,8 @@ impl Studio {
                         changed |= chassis_knob(ui, "smp-res", "RES", &mut edited.resonance, 0.0..=1.0, 0.0,
                             |v| format!("{:.0}%", v * 100.0), "filter resonance: a peak at the cutoff.");
                     });
+                    });
+                    ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         let mut filter = f32::from(edited.filter_type as u8);
                         if chassis_knob(ui, "smp-ftype", "FILTER", &mut filter, 0.0..=3.0, 0.0,
@@ -923,53 +982,8 @@ impl Studio {
                             |v| format!("{:.0} ms", v * 1000.0), "filter envelope release.");
                     });
                 });
-            });
-            ui.add_space(6.0);
-            // ---- two-octave keyboard from the root's octave.
-            let base = (edited.root_note / 12).saturating_sub(1) * 12;
-            let whites: [u8; 15] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
-            let width = ui.available_width().min(620.0);
-            let key_width = width / whites.len() as f32;
-            let (area, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
-            let painter = ui.painter_at(area);
-            let held = self.sampler_ui.pressed.map(|(_, note)| note);
-            let mut blacks = Vec::new();
-            for (index, semitone) in whites.iter().enumerate() {
-                let note = base.saturating_add(*semitone).min(127);
-                let rect = Rect::from_min_size(Pos2::new(area.left() + index as f32 * key_width, area.top()),
-                    Vec2::new(key_width - 2.0, 30.0));
-                if matches!(semitone % 12, 0 | 2 | 5 | 7 | 9) && *semitone < 24 {
-                    let x = rect.right() + 1.0 - key_width * 0.23;
-                    blacks.push((Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(key_width * 0.46, 17.0)),
-                        note + 1));
-                }
-                painter.rect_filled(rect, 3.0, if held == Some(note) { EG_EMBER.gamma_multiply(0.7) } else { CHASSIS_KEY });
-                painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, CHASSIS_EDGE), egui::StrokeKind::Inside);
-                if note == edited.root_note {
-                    painter.rect_filled(Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, 3.0),
-                        Vec2::new(rect.width(), 3.0)), 0.0, EG_EMBER);
-                }
-                if semitone % 12 == 0 {
-                    painter.text(rect.center_bottom() - Vec2::new(0.0, 7.0), egui::Align2::CENTER_CENTER,
-                        midi_note_name(note), eg_mono(8.5), CHASSIS_DIM);
-                }
-            }
-            for (rect, note) in &blacks {
-                painter.rect_filled(*rect, 2.0, if held == Some(*note) { EG_EMBER } else { EG_CHASSIS_INK });
-            }
-            let response = ui.interact(area, ui.id().with(("sampler-keys", track_id)), Sense::click_and_drag())
-                .on_hover_text("click or drag along the keys to play the sampler. the orange bar marks the root key.");
-            if response.is_pointer_button_down_on()
-                && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
-            {
-                key_target = blacks.iter().find(|(rect, _)| rect.contains(pos)).map(|(_, note)| *note)
-                    .or_else(|| {
-                        let index = ((pos.x - area.left()) / key_width).floor();
-                        (0.0..whites.len() as f32).contains(&index)
-                            .then(|| base.saturating_add(whites[index as usize]).min(127))
                     });
-            }
-
+                });
             // ---- zone map: keys across, velocity up. ADD ZONES keeps the
             // base sample intact and maps one or more files together.
             ui.add_space(6.0);
@@ -1005,7 +1019,7 @@ impl Studio {
             });
             let map_width = ui.available_width().min(620.0);
             let (map, map_response) =
-                ui.allocate_exact_size(Vec2::new(map_width, 84.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(map_width, 48.0), Sense::click());
             let painter = ui.painter_at(map);
             let x_of = |key: f32| map.left() + (key / 128.0) * map.width();
             let y_of =
@@ -1231,8 +1245,12 @@ impl Studio {
                     rebuild = true;
                 }
             }
+            });
+            });
         });
-        let panel = frame.response.rect;
+        let face = frame.response.rect;
+        let panel = to_screen(ui, face);
+        let zone_raw = zone_raw.map(|zone| to_screen(ui, zone));
         if let Some(instrument_uid) = instrument_uid {
             self.sampler_ui.drop_geometry = Some(SamplerDropGeometry {
                 pass_nr,
@@ -1243,7 +1261,7 @@ impl Studio {
                 detail_height: self.detail_height,
                 detail_rect: self.detail_rect,
                 clip_rect,
-                layer_id: frame.response.layer_id,
+                layer_id: ui.layer_id(),
                 base_rect: panel.intersect(clip_rect),
                 zone_rect: zone_raw.map(|zone| zone.intersect(clip_rect)),
                 #[cfg(test)]
@@ -1254,7 +1272,7 @@ impl Studio {
                 test_fixture: false,
             });
         }
-        if let Some(sample) = library_sample_drop_on(ui, panel) {
+        if let Some(sample) = library_sample_drop_on(ui, face) {
             self.set_sampler_sample(track_id, sample);
         }
         if self.sampler_ui.pressed.map(|(_, note)| note) != key_target {

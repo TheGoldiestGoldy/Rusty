@@ -81,7 +81,7 @@ pub(super) fn draw_convolution(
                 .into_owned()
         },
     );
-    let (stage, _) = ui.allocate_exact_size(Vec2::new(216.0, 44.0), Sense::hover());
+    let (stage, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
     let painter = ui.painter_at(stage);
     eg_lcd_backdrop(&painter, stage);
     painter.text(
@@ -217,7 +217,7 @@ pub(super) fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> 
                 .changed();
         }
     });
-    let (stage, _) = ui.allocate_exact_size(Vec2::new(216.0, 44.0), Sense::hover());
+    let (stage, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
     let painter = ui.painter_at(stage);
     eg_lcd_backdrop(&painter, stage);
     let center = stage.center();
@@ -340,7 +340,7 @@ pub(super) fn draw_spectrum(
     settings: &mut SpectrumSettings,
     reader: Option<&mut AnalysisReader>,
 ) -> bool {
-    let (stage, _) = ui.allocate_exact_size(Vec2::new(216.0, 104.0), Sense::hover());
+    let (stage, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter_at(stage);
     eg_lcd_backdrop(&painter, stage);
     let plot = stage.shrink2(Vec2::new(8.0, 12.0));
@@ -359,7 +359,7 @@ pub(super) fn draw_spectrum(
             draw_spectrum_trace(&painter, plot, bins, rate, (-90.0, 0.0), EG_COBALT);
         }
     }
-    for (position, label) in [(0.01, "30 Hz"), (0.53, "1 kHz"), (0.90, "16 kHz")] {
+    for (position, label) in [(0.05, "30 Hz"), (0.53, "1 kHz"), (0.90, "16 kHz")] {
         painter.text(
             Pos2::new(plot.left() + position * plot.width(), stage.bottom() - 8.0),
             egui::Align2::CENTER_CENTER,
@@ -396,7 +396,7 @@ pub(super) fn draw_spectrum(
 }
 
 pub(super) fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
-    let (stage, _) = ui.allocate_exact_size(Vec2::new(200.0, 94.0), Sense::hover());
+    let (stage, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter_at(stage);
     eg_lcd_backdrop(&painter, stage);
     let center = stage.center();

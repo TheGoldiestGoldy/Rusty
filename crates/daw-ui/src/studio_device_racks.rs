@@ -488,26 +488,26 @@ impl Studio {
         let mut automate = None;
         let mut learn = None;
         let mut structural = None;
-        eg_panel_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let title = if rack.kind == RackKind::Instrument {
-                    "instrument rack"
-                } else {
-                    "rack"
-                };
-                eg_heading(ui, title, eg_display(13.0), EG_PHOSPHOR);
-                if rack.kind == RackKind::Audio {
-                    ungroup = ui
-                        .add_enabled(can_ungroup, egui::Button::new("ungroup"))
-                        .on_disabled_hover_text(
-                            "ungroup requires one unity-gain chain with no mapped controls.",
-                        )
-                        .clicked();
-                }
-                save = ui
-                    .add_enabled(editing, egui::Button::new("save preset…"))
+        device_header(ui, rack.kind == RackKind::Audio, |ui| {
+            let title = if rack.kind == RackKind::Instrument {
+                "instrument rack"
+            } else {
+                "rack"
+            };
+            ui.label(device_title(title));
+            if rack.kind == RackKind::Audio {
+                ungroup = ui
+                    .add_enabled(can_ungroup, egui::Button::new("ungroup"))
+                    .on_disabled_hover_text(
+                        "ungroup requires one unity-gain chain with no mapped controls.",
+                    )
                     .clicked();
-            });
+            }
+            save = ui
+                .add_enabled(editing, egui::Button::new("save preset…"))
+                .clicked();
+        });
+        device_scroll(ui, "controls", |ui| {
             let control_enabled = |param| {
                 controls_enabled
                     && !track.racks.iter().any(|rack| {

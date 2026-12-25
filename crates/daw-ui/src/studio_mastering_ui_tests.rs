@@ -231,7 +231,8 @@ fn clean_finish_cards_share_a_frame_and_keep_names_through_reorder_and_bypass() 
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            egui::CentralPanel::default()
+                .show(ctx, |ui| studio.draw_effect_chain(ui, DEVICE_HEIGHT));
         },
     );
     let mut titles = Vec::new();
@@ -253,8 +254,7 @@ fn clean_finish_cards_share_a_frame_and_keep_names_through_reorder_and_bypass() 
     assert_eq!(names, 3);
     assert_eq!(cards.len(), 3, "{cards:?}");
     for rect in &cards {
-        assert!((rect.width() - FX_CARD_WIDTH).abs() <= 1.0, "{cards:?}");
-        assert!((rect.height() - FX_CARD_HEIGHT).abs() <= 1.0, "{cards:?}");
+        assert!((rect.height() - DEVICE_HEIGHT).abs() <= 1.0, "{cards:?}");
     }
     assert_eq!(studio.project, before);
 }
@@ -299,7 +299,8 @@ fn native_inserts_share_one_frame_even_for_wide_or_long_editors() {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| studio.draw_effect_chain(ui, DEVICE_HEIGHT));
                 },
             );
             let card = frame
@@ -313,11 +314,11 @@ fn native_inserts_share_one_frame_even_for_wide_or_long_editors() {
                 })
                 .unwrap_or_else(|| panic!("missing face for {kind:?}"));
             assert!(
-                (card.width() - FX_CARD_WIDTH).abs() <= 1.0,
+                (card.width() - effect_box_width(kind)).abs() <= 1.0,
                 "{kind:?} {card:?}"
             );
             assert!(
-                (card.height() - FX_CARD_HEIGHT).abs() <= 1.0,
+                (card.height() - DEVICE_HEIGHT).abs() <= 1.0,
                 "{kind:?} {card:?}"
             );
         }

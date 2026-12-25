@@ -120,158 +120,181 @@ pub(super) enum PresetAction {
 /// The card's compact preset and A/B row. Free function so a card may call
 /// it while the project device is mutably borrowed.
 pub(super) fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAction> {
-    let key = info.target.key();
-    let mut action = None;
     if !info.enabled {
         ui.weak("finish the take to change presets or compare a/b.");
         return None;
     }
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("preset")
-                .font(eg_mono(8.5))
-                .color(EG_ASH),
-        );
-        if eg_key(
-            ui,
-            ("preset-prev", key),
-            Vec2::new(18.0, 18.0),
-            "‹",
-            false,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "PREVIOUS PRESET",
-            "load the previous factory or user preset for this device.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Browse(info.target, -1));
-        }
-        let width = (ui.available_width() - 118.0).max(64.0);
-        ui.add_sized(
-            Vec2::new(width, 18.0),
-            egui::Label::new(
-                egui::RichText::new(&info.label)
-                    .font(eg_mono(10.0))
-                    .color(EG_BONE),
-            ),
-        )
-        .on_hover_text(format!(
-            "{} preset. {} means edited settings.",
-            info.kind_label, "CUSTOM"
-        ));
-        if eg_key(
-            ui,
-            ("preset-next", key),
-            Vec2::new(18.0, 18.0),
-            "›",
-            false,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "NEXT PRESET",
-            "load the next factory or user preset for this device.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Browse(info.target, 1));
-        }
-        if eg_key(
-            ui,
-            ("preset-fav", key),
-            Vec2::new(22.0, 18.0),
-            if info.favourite { "★" } else { "☆" },
-            info.favourite,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "FAVOURITE",
-            "mark this preset as a favourite. favourites list first.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Favourite(info.target));
-        }
+    let browse = ui.horizontal(|ui| {
+        let width = (ui.available_width() - 156.0).max(64.0);
+        preset_browse_ui(ui, info, width)
     });
-    ui.horizontal(|ui| {
-        if eg_key(
-            ui,
-            ("preset-save", key),
-            Vec2::new(44.0, 18.0),
-            "SAVE",
-            false,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "SAVE",
-            "save the current settings back to this user preset, or name a new one.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Save(info.target));
-        }
-        if eg_key(
-            ui,
-            ("preset-save-as", key),
-            Vec2::new(58.0, 18.0),
-            "SAVE AS",
-            false,
-            EgKeyStyle::Toggle,
-        )
-        .help("SAVE AS", "save the current settings as a new user preset.")
-        .clicked()
-        {
-            action = Some(PresetAction::SaveAs(info.target));
-        }
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("A/B").font(eg_mono(8.5)).color(EG_ASH));
-        if eg_key(
-            ui,
-            ("preset-a", key),
-            Vec2::new(22.0, 18.0),
-            "A",
-            info.side == daw_core::AbSide::A,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "SIDE A",
-            "switch to comparison side a without rebuilding the graph.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Ab(info.target, daw_core::AbSide::A));
-        }
-        if eg_key(
-            ui,
-            ("preset-b", key),
-            Vec2::new(22.0, 18.0),
-            "B",
-            info.side == daw_core::AbSide::B,
-            EgKeyStyle::Toggle,
-        )
-        .help(
-            "SIDE B",
-            "switch to comparison side b without rebuilding the graph.",
-        )
-        .clicked()
-        {
-            action = Some(PresetAction::Ab(info.target, daw_core::AbSide::B));
-        }
-        if eg_key(
-            ui,
-            ("preset-a-to-b", key),
-            Vec2::new(42.0, 18.0),
-            "A→B",
-            false,
-            EgKeyStyle::Toggle,
-        )
-        .help("COPY A TO B", "copy side a's settings over side b.")
-        .clicked()
-        {
-            action = Some(PresetAction::AbCopy(info.target));
-        }
-    });
+    let compare = ui.horizontal(|ui| preset_compare_ui(ui, info));
+    browse.inner.or(compare.inner)
+}
+
+/// The same keys in one row, for a wide device header.
+pub(super) fn preset_row_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAction> {
+    if !info.enabled {
+        ui.weak("finish the take to change presets or compare a/b.");
+        return None;
+    }
+    let browse = preset_browse_ui(ui, info, 120.0);
+    ui.add_space(6.0);
+    browse.or(preset_compare_ui(ui, info))
+}
+
+fn preset_browse_ui(ui: &mut egui::Ui, info: &PresetStripInfo, width: f32) -> Option<PresetAction> {
+    let key = info.target.key();
+    let mut action = None;
+    ui.label(
+        egui::RichText::new("preset")
+            .font(eg_mono(8.5))
+            .color(EG_ASH),
+    );
+    if eg_key(
+        ui,
+        ("preset-prev", key),
+        Vec2::new(18.0, 18.0),
+        "‹",
+        false,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "PREVIOUS PRESET",
+        "load the previous factory or user preset for this device.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Browse(info.target, -1));
+    }
+    ui.add_sized(
+        Vec2::new(width, 18.0),
+        egui::Label::new(
+            egui::RichText::new(&info.label)
+                .font(eg_mono(10.0))
+                .color(EG_BONE),
+        ),
+    )
+    .on_hover_text(format!(
+        "{} preset. {} means edited settings.",
+        info.kind_label, "CUSTOM"
+    ));
+    if eg_key(
+        ui,
+        ("preset-next", key),
+        Vec2::new(18.0, 18.0),
+        "›",
+        false,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "NEXT PRESET",
+        "load the next factory or user preset for this device.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Browse(info.target, 1));
+    }
+    if eg_key(
+        ui,
+        ("preset-fav", key),
+        Vec2::new(22.0, 18.0),
+        if info.favourite { "★" } else { "☆" },
+        info.favourite,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "FAVOURITE",
+        "mark this preset as a favourite. favourites list first.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Favourite(info.target));
+    }
+
+    action
+}
+
+fn preset_compare_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAction> {
+    let key = info.target.key();
+    let mut action = None;
+    if eg_key(
+        ui,
+        ("preset-save", key),
+        Vec2::new(44.0, 18.0),
+        "SAVE",
+        false,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "SAVE",
+        "save the current settings back to this user preset, or name a new one.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Save(info.target));
+    }
+    if eg_key(
+        ui,
+        ("preset-save-as", key),
+        Vec2::new(58.0, 18.0),
+        "SAVE AS",
+        false,
+        EgKeyStyle::Toggle,
+    )
+    .help("SAVE AS", "save the current settings as a new user preset.")
+    .clicked()
+    {
+        action = Some(PresetAction::SaveAs(info.target));
+    }
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("A/B").font(eg_mono(8.5)).color(EG_ASH));
+    if eg_key(
+        ui,
+        ("preset-a", key),
+        Vec2::new(22.0, 18.0),
+        "A",
+        info.side == daw_core::AbSide::A,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "SIDE A",
+        "switch to comparison side a without rebuilding the graph.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Ab(info.target, daw_core::AbSide::A));
+    }
+    if eg_key(
+        ui,
+        ("preset-b", key),
+        Vec2::new(22.0, 18.0),
+        "B",
+        info.side == daw_core::AbSide::B,
+        EgKeyStyle::Toggle,
+    )
+    .help(
+        "SIDE B",
+        "switch to comparison side b without rebuilding the graph.",
+    )
+    .clicked()
+    {
+        action = Some(PresetAction::Ab(info.target, daw_core::AbSide::B));
+    }
+    if eg_key(
+        ui,
+        ("preset-a-to-b", key),
+        Vec2::new(42.0, 18.0),
+        "A→B",
+        false,
+        EgKeyStyle::Toggle,
+    )
+    .help("COPY A TO B", "copy side a's settings over side b.")
+    .clicked()
+    {
+        action = Some(PresetAction::AbCopy(info.target));
+    }
+
     action
 }
 
@@ -735,14 +758,16 @@ impl Studio {
                     .find(|candidate| candidate.id == track)
                     .and_then(|candidate| candidate.instrument.clone())
                     .ok_or("the track has no instrument")?;
-                let after = self
-                    .project
-                    .track_mut(track)
-                    .and_then(|candidate| candidate.instrument.as_mut())
-                    .ok_or("the track has no instrument")?;
-                daw_core::apply_instrument_preset(after, preset)?;
-                let after = after.clone();
+                let mut after = before.clone();
+                daw_core::apply_instrument_preset(&mut after, preset)?;
                 let structural = instrument_structure_changes(&before, &after);
+                if structural && self.audio_take_active() {
+                    // The running graph could not follow until the take ends.
+                    return Err("finish the take before changing the instrument's sounds".into());
+                }
+                if let Some(track) = self.project.track_mut(track) {
+                    track.instrument = Some(after);
+                }
                 self.push_instrument_values(track);
                 if structural {
                     self.soundfont_rebuild_pending = true;

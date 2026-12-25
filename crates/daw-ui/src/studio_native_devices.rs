@@ -50,6 +50,9 @@ pub(super) struct NativePanelState {
     pub(super) focus: Option<usize>,
 }
 
+/// The display and pages; the knobs and keys sit to their right.
+const NATIVE_LEFT_WIDTH: f32 = 420.0;
+
 impl Studio {
     /// The Rusty native device on `track_id`, if any.
     pub(super) fn native_device_of(
@@ -326,74 +329,103 @@ impl Studio {
                     });
                 });
                 ui.add_space(6.0);
-                let lcd_response =
-                    draw_native_lcd(ui, kind, &values, preset_index, &preset_name, edited, state);
-                if let Some(step) = lcd_response {
-                    let count = kind.presets().len();
-                    let current = preset_index.unwrap_or(0);
-                    load_preset = Some((current + count).wrapping_add_signed(step) % count);
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    for (index, page) in kind.pages().iter().enumerate() {
-                        let label = format!("{} {}", index + 1, page.label);
-                        if eg_key(
+                let gap = ui.spacing().item_spacing.y;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(NATIVE_LEFT_WIDTH);
+                        ui.spacing_mut().item_spacing.y = gap;
+                        let lcd_response = draw_native_lcd(
                             ui,
-                            ("native_page", index),
-                            Vec2::new(78.0, 26.0),
-                            &label,
-                            state.page == index,
-                            EgKeyStyle::Toggle,
-                        )
-                        .on_hover_text(format!("show the {} controls", page.label))
-                        .clicked()
-                        {
-                            state.page = index;
+                            kind,
+                            &values,
+                            preset_index,
+                            &preset_name,
+                            edited,
+                            state,
+                        );
+                        if let Some(step) = lcd_response {
+                            let count = kind.presets().len();
+                            let current = preset_index.unwrap_or(0);
+                            load_preset = Some((current + count).wrapping_add_signed(step) % count);
                         }
-                    }
-                    ui.add_space(10.0);
-                    egui::ComboBox::from_id_salt(("native_preset_menu", track_id))
-                        .width(170.0)
-                        .selected_text(preset_name.as_str())
-                        .show_ui(ui, |ui| {
-                            eg_menu_body(ui);
-                            for (index, preset) in kind.presets().iter().enumerate() {
-                                if ui
-                                    .selectable_label(preset_index == Some(index), preset.name)
-                                    .clicked()
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for (index, page) in kind.pages().iter().enumerate() {
+                                let label = format!("{} {}", index + 1, page.label);
+                                if eg_key(
+                                    ui,
+                                    ("native_page", index),
+                                    Vec2::new(76.0, 26.0),
+                                    &label,
+                                    state.page == index,
+                                    EgKeyStyle::Toggle,
+                                )
+                                .on_hover_text(format!("show the {} controls", page.label))
+                                .clicked()
                                 {
-                                    load_preset = Some(index);
+                                    state.page = index;
                                 }
                             }
-                        })
-                        .response
-                        .on_hover_text(
-                            "factory presets. loading one replaces the current settings",
-                        );
-                });
-                ui.add_space(8.0);
-                let page = kind.pages()[state.page];
-                ui.horizontal(|ui| {
-                    for (slot, &param) in page.params.iter().enumerate() {
-                        let spec = kind.specs()[param];
-                        let reset = preset_index.map_or(kind.presets()[0].values[param], |index| {
-                            kind.presets()[index].values[param]
                         });
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(64.0, 92.0),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
-                                ui.set_width(64.0);
-                                if draw_native_knob(ui, slot, spec, &mut values[param], reset) {
-                                    changed = true;
-                                    state.focus = Some(param);
-                                }
-                            },
-                        );
-                    }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("native_preset_menu", track_id))
+                                .width(170.0)
+                                .selected_text(preset_name.as_str())
+                                .show_ui(ui, |ui| {
+                                    eg_menu_body(ui);
+                                    for (index, preset) in kind.presets().iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                preset_index == Some(index),
+                                                preset.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            load_preset = Some(index);
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "factory presets. loading one replaces the current settings",
+                                );
+                        });
+                    });
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = gap;
+                        let page = kind.pages()[state.page];
+                        ui.horizontal(|ui| {
+                            for (slot, &param) in page.params.iter().enumerate() {
+                                let spec = kind.specs()[param];
+                                let reset = preset_index
+                                    .map_or(kind.presets()[0].values[param], |index| {
+                                        kind.presets()[index].values[param]
+                                    });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(64.0, 92.0),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(64.0);
+                                        if draw_native_knob(
+                                            ui,
+                                            slot,
+                                            spec,
+                                            &mut values[param],
+                                            reset,
+                                        ) {
+                                            changed = true;
+                                            state.focus = Some(param);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        ui.separator();
+                        self.draw_lnf1_keyboard(ui);
+                    });
                 });
-                ui.separator();
-                self.draw_lnf1_keyboard(ui);
             });
         if let Some(index) = load_preset {
             let preset = &kind.presets()[index];

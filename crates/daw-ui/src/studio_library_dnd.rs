@@ -1653,8 +1653,9 @@ pub(super) fn library_drop_hit(ui: &egui::Ui, rect: Rect) -> Option<bool> {
             None => input.pointer.latest_pos().map(|pos| (pos, false)),
         }
     })?;
-    (rect.contains(point)
-        && ui.clip_rect().contains(point)
+    let over = from_screen(ui, point);
+    (rect.contains(over)
+        && ui.clip_rect().contains(over)
         && ctx.layer_id_at(point) == Some(ui.layer_id()))
     .then_some(released)
 }
@@ -2899,7 +2900,11 @@ impl Studio {
             ctx.memory(|memory| {
                 memory
                     .layer_ids()
-                    .filter(|layer| layer.order > egui::Order::Background)
+                    // A tooltip comes and goes with the pointer. It is not a window
+                    // that the user could close.
+                    .filter(|layer| {
+                        layer.order > egui::Order::Background && layer.order != egui::Order::Tooltip
+                    })
                     .filter(|layer| memory.areas().is_visible(layer))
                     .filter_map(|layer| memory.area_rect(layer.id).map(|rect| (layer, rect)))
                     .collect::<Vec<_>>()

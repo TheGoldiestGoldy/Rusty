@@ -2006,15 +2006,10 @@ pub(super) fn eg_value_row(ui: &mut egui::Ui, name: &str, value: &str) -> egui::
     response
 }
 
-/// One size for every card in a device chain (the default voice, a drop
-/// socket), so a chain reads as a row of equal modules.
-pub(super) const EG_CARD_SIZE: Vec2 = Vec2::new(360.0, 64.0);
-
-/// An empty socket in a chain: a dashed outline the size of a device card
-/// and one line. It brightens while a Library row is being dragged.
-pub(super) fn eg_drop_slot(ui: &mut egui::Ui, line: &str) {
-    let width = ui.available_width().clamp(120.0, EG_CARD_SIZE.x);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, EG_CARD_SIZE.y), Sense::hover());
+/// An empty socket in a device strip: a dashed outline the size of a box and
+/// one line. It brightens while a Library row is being dragged.
+pub(super) fn eg_drop_slot(ui: &mut egui::Ui, size: Vec2, line: &str) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }

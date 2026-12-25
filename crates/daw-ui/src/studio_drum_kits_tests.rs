@@ -236,6 +236,8 @@ fn kits_and_pad_sounds_wait_for_every_kind_of_take() {
     studio.factory.library = Some(Arc::new(library(&kit)));
     let dropped = LibraryItem::FactoryKit("pack".into(), 0);
     let menu = KitChoice::Factory(&factory_kits()[1]);
+    let punch = BuiltinInstrument::drum_rack(drum_rack_from_kit(&factory_kits()[1]));
+    let preset = daw_core::instrument_preset(&punch, "Punch");
     let before = serde_json::to_value(&studio.project).unwrap();
     for take in ["audio", "midi", "session"] {
         match take {
@@ -285,6 +287,10 @@ fn kits_and_pad_sounds_wait_for_every_kind_of_take() {
         });
         refused("device", &mut |s| {
             s.load_native_device(Some(track), DRUM_RACK_BANK);
+        });
+        refused("preset", &mut |s| {
+            let target = PresetTarget::Instrument { track };
+            s.status = s.apply_device_preset(target, &preset).unwrap_err();
         });
         // The rack's own CLEAR key.
         refused("clear", &mut |s| {

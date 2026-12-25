@@ -14,6 +14,8 @@ const LNF_INK: Color32 = EG_CHASSIS_INK;
 const LNF_DIM: Color32 = Color32::from_rgb(111, 108, 102);
 const LNF_ORANGE: Color32 = EG_EMBER;
 
+const LNF_DISPLAY_WIDTH: f32 = 448.0;
+
 impl Studio {
     pub(super) fn draw_lnf1_device(&mut self, ui: &mut egui::Ui) {
         let selected = self.selected_track.and_then(|id| {
@@ -106,72 +108,82 @@ impl Studio {
                     });
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let mut acoustic = !electric;
-                    if ui
-                        .selectable_label(acoustic, "a · acoustic")
-                        .help("ACOUSTIC", "play the acoustic piano model.")
-                        .clicked()
-                    {
-                        acoustic = true;
-                        params.set(daw_engine::Lnf1ParamId::Instrument, 0.0);
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_label(!acoustic, "e · electric")
-                        .help("ELECTRIC", "play the electric piano model.")
-                        .clicked()
-                    {
-                        params.set(daw_engine::Lnf1ParamId::Instrument, 1.0);
-                        changed = true;
-                    }
-                    ui.add_space(14.0);
-                    for page in daw_engine::Lnf1Page::ALL {
-                        let label = match page {
-                            daw_engine::Lnf1Page::Tune => "1 tune",
-                            daw_engine::Lnf1Page::Envelope => "2 env",
-                            daw_engine::Lnf1Page::Tone => "3 tone",
-                            daw_engine::Lnf1Page::Fx => "4 fx",
-                            daw_engine::Lnf1Page::Room => "5 room",
-                        };
-                        if ui
-                            .selectable_label(self.lnf1_page == page, label)
-                            .help("PAGE", format!("show the {} controls.", &label[2..]))
-                            .clicked()
-                        {
-                            self.lnf1_page = page;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                draw_lnf1_display(ui, &params, self.lnf1_page);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (slot, param) in self
-                        .lnf1_page
-                        .controls(params.get(daw_engine::Lnf1ParamId::Instrument) >= 0.5)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        ui.vertical_centered(|ui| {
-                            if let Some(id) = param {
-                                let spec = daw_engine::PARAM_SPECS[id.index()];
-                                let mut value = params.get(id);
-                                if draw_lnf1_encoder(ui, slot, spec.name, &mut value, spec) {
-                                    params.set(id, value);
-                                    changed = true;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(LNF_DISPLAY_WIDTH);
+                        ui.horizontal(|ui| {
+                            let mut acoustic = !electric;
+                            if ui
+                                .selectable_label(acoustic, "a · acoustic")
+                                .help("ACOUSTIC", "play the acoustic piano model.")
+                                .clicked()
+                            {
+                                acoustic = true;
+                                params.set(daw_engine::Lnf1ParamId::Instrument, 0.0);
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label(!acoustic, "e · electric")
+                                .help("ELECTRIC", "play the electric piano model.")
+                                .clicked()
+                            {
+                                params.set(daw_engine::Lnf1ParamId::Instrument, 1.0);
+                                changed = true;
+                            }
+                            ui.add_space(14.0);
+                            for page in daw_engine::Lnf1Page::ALL {
+                                let label = match page {
+                                    daw_engine::Lnf1Page::Tune => "1 tune",
+                                    daw_engine::Lnf1Page::Envelope => "2 env",
+                                    daw_engine::Lnf1Page::Tone => "3 tone",
+                                    daw_engine::Lnf1Page::Fx => "4 fx",
+                                    daw_engine::Lnf1Page::Room => "5 room",
+                                };
+                                if ui
+                                    .selectable_label(self.lnf1_page == page, label)
+                                    .help("PAGE", format!("show the {} controls.", &label[2..]))
+                                    .clicked()
+                                {
+                                    self.lnf1_page = page;
                                 }
-                            } else {
-                                draw_lnf1_empty_encoder(ui, slot);
                             }
                         });
-                        if slot != 3 {
-                            ui.add_space(8.0);
-                        }
-                    }
+                        ui.add_space(6.0);
+                        draw_lnf1_display(ui, &params, self.lnf1_page);
+                    });
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            for (slot, param) in self
+                                .lnf1_page
+                                .controls(params.get(daw_engine::Lnf1ParamId::Instrument) >= 0.5)
+                                .into_iter()
+                                .enumerate()
+                            {
+                                let column = egui::Layout::top_down(egui::Align::Center);
+                                ui.allocate_ui_with_layout(Vec2::new(84.0, 96.0), column, |ui| {
+                                    ui.set_width(84.0);
+                                    if let Some(id) = param {
+                                        let spec = daw_engine::PARAM_SPECS[id.index()];
+                                        let mut value = params.get(id);
+                                        if draw_lnf1_encoder(ui, slot, spec.name, &mut value, spec)
+                                        {
+                                            params.set(id, value);
+                                            changed = true;
+                                        }
+                                    } else {
+                                        draw_lnf1_empty_encoder(ui, slot);
+                                    }
+                                });
+                                if slot != 3 {
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        });
+                        ui.separator();
+                        self.draw_lnf1_keyboard(ui);
+                    });
                 });
-                ui.separator();
-                self.draw_lnf1_keyboard(ui);
             });
         if changed {
             if let Some(track) = self.project.track_mut(track_id)
@@ -310,7 +322,7 @@ fn draw_lnf1_display(
     params: &daw_engine::Lnf1Params,
     page: daw_engine::Lnf1Page,
 ) {
-    let width = ui.available_width().min(448.0);
+    let width = ui.available_width().min(LNF_DISPLAY_WIDTH);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 168.0), Sense::hover());
     help_at(
         ui,
