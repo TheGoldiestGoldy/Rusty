@@ -702,6 +702,8 @@ impl Studio {
             }
             Err(_) => {
                 self.history.structural_blocked = true;
+                self.status =
+                    "that edit shares one undo step with the change still in progress.".into();
             }
         }
     }

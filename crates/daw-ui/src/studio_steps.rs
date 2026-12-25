@@ -711,9 +711,7 @@ impl Studio {
             return true;
         }
         if self.piano_lanes.preview_refused {
-            self.error = Some(
-                "retry the waiting note edit in the piano roll, or press esc to cancel it.".into(),
-            );
+            self.error = Some("retry or cancel the waiting note edit first.".into());
             return true;
         }
         false

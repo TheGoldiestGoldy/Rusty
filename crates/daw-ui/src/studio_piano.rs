@@ -252,20 +252,6 @@ impl Studio {
         {
             roll = self.piano_roll(&owner);
         }
-        // Applying to only some of its clips would silently drop the rest.
-        if self.piano_lanes.preview_refused {
-            let open = roll.clip_ids();
-            if !self
-                .piano_lanes
-                .refused_notes
-                .iter()
-                .all(|(id, _)| open.contains(id))
-            {
-                self.error =
-                    Some("select the same clips again to apply the waiting note edit.".into());
-                return Err(());
-            }
-        }
         let edit = if note_matches {
             self.piano_note_drag
                 .as_ref()
@@ -273,12 +259,38 @@ impl Studio {
         } else {
             self.piano_lanes.edit_for_clip(clip_id)
         };
+        let targets = edit.as_ref().map_or_else(Vec::new, PianoEdit::note_ids);
+        let waiting = self.piano_lanes.preview_refused;
+        if waiting && let Some(first) = targets.first() {
+            // Applying only the notes that are shown would silently drop the rest.
+            if !targets.iter().all(|id| roll.notes.contains_key(id)) {
+                self.error = Some(
+                    "select every clip in the waiting note edit and extend any trimmed one, or press esc to cancel it."
+                        .into(),
+                );
+                return Err(());
+            }
+            // Clips the edit leaves alone must not block or discard it.
+            roll.clips
+                .retain(|clip| targets.iter().any(|id| id.clip == clip.id));
+            if !targets.iter().any(|id| id.clip == roll.active) {
+                roll.active = first.clip;
+            }
+        }
         let mut changed = BTreeMap::new();
         if let Some(edit) = edit {
             let mut refused = false;
-            self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
+            let before = self.error.take();
+            let applied =
+                self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
+            // A retry that is rejected for any reason keeps waiting; cancel
+            // is always available.
+            refused |= waiting && !applied && self.error.is_some();
+            if self.error.is_none() {
+                self.error = before;
+            }
             if refused {
-                self.refuse_piano_preview(roll.clip_ids());
+                self.refuse_piano_preview(targets.iter().map(|id| id.clip));
                 return Err(());
             }
         }
@@ -295,6 +307,7 @@ impl Studio {
     /// Keep a preview the history budget refused until retry or cancel.
     fn refuse_piano_preview(&mut self, clips: impl IntoIterator<Item = u64>) {
         if !self.piano_lanes.preview_refused {
+            let clips: BTreeSet<u64> = clips.into_iter().collect();
             self.piano_lanes.refused_notes = clips
                 .into_iter()
                 .filter_map(|id| match &self.piano_clip(id)?.kind {
@@ -314,6 +327,45 @@ impl Studio {
             .map(|drag| drag.id.clip)
             .or_else(|| self.piano_lanes.gesture().map(|&(owner, _)| owner))
             .unwrap_or(active)
+    }
+
+    /// Retry and cancel for a note edit the history budget refused. Shown on
+    /// every editor tab, since the edit holds back note and history changes.
+    pub(super) fn waiting_edit_bar(&mut self, ctx: &egui::Context) {
+        if !self.piano_lanes.preview_refused {
+            return;
+        }
+        let mut retry = false;
+        let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        egui::TopBottomPanel::bottom("waiting_note_edit").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("note edit not applied yet.");
+                retry = ui
+                    .button("retry")
+                    .help("RETRY", "try to apply the waiting note edit again.")
+                    .clicked();
+                cancel |= ui
+                    .button("cancel")
+                    .help("CANCEL", "discard the waiting note edit.")
+                    .clicked();
+            });
+        });
+        if cancel {
+            self.piano_note_drag = None;
+            self.piano_lanes.cancel_gesture();
+            self.piano_lanes.preview_refused = false;
+            ctx.stop_dragging();
+            self.status = "note edit canceled".into();
+        } else if retry {
+            let active = self.selected_clip.unwrap_or_default();
+            if self
+                .finish_piano_gestures(self.piano_preview_owner(active))
+                .is_ok_and(|changed| !changed.is_empty())
+            {
+                self.error = None;
+                self.status = "note edit applied".into();
+            }
+        }
     }
 
     fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
@@ -462,7 +514,9 @@ impl Studio {
     }
 
     pub(super) fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
-        self.piano_selection_has_captured()
+        // A retry writes only the clips in its roll; whatever has been selected
+        // since, such as a recording, is not part of it.
+        (!self.piano_lanes.preview_refused && self.piano_selection_has_captured())
             || self
                 .piano_clip(roll.active)
                 .is_some_and(|clip| clip.session_capture.is_some())
@@ -809,30 +863,6 @@ impl Studio {
     }
 
     pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
-        if self.piano_lanes.preview_refused {
-            let mut retry = false;
-            let mut cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
-            ui.horizontal(|ui| {
-                ui.label("note edit not applied yet.");
-                retry = ui
-                    .button("retry")
-                    .help("RETRY", "try to apply the waiting note edit again.")
-                    .clicked();
-                cancel |= ui
-                    .button("cancel")
-                    .help("CANCEL", "discard the waiting note edit.")
-                    .clicked();
-            });
-            if cancel {
-                self.piano_note_drag = None;
-                self.piano_lanes.cancel_gesture();
-                self.piano_lanes.preview_refused = false;
-                ui.ctx().stop_dragging();
-                self.status = "note edit canceled".into();
-            } else if retry {
-                let _ = self.finish_piano_gestures(self.piano_preview_owner(clip.id));
-            }
-        }
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
         let mut scale = self.piano_scale(clip);

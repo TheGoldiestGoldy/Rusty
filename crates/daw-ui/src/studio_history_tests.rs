@@ -282,6 +282,22 @@ fn clip_duration_predecessor_and_step_stroke_keep_pending_text_separate() {
 }
 
 #[test]
+fn a_structural_edit_that_cannot_be_separated_says_so() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project.tracks[0].name.push_str(" editing");
+    let selected = studio.editor_selection();
+    studio.history.observe(&mut studio.project, selected, true);
+    studio.begin_structural_edit();
+    studio.project.tracks.swap(0, 1);
+    studio.finish_structural_edit();
+    assert!(
+        studio.status.contains("shares one undo step"),
+        "{}",
+        studio.status
+    );
+}
+
+#[test]
 fn dynamics_history_restores_insert_key_lookahead_and_bypass() {
     let mut project = Project::new("Gate history", Tempo::default());
     project.tracks.push(Track::new(1, "Pad", TrackKind::Audio));

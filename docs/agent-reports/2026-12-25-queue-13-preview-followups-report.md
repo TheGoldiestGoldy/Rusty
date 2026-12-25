@@ -21,7 +21,7 @@ No screenshots. The running app was not inspected.
 | Check | Result |
 | --- | --- |
 | Three new tests before the fix | Failed for the expected reasons |
-| `cargo test --workspace --locked`, sound devices hidden, under Xvfb | 3,305 passed, 0 failed |
+| `bwrap --dev-bind / / --tmpfs /dev/snd --tmpfs /run/user/$(id -u) xvfb-run -a cargo test --workspace --locked` | 3,305 passed, 0 failed |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings`; source layout and license checks | Passed |
 | Native gestures, audio, hardware and listening | Not tested |
 
@@ -43,4 +43,4 @@ Branch `codex/q13-preview-followups`. Not installed.
 
 ## 7. Next-agent handoff
 
-See the Queue 13 entries in the 350 handoff. With the owner's approval, `~/.cache/rusty-build/target/debug` was deleted to get back under the storage limit; it rebuilds with `cargo build --workspace`.
+The findings left open here are addressed in `2026-12-25-queue-13-waiting-edit-reach-report.md`. With the owner's approval, `~/.cache/rusty-build/target/debug` was deleted to get back under the storage limit; it rebuilds with `cargo build --workspace`.
