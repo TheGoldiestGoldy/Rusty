@@ -6128,6 +6128,80 @@ fn native_flanger_parallel_compensation_swap_retains_pcm_without_allocating_or_f
     }
 }
 
+/// A full swap queue hands the compensated graph back; offering the same
+/// graph again after the callback has made room must keep the sibling's PCM.
+#[test]
+fn rejected_flanger_compensation_swap_retries_without_a_gap_or_allocating() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+    for rate in [48_000, 96_000] {
+        let frames: Arc<[StereoFrame]> = vec![
+            StereoFrame {
+                left: 0.25,
+                right: 0.125
+            };
+            16_384
+        ]
+        .into();
+        let graph = |through_zero| {
+            let mut builder = GraphBuilder::new(rate);
+            let mut affected = NodeSpec::audio(1, Source::Silence);
+            let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            flanger.beat.flanger.through_zero = through_zero;
+            affected.effects = EffectRack::prepare(&[flanger], rate);
+            builder
+                .add_node(affected)
+                .add_node(NodeSpec::audio(
+                    2,
+                    Source::Samples {
+                        frames: frames.clone(),
+                        start_frame: 0,
+                    },
+                ))
+                .add_node(NodeSpec::master(9));
+            builder.route(1, 9, 1.0);
+            builder.route(2, 9, 1.0);
+            builder.build().unwrap()
+        };
+        let (mut control, mut engine) = create_engine(graph(false));
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 128 * 2];
+        let mut run = |engine: &mut daw_engine::RenderEngine, blocks| {
+            assert_no_alloc(|| {
+                for _ in 0..blocks {
+                    engine.process_interleaved(&mut output, 2);
+                    for frame in output.chunks_exact(2) {
+                        assert_eq!(frame, [0.25, 0.125], "{rate} Hz");
+                    }
+                }
+            });
+        };
+        run(&mut engine, 16);
+        assert!(control.replace_graph_live(graph(true), 1).is_ok());
+        assert!(control.replace_graph_live(graph(false), 2).is_ok());
+        let Err(rejected) = control.replace_graph_live(graph(true), 3) else {
+            panic!("a third waiting graph must be handed back");
+        };
+        // The first is adopted and still fading; the second waits.
+        run(&mut engine, 1);
+        assert!(control.replace_graph_live(*rejected, 3).is_ok());
+        for _ in 0..4 {
+            run(&mut engine, 8);
+            control.collect_retired();
+        }
+        assert!(control.graph_swap_settled());
+        assert_eq!(
+            control
+                .telemetry()
+                .graph_swaps
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "{rate} Hz"
+        );
+    }
+}
+
 #[test]
 fn native_flanger_and_dynamic_worker_latency_adoption_never_allocates() {
     use daw_core::{BuiltinEffect, BuiltinEffectKind};

@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · Tempo wheel outside 20-300 BPM
+
+- On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.
+
 ## 25 December 2026 · A buffer size that does not work is undone
 
 - If the audio output does not open with a new buffer size, or does not offer that size, Rusty now puts your previous size back, reopens the output, resumes playback if it was playing and tells you why. Before, the new size stayed saved and the output stayed closed or ran at another size.

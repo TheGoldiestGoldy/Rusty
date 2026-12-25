@@ -71,7 +71,8 @@ impl TempoWheelPreview {
         let Ok(next) = Tempo::from_bpm(self.rounded_bpm()) else {
             return false;
         };
-        if next == self.original || !self.matches(studio) {
+        // A preview held at a bound must not round the stored tempo.
+        if self.bpm == self.original.bpm() || next == self.original || !self.matches(studio) {
             return false;
         }
         let _ = studio.project.tempo_map.insert(MusicalTime::ZERO, next);
@@ -79,6 +80,17 @@ impl TempoWheelPreview {
         studio.note_recording_plan_changed();
         true
     }
+}
+
+/// 20-300 BPM, widened to hold a tempo that is already outside it, so that a
+/// wheel notch or a drag never moves the tempo against the gesture.
+fn tempo_lcd_bounds(opening: f64) -> (f64, f64) {
+    (opening.min(20.0), opening.max(300.0))
+}
+
+/// The tempo LCD's five characters: one decimal, zero padded.
+pub(super) fn tempo_lcd_text(bpm: f64) -> String {
+    format!("{bpm:5.1}").replace(' ', "0")
 }
 
 impl Studio {
@@ -924,7 +936,7 @@ impl Studio {
                     eg_label(&painter, tempo_rect.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
                         if wheel_preview.is_some() { "opening" } else { "tempo" }, EG_EMBER.gamma_multiply(0.45));
                     eg_dot_matrix(&painter, tempo_rect.left_top() + Vec2::new(10.0, 17.0),
-                        &format!("{bpm:5.1}").replace(' ', "0"), metrics.tempo_pitch, EG_EMBER, true);
+                        &tempo_lcd_text(bpm), metrics.tempo_pitch, EG_EMBER, true);
                     eg_scanlines(&painter, tempo_rect);
                     let tempo_response = ui.interact(tempo_rect, egui::Id::new("tempo_lcd_bpm"),
                         if recording { Sense::hover() } else { Sense::click_and_drag() })
@@ -937,7 +949,8 @@ impl Studio {
                     if wheel.is_finite() && wheel != 0.0 {
                         let pending = wheel_preview.get_or_insert_with(|| TempoWheelPreview::new(self, now));
                         // Preserve sub-step precision across trackpad frames.
-                        pending.bpm = (pending.bpm + wheel).clamp(20.0, 300.0);
+                        let (low, high) = tempo_lcd_bounds(pending.original.bpm());
+                        pending.bpm = (pending.bpm + wheel).clamp(low, high);
                         pending.deadline = now + TEMPO_WHEEL_IDLE;
                         ctx.request_repaint();
                     }
@@ -945,8 +958,9 @@ impl Studio {
                         let fine = ui.input(|i| i.modifiers.shift);
                         let opening = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                             .map_or(120.0, |tempo| tempo.bpm());
+                        let (low, high) = tempo_lcd_bounds(opening);
                         let next = (opening - f64::from(tempo_response.drag_delta().y) * if fine { 0.05 } else { 0.25 })
-                            .clamp(20.0, 300.0);
+                            .clamp(low, high);
                         if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0) {
                             let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
                             self.dirty = true;

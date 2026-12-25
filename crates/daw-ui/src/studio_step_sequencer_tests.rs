@@ -1220,6 +1220,33 @@ fn step_row_volume_reaches_pad_from_wheel_keys_double_click_and_undo() {
 }
 
 #[test]
+fn step_row_volume_wheel_stops_at_its_bounds_and_survives_reopen() {
+    let (mut studio, ctx, track, _) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    frame(&ctx, &mut studio, vec![], none);
+    let g = studio.step_ui.geometry;
+    let pos = Pos2::new(g.origin.x - 132.0, g.cell_center(0, 0).y);
+    let wheel = |delta| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, delta),
+        modifiers: none,
+    };
+    let gain = |project: &daw_core::Project| {
+        let found = project.tracks.iter().find(|t| t.id == track).unwrap();
+        let rack = found.instrument.as_ref().unwrap().drum_rack.as_ref();
+        rack.unwrap().pads[0].gain
+    };
+    frame(&ctx, &mut studio, vec![Event::PointerMoved(pos)], none);
+    for (notches, bound) in [(-1000.0, 0.0), (1000.0, 2.0)] {
+        frame(&ctx, &mut studio, vec![wheel(notches)], none);
+        assert_eq!(gain(&studio.project), bound);
+        let bytes = daw_core::project_to_json(&studio.project, true).unwrap();
+        let loaded = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(gain(&loaded.project), bound);
+    }
+}
+
+#[test]
 fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
     for height in [420.0, 250.0] {
         let (mut studio, ctx, _, _) = drum_studio();
