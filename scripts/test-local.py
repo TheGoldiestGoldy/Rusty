@@ -6,8 +6,9 @@
     python3 scripts/test-local.py -p daw-ui          # one crate
     python3 scripts/test-local.py -p daw-ui -- midi  # only tests named so
 
-It builds once and runs up to three test programs side by side, on a private
-X server and without access to sound devices or the desktop's sound server.
+It builds once and runs up to three test programs side by side when xvfb-run
+can reserve a display, otherwise one at a time. Each uses a private X server
+without access to sound devices or the desktop's sound server.
 Tests with a time limit can miss it under this load, so each failure runs once
 more alone; only a test that fails twice counts. Needs bubblewrap and Xvfb.
 
@@ -22,7 +23,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,7 @@ ENV = {
     "RUSTY_EDITOR_TEST_USE_DISPLAY": "1",
 }
 QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
+AUTO_SERVER_LOCK = threading.Lock()
 
 
 def check_storage():
@@ -64,11 +68,20 @@ def run(program, *arguments):
         # passed, so a shell inside it notes how the program itself ended.
         record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
         # Its own X server: a client that quits must not reset another's.
-        # -d lets the server reserve a free display; -a can pick one twice.
-        command = [*QUIET, "xvfb-run", "-d", *record, executable, *arguments]
-        code = subprocess.run(
-            command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
-        ).returncode
+        # Some wrappers support -d (server-selected display), but Debian's
+        # does not. Use its portable -a option one program at a time in this
+        # runner so parallel starts cannot race over the same display.
+        help_text = subprocess.run(
+            ["xvfb-run", "--help"], cwd=folder, env=ENV, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace"
+        ).stdout
+        reserves_display = re.search(r"(?m)^\s*-d(?=[,\s]|$)", help_text) is not None
+        display_option = "-d" if reserves_display else "-a"
+        command = [*QUIET, "xvfb-run", display_option, *record, executable, *arguments]
+        with nullcontext() if reserves_display else AUTO_SERVER_LOCK:
+            code = subprocess.run(
+                command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
+            ).returncode
         # With nothing noted the program never ran to an end: always a failure.
         code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1
         output.seek(0)
