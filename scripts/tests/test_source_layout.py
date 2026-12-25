@@ -227,5 +227,67 @@ class UnsafeCommentTests(unittest.TestCase):
         self.assertEqual(layout.problems(ROOT), [])
 
 
+class StudioRatchetTests(unittest.TestCase):
+    """`Studio` may lose fields and hand-set `dirty` lines, never gain them."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for name in layout.LONG_FILES:
+            self.write(name, "")
+        for name, count in layout.UNSAFE_UNDOCUMENTED.items():
+            self.write(name, "unsafe { f() }\n" * count)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def studio(self, fields):
+        body = "".join(f"    pub(super) f{index}: HashMap<u8, u8>,\n" for index in range(fields))
+        self.write("crates/daw-ui/src/studio.rs", f"pub struct Studio {{\n{body}}}\n")
+
+    def test_accepts_the_field_limit_and_fewer(self):
+        for fields in (layout.STUDIO_FIELDS, layout.STUDIO_FIELDS - 1):
+            self.studio(fields)
+            self.assertEqual(layout.problems(self.root), [])
+
+    def test_reports_one_field_too_many(self):
+        self.studio(layout.STUDIO_FIELDS + 1)
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(f"{layout.STUDIO_FIELDS + 1} fields", found[0])
+        self.assertIn("its own module", found[0])
+
+    def test_counts_each_field_once(self):
+        self.write(
+            "crates/daw-ui/src/studio.rs",
+            "struct Other {\n    a: u8,\n}\n\npub struct Studio {\n"
+            "    // note: not a field\n    /* b: u8, } */\n    #[cfg(test)]\n    a: u8,\n"
+            "    pub b: Vec<(\n        std::path::PathBuf,\n        u8,\n    )>,\n"
+            "    pub(crate) r#type: [u8; 2],\n}\n\nfn f() {\n    Studio {\n    a: 1,\n    };\n}\n",
+        )
+        self.assertEqual(layout.studio_fields(self.root), 3)
+
+    def test_accepts_the_dirty_limit_outside_tests(self):
+        mark = "    self.dirty = true;\n"
+        self.write("crates/daw-ui/src/a.rs", "fn f() {\n" + mark * layout.STUDIO_DIRTY + "}\n"
+                   "// self.dirty = true\nconst S: &str = \"self.dirty = true\";\n"
+                   f"#[cfg(test)]\nmod tests {{\n    fn t() {{\n{mark}    }}\n}}\n")
+        self.write("crates/daw-ui/src/a_tests.rs", mark)
+        self.write("crates/daw-core/src/c.rs", mark)
+        self.assertEqual(layout.problems(self.root), [])
+
+    def test_reports_one_dirty_line_too_many(self):
+        self.write("crates/daw-ui/src/a.rs", "self.dirty = true;\n" * layout.STUDIO_DIRTY)
+        self.write("crates/daw-ui/src/b.rs", "self.dirty = true;\n")
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(f"{layout.STUDIO_DIRTY + 1} `self.dirty = true`", found[0])
+
+    def test_finds_studio_in_the_real_tree(self):
+        self.assertGreater(layout.studio_fields(ROOT), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
