@@ -124,7 +124,7 @@ fn edit_toggles_a_session_wish_that_is_never_saved() {
     let ctx = eg_test_context();
     let creation = eframe::CreationContext::_new_kittest(ctx);
     let mut studio = Studio::new(&creation, None);
-    studio.plugin_autoload = false;
+    studio.plugin_params.forbid_autoload();
     studio.project.tracks.clear();
     let mut track = Track::new(5, "Bass", TrackKind::Midi);
     track.live_inserts.push(ClapLiveInsert {
@@ -158,7 +158,7 @@ fn opening_another_project_clears_editor_wishes_for_matching_inserts() {
     let ctx = eg_test_context();
     let creation = eframe::CreationContext::_new_kittest(ctx);
     let mut studio = Studio::new(&creation, None);
-    studio.plugin_autoload = false;
+    studio.plugin_params.forbid_autoload();
     let mut project = Project::new("First project", Tempo::default());
     let mut track = Track::new(5, "Bass", TrackKind::Midi);
     track.live_inserts.push(ClapLiveInsert {

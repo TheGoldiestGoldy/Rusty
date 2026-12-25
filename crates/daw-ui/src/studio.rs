@@ -1258,19 +1258,11 @@ pub struct Studio {
     automation_selected: Vec<(u64, usize, usize)>,
     /// Copied automation points, anchored to their earliest tick.
     automation_clipboard: Option<AutomationClipboard>,
-    /// Plug-in parameter cards (studio_plugin_params.rs): each device's own
-    /// search by (track id, insert uid), whether an idle engine may start to
-    /// load a card's parameters (the app does; headless tests do not), and
-    /// the inserts already tried. Session state, never saved.
-    param_search: HashMap<(u64, u64), studio_plugin_params::ParamSearch>,
-    /// "AUTOMATED" key of the parameter cards: list only automated ones.
-    param_automated_only: bool,
-    plugin_autoload: bool,
-    plugin_autoload_tried: HashSet<(u64, usize)>,
+    /// Plug-in parameter cards (studio_plugin_params.rs).
+    plugin_params: studio_plugin_params::PluginParamUi,
     /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
     /// session only, never saved.
     plugin_editors: HashMap<(u64, u64), EditorWish>,
-    last_plugin_touch: HashMap<u64, (u64, u64, u32)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     /// Device presets, A/B comparison and the preset save dialog
@@ -1714,7 +1706,7 @@ impl Studio {
         // selected default template is applied at handoff, and the demo song
         // only opens through its explicit menu entry or --demo.
         let mut studio = Self::with_project(48_000, Self::empty_project());
-        studio.plugin_autoload = true;
+        studio.plugin_params.allow_autoload();
         studio
     }
 
@@ -2176,12 +2168,8 @@ impl Studio {
             automation_reenable: BTreeSet::new(),
             automation_selected: Vec::new(),
             automation_clipboard: None,
-            param_search: HashMap::new(),
-            param_automated_only: false,
-            plugin_autoload: false,
-            plugin_autoload_tried: HashSet::new(),
+            plugin_params: Default::default(),
             plugin_editors: HashMap::new(),
-            last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
             presets: PresetUi::default(),
             mastering: MasteringUi::default(),
@@ -4265,8 +4253,7 @@ impl Studio {
             }
         }
         self.plugin_editors.clear();
-        self.last_plugin_touch.clear();
-        self.param_search.clear();
+        self.plugin_params.reset_for_project();
         self.stop_playback_inner(false);
         // Controller values belong to the replaced performance; the session
         // MPE opt-in itself remains as the Devices help text says.

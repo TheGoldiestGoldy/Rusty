@@ -67,6 +67,72 @@ fn param_list_id(track_id: u64, uid: u64) -> egui::Id {
     egui::Id::new(("plugin-param-list", track_id, uid))
 }
 
+/// What the parameter cards remember between frames. Session state, never saved.
+#[derive(Debug, Default)]
+pub(super) struct PluginParamUi {
+    /// Each device's own search, by (track id, insert uid).
+    search: HashMap<(u64, u64), ParamSearch>,
+    /// "AUTOMATED" key: list only automated parameters.
+    automated_only: bool,
+    /// Whether an idle engine may start to load a card's parameters. The app
+    /// allows it; headless tests do not.
+    autoload: bool,
+    /// The (track id, insert index) cards that already started the engine.
+    autoload_tried: HashSet<(u64, usize)>,
+    /// The parameter moved last on each track: (notice sequence, insert uid,
+    /// parameter id).
+    last_touch: HashMap<u64, (u64, u64, u32)>,
+}
+
+impl PluginParamUi {
+    pub(super) fn allow_autoload(&mut self) {
+        self.autoload = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn forbid_autoload(&mut self) {
+        self.autoload = false;
+    }
+
+    /// Searches and touches name the old project's devices. The "AUTOMATED"
+    /// key and the load attempts belong to the window, so they stay.
+    pub(super) fn reset_for_project(&mut self) {
+        self.last_touch.clear();
+        self.search.clear();
+    }
+
+    /// True once per card, when autoload is allowed.
+    fn take_autoload(&mut self, track_id: u64, index: usize) -> bool {
+        self.autoload && self.autoload_tried.insert((track_id, index))
+    }
+
+    /// Forget the searches of devices that left the project.
+    fn prune_searches(&mut self, tracks: &[Track]) {
+        self.search.retain(|&(track_id, uid), _| {
+            tracks.iter().any(|track| {
+                track.id == track_id && track.live_inserts.iter().any(|insert| insert.uid == uid)
+            })
+        });
+    }
+
+    /// Remember a touch unless a newer one is already known. False for a late
+    /// notice from the same device, which must change nothing.
+    fn note_touch(&mut self, track: u64, sequence: u64, uid: u64, id: u32) -> bool {
+        if let Some(&(previous, previous_uid, _)) = self.last_touch.get(&track)
+            && sequence <= previous
+        {
+            return previous_uid != uid;
+        }
+        self.last_touch.insert(track, (sequence, uid, id));
+        true
+    }
+
+    /// The (insert uid, parameter id) moved last on `track` this session.
+    fn last_touch(&self, track: u64) -> Option<(u64, u32)> {
+        self.last_touch.get(&track).map(|&(_, uid, id)| (uid, id))
+    }
+}
+
 impl Studio {
     /// The worker that runs this insert of the track's own chain.
     pub(super) fn running_flat_insert(
@@ -109,16 +175,6 @@ impl Studio {
         Some(self.project.tracks[at].live_inserts[index].uid)
     }
 
-    /// Forget the searches of devices that left the project.
-    fn prune_param_searches(&mut self) {
-        let tracks = &self.project.tracks;
-        self.param_search.retain(|&(track_id, uid), _| {
-            tracks.iter().any(|track| {
-                track.id == track_id && track.live_inserts.iter().any(|insert| insert.uid == uid)
-            })
-        });
-    }
-
     /// The control handle of a running insert whose worker is alive.
     pub(super) fn plugin_control(&self, track: u64, index: usize) -> Option<LivePluginControl> {
         let runtime = self.running_flat_insert(track, index)?;
@@ -144,7 +200,7 @@ impl Studio {
     /// Poll the worker of each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     pub(super) fn poll_native_plugin_edits(&mut self) {
-        self.prune_param_searches();
+        self.plugin_params.prune_searches(&self.project.tracks);
         let mut touches = Vec::new();
         for track in &self.project.tracks {
             let running = |insert: &ClapLiveInsert| {
@@ -203,15 +259,11 @@ impl Studio {
             .track_mut(track)
             .and_then(|track| track.live_inserts.get_mut(index))
         {
-            if let Some(&(previous, uid, _)) = self.last_plugin_touch.get(&track)
-                && sequence <= previous
+            if !self
+                .plugin_params
+                .note_touch(track, sequence, insert.uid, id)
             {
-                if uid == insert.uid {
-                    return;
-                }
-            } else {
-                self.last_plugin_touch
-                    .insert(track, (sequence, insert.uid, id));
+                return;
             }
             if insert.last_touched != Some(id) {
                 insert.last_touched = Some(id);
@@ -263,7 +315,7 @@ impl Studio {
             // Parameters come from the running plug-in. An idle engine starts
             // once for this card (as a MIDI keyboard would); after that, or
             // when it failed, the key retries.
-            if self.plugin_autoload && self.plugin_autoload_tried.insert((track_id, index)) {
+            if self.plugin_params.take_autoload(track_id, index) {
                 self.start_monitor_driver();
                 ui.ctx().request_repaint();
             } else if eg_key(
@@ -289,12 +341,13 @@ impl Studio {
         };
         let search_key = (track_id, uid);
         let search = self
-            .param_search
+            .plugin_params
+            .search
             .get(&search_key)
             .map(|search| search.text.to_lowercase())
             .unwrap_or_default();
         let automated = self.automated_params(track_id, index);
-        let automated_only = self.param_automated_only;
+        let automated_only = self.plugin_params.automated_only;
         let Some((loaded, total, rows)) = control.with_params(|table| {
             let rows: Vec<usize> = table
                 .params
@@ -321,7 +374,7 @@ impl Studio {
             return;
         }
         let search_id = param_search_id(track_id, uid);
-        let new_device = !self.param_search.contains_key(&search_key);
+        let new_device = !self.plugin_params.search.contains_key(&search_key);
         if new_device {
             // egui may still hold undo text and focus from another project's
             // device with the same ids.
@@ -329,7 +382,7 @@ impl Studio {
             ctx.memory_mut(|memory| memory.surrender_focus(search_id));
         }
         let pass = ctx.cumulative_pass_nr();
-        let field = self.param_search.entry(search_key).or_default();
+        let field = self.plugin_params.search.entry(search_key).or_default();
         // egui drops the focus of a field it does not draw: a closed card, or
         // one waiting for its worker after a reorder. Give it back unless
         // something else took the keyboard meanwhile.
@@ -359,7 +412,7 @@ impl Studio {
                 ("plugin-automated-only", track_id, index),
                 Vec2::new(84.0, 20.0),
                 "AUTOMATED",
-                self.param_automated_only,
+                self.plugin_params.automated_only,
                 EgKeyStyle::Toggle,
             )
             .help(
@@ -368,7 +421,7 @@ impl Studio {
             )
             .clicked()
             {
-                self.param_automated_only = !self.param_automated_only;
+                self.plugin_params.automated_only = !self.plugin_params.automated_only;
             }
             ui.label(
                 egui::RichText::new(format!("{} / {total} PARAMS", rows.len()))
@@ -378,11 +431,11 @@ impl Studio {
         });
         if focused {
             // Only the last field typed in may take the keyboard back.
-            for other in self.param_search.values_mut() {
+            for other in self.plugin_params.search.values_mut() {
                 other.focused = false;
             }
         }
-        if let Some(field) = self.param_search.get_mut(&search_key) {
+        if let Some(field) = self.plugin_params.search.get_mut(&search_key) {
             field.focused = focused;
             field.shown_pass = pass;
         }
@@ -736,7 +789,7 @@ impl Studio {
             .iter()
             .find(|track| track.id == track_id)
             .and_then(|track| {
-                if let Some(&(_, uid, id)) = self.last_plugin_touch.get(&track_id)
+                if let Some((uid, id)) = self.plugin_params.last_touch(track_id)
                     && let Some(index) = track
                         .live_inserts
                         .iter()
@@ -1188,3 +1241,7 @@ mod plugin_automation_tests {
         7
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_params_state_tests.rs"]
+mod plugin_param_state_tests;
