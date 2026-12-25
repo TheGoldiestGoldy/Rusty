@@ -26,6 +26,8 @@ No compiled app was launched and no screenshot was captured. The controls and ro
 | Rust format | `mise x rust@stable -- cargo fmt --all -- --check` | Could not execute: shell tool returned `NOT AVAILABLE`. |
 | Focused regression tests | `mise x rust@stable -- cargo test -p daw-ui --locked --lib pitch_row_zoom_ -- --nocapture` | Could not execute: shell tool returned `NOT AVAILABLE`. The tests were not rerun. |
 | Repository focused validator | `python3 scripts/test-local.py -p daw-ui -- midi` | Could not execute: shell tool returned `NOT AVAILABLE`. |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | Not run |
+| Release | `cargo build --release -p daw-ui` | Not run |
 | App launch/UI | Not run | Not tested; no screenshot. |
 | Audio output | Not run | Not tested; this UI-only change was not listened to. |
 | Regression source inspection | Inspected the relevant editor and regression-test sections | Confirmed the editor code now uses its row-height state for pitch geometry and row-based dragging; this is source inspection, not test evidence. |

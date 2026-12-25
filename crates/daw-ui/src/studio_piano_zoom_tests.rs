@@ -4,7 +4,7 @@ use super::*;
 
 const PIANO_ZOOMED_ROW_H: f32 = PIANO_ROW_H + 4.0;
 
-/// Selected note bodies carry the existing ember fill at the given row height.
+/// Selected note bodies in view carry the existing ember fill at the given row height.
 fn zoomed_selected_note_rects(output: &egui::FullOutput, row_height: f32) -> Vec<Rect> {
     output
         .shapes
@@ -12,7 +12,8 @@ fn zoomed_selected_note_rects(output: &egui::FullOutput, row_height: f32) -> Vec
         .filter_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
                 if rect.fill == EG_EMBER
-                    && (rect.rect.height() - (row_height - 3.0)).abs() < 0.1 =>
+                    && (rect.rect.height() - (row_height - 3.0)).abs() < 0.1
+                    && shape.clip_rect.contains(rect.rect.center()) =>
             {
                 Some(rect.rect)
             }
@@ -118,18 +119,7 @@ fn pitch_zoom_out_at_the_bottom_keeps_the_lowest_notes_in_view() {
     click_at(&mut studio, &ctx, zoom_out);
     prime_editor(&mut studio, &ctx);
     let output = editor_frame(&mut studio, &ctx, vec![]);
-    let visible = output
-        .shapes
-        .iter()
-        .filter(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) => {
-                rect.fill == EG_EMBER
-                    && (rect.rect.height() - (PIANO_ROW_H - 3.0)).abs() < 0.1
-                    && shape.clip_rect.contains(rect.rect.center())
-            }
-            _ => false,
-        })
-        .count();
+    let visible = zoomed_selected_note_rects(&output, PIANO_ROW_H).len();
     assert_eq!(visible, 3, "the low notes stay in view");
 }
 

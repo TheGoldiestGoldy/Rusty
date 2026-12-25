@@ -15,15 +15,15 @@
 
 ## 2. Current state and real screenshots
 
-No screenshot. The controls were exercised by interface tests only.
+The controls were seen working on a private hidden screen. The capture was sent to the owner and is not committed.
 
 ## 3. Verification
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Interface tests | `python3 scripts/test-local.py -p daw-ui` | 1867 passed |
-| Full local gates | format, clippy, layout, licences | Passed; all other tests run by the pull request checks |
-| App launch/UI | not run | Not tested |
+| Full local gates | format, clippy, layout, licences | Passed on `f9e0b5e`. The whole workspace suite passed 3306 of 3306 and `rt_no_alloc` 99 (1 ignored) on `78d31a3`, before the zoom fix | |
+| App launch/UI | debug build on a private hidden screen: new MIDI clip, PITCH + three times | Rows taller, C4 stayed in view, no panic |
 | Audio output | not applicable | Not tested |
 
 ## 4. Known issues and limitations
