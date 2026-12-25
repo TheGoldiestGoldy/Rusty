@@ -88,7 +88,8 @@ impl WarpedLaneClip {
 
     /// Prepares this voice for a seek to `target` and reports whether it can
     /// start there without a gap. Call once per callback until it is ready.
-    pub(in crate::graph) fn prepare_seek(&mut self, target: u64) -> bool {
+    /// With `wrap_near`, a prepared loop entry is kept for the coming wrap.
+    pub(in crate::graph) fn prepare_seek(&mut self, target: u64, wrap_near: bool) -> bool {
         let Some(relative) = self.seek_entry(target) else {
             return true;
         };
@@ -97,8 +98,11 @@ impl WarpedLaneClip {
             return true;
         }
         if !self.seam_targets(relative) {
-            // The last jump may still be playing from the seam buffer.
-            if self.seam_window.is_some() && !self.main_ring_ahead() {
+            // The loop is about to need its entry, or the last jump may still
+            // be playing from the seam buffer.
+            if (wrap_near && self.loop_target.is_some())
+                || (self.seam_window.is_some() && !self.main_ring_ahead())
+            {
                 return false;
             }
             self.seam_window = None;
@@ -314,7 +318,7 @@ mod tests {
         .unwrap();
         voice.prepare_jump_to(2_000);
         wait(|| voice.ready_seam(2_000).is_some());
-        wait(|| voice.prepare_seek(30_000));
+        wait(|| voice.prepare_seek(30_000, false));
         voice.prepare_jump_to(4_000);
         assert!(voice.ready_seam(30_000).is_some(), "the loop took the seam");
 
@@ -332,7 +336,7 @@ mod tests {
         assert_eq!(voice.seam_use, SeamUse::Loop);
 
         // A seek away from the clip gives it back at once.
-        wait(|| voice.prepare_seek(10_000));
+        wait(|| voice.prepare_seek(10_000, false));
         voice.seek_to(500_000);
         assert!(voice.seam_targets(4_000));
     }
@@ -396,7 +400,7 @@ mod tests {
                 };
                 let want = play(&mut build(target));
                 let mut voice = build(0);
-                wait(|| voice.prepare_seek(target));
+                wait(|| voice.prepare_seek(target, false));
                 let steady = lock(&voice.job.work).seam_stream.is_some();
                 assert_eq!(steady, map.is_none() || target != 29_000);
                 voice.seek_to(target);

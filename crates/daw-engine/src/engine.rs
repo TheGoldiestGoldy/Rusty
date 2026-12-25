@@ -1188,6 +1188,8 @@ struct HeldSeek {
     revision: u64,
     /// Engine frame at which the seek happens even if a clip is not ready.
     deadline: u64,
+    /// The deadline has already been moved behind a loop wrap.
+    past_wrap: bool,
 }
 
 pub struct RenderEngine {
@@ -1680,8 +1682,9 @@ impl RenderEngine {
     }
 
     /// Performs the held seek if its clips are ready or it cannot wait longer.
-    fn settle_held_seek(&mut self) {
-        let Some(held) = self.held_seek else {
+    /// `frames` is the length of this callback.
+    fn settle_held_seek(&mut self, frames: u64) {
+        let Some(mut held) = self.held_seek else {
             return;
         };
         let may_wait = self.playing
@@ -1689,8 +1692,26 @@ impl RenderEngine {
             && self.count_in.is_none()
             && self.fading.is_none()
             && self.engine_frame < held.deadline;
-        if !may_wait || self.graph.prepare_warp_seek(held.project_frame) {
+        // The old position keeps playing, so its loop may wrap during the wait.
+        let to_wrap = self
+            .loop_range
+            .and_then(|(_, end)| end.checked_sub(self.project_frame))
+            .filter(|&left| {
+                let callback = frames.max(self.largest_callback as u64);
+                left > 0 && left <= held.deadline.saturating_sub(self.engine_frame) + callback
+            });
+        if !may_wait
+            || self
+                .graph
+                .prepare_warp_seek(held.project_frame, to_wrap.is_some())
+        {
             self.finish_held_seek();
+        } else if let Some(left) = to_wrap
+            && !held.past_wrap
+        {
+            held.past_wrap = true;
+            held.deadline = self.engine_frame + left + self.seek_hold_frames();
+            self.held_seek = Some(held);
         }
     }
 
@@ -1719,7 +1740,7 @@ impl RenderEngine {
         self.chase_pending = true;
     }
 
-    fn drain_inbox(&mut self) {
+    fn drain_inbox(&mut self, frames: u64) {
         // A new graph or clock must find the transport where the user put it.
         if !self.graphs.is_empty() || !self.scene_clocks.is_empty() {
             self.finish_held_seek();
@@ -1764,15 +1785,16 @@ impl RenderEngine {
                     project_frame,
                     revision,
                 } => {
-                    let deadline = self
-                        .held_seek
-                        .map_or(self.engine_frame + self.seek_hold_frames(), |held| {
-                            held.deadline
-                        });
+                    // A newer seek does not get more time than the first.
+                    let (deadline, past_wrap) = self.held_seek.map_or(
+                        (self.engine_frame + self.seek_hold_frames(), false),
+                        |held| (held.deadline, held.past_wrap),
+                    );
                     self.held_seek = Some(HeldSeek {
                         project_frame,
                         revision,
                         deadline,
+                        past_wrap,
                     });
                     continue;
                 }
@@ -1799,7 +1821,7 @@ impl RenderEngine {
                 self.fail_closed_dropped_command(event.command);
             }
         }
-        self.settle_held_seek();
+        self.settle_held_seek(frames);
     }
 
     fn dispatch_session_scene(&mut self) {
@@ -3170,6 +3192,8 @@ impl RenderEngine {
         if self.capture.is_none()
             && let Ok(pending) = self.captures.pop()
         {
+            // Takes and launches bypass the command queue a seek waits in.
+            self.finish_held_seek();
             if !pending.capture.stopped()
                 && let Some((ticket, start_frame, count_in)) = pending.begin
                 && !self.begin_session_recording(ticket, start_frame, count_in, true)
@@ -3284,7 +3308,7 @@ impl RenderEngine {
             data.fill(0.0);
             return;
         }
-        self.drain_inbox();
+        self.drain_inbox((data.len() / channels) as u64);
         // After the inbox, so a graph swapped in just now is covered too.
         if self.largest_callback != 0 {
             self.graph
@@ -3300,7 +3324,8 @@ impl RenderEngine {
                 .telemetry
                 .session_trace_stop_request
                 .swap(0, Ordering::Relaxed);
-            // Apply the already queued Begin or End before sealing the take.
+            // Apply the already queued seek, Begin or End before sealing the take.
+            self.finish_held_seek();
             self.dispatch_due();
             self.apply_command(EngineCommand::Stop);
             self.apply_command(EngineCommand::SetMonitoring(false));
@@ -3314,6 +3339,7 @@ impl RenderEngine {
             let Ok(launch) = self.sessions.pop() else {
                 break;
             };
+            self.finish_held_seek();
             self.graph.queue_session(&launch, self.project_frame);
         }
         let frames = data.len() / channels;

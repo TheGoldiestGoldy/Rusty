@@ -12,11 +12,13 @@
 
 A first version primed twice, once for the seam and once for the main ring. On a busy machine with 8 and 16 voices it reached the limit and left long gaps. The worker now carries on from the seam's stretcher, and unfinished seam work is dropped at the limit.
 
+**Review of 3eb61d8.** Two findings, both reproduced by a failing test first. (1) The waiting seek took the prepared loop entry, so a loop wrap during the wait gave 320 silent frames. When a wrap falls inside the wait, looped clips now keep that entry, and the limit moves once to 100 ms after the wrap. (2) Takes and Session launches do not use the command queue, so they saw the old position and a take was rejected. The seek now happens before either is admitted, and before the Session trace stop, which had the same problem. The test stopped at the take, so the launch and trace-stop checks were not seen failing.
+
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Engine | `crates/daw-engine/src/engine.rs`, `graph.rs` | Held seek | Working in tests |
 | Voice | `graph/warped_clip.rs`, new `graph/warped_clip/seek.rs` | Seek seam, continuation, hand-back to the loop | Working in tests |
-| Tests | `tests/rt_no_alloc/warp_seek.rs`, `seek.rs` | Four tests | Passing |
+| Tests | `tests/rt_no_alloc/warp_seek.rs`, `seek.rs` | Six tests | Passing |
 | Docs | `CHANGELOG.md`, `docs/KNOWN_LIMITATIONS.md` | Updated | Done |
 
 ## 2. Current state and real screenshots
@@ -36,7 +38,7 @@ A temporary probe (release build, real-time pacing, 128-frame blocks, four seeks
 | --- | --- | --- |
 | Rust format, source layout | `cargo fmt --all`, `scripts/check-source-layout.py` | Passed |
 | Engine unit tests | `cargo test -p daw-engine --release --locked --lib` | 647 passed, 0 failed, 11 ignored |
-| Callback allocation | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 95 passed, 0 failed, 1 ignored |
+| Callback allocation | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 97 passed, 0 failed, 1 ignored |
 | Transport and sequencer | the same with `loop_seam`, `sequencer`, `transport_boundaries`, `midi_fx_lifecycle`, `block_ramps` | 38 passed, 0 failed |
 | Clippy | `cargo clippy -p daw-engine --all-targets --locked -- -D warnings` | Passed |
 | Test conditions | Run with `rusty-cargo`, not `test-local.py` | Sound devices were not hidden from these tests |
@@ -45,6 +47,9 @@ A temporary probe (release build, real-time pacing, 128-frame blocks, four seeks
 ## 4. Known issues and limitations
 
 - A gap remains possible when a clip is not ready within 100 ms or another command follows the seek at once. The final version was not measured on a heavily loaded machine.
+- One seam buffer serves both the loop entry and a seek. A seek to just before the loop end can still leave a gap at the wrap, because the entry may not be prepared again in time. Not measured.
+- If the loop is shorter than the wait, its entry is never lent out, so the seek can start with a gap after at most about 200 ms.
+- The probe times above were taken before the review fixes and not repeated.
 - All tracks wait together, so a seek to a stretched clip lands slightly later than before.
 - `EngineCommand::Seek` during playback does not wait. In the interface, Arrangement seeks use the other path.
 - A speed change within 2,048 frames after the target is not crossfaded, and the main stream primes a second time.

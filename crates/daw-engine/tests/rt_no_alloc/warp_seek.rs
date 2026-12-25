@@ -139,3 +139,83 @@ fn a_waiting_seek_is_bounded_and_keeps_command_order() {
     assert!(!engine.playing());
     assert_eq!(engine.project_frame(), 45_000);
 }
+
+/// A seek just before the loop end must not take the prepared loop entry: the
+/// loop wraps while the seek waits, and both have to be seamless.
+#[test]
+fn a_loop_wrap_while_a_seek_waits_leaves_no_gap() {
+    let voice = voice(0);
+    let underruns = voice.underrun_counter();
+    let (mut controller, mut engine) = engine_with(vec![voice]);
+    let mut pcm = [0.0; 256];
+    let mut play = |engine: &mut RenderEngine, pause_ms: u64| {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        std::thread::sleep(Duration::from_millis(pause_ms));
+        engine.project_frame()
+    };
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 10_000,
+            end: 40_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(32_000, 1).unwrap();
+    play(&mut engine, 500);
+    controller.immediate(EngineCommand::Play).unwrap();
+    while play(&mut engine, 10) < 39_000 {}
+    let before = underruns.load(Ordering::Relaxed);
+
+    controller.seek_arrangement(20_000, 2).unwrap();
+    // No pause, so the loop wraps before the clip can be ready at the target.
+    let mut wrapped = false;
+    for _ in 0..9 {
+        wrapped |= (10_000..12_000).contains(&play(&mut engine, 0));
+    }
+    assert!(wrapped, "the loop did not wrap while the seek waited");
+    let mut frame = 0;
+    for _ in 0..60 {
+        frame = play(&mut engine, 10);
+    }
+    assert!((20_000..30_000).contains(&frame), "seek lost: {frame}");
+    assert_eq!(underruns.load(Ordering::Relaxed), before);
+}
+
+/// Takes, Session launches and the trace stop do not travel in the command
+/// queue. They still have to see the position of a seek sent before them.
+#[test]
+fn takes_and_launches_see_the_position_of_a_waiting_seek() {
+    use daw_engine::{session::SessionLaunch, track_capture::TrackCapture};
+
+    let playing_late = || {
+        let (mut controller, mut engine) = engine_with(vec![voice(0)]);
+        controller.seek_arrangement(40_000, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut pcm = [0.0; 256];
+        engine.process_interleaved(&mut pcm, 2);
+        assert_eq!(engine.project_frame(), 40_128);
+        controller.seek_arrangement(1_000, 2).unwrap();
+        (controller, engine, pcm)
+    };
+
+    let (mut controller, mut engine, mut pcm) = playing_late();
+    let (take, _frames, _status) = TrackCapture::new(2, false, 1024);
+    controller
+        .begin_track_capture(take, 1, 1_500, None)
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    let rejected = &controller.telemetry().session_recording_rejected;
+    assert_eq!(rejected.load(Ordering::Acquire), 0, "the take was rejected");
+    assert_eq!(engine.project_frame(), 1_128);
+
+    let (mut controller, mut engine, mut pcm) = playing_late();
+    controller.launch_session(SessionLaunch::new(0)).unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    assert_eq!(engine.project_frame(), 1_128, "the launch came first");
+
+    let (mut controller, mut engine, mut pcm) = playing_late();
+    controller.stop_session_capture(1);
+    assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    assert!(!engine.playing());
+    assert_eq!(engine.project_frame(), 1_000, "the stop came first");
+}

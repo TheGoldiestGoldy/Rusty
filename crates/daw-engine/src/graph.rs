@@ -2499,12 +2499,13 @@ impl AudioGraph {
     }
 
     /// Prepares stretched clips for a seek to `target` and reports whether all
-    /// of them can start there without a gap. Realtime safe.
-    pub(crate) fn prepare_warp_seek(&mut self, target: u64) -> bool {
+    /// of them can start there without a gap. With `wrap_near`, clips keep the
+    /// loop entry they have prepared until the loop has wrapped. Realtime safe.
+    pub(crate) fn prepare_warp_seek(&mut self, target: u64, wrap_near: bool) -> bool {
         let mut ready = true;
         // Ask every voice, so that all of them prepare at the same time.
         for voice in self.warped_voices() {
-            ready &= voice.prepare_seek(target);
+            ready &= voice.prepare_seek(target, wrap_near);
         }
         ready
     }
