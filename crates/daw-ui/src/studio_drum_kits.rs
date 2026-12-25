@@ -92,27 +92,73 @@ pub(super) fn pad_reset_gain(pads: &[DrumPad], slot: usize) -> f32 {
     kit_gains(pads).get(slot).copied().flatten().unwrap_or(1.0)
 }
 
+/// Put another sound on a pad, or none. A pad that still has its place in the
+/// mix moves to the new sound's; a volume the user set stays.
+pub(super) fn replace_pad_sound(
+    rack: &mut DrumRackState,
+    bank: DrumBank,
+    slot: usize,
+    sample: Option<SampleRef>,
+) {
+    let before = editable_bank(rack, bank);
+    let Some(pad) = rack.pad_mut(bank, slot) else {
+        return;
+    };
+    let still_mixed = pad.gain == pad_reset_gain(&before, slot);
+    pad.sample = sample;
+    pad.layers = None;
+    pad.region = None;
+    pad.fade_in_ms = 0;
+    pad.fade_out_ms = 0;
+    pad.reversed = false;
+    if still_mixed {
+        let gain = pad_reset_gain(&editable_bank(rack, bank), slot);
+        if let Some(pad) = rack.pad_mut(bank, slot) {
+            pad.gain = gain;
+        }
+    }
+    if bank == DrumBank::A {
+        rack.kit = None;
+    }
+}
+
 /// The kit name a bank shows. Only bank A stores one; the others are named
-/// when every sound comes from one factory kit.
-fn bank_kit_name(rack: &DrumRackState, bank: DrumBank, pads: &[DrumPad]) -> String {
+/// when their sounds are exactly those of one kit.
+fn bank_kit_name(
+    rack: &DrumRackState,
+    bank: DrumBank,
+    pads: &[DrumPad],
+    library: Option<&ContentLibrary>,
+) -> String {
     if bank == DrumBank::A
         && let Some(kit) = &rack.kit
     {
         return kit.clone();
     }
-    let mut sounds = pads.iter().filter_map(DrumPad::audible_sample).peekable();
-    if sounds.peek().is_none() {
-        return "empty".into();
-    }
-    let kits: BTreeSet<_> = sounds
-        .map(|sample| match sample {
-            SampleRef::Factory { kit, .. } => Some(kit.as_str()),
-            _ => None,
-        })
-        .collect();
-    match kits.first() {
-        Some(Some(kit)) if kits.len() == 1 => (*kit).to_string(),
-        _ => "custom kit".into(),
+    let sounds: Vec<_> = pads.iter().filter_map(DrumPad::audible_sample).collect();
+    let from_factory = |name: &str| {
+        sounds
+            .iter()
+            .all(|sample| matches!(sample, SampleRef::Factory { kit, .. } if kit == name))
+    };
+    let from_pack = |id: &str, kit: &KitDef| {
+        sounds.len() == kit.pads.len()
+            && sounds.iter().all(|sample| {
+                matches!(sample, SampleRef::Content { pack, path }
+                    if pack == id && kit.pads.iter().any(|pad| pad.path == *path))
+            })
+    };
+    match sounds.first() {
+        None => "empty".into(),
+        Some(SampleRef::Factory { kit, .. }) if from_factory(kit) => kit.clone(),
+        Some(SampleRef::Content { pack, .. }) => library
+            .and_then(|library| library.pack(pack))
+            .and_then(|installed| {
+                let mut kits = installed.manifest.kits.iter();
+                kits.find(|kit| from_pack(pack, kit))
+            })
+            .map_or_else(|| "custom kit".into(), |kit| kit.name.clone()),
+        Some(_) => "custom kit".into(),
     }
 }
 
@@ -125,7 +171,7 @@ pub(super) fn drum_kit_picker(
     pads: &[DrumPad],
     library: Option<&ContentLibrary>,
 ) -> Option<KitChoice> {
-    let current = bank_kit_name(rack, bank, pads);
+    let current = bank_kit_name(rack, bank, pads, library);
     let mut chosen = None;
     egui::ComboBox::from_id_salt(id)
         .width(150.0)
@@ -180,7 +226,7 @@ impl Studio {
     /// Put a kit on one bank of a rack. Notes, other banks and pad outputs
     /// stay as they are.
     pub(super) fn load_drum_kit(&mut self, track_id: u64, bank: DrumBank, choice: &KitChoice) {
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing kits".into();
             return;
         }

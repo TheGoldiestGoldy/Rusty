@@ -116,35 +116,46 @@ pub fn sample_level(sample: &SampleRef) -> Option<HitLevel> {
     }
 }
 
+/// How loud a kit's kick can be. The kick and snare carry the beat, so a kit
+/// whose kick or snare would clip gets quieter as a whole and keeps its balance.
+fn kick_lufs(kit: impl Iterator<Item = HitLevel>) -> f32 {
+    kit.filter(|level| matches!(level.role, DrumRole::Kick | DrumRole::Snare))
+        .map(|level| PEAK_CEILING_DB - level.peak_db + level.lufs - level.role.below_kick_db())
+        .fold(KICK_LUFS, f32::min)
+}
+
 /// The mixed gain of each pad in a bank. A pad whose sample was never
 /// measured gets `None` and should keep the gain it has.
+///
+/// A factory voice is always mixed as part of its own kit, so replacing one
+/// drum of a kit does not change where the others belong.
 pub fn kit_gains(pads: &[DrumPad]) -> Vec<Option<f32>> {
-    let levels: Vec<_> = pads
+    let sounds: Vec<_> = pads
         .iter()
         .map(|pad| {
-            pad.sample
-                .as_ref()
-                .filter(|_| pad.layers.is_none())
-                .and_then(sample_level)
+            let sample = pad.sample.as_ref().filter(|_| pad.layers.is_none())?;
+            Some((sample, sample_level(sample)?))
         })
         .collect();
-    // The kick and snare carry the beat, so a kit whose kick or snare would
-    // clip gets quieter as a whole and keeps its balance.
-    let kick_lufs = levels
-        .iter()
-        .flatten()
-        .filter(|level| matches!(level.role, DrumRole::Kick | DrumRole::Snare))
-        .map(|level| PEAK_CEILING_DB - level.peak_db + level.lufs - level.role.below_kick_db())
-        .fold(KICK_LUFS, f32::min);
-    levels
+    let content_kick = kick_lufs(
+        sounds
+            .iter()
+            .flatten()
+            .filter(|(sample, _)| matches!(sample, SampleRef::Content { .. }))
+            .map(|(_, level)| *level),
+    );
+    sounds
         .into_iter()
-        .map(|level| {
-            level.map(|level| {
-                let wanted = kick_lufs + level.role.below_kick_db() - level.lufs;
-                let gain = 10.0_f32.powf(wanted.min(PEAK_CEILING_DB - level.peak_db) / 20.0);
-                // Whole percents: what the pad's volume readout shows.
-                (gain.min(MAX_GAIN) * 100.0).round() / 100.0
-            })
+        .map(|sound| {
+            let (sample, level) = sound?;
+            let kick = match sample {
+                SampleRef::Factory { kit, .. } => kick_lufs(LEVELS.factory[kit].values().copied()),
+                _ => content_kick,
+            };
+            let wanted = kick + level.role.below_kick_db() - level.lufs;
+            let gain = 10.0_f32.powf(wanted.min(PEAK_CEILING_DB - level.peak_db) / 20.0);
+            // Whole percents: what the pad's volume readout shows.
+            Some((gain.min(MAX_GAIN) * 100.0).round() / 100.0)
         })
         .collect()
 }

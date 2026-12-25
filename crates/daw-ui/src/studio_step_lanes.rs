@@ -113,7 +113,8 @@ impl StepLanes {
 }
 
 /// Every pad of the bank, most useful first. Pads with a sound come before
-/// empty ones. Slices of one loop keep their playing order.
+/// empty ones. Kits have the same layout in every bank. Slices of one loop
+/// keep their playing order, and so do a user's own samples past bank A.
 fn drum_order(bank: DrumBank, pads: &[DrumPad]) -> Vec<usize> {
     let mut sounds = pads.iter().filter(|pad| pad.audible_sample().is_some());
     let sliced = sounds.next().is_some_and(|first| {
@@ -122,7 +123,12 @@ fn drum_order(bank: DrumBank, pads: &[DrumPad]) -> Vec<usize> {
             && others.peek().is_some()
             && others.all(|pad| pad.region.is_some() && pad.sample == first.sample)
     });
-    let mut order: Vec<usize> = if bank == DrumBank::A && !sliced && pads.len() == DRUM_PADS {
+    let kit = bank == DrumBank::A
+        || pads
+            .iter()
+            .filter_map(DrumPad::audible_sample)
+            .any(|sample| !matches!(sample, SampleRef::File { .. }));
+    let mut order: Vec<usize> = if kit && !sliced && pads.len() == DRUM_PADS {
         CLASSIC_ORDER.to_vec()
     } else {
         (0..pads.len()).collect()

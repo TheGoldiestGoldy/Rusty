@@ -1917,17 +1917,7 @@ impl Studio {
                 self.native_samples.request(sample);
             }
             self.edit_drum_rack(track_id, true, |rack| {
-                if let Some(slot) = rack.pad_mut(bank, pad) {
-                    slot.sample = sample;
-                    slot.layers = None;
-                    slot.region = None;
-                    slot.fade_in_ms = 0;
-                    slot.fade_out_ms = 0;
-                    slot.reversed = false;
-                }
-                if bank == DrumBank::A {
-                    rack.kit = None;
-                }
+                replace_pad_sound(rack, bank, pad, sample);
             });
         }
         let pad = &pads[selected];

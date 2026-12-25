@@ -2285,16 +2285,8 @@ impl Studio {
                 .drum_rack
                 .get_or_insert_with(DrumRackState::default);
             let kit_changed = target.bank == daw_core::drum_rack::DrumBank::A && rack.kit.is_some();
-            let slot = rack.pad_mut(target.bank, target.pad)?;
-            slot.sample = Some(sample);
-            slot.layers = None;
-            slot.region = None;
-            slot.fade_in_ms = 0;
-            slot.fade_out_ms = 0;
-            slot.reversed = false;
-            if target.bank == daw_core::drum_rack::DrumBank::A {
-                rack.kit = None;
-            }
+            rack.pad_mut(target.bank, target.pad)?;
+            replace_pad_sound(rack, target.bank, target.pad, Some(sample));
             let after_pad = PadSwapPadSnapshot::capture(rack.pad(target.bank, target.pad));
             let mutation = if kit_changed || after_pad != target.expected_pad {
                 PadMutation::Changed

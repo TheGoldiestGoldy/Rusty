@@ -96,6 +96,14 @@ fn own_samples_come_before_empty_pads_and_slices_keep_their_playing_order() {
 }
 
 #[test]
+fn a_kit_on_another_bank_shows_the_same_eight_drums() {
+    let kit = default_drum_rack().pads;
+    let mut lanes = StepLanes::default();
+    let bank_a = lanes.update(1, DrumBank::A, &kit, &[], false).to_vec();
+    assert_eq!(lanes.update(1, DrumBank::C, &kit, &[], false), bank_a);
+}
+
+#[test]
 fn the_drum_count_is_remembered_and_a_damaged_setting_falls_back_to_eight() {
     let dir = std::env::temp_dir().join(format!("rusty-step-drums-{}", std::process::id()));
     let settings = AppSettings::load(Some(dir.clone()));

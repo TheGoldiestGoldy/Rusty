@@ -127,12 +127,121 @@ fn a_kit_on_bank_b_leaves_bank_a_and_pad_outputs_alone() {
     let after = rack(&studio, track);
     assert_eq!((&after.pads, &after.kit), (&before.pads, &before.kit));
     assert_eq!(after.pad_outputs, before.pad_outputs);
-    let pads = editable_bank(&after, DrumBank::B);
-    assert_eq!(pads[0].note, 52);
-    assert_eq!(bank_kit_name(&after, DrumBank::B, &pads), kit.name);
+    let name = |rack: &DrumRackState, library| {
+        let pads = editable_bank(rack, DrumBank::B);
+        assert_eq!(pads[0].note, 52);
+        bank_kit_name(rack, DrumBank::B, &pads, library)
+    };
+    assert_eq!(name(&after, None), kit.name);
+
+    // A pack's kit is named by its sounds, and only while they all belong to it.
+    let pads = [(36, "k.wav"), (42, "h.wav")].map(|(note, path)| daw_core::content::KitPadDef {
+        note,
+        path: path.into(),
+        role: String::new(),
+        choke: None,
+    });
+    let pack_kit = KitDef {
+        name: "Room".into(),
+        pads: pads.to_vec(),
+        mapping: String::new(),
+        preview_role: String::new(),
+    };
+    let library = ContentLibrary {
+        root: PathBuf::new(),
+        packs: vec![daw_core::content::InstalledPack {
+            dir: PathBuf::new(),
+            manifest: daw_core::content::PackManifest {
+                id: "pack".into(),
+                kits: vec![pack_kit.clone()],
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        }],
+        errors: Vec::new(),
+    };
+    studio.load_drum_kit(
+        track,
+        DrumBank::B,
+        &KitChoice::Pack("pack".into(), pack_kit),
+    );
+    let mut loaded = rack(&studio, track);
+    assert_eq!(name(&loaded, Some(&library)), "Room");
+    replace_pad_sound(&mut loaded, DrumBank::B, 0, own_sample());
+    assert_eq!(name(&loaded, Some(&library)), "custom kit");
+
     studio.load_drum_kit(track, DrumBank::B, &KitChoice::Empty);
     let after = rack(&studio, track);
-    let pads = editable_bank(&after, DrumBank::B);
-    assert_eq!(bank_kit_name(&after, DrumBank::B, &pads), "empty");
+    assert_eq!(name(&after, None), "empty");
     assert_eq!(after.pads, before.pads);
+}
+
+fn own_sample() -> Option<SampleRef> {
+    Some(SampleRef::File {
+        path: "own.wav".into(),
+    })
+}
+
+#[test]
+fn a_kit_change_is_one_undo_step() {
+    let (mut studio, _, track) = sequencer();
+    let selection = EditorSelection::default;
+    studio.history = ProjectHistory::new(&studio.project);
+    let before = rack(&studio, track);
+    let steps = studio.history.undo_len();
+    let kit = KitChoice::Factory(&factory_kits()[2]);
+    studio.load_drum_kit(track, DrumBank::A, &kit);
+    studio
+        .history
+        .observe(&mut studio.project, selection(), false);
+    assert_eq!(studio.history.undo_len(), steps + 1);
+    studio.history.undo(&mut studio.project, selection());
+    assert_eq!(rack(&studio, track), before);
+}
+
+#[test]
+fn a_kit_waits_for_every_kind_of_take() {
+    let (mut studio, _, track) = sequencer();
+    let before = rack(&studio, track);
+    studio.session_performance = Some(SessionPerformanceCapture {
+        ticket: 0,
+        telemetry: Arc::default(),
+        graph_swaps: 0,
+        awaiting_fresh_graph: false,
+        interrupted_end: None,
+        tracks: Vec::new(),
+        mix: None,
+        ending: false,
+        return_to_arrangement: false,
+        failure: None,
+    });
+    let kit = KitChoice::Factory(&factory_kits()[1]);
+    studio.load_drum_kit(track, DrumBank::A, &kit);
+    assert_eq!(rack(&studio, track), before);
+    assert_eq!(studio.status, "finish the take before changing kits");
+    studio.session_performance = None;
+    studio.load_drum_kit(track, DrumBank::A, &kit);
+    assert_eq!(rack(&studio, track).kit.as_deref(), Some("Punch Kit"));
+}
+
+#[test]
+fn a_new_sound_on_a_pad_gets_its_own_volume_unless_the_user_set_one() {
+    let mut rack = default_drum_rack();
+    assert!(rack.pads[6].gain < 0.7, "the hat sits low in the mix");
+    let others = |rack: &DrumRackState| {
+        let mut pads = rack.pads.clone();
+        pads.remove(6);
+        pads
+    };
+    let before = others(&rack);
+    replace_pad_sound(&mut rack, DrumBank::A, 6, own_sample());
+    assert_eq!((rack.pads[6].gain, &rack.kit), (1.0, &None));
+    // Another kit's hat goes to its own place in the mix.
+    let dust = drum_rack_from_kit(&factory_kits()[3]).pads[6].clone();
+    replace_pad_sound(&mut rack, DrumBank::A, 6, dust.sample.clone());
+    assert_eq!(rack.pads[6].gain, dust.gain);
+    rack.pads[6].gain = 0.33;
+    replace_pad_sound(&mut rack, DrumBank::A, 6, own_sample());
+    assert_eq!(rack.pads[6].gain, 0.33);
+    assert_eq!(others(&rack), before);
 }
