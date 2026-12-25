@@ -612,7 +612,7 @@ impl Studio {
             self.show_automation_target(ui.ctx(), track_id, target(param));
         }
         if let Some(param) = learn {
-            self.midi_learn = Some(MidiLearnArm {
+            self.midi_map.arm_keeping_conflict(MidiLearnArm {
                 target: MidiTarget::Param(target(param)),
                 edit: None,
                 global: false,

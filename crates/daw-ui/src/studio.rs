@@ -997,20 +997,8 @@ pub struct Studio {
     midi_port_track_flags: BTreeMap<String, Arc<AtomicBool>>,
     /// Last hotplug scan; ports are rescanned once a second.
     midi_last_scan: Option<Instant>,
-    /// The MIDI mappings window (Ctrl+M).
-    midi_mappings_panel: bool,
-    /// A target waiting for the next hardware control.
-    midi_learn: Option<MidiLearnArm>,
-    /// A captured control that collides with an existing mapping; waits for
-    /// an explicit replace / add alongside / cancel choice.
-    midi_learn_conflict: Option<MidiLearnConflict>,
-    /// Description of the most recently captured control, shown in the
-    /// mappings panel as confirmation of source and destination.
-    midi_learn_confirmed: Option<String>,
-    /// Pickup/button state per mapping ((global, index)).
-    midi_mapping_states: HashMap<(bool, usize), MidiMappingState>,
-    /// App-level transport mappings, shared by every project.
-    midi_global_mappings: Vec<MidiMapping>,
+    /// MIDI learn, the mappings window and app-level mappings.
+    midi_map: MidiMapState,
     /// Computer keyboard as a MIDI port (K): the A-K row plays notes, Z/X
     /// shifts the octave and C/V sets velocity.
     computer_keyboard: bool,
@@ -1877,7 +1865,7 @@ impl Studio {
             .unwrap_or_default();
         let next_id = project.next_object_id().unwrap();
         let midi_ports = load_midi_ports(settings.config_dir.as_deref());
-        let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
+        let midi_map = MidiMapState::load(settings.config_dir.as_deref());
         let computer_keys = ComputerKeyboardPrefs::load(settings.config_dir.as_deref());
         // An empty project selects nothing; a populated one starts on its
         // first track and clip.
@@ -2014,12 +2002,7 @@ impl Studio {
             midi_port_targets: BTreeMap::new(),
             midi_port_track_flags: BTreeMap::new(),
             midi_last_scan: None,
-            midi_mappings_panel: false,
-            midi_learn: None,
-            midi_learn_conflict: None,
-            midi_learn_confirmed: None,
-            midi_mapping_states: HashMap::new(),
-            midi_global_mappings,
+            midi_map,
             computer_keyboard: computer_keys.enabled,
             computer_keyboard_held: HashMap::new(),
             computer_key_map: computer_keys.layout,
@@ -6588,7 +6571,7 @@ impl Studio {
         flush_pending_media_retirements();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
-        self.midi_learn_shortcut(ctx);
+        self.midi_map.learn_shortcut(ctx);
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters.needs_repaint() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
