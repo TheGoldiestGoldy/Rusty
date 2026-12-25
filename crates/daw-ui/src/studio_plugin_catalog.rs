@@ -155,9 +155,13 @@ impl PluginCatalog {
     }
 
     /// The answer of the offline render, once. A worker that ends without an
-    /// answer stays pending.
+    /// answer is a failed render.
     pub(super) fn take_finished_render(&mut self) -> Option<Result<PathBuf, String>> {
-        let done = self.render_job.as_ref()?.try_recv().ok()?;
+        let done = match self.render_job.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("plug-in render stopped.".into()),
+        };
         self.render_job = None;
         Some(done)
     }

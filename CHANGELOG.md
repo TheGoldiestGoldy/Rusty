@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · A plug-in render that stops without answering
+
+- If an offline plug-in render ended without reporting a result, Rusty kept waiting for it and refused every further render. Rusty now says that the render failed, leaves your clips as they were and lets you render again.
+
 ## 25 December 2026 · Rendering a clip through an LV2 plug-in is repeatable
 
 - Some LV2 plug-ins do slow work, such as loading a file, in the background. When you rendered a clip through one, the result could arrive at a different place each time, or too late to be heard. Rusty now waits for that work before it renders the next block.
