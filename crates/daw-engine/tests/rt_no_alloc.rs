@@ -6294,3 +6294,6 @@ fn native_flanger_and_dynamic_worker_latency_adoption_never_allocates() {
     );
     assert_eq!(worker.missed_blocks(), 0);
 }
+
+#[path = "rt_no_alloc/warp_seek.rs"]
+mod warp_seek;

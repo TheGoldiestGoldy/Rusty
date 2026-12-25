@@ -1178,6 +1178,18 @@ impl MasterMonitor {
     }
 }
 
+/// Longest wait for stretched clips at a seek target, in milliseconds.
+const SEEK_HOLD_MS: u64 = 100;
+
+/// An Arrangement seek that has been received but not performed.
+#[derive(Clone, Copy)]
+struct HeldSeek {
+    project_frame: u64,
+    revision: u64,
+    /// Engine frame at which the seek happens even if a clip is not ready.
+    deadline: u64,
+}
+
 pub struct RenderEngine {
     graph: Box<AudioGraph>,
     /// Longest device callback seen on this stream, 0 away from a device.
@@ -1219,6 +1231,8 @@ pub struct RenderEngine {
     monitoring: bool,
     arrangement_origin: (u64, u64),
     arrangement_seek_revision: u64,
+    /// A seek waiting for the stretched clips at its target.
+    held_seek: Option<HeldSeek>,
     /// `(start, end)` while the Arrangement loop is enabled.
     loop_range: Option<(u64, u64)>,
     timeline_frame: u64,
@@ -1366,6 +1380,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         monitoring: false,
         arrangement_origin: (0, 0),
         arrangement_seek_revision: 0,
+        held_seek: None,
         fading: None,
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
@@ -1659,7 +1674,56 @@ impl RenderEngine {
         }
     }
 
+    /// Longest a seek waits for stretched clips before it happens anyway.
+    fn seek_hold_frames(&self) -> u64 {
+        u64::from(self.graph.sample_rate()) * SEEK_HOLD_MS / 1000
+    }
+
+    /// Performs the held seek if its clips are ready or it cannot wait longer.
+    fn settle_held_seek(&mut self) {
+        let Some(held) = self.held_seek else {
+            return;
+        };
+        let may_wait = self.playing
+            && !self.recording()
+            && self.count_in.is_none()
+            && self.fading.is_none()
+            && self.engine_frame < held.deadline;
+        if !may_wait || self.graph.prepare_warp_seek(held.project_frame) {
+            self.finish_held_seek();
+        }
+    }
+
+    fn finish_held_seek(&mut self) {
+        let Some(held) = self.held_seek.take() else {
+            return;
+        };
+        self.invalidate_session_trace();
+        // Compact in place; never allocate or drop heap objects in the callback.
+        let mut keep = 0;
+        for index in 0..self.pending_len {
+            if self.pending[index].is_some_and(|pending| !pending.arrangement) {
+                self.pending[keep] = self.pending[index];
+                keep += 1;
+            }
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+        self.mark_transport_cut();
+        self.graph.reset();
+        self.graph.warp_seek_to(held.project_frame);
+        self.project_frame = held.project_frame;
+        self.timeline_frame = held.project_frame;
+        self.arrangement_origin = (self.engine_frame, held.project_frame);
+        self.arrangement_seek_revision = held.revision;
+        self.chase_pending = true;
+    }
+
     fn drain_inbox(&mut self) {
+        // A new graph or clock must find the transport where the user put it.
+        if !self.graphs.is_empty() || !self.scene_clocks.is_empty() {
+            self.finish_held_seek();
+        }
         self.adopt_replacement_graph();
         self.adopt_replacement_sequencer();
         self.drain_recovery();
@@ -1668,6 +1732,10 @@ impl RenderEngine {
             if epoch < self.epoch {
                 // Written for a graph that has since been replaced.
                 continue;
+            }
+            // Later commands act on the new position. A newer seek replaces it.
+            if !matches!(queued, QueuedCommand::SeekArrangement { .. }) {
+                self.finish_held_seek();
             }
             let (event, arrangement) = match queued {
                 QueuedCommand::Engine(ScheduledCommand {
@@ -1696,24 +1764,16 @@ impl RenderEngine {
                     project_frame,
                     revision,
                 } => {
-                    self.invalidate_session_trace();
-                    // Compact in place; never allocate or drop heap objects in the callback.
-                    let mut keep = 0;
-                    for index in 0..self.pending_len {
-                        if self.pending[index].is_some_and(|pending| !pending.arrangement) {
-                            self.pending[keep] = self.pending[index];
-                            keep += 1;
-                        }
-                    }
-                    self.pending[keep..self.pending_len].fill(None);
-                    self.pending_len = keep;
-                    self.mark_transport_cut();
-                    self.graph.reset();
-                    self.project_frame = project_frame;
-                    self.timeline_frame = project_frame;
-                    self.arrangement_origin = (self.engine_frame, project_frame);
-                    self.arrangement_seek_revision = revision;
-                    self.chase_pending = true;
+                    let deadline = self
+                        .held_seek
+                        .map_or(self.engine_frame + self.seek_hold_frames(), |held| {
+                            held.deadline
+                        });
+                    self.held_seek = Some(HeldSeek {
+                        project_frame,
+                        revision,
+                        deadline,
+                    });
                     continue;
                 }
             };
@@ -1739,6 +1799,7 @@ impl RenderEngine {
                 self.fail_closed_dropped_command(event.command);
             }
         }
+        self.settle_held_seek();
     }
 
     fn dispatch_session_scene(&mut self) {
@@ -2284,6 +2345,7 @@ impl RenderEngine {
                 self.project_frame = project_frame;
                 self.timeline_frame = project_frame;
                 self.graph.reset();
+                self.graph.warp_seek_to(project_frame);
                 self.chase_pending = true;
             }
             EngineCommand::SetGain { node, gain } => {
