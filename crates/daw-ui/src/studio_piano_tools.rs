@@ -536,13 +536,7 @@ impl Studio {
             }
         }
         if changed {
-            for (id, duration_changed) in affected {
-                self.history
-                    .pending_piano_notes
-                    .entry(id)
-                    .and_modify(|previous| *previous |= duration_changed)
-                    .or_insert(duration_changed);
-            }
+            self.history.note_piano_edit(affected);
             self.piano_note_owned = true;
             if update_selection {
                 self.piano_selected = selection.first().copied();

@@ -192,6 +192,42 @@ fn precision_dense_preview_checks_each_owner_once() {
 }
 
 #[test]
+fn step_boundary_does_not_commit_unrelated_pending_piano_edit() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    let selection = studio.editor_selection();
+    studio.project.tracks[0].name.push_str(" editing");
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    for id in [FIRST, SECOND] {
+        let roll = open_roll(&studio);
+        assert!(
+            studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70 + id.clip as u8)]),)
+        );
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+    }
+    let edited = studio.project.clone();
+    studio.finish_conflicting_note_gestures(SECOND.clip);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 100);
+    assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 74);
+    assert_eq!(studio.project.tracks[0].name, original.tracks[0].name);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
 fn pending_multi_clip_piano_edit_keeps_growth_in_one_history_entry() {
     let mut studio = studio_with_open_clips();
     for track in studio.project.tracks.iter_mut().take(2) {
