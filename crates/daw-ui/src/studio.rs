@@ -156,6 +156,9 @@ use studio_live_params::*;
 #[path = "studio_device_racks.rs"]
 mod studio_device_racks;
 use studio_device_racks::*;
+#[path = "studio_device_strip.rs"]
+mod studio_device_strip;
+use studio_device_strip::*;
 
 #[path = "studio_rack_editor.rs"]
 mod studio_rack_editor;
@@ -4610,6 +4613,7 @@ impl Studio {
                             Detail::Channel => {
                                 ui.separator();
                                 self.device_track_selector(ui);
+                                self.channel_strip_tools(ui);
                             }
                             Detail::Clip | Detail::DrumSequencer => {
                                 if let Some((track, _)) = self.selected_clip_pair() {
@@ -5030,7 +5034,7 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
-        self.midi_fx_editor.preview_visible = false;
+        self.midi_fx_editor.begin_frame(&self.project);
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
             self.warm_output_once();
@@ -5362,9 +5366,7 @@ impl Studio {
         {
             self.stop_audition_note(note);
         }
-        if !self.midi_fx_editor.preview_visible {
-            self.midi_fx_editor.preview_started = None;
-        }
+        self.midi_fx_editor.stop_hidden_previews();
         self.finish_hover_help(ctx);
         if self.view != View::Arrangement
             || self.arrangement_selection.last().copied() != self.selected_clip

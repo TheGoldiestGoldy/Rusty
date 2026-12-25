@@ -324,22 +324,23 @@ pub(super) fn percent(v: f32) -> String {
 
 /// Small LCD with a big and a small line of dot-matrix text.
 fn beat_fx_lcd(ui: &mut egui::Ui, big: &str, small: &str) {
-    let (lcd, _) = ui.allocate_exact_size(Vec2::new(110.0, 58.0), Sense::hover());
+    let size = Vec2::new(ui.available_width(), 72.0);
+    let (lcd, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(lcd);
     eg_lcd_backdrop(&painter, lcd);
     eg_dot_matrix(
         &painter,
         lcd.left_top() + Vec2::new(10.0, 10.0),
         big,
-        2.4,
+        3.2,
         EG_EMBER,
         true,
     );
     eg_dot_matrix(
         &painter,
-        lcd.left_top() + Vec2::new(10.0, 38.0),
+        lcd.left_top() + Vec2::new(10.0, 46.0),
         small,
-        1.6,
+        2.0,
         EG_EMBER_HI,
         false,
     );
@@ -348,7 +349,8 @@ fn beat_fx_lcd(ui: &mut egui::Ui, big: &str, small: &str) {
 
 /// FILTER response curve on the LCD backdrop.
 fn filter_curve_lcd(ui: &mut egui::Ui, beat: &daw_core::BeatFxParams, rate: u32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 58.0), Sense::hover());
+    let size = Vec2::new(ui.available_width(), 78.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
     eg_lcd_backdrop(&painter, rect);
     let plot = rect.shrink2(Vec2::new(6.0, 6.0));
@@ -398,9 +400,9 @@ pub(super) fn draw_beat_fx(
             } else {
                 beat.delay_sync.label().to_owned()
             };
+            beat_fx_lcd(ui, &time, &format!("FB {:.0}", beat.feedback * 100.0));
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                beat_fx_lcd(ui, &time, &format!("FB {:.0}", beat.feedback * 100.0));
-                ui.add_space(4.0);
                 changed |= eg_choice_knob(
                     ui,
                     key("dly-sync"),
@@ -479,10 +481,10 @@ pub(super) fn draw_beat_fx(
         }
         BuiltinEffectKind::Filter => {
             let beat = &mut effect.beat;
-            ui.horizontal(|ui| {
-                filter_curve_lcd(ui, beat, sample_rate);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
+            filter_curve_lcd(ui, beat, sample_rate);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
                     changed |= eg_choice_keys(
                         ui,
                         key("flt-mode"),
@@ -492,25 +494,25 @@ pub(super) fn draw_beat_fx(
                         "MODE",
                         "low-pass, high-pass, band-pass or notch.",
                     );
-                    ui.horizontal(|ui| {
-                        changed |= eg_flag_key(
-                            ui,
-                            key("flt-24"),
-                            "24 DB",
-                            &mut beat.slope_24,
-                            "SLOPE",
-                            "on: steep 24 dB per octave. off: gentle 12 dB.",
-                        );
-                        changed |= eg_choice_keys(
-                            ui,
-                            key("flt-shape"),
-                            &LfoShape::ALL,
-                            &mut beat.lfo_shape,
-                            LfoShape::label,
-                            "LFO SHAPE",
-                            "waveform that moves the cutoff.",
-                        );
-                    });
+                });
+                ui.horizontal(|ui| {
+                    changed |= eg_flag_key(
+                        ui,
+                        key("flt-24"),
+                        "24 DB",
+                        &mut beat.slope_24,
+                        "SLOPE",
+                        "on: steep 24 dB per octave. off: gentle 12 dB.",
+                    );
+                    changed |= eg_choice_keys(
+                        ui,
+                        key("flt-shape"),
+                        &LfoShape::ALL,
+                        &mut beat.lfo_shape,
+                        LfoShape::label,
+                        "LFO SHAPE",
+                        "waveform that moves the cutoff.",
+                    );
                 });
             });
             ui.horizontal(|ui| {
@@ -580,13 +582,10 @@ pub(super) fn draw_beat_fx(
         }
         BuiltinEffectKind::Saturator => {
             let beat = &mut effect.beat;
+            let drive = format!("+{:.0} DB", beat.sat_drive_db);
+            beat_fx_lcd(ui, beat.sat_curve.label(), &drive);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                beat_fx_lcd(
-                    ui,
-                    beat.sat_curve.label(),
-                    &format!("+{:.0} DB", beat.sat_drive_db),
-                );
-                ui.add_space(4.0);
                 changed |= eg_choice_keys(
                     ui,
                     key("sat-curve"),
@@ -681,7 +680,7 @@ pub(super) fn draw_beat_fx(
         BuiltinEffectKind::Chorus => {
             let chorus = &mut effect.beat.chorus;
             let defaults_chorus = &d.chorus;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 changed |= eg_choice_knob(
                     ui,
                     key("chorus-sync"),
@@ -734,6 +733,9 @@ pub(super) fn draw_beat_fx(
                     percent,
                     "phase offset between left and right.",
                 );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-feedback"),

@@ -1714,6 +1714,15 @@ fn alt_drag_bends_the_outgoing_segment_without_moving_points() {
     assert!(studio.automation_drag.is_none());
 }
 
+fn legend_center(output: &egui::FullOutput, legend: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == legend => {
+            Some(text.pos + text.galley.size() * 0.5)
+        }
+        _ => None,
+    })
+}
+
 #[test]
 fn native_effect_cards_author_resonance_and_wet_lanes() {
     let ctx = eg_test_context();
@@ -1767,26 +1776,20 @@ fn native_effect_cards_author_resonance_and_wet_lanes() {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| studio.draw_effect_chain(ui, DEVICE_HEIGHT));
                 },
             )
         };
-        let output = frame(Vec::new());
-        let button = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .expect("device card exposes automation action");
-        for pressed in [true, false] {
-            let _ = frame(vec![
-                egui::Event::PointerMoved(button),
-                pointer_button(button, pressed, egui::Modifiers::NONE),
-            ]);
+        for name in ["automation", label] {
+            let output = frame(Vec::new());
+            let button = legend_center(&output, name).expect("device card exposes the action");
+            for pressed in [true, false] {
+                let _ = frame(vec![
+                    egui::Event::PointerMoved(button),
+                    pointer_button(button, pressed, egui::Modifiers::NONE),
+                ]);
+            }
         }
         let lane = studio.project.tracks[0]
             .automation
@@ -1833,22 +1836,14 @@ fn filter_card_authors_and_reveals_track_and_master_cutoff_lanes() {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| studio.draw_effect_chain(ui, DEVICE_HEIGHT));
                 },
             )
         };
-        let output = card_frame(Vec::new());
-        let button = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "show cutoff automation" => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .expect("FILTER card exposes the automation action");
-        for _ in 0..2 {
+        for name in ["automation", "show cutoff automation"].repeat(2) {
+            let output = card_frame(Vec::new());
+            let button = legend_center(&output, name).expect("FILTER card exposes the action");
             for pressed in [true, false] {
                 let _ = card_frame(vec![
                     egui::Event::PointerMoved(button),

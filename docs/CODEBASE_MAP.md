@@ -38,6 +38,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Which plug-ins may start | `daw-ui/src/studio_plugin_manager.rs` (`blocked_reason`) |
 | What plug-ins may reach (optional limits) | `daw-engine/src/plugin_sandbox.rs`, the choice in `daw-ui/src/studio_plugin_limits.rs` |
 | Running plug-ins | `daw-ui/src/studio_live_plugins.rs`, `daw-plugin-host/src/` |
+| The row of device boxes, its zoom and shared frame | `daw-ui/src/studio_device_strip.rs`; the channel's cards in `studio_channel.rs` |
 | File dialogs | `daw-ui/src/file_window.rs`, `studio_file_windows.rs` |
 | Crash log | `daw-ui/src/crash_log.rs` |
 

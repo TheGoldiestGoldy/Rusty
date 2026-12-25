@@ -2,28 +2,48 @@
 
 use super::*;
 
+/// Wide enough for a preview beside two columns of controls.
+pub(super) const MIDI_FX_BOX_WIDTH: f32 = 640.0;
+const PREVIEW_WIDTH: f32 = 260.0;
+
+/// What one MIDI effect's box shows. Never saved.
 #[derive(Default)]
-pub(super) struct MidiFxEditor {
-    pub(super) selected: Option<(u64, u64)>,
-    pub(super) bank: usize,
-    dock_height: Option<f32>,
+pub(super) struct MidiFxFace {
+    bank: usize,
     pub(super) preview_started: Option<Instant>,
     pub(super) preview_visible: bool,
     pub(super) preview_step: usize,
 }
 
+#[derive(Default)]
+pub(super) struct MidiFxEditor {
+    faces: HashMap<u64, MidiFxFace>,
+    /// The effect that was just added, until its box has scrolled into view.
+    pub(super) reveal: Option<(u64, u64)>,
+}
+
 impl MidiFxEditor {
-    pub(super) fn select(&mut self, device: (u64, u64)) {
-        if self.selected != Some(device) {
-            self.selected = Some(device);
-            self.bank = 0;
-            self.preview_started = None;
-            self.preview_step = 0;
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn begin_frame(&mut self, project: &Project) {
+        self.faces.retain(|uid, _| {
+            let mut effects = project.tracks.iter().flat_map(|track| &track.midi_effects);
+            effects.any(|effect| effect.uid == *uid)
+        });
+        for face in self.faces.values_mut() {
+            face.preview_visible = false;
         }
     }
 
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
+    /// A preview nobody can see must not keep the window repainting.
+    pub(super) fn stop_hidden_previews(&mut self) {
+        for face in self.faces.values_mut() {
+            if !face.preview_visible {
+                face.preview_started = None;
+            }
+        }
     }
 }
 
@@ -70,131 +90,131 @@ pub(super) enum MidiFxEdit {
 }
 
 impl Studio {
-    pub(super) fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui, visible_height: f32) {
-        let Some(track_id) = self.selected_track else {
-            return;
-        };
-        let editing = !self.audio_take_present() && !self.midi_take_present();
-        let midi_uids: Vec<u64> = self
+    /// Whether this is the effect that was just added. Answers once.
+    pub(super) fn take_midi_fx_reveal(&mut self, track_id: u64, index: usize) -> bool {
+        let uid = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .map(|track| track.midi_effects.iter().map(|effect| effect.uid).collect())
-            .unwrap_or_default();
-        if midi_uids.is_empty() {
-            return;
+            .and_then(|track| track.midi_effects.get(index))
+            .map(|effect| effect.uid);
+        let reveal = self.midi_fx_editor.reveal;
+        let found = reveal.is_some() && reveal == uid.map(|uid| (track_id, uid));
+        if found {
+            self.midi_fx_editor.reveal = None;
         }
-        let chosen = self
-            .midi_fx_editor
-            .selected
-            .filter(|&(owner, _)| owner == track_id)
-            .map(|(_, uid)| uid)
-            .filter(|uid| midi_uids.contains(uid))
-            .unwrap_or(midi_uids[0]);
-        let preset_info = self.preset_info(
-            PresetTarget::Midi {
-                track: track_id,
-                uid: chosen,
-            },
-            editing,
-        );
-        let mut preset_action = None;
-        let Some(track) = self
+        found
+    }
+
+    /// One MIDI effect: what it does to a few notes, and its controls.
+    pub(super) fn draw_midi_fx_box(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize) {
+        let editing = !self.audio_take_present() && !self.midi_take_present();
+        let Some((effect, count)) = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
+            .and_then(|track| {
+                let effect = track.midi_effects.get(index)?.clone();
+                Some((effect, track.midi_effects.len()))
+            })
         else {
             return;
         };
-        let effects = &track.midi_effects;
-        if effects.is_empty() {
-            return;
-        }
-
-        let editor = &mut self.midi_fx_editor;
-        let mut position = editor
-            .selected
-            .filter(|&(owner, _)| owner == track_id)
-            .and_then(|(_, uid)| effects.iter().position(|effect| effect.uid == uid))
-            .unwrap_or(0);
-        editor.select((track_id, effects[position].uid));
-        let compact = editor.dock_height.is_none() && visible_height < 355.0;
-        let wide = !compact && ui.available_width() >= 875.0;
+        let uid = effect.uid;
+        let target = PresetTarget::Midi {
+            track: track_id,
+            uid,
+        };
+        let presets = self.preset_info(target, editing);
         let clock = MidiFxPreviewClock::from_project(&self.project);
         let mut edits = Vec::new();
         let mut lane = None;
-
-        // Reserve the header before the selector, display, and controls. At
-        // minimum dock height the selected device and Expand stay together.
-        let title = midi_fx_title(effects[position].kind);
-        ui.horizontal_wrapped(|ui| {
-            eg_heading(ui, title, eg_display(18.0), EG_PHOSPHOR);
-            if let Some(previous) = editor.dock_height {
-                if ui.button("dock editor").clicked() {
-                    self.detail_height = previous;
-                    editor.dock_height = None;
-                }
-            } else if compact && ui.button("expand editor").clicked() {
-                editor.dock_height = Some(self.detail_height);
-                // detail_panel applies its existing clamp on the next frame.
-                self.detail_height = f32::MAX;
-            }
-        });
-        if let Some(info) = &preset_info
-            && let Some(action) = preset_strip_ui(ui, info)
-        {
-            preset_action = Some(action);
-        }
-        ui.add_space(4.0);
-        ui.push_id(("midi-fx", track_id), |ui| {
-            if wide {
-                let inner = ui.available_width() - 2.0 * ui.spacing().item_spacing.x;
-                let rail = (inner * 0.18).clamp(145.0, 205.0);
-                let scope = (inner - rail) * 0.46;
-                let controls = inner - rail - scope;
-                ui.horizontal_top(|ui| {
-                    midi_fx_column(ui, rail, |ui| {
-                        midi_fx_selector(ui, effects, &mut position, false);
-                    });
-                    let effect = &effects[position];
-                    editor.select((track_id, effect.uid));
-                    midi_fx_column(ui, scope, |ui| midi_fx_preview(ui, editor, effect, clock));
-                    midi_fx_column(ui, controls, |ui| {
-                        midi_fx_controls(
-                            ui, editor, effects, position, false, editing, &mut edits, &mut lane,
-                        );
-                    });
-                });
-            } else {
-                midi_fx_selector(ui, effects, &mut position, true);
-                let effect = &effects[position];
-                editor.select((track_id, effect.uid));
-                if compact && visible_height >= 205.0 && ui.available_width() >= 700.0 {
-                    let inner = ui.available_width() - ui.spacing().item_spacing.x;
-                    let controls_width = inner * 0.60;
-                    ui.horizontal_top(|ui| {
-                        midi_fx_column(ui, controls_width, |ui| {
-                            midi_fx_controls(
-                                ui, editor, effects, position, true, editing, &mut edits, &mut lane,
-                            );
-                        });
-                        midi_fx_column(ui, inner - controls_width, |ui| {
-                            midi_fx_preview(ui, editor, effect, clock);
-                        });
-                    });
-                } else {
-                    if !compact {
-                        midi_fx_preview(ui, editor, effect, clock);
+        let mut preset_action = None;
+        device_header(ui, false, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(editing, |ui| {
+                    let label = if effect.enabled { "on" } else { "bypass" };
+                    if eg_key(
+                        ui,
+                        ("midi-fx-power", uid),
+                        Vec2::new(56.0, 22.0),
+                        label,
+                        effect.enabled,
+                        EgKeyStyle::Toggle,
+                    )
+                    .help("POWER", "turn this midi effect on, or bypass it.")
+                    .clicked()
+                    {
+                        edits.push(MidiFxEdit::Bypass);
                     }
-                    midi_fx_controls(
-                        ui, editor, effects, position, compact, editing, &mut edits, &mut lane,
+                    if ui
+                        .button("remove")
+                        .help("REMOVE", "remove this device. undo restores it.")
+                        .clicked()
+                    {
+                        edits.push(MidiFxEdit::Remove);
+                    }
+                    for (allowed, label, hint, edit) in [
+                        (
+                            index + 1 < count,
+                            "▶",
+                            "move later in the chain.",
+                            MidiFxEdit::Later,
+                        ),
+                        (
+                            index > 0,
+                            "◀",
+                            "move earlier in the chain.",
+                            MidiFxEdit::Earlier,
+                        ),
+                    ] {
+                        if ui
+                            .add_enabled(allowed, egui::Button::new(label))
+                            .help("DEVICE ORDER", hint)
+                            .clicked()
+                        {
+                            edits.push(edit);
+                        }
+                    }
+                });
+                if let Some(info) = &presets {
+                    ui.menu_button("presets", |ui| {
+                        ui.set_width(280.0);
+                        preset_action = preset_strip_ui(ui, info);
+                    })
+                    .response
+                    .help(
+                        "PRESETS",
+                        "browse, save, favourite or compare two settings.",
                     );
                 }
-            }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{:02}", index + 1))
+                            .font(eg_mono(11.0))
+                            .color(EG_ASH),
+                    );
+                    let title = device_title(midi_fx_title(effect.kind));
+                    ui.add(egui::Label::new(title).truncate());
+                });
+            });
         });
-        let uid = effects[position].uid;
+        let face = self.midi_fx_editor.faces.entry(uid).or_default();
+        ui.push_id(("midi-fx", uid), |ui| {
+            let room = ui.available_size();
+            let controls = room.x - PREVIEW_WIDTH - BOX_PAD;
+            ui.spacing_mut().item_spacing.x = BOX_PAD;
+            ui.horizontal_top(|ui| {
+                midi_fx_column(ui, Vec2::new(PREVIEW_WIDTH, room.y), |ui| {
+                    midi_fx_preview(ui, face, &effect, clock);
+                });
+                midi_fx_column(ui, Vec2::new(controls, room.y), |ui| {
+                    midi_fx_controls(ui, face, &effect, editing, &mut edits, &mut lane);
+                });
+            });
+        });
         for edit in edits {
             self.apply_midi_fx_edit(track_id, uid, edit);
         }
@@ -242,7 +262,9 @@ impl Studio {
             }
             MidiFxEdit::Bypass => {
                 effects[position].enabled = !effects[position].enabled;
-                self.midi_fx_editor.preview_started = None;
+                if let Some(face) = self.midi_fx_editor.faces.get_mut(&uid) {
+                    face.preview_started = None;
+                }
             }
             MidiFxEdit::Earlier if position > 0 => effects.swap(position, position - 1),
             MidiFxEdit::Later if position + 1 < effects.len() => {
@@ -250,14 +272,7 @@ impl Studio {
             }
             MidiFxEdit::Remove => {
                 effects.remove(position);
-                if self.midi_fx_editor.selected == Some((track_id, uid)) {
-                    if let Some(neighbor) = effects.get(position).or_else(|| effects.last()) {
-                        self.midi_fx_editor.select((track_id, neighbor.uid));
-                    } else {
-                        self.midi_fx_editor.selected = None;
-                        self.midi_fx_editor.preview_started = None;
-                    }
-                }
+                self.midi_fx_editor.faces.remove(&uid);
             }
             MidiFxEdit::Earlier | MidiFxEdit::Later => return,
         }
@@ -266,151 +281,43 @@ impl Studio {
     }
 }
 
-fn midi_fx_column(ui: &mut egui::Ui, width: f32, draw: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            draw(ui);
-        },
-    );
+fn midi_fx_column(ui: &mut egui::Ui, size: Vec2, draw: impl FnOnce(&mut egui::Ui)) {
+    let layout = egui::Layout::top_down(egui::Align::Min);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_width(size.x);
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        draw(ui);
+    });
 }
 
-fn midi_fx_selector(ui: &mut egui::Ui, effects: &[MidiEffect], position: &mut usize, row: bool) {
-    let mut list = |ui: &mut egui::Ui| {
-        for (index, effect) in effects.iter().enumerate() {
-            ui.push_id(effect.uid, |ui| {
-                let label = format!(
-                    "{:02}  {}{}",
-                    index + 1,
-                    effect.kind.label(),
-                    if effect.enabled { "" } else { "  (bypassed)" },
-                );
-                let active = index == *position;
-                let label = egui::RichText::new(label)
-                    .font(eg_mono(11.0))
-                    .color(if active { EG_EMBER } else { EG_BONE });
-                let control = egui::Button::selectable(active, label);
-                let width = if row { 0.0 } else { ui.available_width() };
-                if ui.add_sized(Vec2::new(width, 25.0), control).clicked() {
-                    *position = index;
-                }
-            });
-        }
-    };
-    if row {
-        egui::ScrollArea::horizontal()
-            .id_salt("midi-fx-chain")
-            .show(ui, |ui| {
-                ui.horizontal(list);
-            });
-    } else {
-        ui.label(
-            egui::RichText::new("SIGNAL CHAIN")
-                .font(eg_mono(11.0))
-                .color(EG_ASH),
-        );
-        list(ui);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn midi_fx_controls(
     ui: &mut egui::Ui,
-    editor: &mut MidiFxEditor,
-    effects: &[MidiEffect],
-    position: usize,
-    compact: bool,
+    face: &mut MidiFxFace,
+    effect: &MidiEffect,
     editing: bool,
     edits: &mut Vec<MidiFxEdit>,
     lane: &mut Option<u16>,
 ) {
-    let effect = &effects[position];
-    ui.push_id(effect.uid, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    editing,
-                    egui::Button::new(if effect.enabled {
-                        egui::RichText::new("enabled").color(EG_EMBER)
-                    } else {
-                        egui::RichText::new("bypassed").color(EG_BONE)
-                    }),
-                )
-                .on_hover_text("toggle midi effect bypass")
-                .clicked()
-            {
-                edits.push(MidiFxEdit::Bypass);
-            }
-            ui.add_enabled_ui(editing, |ui| {
-                ui.menu_button("chain actions", |ui| {
-                    eg_menu_body(ui);
-                    for (allowed, label, action) in [
-                        (position > 0, "move earlier", MidiFxEdit::Earlier),
-                        (
-                            position + 1 < effects.len(),
-                            "move later",
-                            MidiFxEdit::Later,
-                        ),
-                        (true, "remove", MidiFxEdit::Remove),
-                    ] {
-                        if ui.add_enabled(allowed, egui::Button::new(label)).clicked() {
-                            edits.push(action);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        });
-
-        let banks = midi_fx_banks(effect.kind);
-        if !compact && banks.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                for (index, (bank, _)) in banks.iter().enumerate() {
-                    ui.selectable_value(&mut editor.bank, index, *bank);
-                }
-            });
-        }
-        let values = effect.param_values();
-        let mut compact_ids = [0; 3];
-        let params = if compact {
-            compact_ids.copy_from_slice(&banks[0].1[..3]);
-            if effect.kind == MidiEffectKind::Arp && values[10] >= 0.5 {
-                compact_ids[0] = 11;
-            }
-            if effect.kind == MidiEffectKind::NoteLength && values[4] >= 0.5 {
-                compact_ids[1] = 1;
-            }
-            &compact_ids
-        } else {
-            banks[editor.bank.min(banks.len() - 1)].1
-        };
-        let columns = if compact && ui.available_width() >= 558.0 {
-            3
-        } else if ui.available_width() >= 396.0 {
-            2
-        } else {
-            1
-        };
-        for row in params.chunks(columns) {
-            ui.columns(columns, |areas| {
-                for (area, &param) in areas.iter_mut().zip(row) {
-                    area.add_enabled_ui(editing, |ui| {
-                        if let Some(value) = midi_fx_control(
-                            ui,
-                            effect.kind,
-                            param,
-                            values[usize::from(param)],
-                            lane,
-                        ) {
-                            edits.push(MidiFxEdit::Set(param, value));
-                        }
-                    });
-                }
-            });
+    let banks = midi_fx_banks(effect.kind);
+    face.bank = face.bank.min(banks.len() - 1);
+    ui.horizontal(|ui| {
+        for (index, (bank, _)) in banks.iter().enumerate() {
+            ui.selectable_value(&mut face.bank, index, *bank);
         }
     });
+    let values = effect.param_values();
+    for row in banks[face.bank].1.chunks(2) {
+        ui.columns(2, |areas| {
+            for (area, &param) in areas.iter_mut().zip(row) {
+                area.add_enabled_ui(editing, |ui| {
+                    let value = values[usize::from(param)];
+                    if let Some(value) = midi_fx_control(ui, effect.kind, param, value, lane) {
+                        edits.push(MidiFxEdit::Set(param, value));
+                    }
+                });
+            }
+        });
+    }
 }
 
 fn midi_fx_control(
@@ -424,108 +331,112 @@ fn midi_fx_control(
     let info = midi_effect_param_info(kind, param)?;
     ui.push_id(param, |ui| {
         let mut changed = false;
-        eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
-            ui.set_min_height(57.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(info.name)
-                        .font(eg_ui(12.0))
-                        .color(EG_BONE),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button("A")
-                        .on_hover_text(format!("show {} automation in arrangement", info.name))
-                        .clicked()
-                    {
-                        *lane = Some(param);
+        let discrete = info.unit == ParamUnit::Boolean
+            || (info.taper == ParamTaper::Stepped && info.max - info.min <= 24.0);
+        let frame = eg_panel_frame().fill(EG_CARBON);
+        frame
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.set_min_height(56.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("A")
+                            .on_hover_text(format!("show {} automation in arrangement", info.name))
+                            .clicked()
+                        {
+                            *lane = Some(param);
+                        }
+                        if discrete
+                            && ui
+                                .small_button("reset")
+                                .on_hover_text(format!("reset {} to default", info.name))
+                                .clicked()
+                        {
+                            value = info.default;
+                            changed = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let name = egui::RichText::new(info.name)
+                                .font(eg_ui(12.0))
+                                .color(EG_BONE);
+                            ui.add(egui::Label::new(name).truncate());
+                        });
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let format = |raw| midi_fx_display(kind, param, raw);
+                    if info.unit == ParamUnit::Boolean {
+                        let mut enabled = value >= 0.5;
+                        if ui.toggle_value(&mut enabled, format(value)).clicked() {
+                            value = if enabled { 1.0 } else { 0.0 };
+                            changed = true;
+                        }
+                    } else if info.taper == ParamTaper::Stepped && info.max - info.min <= 24.0 {
+                        egui::ComboBox::from_id_salt("choice")
+                            .width(112.0_f32.min(ui.available_width()))
+                            .selected_text(format(value))
+                            .show_ui(ui, |ui| {
+                                eg_menu_body(ui);
+                                for choice in info.min as i32..=info.max as i32 {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut value,
+                                            choice as f32,
+                                            format(choice as f32),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    } else {
+                        let mut normalized = info.normalize(value);
+                        // Each parameter sits in its own panel, so wire by its index.
+                        let color = eg_control_color(usize::from(param));
+                        let response = eg_knob_wired(ui, &mut normalized, 28.0, false, color);
+                        if response.double_clicked() {
+                            value = info.default;
+                            changed = true;
+                        } else if response.changed() {
+                            value = info.denormalize(normalized);
+                            changed = true;
+                        }
+                        response.on_hover_text(info.name);
+                        let percent = info.unit == ParamUnit::Percent;
+                        let units = if percent { 100.0 } else { 1.0 };
+                        let mut display_value = value * units;
+                        let response = ui.add(
+                            egui::DragValue::new(&mut display_value)
+                                .speed(if info.taper == ParamTaper::Stepped {
+                                    1.0
+                                } else {
+                                    ((info.max - info.min) * units / 200.0).max(0.002)
+                                })
+                                .range(f64::from(info.min * units)..=f64::from(info.max * units))
+                                .custom_formatter(|n, _| format(n as f32 / units))
+                                .custom_parser(|text| {
+                                    let trim = text.trim();
+                                    let numeric = trim
+                                        .trim_end_matches('%')
+                                        .trim_end_matches("ms")
+                                        .trim_end_matches("st")
+                                        .trim();
+                                    numeric.parse::<f64>().ok().filter(|n| n.is_finite())
+                                }),
+                        );
+                        if response.double_clicked() {
+                            value = info.default;
+                            changed = true;
+                        } else if response.changed() {
+                            value = display_value / units;
+                            changed = true;
+                        }
+                        response.on_hover_text(format!(
+                            "{} · enter a value or double-click to reset",
+                            info.name
+                        ));
                     }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                let format = |raw| midi_fx_display(kind, param, raw);
-                if info.unit == ParamUnit::Boolean {
-                    let mut enabled = value >= 0.5;
-                    if ui.toggle_value(&mut enabled, format(value)).clicked() {
-                        value = if enabled { 1.0 } else { 0.0 };
-                        changed = true;
-                    }
-                } else if info.taper == ParamTaper::Stepped && info.max - info.min <= 24.0 {
-                    egui::ComboBox::from_id_salt("choice")
-                        .width(112.0_f32.min(ui.available_width()))
-                        .selected_text(format(value))
-                        .show_ui(ui, |ui| {
-                            eg_menu_body(ui);
-                            for choice in info.min as i32..=info.max as i32 {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut value,
-                                        choice as f32,
-                                        format(choice as f32),
-                                    )
-                                    .changed();
-                            }
-                        });
-                } else {
-                    let mut normalized = info.normalize(value);
-                    // Each parameter sits in its own panel, so wire by its index.
-                    let color = eg_control_color(usize::from(param));
-                    let response = eg_knob_wired(ui, &mut normalized, 36.0, false, color);
-                    if response.double_clicked() {
-                        value = info.default;
-                        changed = true;
-                    } else if response.changed() {
-                        value = info.denormalize(normalized);
-                        changed = true;
-                    }
-                    response.on_hover_text(info.name);
-                    let percent = info.unit == ParamUnit::Percent;
-                    let units = if percent { 100.0 } else { 1.0 };
-                    let mut display_value = value * units;
-                    let response = ui.add(
-                        egui::DragValue::new(&mut display_value)
-                            .speed(if info.taper == ParamTaper::Stepped {
-                                1.0
-                            } else {
-                                ((info.max - info.min) * units / 200.0).max(0.002)
-                            })
-                            .range(f64::from(info.min * units)..=f64::from(info.max * units))
-                            .custom_formatter(|n, _| format(n as f32 / units))
-                            .custom_parser(|text| {
-                                let trim = text.trim();
-                                let numeric = trim
-                                    .trim_end_matches('%')
-                                    .trim_end_matches("ms")
-                                    .trim_end_matches("st")
-                                    .trim();
-                                numeric.parse::<f64>().ok().filter(|n| n.is_finite())
-                            }),
-                    );
-                    if response.double_clicked() {
-                        value = info.default;
-                        changed = true;
-                    } else if response.changed() {
-                        value = display_value / units;
-                        changed = true;
-                    }
-                    response.on_hover_text(format!(
-                        "{} · enter a value or double-click to reset",
-                        info.name
-                    ));
-                }
-                let discrete = info.unit == ParamUnit::Boolean
-                    || (info.taper == ParamTaper::Stepped && info.max - info.min <= 24.0);
-                if discrete
-                    && ui
-                        .small_button("reset")
-                        .on_hover_text(format!("reset {} to default", info.name))
-                        .clicked()
-                {
-                    value = info.default;
-                    changed = true;
-                }
-            });
-        });
         changed.then_some(value)
     })
     .inner
@@ -592,7 +503,6 @@ mod midi_fx_editor_tests {
         assert_eq!(studio.project.tracks[0].midi_effects[0].uid, first);
         studio.history_step(true);
         assert_eq!(studio.project.tracks[0].midi_effects[0].uid, second);
-        assert_eq!(studio.midi_fx_editor.selected, Some((1, second)));
 
         let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
         let reopened = daw_core::load_project_bytes(&bytes).unwrap().project;
@@ -606,12 +516,10 @@ mod midi_fx_editor_tests {
         assert_eq!(reopened, studio.project);
 
         studio.apply_midi_fx_edit(1, second, MidiFxEdit::Remove);
-        assert_eq!(studio.midi_fx_editor.selected, Some((1, first)));
         studio.apply_midi_fx_edit(1, second, MidiFxEdit::Bypass);
         assert!(studio.project.tracks[0].midi_effects[0].enabled);
         studio.apply_midi_fx_edit(1, first, MidiFxEdit::Remove);
         assert!(studio.project.tracks[0].midi_effects.is_empty());
-        assert_eq!(studio.midi_fx_editor.selected, None);
         assert_eq!(studio.automation_lanes_mut(1).unwrap()[0].target, target);
     }
 
@@ -670,14 +578,10 @@ mod midi_fx_editor_tests {
         studio.dirty = false;
         studio.fx_rebuild_pending = false;
         let ctx = eg_test_context();
-        for height in [110.0, 300.0, 580.0] {
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    studio.draw_midi_fx_chain(ui, height);
-                });
-            });
-            assert!(!output.shapes.is_empty());
-        }
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.draw_midi_fx_box(ui, 1, 0));
+        });
+        assert!(!output.shapes.is_empty());
         assert_eq!(studio.project, before);
         assert!(!studio.dirty && !studio.fx_rebuild_pending);
     }

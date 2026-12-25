@@ -634,7 +634,8 @@ fn chain_frame(
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            egui::CentralPanel::default()
+                .show(ctx, |ui| studio.draw_effect_chain(ui, DEVICE_HEIGHT));
         },
     )
 }

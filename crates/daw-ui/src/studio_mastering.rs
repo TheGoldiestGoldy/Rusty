@@ -1021,6 +1021,14 @@ impl Studio {
         module_list(&kinds)
     }
 
+    /// Whether a mastering chain on `target` has controls to show.
+    pub(super) fn recipe_panel_shown(&self, target: RecipeTarget) -> bool {
+        self.mastering.active.as_ref().is_some_and(|active| {
+            active.target == target && self.active_recipe_effects(active).is_some()
+        })
+    }
+
+    /// The contents of a mastering chain's box.
     pub(super) fn mastering_recipe_panel(&mut self, ui: &mut egui::Ui, target: RecipeTarget) {
         let Some(active) = self.mastering.active.clone() else {
             return;
@@ -1035,24 +1043,13 @@ impl Studio {
         let editable = !self.mastering_capture_active() && self.read_only.is_none();
         let mut action = None;
         let mut edits: Vec<(usize, f32)> = Vec::new();
-        eg_panel_frame().show(ui, |ui| {
-            ui.push_id(("mastering-recipe-panel", def.name), |ui| {
-                ui.horizontal(|ui| {
-                    let title = if target.is_master() {
-                        format!("MASTER CHAIN · {}", def.name.to_uppercase())
-                    } else {
-                        format!("BUS CHAIN · {}", def.name.to_uppercase())
-                    };
-                    eg_heading(ui, title, eg_display(12.0), EG_PHOSPHOR);
-                    ui.label(egui::RichText::new(format!(
-                        "{} · {}",
-                        destination_label(&self.project, target),
-                        self.recipe_signal_order(&active)
-                    )).font(eg_mono(8.5)).color(EG_ASH))
-                        .help("RECIPE MODULES", "ordinary built-in effects in signal order. open devices below to edit every module.");
+        ui.push_id(("mastering-recipe-panel", def.name), |ui| {
+                device_header(ui, false, |ui| {
+                    let kind = if target.is_master() { "MASTER" } else { "BUS" };
+                    let title = format!("{kind} CHAIN · {}", def.name.to_uppercase());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("open devices")
-                            .help("OPEN DEVICES", "focus this channel so every inserted module can be edited.")
+                            .help("OPEN DEVICES", "show this channel's devices so every inserted module can be edited.")
                             .clicked()
                         {
                             action = Some(MasteringPanelAction::OpenDevices);
@@ -1063,8 +1060,18 @@ impl Studio {
                         {
                             action = Some(MasteringPanelAction::Undo);
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let title = egui::RichText::new(title).font(eg_display(13.0)).color(EG_BONE);
+                            ui.add(egui::Label::new(title).truncate());
+                        });
                     });
                 });
+                ui.label(egui::RichText::new(format!(
+                    "{} · {}",
+                    destination_label(&self.project, target),
+                    self.recipe_signal_order(&active)
+                )).font(eg_mono(8.5)).color(EG_ASH))
+                    .help("RECIPE MODULES", "ordinary built-in effects in signal order. their boxes follow this one.");
                 ui.label(egui::RichText::new(def.summary).color(EG_ASH).size(10.0));
                 ui.label(egui::RichText::new(format!("listen: {}", def.listen)).color(EG_ASH).size(9.5))
                     .help("HOW TO HEAR IT", def.listen);
@@ -1119,25 +1126,18 @@ impl Studio {
                     self.mastering_readouts(ui, target);
                 }
             });
-        });
+
         for (control, value) in edits {
             self.set_active_recipe_control(&active, control, value);
         }
         match action {
             Some(MasteringPanelAction::Undo) => self.history_step(false),
-            Some(MasteringPanelAction::OpenDevices) => match target {
-                RecipeTarget::Master => {
+            Some(MasteringPanelAction::OpenDevices) => {
+                self.mastering.jump_to_devices = Some(true);
+                if target.is_master() {
                     self.select_master();
-                    self.mastering.jump_to_devices = Some(true);
                 }
-                RecipeTarget::Track(id) => {
-                    self.selected_track = Some(id);
-                    self.master_focus = None;
-                    self.detail = Detail::Channel;
-                    self.status = "channel devices".into();
-                    ui.scroll_to_cursor(Some(egui::Align::Min));
-                }
-            },
+            }
             None => {}
         }
     }

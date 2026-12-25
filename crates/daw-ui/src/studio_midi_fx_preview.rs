@@ -50,7 +50,7 @@ impl MidiFxPreviewClock {
 
 pub(super) fn midi_fx_preview(
     ui: &mut egui::Ui,
-    editor: &mut MidiFxEditor,
+    face: &mut MidiFxFace,
     effect: &MidiEffect,
     clock: MidiFxPreviewClock,
 ) {
@@ -58,16 +58,16 @@ pub(super) fn midi_fx_preview(
         ui.horizontal_wrapped(|ui| {
             eg_heading(ui, "preview", eg_display(13.0), EG_PHOSPHOR);
             if effect.kind == MidiEffectKind::Arp && effect.enabled {
-                let running = editor.preview_started.is_some();
+                let running = face.preview_started.is_some();
                 if ui
                     .button(if running { "stop" } else { "run leds" })
                     .clicked()
                 {
-                    editor.preview_started = if running { None } else { Some(Instant::now()) };
-                    editor.preview_step = 0;
+                    face.preview_started = if running { None } else { Some(Instant::now()) };
+                    face.preview_step = 0;
                 }
                 if !running && ui.button("step").clicked() {
-                    editor.preview_step = (editor.preview_step + 1) % 12;
+                    face.preview_step = (face.preview_step + 1) % 12;
                 }
             }
         });
@@ -87,8 +87,8 @@ pub(super) fn midi_fx_preview(
         let values = effect.param_values();
         let footer = match effect.kind {
             MidiEffectKind::Arp => {
-                editor.preview_visible = true;
-                draw_midi_arp_preview(ui, &painter, plot, editor, effect, &values, clock);
+                face.preview_visible = true;
+                draw_midi_arp_preview(ui, &painter, plot, face, effect, &values, clock);
                 "held notes: C3 · E3 · G3".to_owned()
             }
             MidiEffectKind::Chord => {
@@ -405,14 +405,14 @@ fn draw_midi_arp_preview(
     ui: &egui::Ui,
     painter: &egui::Painter,
     plot: Rect,
-    editor: &MidiFxEditor,
+    face: &MidiFxFace,
     effect: &MidiEffect,
     values: &[f32],
     clock: MidiFxPreviewClock,
 ) {
     let steps = midi_fx_arp_steps(effect, values, clock);
     let end = steps[11].start + steps[11].duration;
-    let lit_step = editor.preview_started.map_or(editor.preview_step, |start| {
+    let lit_step = face.preview_started.map_or(face.preview_step, |start| {
         let frame = (start.elapsed().as_secs_f64() * f64::from(MidiFxPreviewClock::SAMPLE_RATE))
             as u64
             % end;

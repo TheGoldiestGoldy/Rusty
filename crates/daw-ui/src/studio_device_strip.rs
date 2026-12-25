@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The device strip: one row of boxes, all of one height. Every box is laid out
+// at `DEVICE_HEIGHT` and the whole row is then zoomed to fill the panel, so
+// dragging the panel taller makes every device larger in the same proportions
+// and never leaves empty space under one of them.
+
+use super::*;
+use egui::emath::TSTransform;
+
+/// The height a device face is designed for. A box is never shorter, and at
+/// most one zoom step taller.
+pub(super) const DEVICE_HEIGHT: f32 = 324.0;
+/// Space between a box and its contents, at the sides and the bottom.
+pub(super) const BOX_PAD: f32 = 8.0;
+const HEADER_HEIGHT: f32 = 34.0;
+const HEADER_ROW: f32 = 24.0;
+/// Room for the grip that the channel draws at the left of an effect's header.
+pub(super) const GRIP_WIDTH: f32 = 26.0;
+
+/// Zoom moves in steps, so text keeps to a few sizes and stays sharp.
+const ZOOM_STEP: f32 = 0.05;
+/// Below this the labels can't be read. The strip scrolls instead.
+const MIN_ZOOM: f32 = 0.7;
+
+/// The largest zoom step at which a box of `design` height fits in `room`.
+fn strip_zoom(room: f32, design: f32) -> f32 {
+    ((room / design / ZOOM_STEP + 1.0e-3).floor() * ZOOM_STEP).max(MIN_ZOOM)
+}
+
+/// Draw a row of devices that fills the rest of `ui`. `add` gets the zoomed
+/// ui and the height for its boxes.
+pub(super) fn device_strip<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, f32) -> R) -> R {
+    let room = ui.available_rect_before_wrap();
+    ui.allocate_rect(room, Sense::hover());
+    // Rusty's scroll bar floats. Keep the boxes and their borders clear of it.
+    let style = ui.spacing().scroll;
+    let bar = style.bar_inner_margin + style.bar_width + style.bar_outer_margin;
+    let zoom = strip_zoom(room.height(), DEVICE_HEIGHT + bar);
+    let to_screen = TSTransform::new(room.min.to_vec2() * (1.0 - zoom), zoom);
+    let from_screen = to_screen.inverse();
+    let ctx = ui.ctx().clone();
+    // An area of its own, because egui asks for the area under the pointer
+    // before it scrolls or shows help. It only claims the space: the contents
+    // are drawn by a child of `ui`, which also gives them their ids.
+    let area = ui.id().with("device-strip");
+    let local = from_screen * room;
+    egui::Area::new(area)
+        .order(ui.layer_id().order)
+        .fixed_pos(local.min)
+        .constrain(false)
+        .movable(false)
+        .sense(Sense::hover())
+        .fade_in(false)
+        .show(&ctx, |ui| ui.allocate_space(local.size()));
+    let layer = egui::LayerId::new(ui.layer_id().order, area);
+    ctx.set_sublayer(ui.layer_id(), layer);
+    ctx.set_transform_layer(layer, to_screen);
+    let mut strip = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(local));
+    strip.set_clip_rect(from_screen * ui.clip_rect().intersect(room));
+    let height = (room.height() / zoom - bar).max(DEVICE_HEIGHT);
+    let result = add(&mut strip, height);
+    if zoom != 1.0 {
+        sharpen_text(&ctx, layer, zoom);
+    }
+    result
+}
+
+/// egui zooms a layer by stretching its text. Lay the text out again at the
+/// size it is shown at, so it is as sharp as anywhere else.
+fn sharpen_text(ctx: &egui::Context, layer: egui::LayerId, zoom: f32) {
+    let mut list = ctx.graphics_mut(|graphics| std::mem::take(graphics.entry(layer)));
+    ctx.fonts_mut(|fonts| {
+        for index in 0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(index), |clipped| {
+                sharpen_shape(fonts, &mut clipped.shape, zoom);
+            });
+        }
+    });
+    ctx.graphics_mut(|graphics| *graphics.entry(layer) = list);
+}
+
+fn sharpen_shape(fonts: &mut egui::epaint::FontsView<'_>, shape: &mut egui::Shape, zoom: f32) {
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                sharpen_shape(fonts, shape, zoom);
+            }
+        }
+        egui::Shape::Text(text) => {
+            let mut job = (*text.galley.job).clone();
+            job.wrap.max_width *= zoom;
+            job.first_row_min_height *= zoom;
+            for section in &mut job.sections {
+                section.leading_space *= zoom;
+                section.format.font_id.size *= zoom;
+                section.format.extra_letter_spacing *= zoom;
+                section.format.line_height = section.format.line_height.map(|size| size * zoom);
+                section.format.underline.width *= zoom;
+                section.format.strikethrough.width *= zoom;
+            }
+            let sharp = fonts.layout_job(job);
+            // Rounding may break a line at another word. Then keep the layout
+            // that the box was measured with.
+            if sharp.rows.len() != text.galley.rows.len() || sharp.elided != text.galley.elided {
+                return;
+            }
+            let (pos, underline) = (text.pos, text.underline);
+            text.galley = sharp;
+            text.transform(TSTransform::from_scaling(1.0 / zoom));
+            (text.pos, text.underline) = (pos, underline);
+        }
+        _ => {}
+    }
+}
+
+/// `rect` of a widget in `ui`, in window coordinates.
+pub(super) fn to_screen(ui: &egui::Ui, rect: Rect) -> Rect {
+    match ui.ctx().layer_transform_to_global(ui.layer_id()) {
+        Some(transform) => transform * rect,
+        None => rect,
+    }
+}
+
+/// A pointer position from the window, in the coordinates of `ui`.
+pub(super) fn from_screen(ui: &egui::Ui, pos: Pos2) -> Pos2 {
+    match ui.ctx().layer_transform_from_global(ui.layer_id()) {
+        Some(transform) => transform * pos,
+        None => pos,
+    }
+}
+
+/// The frame every device shares: a border, a header band and the contents.
+/// Returns the box and what `draw` returned.
+pub(super) fn device_box<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    size: Vec2,
+    selected: bool,
+    draw: impl FnOnce(&mut egui::Ui) -> R,
+) -> (Rect, R) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, EG_CARBON);
+    let band = rect.with_max_y(rect.top() + HEADER_HEIGHT);
+    let top = egui::CornerRadius {
+        nw: 4,
+        ne: 4,
+        sw: 0,
+        se: 0,
+    };
+    painter.rect_filled(band, top, EG_GRAPHITE);
+    let line = Stroke::new(1.0_f32, EG_LINE2);
+    painter.hline(band.x_range(), band.bottom(), line);
+    let edge = if selected {
+        Stroke::new(1.0_f32, EG_EMBER)
+    } else {
+        line
+    };
+    painter.rect_stroke(rect, 4.0, edge, egui::StrokeKind::Inside);
+    let inner = Rect::from_min_max(
+        rect.min + Vec2::new(BOX_PAD, (HEADER_HEIGHT - HEADER_ROW) / 2.0),
+        rect.max - Vec2::splat(BOX_PAD),
+    );
+    let mut contents = ui.new_child(
+        egui::UiBuilder::new()
+            .id(ui.id().with(id))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    contents.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.0)));
+    contents.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+    let result = draw(&mut contents);
+    #[cfg(test)]
+    note_overflow(ui, contents.min_rect().max - inner.max);
+    (rect, result)
+}
+
+/// The first row of a box. What follows starts under the header band.
+pub(super) fn device_header<R>(
+    ui: &mut egui::Ui,
+    grip: bool,
+    draw: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let size = Vec2::new(ui.available_width(), HEADER_ROW);
+    let row = egui::Layout::left_to_right(egui::Align::Center);
+    let result = ui
+        .allocate_ui_with_layout(size, row, |ui| {
+            ui.set_min_size(size);
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+            if grip {
+                ui.add_space(GRIP_WIDTH);
+            }
+            draw(ui)
+        })
+        .inner;
+    ui.add_space((HEADER_HEIGHT - HEADER_ROW) / 2.0 + BOX_PAD - ui.spacing().item_spacing.y);
+    result
+}
+
+/// A device's name in its header, cut short when the keys need the room.
+pub(super) fn device_title(name: &str) -> egui::RichText {
+    egui::RichText::new(name)
+        .font(eg_display(16.0))
+        .color(EG_BONE)
+}
+
+/// Contents that can be longer than a box, such as a plug-in's parameters.
+pub(super) fn device_scroll<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    draw: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let room = ui.available_size().max(Vec2::ZERO);
+    // Sideways wheel input belongs to the strip unless this face overflows.
+    ui.style_mut().always_scroll_the_only_direction = false;
+    let output = egui::ScrollArea::both()
+        .id_salt(id)
+        .max_width(room.x)
+        .max_height(room.y)
+        .min_scrolled_width(0.0)
+        .min_scrolled_height(0.0)
+        .scroll_source(CHANNEL_SCROLL_SOURCE)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // A face exactly as wide as its box can end up wider by a rounding
+            // error, and would then take every sideways wheel turn.
+            ui.set_max_width(room.x - 1.0);
+            draw(ui)
+        });
+    #[cfg(test)]
+    note_overflow(ui, output.content_size - output.inner_rect.size());
+    output.inner
+}
+
+/// How far contents reached past their box or its scroll area, for tests.
+#[cfg(test)]
+fn note_overflow(ui: &egui::Ui, past: Vec2) {
+    if past.x > 1.0 || past.y > 1.0 {
+        let id = egui::Id::new("device-overflow");
+        ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<Vec2>>(id).push(past));
+    }
+}
+
+#[cfg(test)]
+#[path = "studio_device_strip_tests.rs"]
+mod device_strip_tests;

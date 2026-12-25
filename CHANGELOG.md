@@ -1,5 +1,18 @@
 # Rusty changelog
 
+## 25 December 2026 · Devices side by side in equal boxes
+
+- The CHANNEL tab is one row from left to right. Every instrument, MIDI effect, effect, plug-in and rack sits in its own box with a border and a header. All boxes have the same height, and a device that shows more is wider, never taller.
+- Drag the panel up and every box grows with it in the same proportions, with its knobs, displays and text. Before, the boxes stayed small at the top of an empty panel. A very low panel keeps the boxes readable and scrolls.
+- The DRUM RACK, SAMPLER, LNF-1, PNO-1, EPN-1, SYN-1 and FM-1 show their controls side by side, so nothing is below the edge. The drum rack's bank menu is next to its kit menu, and the selected pad's sample editor, output and layers are beside the pads.
+- Each MIDI effect has its own box with its preview and controls. The separate expand and dock buttons are gone, because the panel itself now does that.
+- Reverbs, delay, filter, saturator, gate, glue, multiband, de-ess, convolution, spectrum and tuner have full-width displays. Knobs that were cut off at the right, such as four of the chorus's nine, are in view.
+- The instrument that plays when a plug-in can't has its own box beside the plug-in.
+- Master, mastering chains and bus chains use the same boxes in the same row.
+- "Show automation" for the main controls moved from the face into each device's automation menu.
+- A drum rack preset or new pad layers can no longer be loaded during a recording, like kits.
+- A desktop file dropped on a pad is no longer refused because a tooltip happens to be open.
+
 ## 25 December 2026 · Drum kits in the step sequencer, recorded kits and mixed volumes
 
 - The DRUM SEQUENCER has the kit menu next to the bank menu, so you can change kits while you work on a beat. Your steps stay. The menu also lists the drum kits of your installed content packs, here and in the drum rack.

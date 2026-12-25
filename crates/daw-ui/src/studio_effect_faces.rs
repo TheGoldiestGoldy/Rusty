@@ -4,8 +4,21 @@
 
 use super::*;
 
-pub(super) const FX_CARD_WIDTH: f32 = 312.0;
-pub(super) const FX_CARD_HEIGHT: f32 = 336.0;
+const FX_CARD_WIDTH: f32 = 312.0;
+/// The box with the controls of a mastering or bus chain.
+pub(super) const RECIPE_BOX_WIDTH: f32 = 480.0;
+
+/// Effects share one width unless their controls need more to stay in view.
+pub(super) fn effect_box_width(kind: BuiltinEffectKind) -> f32 {
+    match kind {
+        BuiltinEffectKind::Eq8 => 520.0,
+        BuiltinEffectKind::Chorus => 340.0,
+        BuiltinEffectKind::Multiband => 470.0,
+        BuiltinEffectKind::Filter => 420.0,
+        BuiltinEffectKind::Utility => 372.0,
+        _ => FX_CARD_WIDTH,
+    }
+}
 
 /// A drop owns a device ID and a gap, never a stale index into the chain.
 pub(super) fn move_master_insert(
@@ -31,22 +44,6 @@ pub(super) fn move_master_insert(
         return false;
     }
     true
-}
-
-pub(super) fn fx_host_card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
-    eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
-        let size = Vec2::new(FX_CARD_WIDTH, FX_CARD_HEIGHT) - Vec2::splat(18.0);
-        ui.set_width(size.x);
-        ui.set_height(size.y);
-        egui::ScrollArea::both()
-            .max_width(size.x)
-            .max_height(size.y)
-            .min_scrolled_width(0.0)
-            .min_scrolled_height(0.0)
-            .scroll_source(CHANNEL_SCROLL_SOURCE)
-            .auto_shrink([false, false])
-            .show(ui, draw);
-    });
 }
 
 pub(super) fn fx_stage(ui: &mut egui::Ui) -> Rect {
@@ -171,6 +168,59 @@ pub(super) fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
         }
         _ => {}
     }
+}
+
+/// The two room reverbs: the tail and mix in lights over their dials.
+pub(super) fn draw_reverb(
+    ui: &mut egui::Ui,
+    effect: &mut BuiltinEffect,
+    track: u64,
+    index: usize,
+) -> bool {
+    let defaults = BuiltinEffect::new(effect.kind);
+    let lcd = fx_stage(ui);
+    let mut changed = false;
+    fx_dials(ui, 3, |ui| {
+        changed |= eg_device_knob(
+            ui,
+            ("verb-mix", track, index),
+            "MIX",
+            &mut effect.wet,
+            0.0..=1.0,
+            defaults.wet,
+            percent,
+            "dry to wet blend. double-click resets.",
+        );
+        changed |= eg_device_knob(
+            ui,
+            ("verb-decay", track, index),
+            "DECAY",
+            &mut effect.decay_s,
+            0.2..=8.0,
+            defaults.decay_s,
+            |v| format!("{v:.1} s"),
+            "length of the tail. double-click resets.",
+        );
+        changed |= eg_device_knob(
+            ui,
+            ("verb-damp", track, index),
+            "DAMP",
+            &mut effect.tone,
+            0.0..=1.0,
+            defaults.tone,
+            |v| format!("{:.0}", v * 100.0),
+            "higher is a darker tail. double-click resets.",
+        );
+    });
+    let painter = ui.painter_at(lcd);
+    eg_lcd_backdrop(&painter, lcd);
+    let at = |x: f32, y: f32| lcd.left_top() + Vec2::new(x, y);
+    let decay = format!("{:.1}S", effect.decay_s);
+    eg_dot_matrix(&painter, at(16.0, 18.0), &decay, 5.0, EG_EMBER, true);
+    let mix = format!("MIX {:.0}", effect.wet * 100.0);
+    eg_dot_matrix(&painter, at(16.0, 78.0), &mix, 2.4, EG_EMBER_HI, false);
+    eg_scanlines(&painter, lcd);
+    changed
 }
 
 pub(super) fn fx_dials(ui: &mut egui::Ui, count: usize, draw: impl FnOnce(&mut egui::Ui)) {

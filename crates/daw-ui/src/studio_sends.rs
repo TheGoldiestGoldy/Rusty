@@ -493,68 +493,86 @@ impl Studio {
 
     /// The CHANNEL tab while the MASTER strip is selected.
     pub(super) fn master_channel_panel(&mut self, ui: &mut egui::Ui) {
-        let zone = ui.available_rect_before_wrap();
-        if let Some(item) = library_drop_on(ui, zone, Some(TrackKind::Master)) {
+        let mut dropped = None;
+        device_strip(ui, |ui, height| {
+            dropped = library_drop_on(ui, ui.max_rect(), Some(TrackKind::Master));
+            egui::ScrollArea::both()
+                .id_salt("master-strip")
+                .animated(ui.style().animation_time > 0.0)
+                .scroll_source(CHANNEL_SCROLL_SOURCE)
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                    ui.horizontal_top(|ui| self.master_strip(ui, height));
+                });
+        });
+        if let Some(item) = dropped {
             self.apply_master_drop(item);
         }
-        egui::ScrollArea::vertical()
-            .id_salt("master-controls")
-            .animated(ui.style().animation_time > 0.0)
-            .scroll_source(CHANNEL_SCROLL_SOURCE)
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.master_controls(ui));
+    }
+
+    fn master_strip(&mut self, ui: &mut egui::Ui, height: f32) {
+        let jump = self.mastering.jump_to_devices.take();
+        let size = Vec2::new(MASTER_BOX_WIDTH, height);
+        let (rect, ()) = device_box(ui, "master", size, false, |ui| self.master_controls(ui));
+        if jump == Some(false) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+        }
+        if self.recipe_panel_shown(RecipeTarget::Master) {
+            let size = Vec2::new(RECIPE_BOX_WIDTH, height);
+            device_box(ui, "recipe", size, false, |ui| {
+                self.mastering_recipe_panel(ui, RecipeTarget::Master);
+            });
+        }
+        if self.project.master.effects.is_empty() {
+            let size = Vec2::new(260.0, height);
+            eg_drop_slot(
+                ui,
+                size,
+                self.insert_lock_reason()
+                    .unwrap_or("drop an effect or a mastering chain"),
+            );
+        } else {
+            if jump == Some(true) {
+                // Bring the first device to the left edge of the strip.
+                let start = Rect::from_min_size(ui.cursor().min, ui.clip_rect().size());
+                ui.scroll_to_rect(start, Some(egui::Align::Min));
+            }
+            self.draw_effect_chain(ui, height);
+        }
     }
 
     fn master_controls(&mut self, ui: &mut egui::Ui) {
-        let start = ui.cursor().min;
         let mut volume = self.project.master.volume;
-        eg_panel_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                eg_heading(ui, "MASTER", eg_display(13.0), EG_PHOSPHOR);
-                ui.label(
-                    egui::RichText::new(
-                        "MIX → MASTER → CHANNEL · STEREO OUT · EFFECTS BEFORE THE MASTER FADER",
-                    )
+        device_header(ui, false, |ui| {
+            ui.label(device_title("MASTER"));
+            ui.label(
+                egui::RichText::new("mix → effects → master fader · stereo out")
                     .font(eg_mono(9.0))
                     .color(EG_ASH),
-                );
-                ui.add_space(8.0);
-                if eg_device_knob(
-                    ui,
-                    "master-volume",
-                    "LEVEL",
-                    &mut volume,
-                    0.0..=1.5,
-                    1.0,
-                    |v| format!("{:.0}%", v * 100.0),
-                    "master fader. 100% is unity gain. double-click resets.",
-                ) {
-                    self.edit_project(|project| project.master.volume = volume);
-                    self.push_mixer_routes();
-                    self.automation_knob_change(
-                        MASTER_CHANNEL_KEY,
-                        AutomationTarget::MasterVolume,
-                        volume,
-                    );
-                }
-            });
-            self.mastering_master_tools(ui);
+            );
         });
-        self.mastering_recipe_panel(ui, RecipeTarget::Master);
-        if let Some(devices) = self.mastering.jump_to_devices.take() {
-            let at = if devices { ui.cursor().min } else { start };
-            ui.scroll_to_rect(Rect::from_min_size(at, Vec2::ZERO), Some(egui::Align::Min));
+        if eg_device_knob(
+            ui,
+            "master-volume",
+            "LEVEL",
+            &mut volume,
+            0.0..=1.5,
+            1.0,
+            |v| format!("{:.0}%", v * 100.0),
+            "master fader. 100% is unity gain. double-click resets.",
+        ) {
+            self.edit_project(|project| project.master.volume = volume);
+            self.push_mixer_routes();
+            self.automation_knob_change(MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume, volume);
         }
-        if self.project.master.effects.is_empty() {
-            ui.add_space(6.0);
-            ui.weak(self.insert_lock_reason().unwrap_or("master inserts are empty. drag Clean Finish here from mastering or double-click it. effects run before the master fader."));
-            ui.weak("measure the bounced file after export; live meters estimate loudness and true peak.");
-        } else {
-            ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
-            self.draw_effect_chain(ui);
-        }
+        ui.add_space(6.0);
+        self.mastering_master_tools(ui);
     }
 }
+
+const MASTER_BOX_WIDTH: f32 = 520.0;
 
 /// Send knobs per row on a mixer strip, and the height of one row.
 pub(super) const SEND_KNOBS_PER_ROW: usize = 4;

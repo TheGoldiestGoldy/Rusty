@@ -57,11 +57,12 @@ pub(super) fn draw_dynamics(
     if controls.is_empty() {
         return (false, true);
     }
-    ui.horizontal(|ui| {
-        let (stage, _) = ui.allocate_exact_size(Vec2::new(96., 80.), Sense::hover());
-        let painter = ui.painter_at(stage);
-        painter.rect_filled(stage, 3., EG_VOID);
-        let step = 80. / controls.len() as f32;
+    let size = Vec2::new(ui.available_width(), 104.0);
+    let (stage, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(stage);
+    painter.rect_filled(stage, 3., EG_VOID);
+    let step = (stage.width() - 16.) / controls.len() as f32;
+    fx_dials(ui, controls.len(), |ui| {
         for (slot, &index) in controls.iter().enumerate() {
             let info = effect_param_info(effect.kind, index).expect("dynamics page parameter");
             let color = if effect.enabled {
@@ -138,7 +139,7 @@ pub(super) fn draw_dynamics(
                 );
             });
             let x = (stage.left() + 8. + step * (slot as f32 + 0.5)).round();
-            let y = (stage.bottom() - 10. - info.normalize(value) * 52.).round();
+            let y = (stage.bottom() - 10. - info.normalize(value) * 76.).round();
             let cap = Pos2::new(x, y);
             painter.line_segment(
                 [Pos2::new(x, stage.top() + 8.), cap],
