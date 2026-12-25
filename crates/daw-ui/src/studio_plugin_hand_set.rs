@@ -23,6 +23,9 @@ pub(super) struct HandSet {
     unsaved: BTreeSet<u32>,
     /// The worker started with unsaved values; capture them.
     capture_due: bool,
+    /// The plug-in said its state changed, a preset in its window say, and no
+    /// capture has stored that yet.
+    announced: bool,
 }
 
 impl HandSet {
@@ -66,6 +69,18 @@ impl LivePluginRuntime {
     pub(super) fn values_saved_except(&self, untaken: &BTreeSet<u32>) {
         let mut hand_set = self.hand_set.borrow_mut();
         hand_set.unsaved.retain(|id| untaken.contains(id));
+    }
+
+    pub(super) fn state_announced(&self) {
+        self.hand_set.borrow_mut().announced = true;
+    }
+
+    pub(super) fn state_stored(&self) {
+        self.hand_set.borrow_mut().announced = false;
+    }
+
+    pub(super) fn has_announced_state(&self) -> bool {
+        self.hand_set.borrow().announced
     }
 
     /// Give unsaved values to this worker, which has just started.
@@ -186,7 +201,9 @@ impl Studio {
         {
             runtime.unsaved_values();
             runtime.values_saved();
-            runtime.hand_set.borrow_mut().capture_due = false;
+            let mut hand_set = runtime.hand_set.borrow_mut();
+            hand_set.capture_due = false;
+            hand_set.announced = false;
         }
     }
 
