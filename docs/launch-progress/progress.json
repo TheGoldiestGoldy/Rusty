@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "25 DEC 2026 10:45  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo wheel and shared control/zoom ownership merged; full restored-value matrix and installed desktop acceptance open. Q15: 96 kHz compensation repair merged; high-end timing and installed acceptance open.",
+  "asof": "25 DEC 2026 11:24  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -341,10 +341,14 @@
             [
               32,
               20
+            ],
+            [
+              34,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open. 25 Dec 03:23 UTC: #313 merged at b60fbe5 after exact head e205f05 passed Rust/DevSkim/Speed and independent scoped review. Actual per-event Ctrl/Cmd zoom stays separate from ordinary and Shift-fine knob/fader changes; prior raw consumption honored, bounds and mixed events checked, real Mixer track ID/reorder/master ownership verified. Shared wheel ownership now substantially delivered. Full restored-value matrix, card discovery, physical wheel/playback and owner acceptance remain open; Q07 pitch-row zoom separate.",
+          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open. 25 Dec 03:23 UTC: #313 merged at b60fbe5 after exact head e205f05 passed Rust/DevSkim/Speed and independent scoped review. Actual per-event Ctrl/Cmd zoom stays separate from ordinary and Shift-fine knob/fader changes; prior raw consumption honored, bounds and mixed events checked, real Mixer track ID/reorder/master ownership verified. Shared wheel ownership now substantially delivered. Full restored-value matrix, card discovery, physical wheel/playback and owner acceptance remain open; Q07 pitch-row zoom separate. 25 Dec 11:21 UTC: #356 merged at abbfb0f after exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage; independent review approved with report-hygiene suggestion. Test-first fix prevents out-of-range opening tempos snapping in the wrong direction. Both Arrangement and Session now have drag step/bounds, one-decimal LCD and roundtrip restored opening/later tempo tests; STEP pad volume wheel bounds and serialization roundtrip also pass. Full native-control restored-value matrix, exact help-strip precision, Ctrl step/recording-lock behavior, card discovery and gain/channel identity, matched desktop/owner acceptance remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/299",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637026048",
@@ -353,7 +357,11 @@
             "https://github.com/TheGoldiestGoldy/Rusty/pull/313",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827901",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693828036",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827896"
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827896",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/356",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570208",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570238",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313"
           ]
         },
         {
@@ -368,17 +376,25 @@
             [
               31,
               25
+            ],
+            [
+              34,
+              15
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 20:36 UTC: #305 merged at 9d7dd89 after exact head 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Complete queued rejection/retry and hardware/installed continuity/listening remain open.",
+          "evidence": "24 Dec 20:36 UTC: #305 merged at 9d7dd89 after exact head 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Complete queued rejection/retry and hardware/installed continuity/listening remain open. 25 Dec 11:21 UTC: #356 merged at abbfb0f, exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage and independent review approved with report-hygiene suggestion. Release no-allocation test at 48 and 96 kHz fills two waiting graph slots, rejects a third compensated graph and retries it after the first callback frees room; all stereo sibling PCM frames remain exactly [0.25, 0.125], three graph swaps settle, no allocation. This closes the scoped queued rejection/retry fixture without a production DSP change. High-end callback budget, hardware/installed continuity and listening remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/305",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701109",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701256",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701105",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/222",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/9d7dd8966c3afd50864911b1b7b9f5c80a6419be/docs/agent-reports/2026-12-24-queue-15-flanger-compensation-report.md"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/9d7dd8966c3afd50864911b1b7b9f5c80a6419be/docs/agent-reports/2026-12-24-queue-15-flanger-compensation-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/356",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570208",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570238",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313"
           ]
         },
         {
@@ -1660,6 +1676,11 @@
       "25 DEC 10:43 · ROLLBACK",
       "#b7c16f",
       "2026-12-25T10:43:57+00:00"
+    ],
+    [
+      "25 DEC 11:21 · WHEEL / RETRY",
+      "#a29dd7",
+      "2026-12-25T11:21:43+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1696,10 +1717,12 @@
     "#7dc33c",
     "#a0accb",
     "#8aa55e",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    33
+    33,
+    34
   ],
-  "rendered_at": "2026-12-25T10:45:32.191685+00:00"
+  "rendered_at": "2026-12-25T11:23:01.505469+00:00"
 }
