@@ -1147,13 +1147,14 @@ impl Studio {
             };
             if let (Some(rack), Some(handle)) = (
                 instrument.drum_rack.as_ref(),
-                self.drum_rack_handles.get(&(track.id, instrument.uid)),
+                self.instrument_handles
+                    .drum_rack(&(track.id, instrument.uid)),
             ) {
                 handle.set_params(daw_engine::DrumRackParams::from_state(rack));
             }
             if let (Some(state), Some(handle)) = (
                 instrument.sampler.as_ref(),
-                self.sampler_handles.get(&(track.id, instrument.uid)),
+                self.instrument_handles.sampler(&(track.id, instrument.uid)),
             ) {
                 handle.set_params(daw_engine::SamplerParams::from_state(state));
             }
@@ -1244,7 +1245,10 @@ impl Studio {
             .get_or_insert_with(DrumRackState::default);
         edit(rack);
         let params = daw_engine::DrumRackParams::from_state(rack);
-        if let Some(handle) = self.drum_rack_handles.get(&(track_id, instrument.uid)) {
+        if let Some(handle) = self
+            .instrument_handles
+            .drum_rack(&(track_id, instrument.uid))
+        {
             handle.set_params(params);
         }
         self.dirty = true;
@@ -1430,7 +1434,7 @@ impl Studio {
             };
             if let Some(handle) = self
                 .instrument_key(track_id)
-                .and_then(|key| self.drum_rack_handles.get(&key))
+                .and_then(|key| self.instrument_handles.drum_rack(&key))
             {
                 self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
             }
@@ -1443,7 +1447,7 @@ impl Studio {
             self.drum_ui.lit_until.fill(0.0);
             self.drum_ui.seen_hits = self
                 .instrument_key(track_id)
-                .and_then(|key| self.drum_rack_handles.get(&key))
+                .and_then(|key| self.instrument_handles.drum_rack(&key))
                 .map_or([0; DRUM_PADS], |handle| {
                     std::array::from_fn(|pad| handle.hits(offset + pad))
                 });
@@ -1455,7 +1459,7 @@ impl Studio {
         let now = ui.input(|input| input.time);
         if let Some(handle) = self
             .instrument_key(track_id)
-            .and_then(|key| self.drum_rack_handles.get(&key))
+            .and_then(|key| self.instrument_handles.drum_rack(&key))
         {
             for pad in 0..DRUM_PADS {
                 let hits = handle.hits(offset + pad);

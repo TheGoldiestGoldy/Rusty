@@ -2303,7 +2303,10 @@ impl Studio {
             };
             (uid, daw_engine::DrumRackParams::from_state(rack), mutation)
         };
-        if let Some(handle) = self.drum_rack_handles.get(&(target.track, updated.0)) {
+        if let Some(handle) = self
+            .instrument_handles
+            .drum_rack(&(target.track, updated.0))
+        {
             handle.set_params(updated.1);
         }
         if updated.2 == PadMutation::Changed {

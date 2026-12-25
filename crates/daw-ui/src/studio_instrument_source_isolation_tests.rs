@@ -22,14 +22,14 @@ fn same_kind_replacement_has_its_own_state_key_and_live_handle() {
             &studio.project.tracks[0],
             &mut studio.native_samples,
             studio.soundfont_library.loaded(),
-            &studio.instrument_tones,
+            studio.instrument_handles.tones(),
             true,
         )
     };
     let _old_graph = studio.compiled_graph_with_live(true).unwrap();
     let old_key = studio.instrument_key(1).unwrap();
     let old_state = state_key(&mut studio);
-    let old_handle = studio.native_handles[&old_key].clone();
+    let old_handle = studio.instrument_handles.native(&old_key).unwrap().clone();
     let mut values = kind.default_values();
     values[0] = 0.123;
     studio.set_native_values(1, &values, Some("Edited"));
@@ -43,7 +43,7 @@ fn same_kind_replacement_has_its_own_state_key_and_live_handle() {
     assert_ne!(state_key(&mut studio), old_state);
     let _new_graph = studio.compiled_graph_with_live(true).unwrap();
     assert!(!std::sync::Arc::ptr_eq(
-        &studio.native_handles[&new_key],
+        studio.instrument_handles.native(&new_key).unwrap(),
         &old_handle
     ));
     assert_eq!(old_handle.get(0), 0.123);
@@ -55,7 +55,11 @@ fn offline_graphs_do_not_share_or_reset_live_native_handles() {
         *daw_engine::Lnf1Params::default().values(),
     ));
     let _live = lnf.compiled_graph_with_live(true).unwrap();
-    let handle = lnf.lnf1_handles[&lnf.instrument_key(1).unwrap()].clone();
+    let handle = lnf
+        .instrument_handles
+        .lnf1(&lnf.instrument_key(1).unwrap())
+        .unwrap()
+        .clone();
     let before = std::sync::Arc::strong_count(&handle);
     let _offline = lnf.compiled_graph_with_live(false).unwrap();
     assert_eq!(std::sync::Arc::strong_count(&handle), before);
@@ -67,7 +71,11 @@ fn offline_graphs_do_not_share_or_reset_live_native_handles() {
         kind.default_values(),
     ));
     let _live = native.compiled_graph_with_live(true).unwrap();
-    let handle = native.native_handles[&native.instrument_key(1).unwrap()].clone();
+    let handle = native
+        .instrument_handles
+        .native(&native.instrument_key(1).unwrap())
+        .unwrap()
+        .clone();
     let mut values = kind.default_values();
     values[0] = 0.123;
     handle.set_values(&values);
@@ -78,7 +86,11 @@ fn offline_graphs_do_not_share_or_reset_live_native_handles() {
 
     let mut sampler = studio_with(BuiltinInstrument::sampler(SamplerState::default()));
     let _live = sampler.compiled_graph_with_live(true).unwrap();
-    let handle = sampler.sampler_handles[&sampler.instrument_key(1).unwrap()].clone();
+    let handle = sampler
+        .instrument_handles
+        .sampler(&sampler.instrument_key(1).unwrap())
+        .unwrap()
+        .clone();
     let mut params = handle.params();
     params.gain = 0.123;
     handle.set_params(params);
@@ -91,7 +103,11 @@ fn offline_graphs_do_not_share_or_reset_live_native_handles() {
         daw_core::DrumRackState::default(),
     ));
     let _live = drum.compiled_graph_with_live(true).unwrap();
-    let handle = drum.drum_rack_handles[&drum.instrument_key(1).unwrap()].clone();
+    let handle = drum
+        .instrument_handles
+        .drum_rack(&drum.instrument_key(1).unwrap())
+        .unwrap()
+        .clone();
     let mut params = handle.params();
     params.pads[0].gain = 0.123;
     handle.set_params(params);
@@ -310,7 +326,11 @@ fn offline_multisampler_does_not_share_the_live_handle() {
         MultiSlot::Ready(std::sync::Arc::new(MultiSampleSet::default())),
     );
     let _live = studio.compiled_graph_with_live(true).unwrap();
-    let handle = studio.multi_handles[&studio.instrument_key(1).unwrap()].clone();
+    let handle = studio
+        .instrument_handles
+        .multi(&studio.instrument_key(1).unwrap())
+        .unwrap()
+        .clone();
     let before = std::sync::Arc::strong_count(&handle);
     let _offline = studio.compiled_graph_with_live(false).unwrap();
     assert_eq!(std::sync::Arc::strong_count(&handle), before);
@@ -435,8 +455,8 @@ fn a_preset_change_after_a_live_edit_reaches_the_running_soundfont() {
     )
     .unwrap();
     studio
-        .soundfont_handles
-        .get_mut(&playing.node)
+        .instrument_handles
+        .soundfont_mut(playing.node)
         .unwrap()
         .replace(synth, preset.channel)
         .unwrap();
@@ -616,8 +636,8 @@ fn undoing_a_preset_change_does_not_keep_the_replaced_soundfont() {
         .unwrap();
         // The preset knob swaps the synth without a rebuild.
         studio
-            .soundfont_handles
-            .get_mut(&playing.node)
+            .instrument_handles
+            .soundfont_mut(playing.node)
             .unwrap()
             .replace(synth, preset.channel)
             .unwrap();
