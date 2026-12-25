@@ -105,7 +105,7 @@ def studio_fields(root):
     path = root / "crates/daw-ui/src/studio.rs"
     code = mask(path.read_text()) if path.is_file() else ""
     body = STUDIO.search(code)
-    return len(FIELD.findall(body[1])) if body else 0
+    return len(FIELD.findall(body[1])) if body else None
 
 
 def studio_dirty(root):
@@ -156,7 +156,9 @@ def problems(root):
         if not (root / name).is_file():
             found.append(f"{name}: is gone. Delete its limit from scripts/check-source-layout.py.")
     fields = studio_fields(root)
-    if fields > STUDIO_FIELDS:
+    if fields is None:
+        found.append("crates/daw-ui/src/studio.rs: cannot find `struct Studio`. If it moved, point `studio_fields` in scripts/check-source-layout.py at it.")
+    elif fields > STUDIO_FIELDS:
         found.append(f"crates/daw-ui/src/studio.rs: `Studio` has {fields} fields, the limit is {STUDIO_FIELDS}. Put new state in a type with private fields in its own module, inside a struct `Studio` already owns.")
     marks = studio_dirty(root)
     if marks > STUDIO_DIRTY:

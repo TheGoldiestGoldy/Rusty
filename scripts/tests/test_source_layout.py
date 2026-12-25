@@ -285,6 +285,12 @@ class StudioRatchetTests(unittest.TestCase):
         self.assertEqual(len(found), 1, found)
         self.assertIn(f"{layout.STUDIO_DIRTY + 1} `self.dirty = true`", found[0])
 
+    def test_reports_a_studio_it_cannot_find(self):
+        self.write("crates/daw-ui/src/studio.rs", "pub struct Renamed {\n    a: u8,\n}\n")
+        found = layout.problems(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("cannot find `struct Studio`", found[0])
+
     def test_finds_studio_in_the_real_tree(self):
         self.assertGreater(layout.studio_fields(ROOT), 0)
 
