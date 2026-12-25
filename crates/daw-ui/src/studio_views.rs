@@ -2048,27 +2048,38 @@ impl Studio {
         surface
             .id_salt("slate_arrangement_surface")
             // Dragging clips must not also drag the entire viewport sideways.
-            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
-                egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR
+                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                let (canvas, canvas_response) = ui.allocate_exact_size(
-                    Vec2::new(width, height), Sense::click_and_drag()
-                );
+                let (canvas, canvas_response) =
+                    ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
                     self.pending_empty_lane_seek = None;
                     actions.band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
-                if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Arrangement,
-                    ui.clip_rect()).or(key_zoom) {
+                if let Some(request) =
+                    wheel_zoom_request(ui, ZoomTarget::Arrangement, ui.clip_rect()).or(key_zoom)
+                {
                     let new_zoom = zoom_by(self.zoom, request.factor, ARRANGE_ZOOM);
                     let view_left = canvas.left() + viewport.min.x;
-                    let anchor_view_x = request.anchor_x
+                    let anchor_view_x = request
+                        .anchor_x
                         .filter(|x| *x >= view_left + TRACK_HEADER_W)
                         .map_or(TRACK_HEADER_W, |x| x - view_left);
-                    actions.zoom_result = Some((new_zoom, zoom_anchor_offset(self.zoom, new_zoom,
-                        TRACK_HEADER_W, viewport.min.x, anchor_view_x)));
+                    actions.zoom_result = Some((
+                        new_zoom,
+                        zoom_anchor_offset(
+                            self.zoom,
+                            new_zoom,
+                            TRACK_HEADER_W,
+                            viewport.min.x,
+                            anchor_view_x,
+                        ),
+                    ));
                 }
                 let viewport_clip = ui.clip_rect();
                 last_viewport = Some((viewport.min.x, viewport.width()));
@@ -2076,24 +2087,39 @@ impl Studio {
                 // Pin the ruler in the viewport, with the same horizontally
                 // scrolled origin as the lanes. Clip lane painting AND input below it.
                 let ruler_band = Rect::from_min_size(
-                    Pos2::new(canvas.left(), ruler_y), Vec2::new(canvas.width(), timeline_height));
+                    Pos2::new(canvas.left(), ruler_y),
+                    Vec2::new(canvas.width(), timeline_height),
+                );
                 ui.set_clip_rect(viewport_clip.intersect(Rect::from_min_max(
-                    Pos2::new(viewport_clip.left(), ruler_band.bottom()), viewport_clip.max)));
+                    Pos2::new(viewport_clip.left(), ruler_band.bottom()),
+                    viewport_clip.max,
+                )));
                 let painter = ui.painter_at(canvas);
                 painter.rect_filled(canvas, 0.0, BG_CANVAS);
-                let header = Rect::from_min_max(canvas.min,
-                    Pos2::new(canvas.left() + TRACK_HEADER_W, canvas.bottom()));
+                let header = Rect::from_min_max(
+                    canvas.min,
+                    Pos2::new(canvas.left() + TRACK_HEADER_W, canvas.bottom()),
+                );
                 painter.rect_filled(header, 0.0, BG_HEADER);
 
                 let first_beat = ((ui.clip_rect().left() - canvas.left() - TRACK_HEADER_W)
-                    / self.zoom).floor().max(0.0) as usize;
+                    / self.zoom)
+                    .floor()
+                    .max(0.0) as usize;
                 let last_beat = ((ui.clip_rect().right() - canvas.left() - TRACK_HEADER_W)
-                    / self.zoom).ceil().max(0.0) as usize + 1;
+                    / self.zoom)
+                    .ceil()
+                    .max(0.0) as usize
+                    + 1;
                 let first_tick = first_beat as i64 * PPQ;
                 let last_tick = last_beat.min(beats) as i64 * PPQ;
                 let bars: Vec<_> = daw_core::meter::bars_in_tick_range(
-                    meter_changes, initial_meter, first_tick, last_tick + 1,
-                ).collect();
+                    meter_changes,
+                    initial_meter,
+                    first_tick,
+                    last_tick + 1,
+                )
+                .collect();
                 let bright_every = match grid_now {
                     ArrangeGrid::TwoBars => 2,
                     _ => 4,
@@ -2103,9 +2129,20 @@ impl Studio {
                     let x = canvas.left() + TRACK_HEADER_W + start as f32 / PPQ as f32 * self.zoom;
                     // Ember/Grid: hairline bars, a brighter rule every 4 bars
                     // (or every grid step when the grid is 2 or 4 bars).
-                    painter.line_segment([Pos2::new(x, canvas.top() + timeline_height),
-                        Pos2::new(x, canvas.bottom())],
-                        Stroke::new(1.0_f32, if bar % bright_every == 0 { EG_LINE2 } else { EG_LINE }));
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, canvas.top() + timeline_height),
+                            Pos2::new(x, canvas.bottom()),
+                        ],
+                        Stroke::new(
+                            1.0_f32,
+                            if bar % bright_every == 0 {
+                                EG_LINE2
+                            } else {
+                                EG_LINE
+                            },
+                        ),
+                    );
                 }
 
                 let rows = RowFrame {
@@ -2163,20 +2200,44 @@ impl Studio {
                     error: &mut self.error,
                 };
                 let places = draw_rows(ui, &painter, &rows, &mut row_state, &mut actions);
-                draw_crossfades(ui, &painter, &rows, &mut self.arrange_drag,
-                    &places.row_spans, &mut actions);
+                draw_crossfades(
+                    ui,
+                    &painter,
+                    &rows,
+                    &mut self.arrange_drag,
+                    &places.row_spans,
+                    &mut actions,
+                );
                 draw_under_lanes(ui, &painter, &rows, &mut self.automation_drag, &mut actions);
-                draw_range_washes(&painter, canvas, timeline_height, self.zoom,
-                    self.time_selection, self.project.arrangement_loop);
+                draw_range_washes(
+                    &painter,
+                    canvas,
+                    timeline_height,
+                    self.zoom,
+                    self.time_selection,
+                    self.project.arrangement_loop,
+                );
                 if visible_tracks.is_empty() {
-                    painter.text(Pos2::new(canvas.left() + TRACK_HEADER_W + 50.0,
-                        canvas.top() + timeline_height + 42.0),
+                    painter.text(
+                        Pos2::new(
+                            canvas.left() + TRACK_HEADER_W + 50.0,
+                            canvas.top() + timeline_height + 42.0,
+                        ),
                         egui::Align2::LEFT_CENTER,
                         "no tracks yet. add a midi instrument or import an audio file.",
-                        FontId::proportional(15.0), Color32::from_gray(151));
+                        FontId::proportional(15.0),
+                        Color32::from_gray(151),
+                    );
                 }
-                draw_lane_gestures(ui, &painter, &rows, gesture.as_ref(), &mut self.status,
-                    &places, &mut actions);
+                draw_lane_gestures(
+                    ui,
+                    &painter,
+                    &rows,
+                    gesture.as_ref(),
+                    &mut self.status,
+                    &places,
+                    &mut actions,
+                );
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
                 let master_y = canvas.top() + timeline_height + track_height.max(TRACK_ROW_H);
@@ -2185,60 +2246,110 @@ impl Studio {
                 } else {
                     places.bottom
                 };
-                let empty_space = Rect::from_min_max(
-                    Pos2::new(canvas.left(), empty_top), canvas.max);
-                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
-                    "EMPTY SPACE", "drop an instrument or sample here for a new track.");
+                let empty_space =
+                    Rect::from_min_max(Pos2::new(canvas.left(), empty_top), canvas.max);
+                help_at(
+                    ui,
+                    Rect::from_min_max(
+                        Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top),
+                        canvas.max,
+                    ),
+                    "EMPTY SPACE",
+                    "drop an instrument or sample here for a new track.",
+                );
                 note_file_drop_zone(ui, empty_space, None, None);
                 if empty_space.height() > 4.0
-                    && let Some(item) = library_drop_on(ui, empty_space, None) {
+                    && let Some(item) = library_drop_on(ui, empty_space, None)
+                {
                     actions.library_drop = Some((None, item));
                 }
-                let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
-                    Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
+                let master = Rect::from_min_size(
+                    Pos2::new(canvas.left(), master_y),
+                    Vec2::new(TRACK_HEADER_W, TRACK_ROW_H),
+                );
                 painter.rect_filled(master, 0.0, EG_CARBON);
                 help_at(ui, master, "MASTER", "the stereo mix of all tracks.");
-                painter.line_segment([master.left_top(), master.right_top()],
-                    Stroke::new(1.0_f32, EG_LINE2));
-                painter.rect_filled(Rect::from_min_size(master.min,
-                    Vec2::new(3.0, master.height())), 0.0, EG_EMBER);
-                painter.text(master.min + Vec2::new(14.0, 18.0),
-                    egui::Align2::LEFT_TOP, "MASTER", eg_display(14.0), EG_PHOSPHOR);
-                painter.text(master.min + Vec2::new(14.0, 42.0),
-                    egui::Align2::LEFT_TOP, "STEREO OUT · 0 dB", eg_mono(9.0), EG_ASH);
-                eg_segment_meter(&painter, Rect::from_min_size(
-                    master.min + Vec2::new(14.0, 58.0), Vec2::new(TRACK_HEADER_W - 28.0, 6.0)),
-                    master_meter, 24, false);
+                painter.line_segment(
+                    [master.left_top(), master.right_top()],
+                    Stroke::new(1.0_f32, EG_LINE2),
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(master.min, Vec2::new(3.0, master.height())),
+                    0.0,
+                    EG_EMBER,
+                );
+                painter.text(
+                    master.min + Vec2::new(14.0, 18.0),
+                    egui::Align2::LEFT_TOP,
+                    "MASTER",
+                    eg_display(14.0),
+                    EG_PHOSPHOR,
+                );
+                painter.text(
+                    master.min + Vec2::new(14.0, 42.0),
+                    egui::Align2::LEFT_TOP,
+                    "STEREO OUT · 0 dB",
+                    eg_mono(9.0),
+                    EG_ASH,
+                );
+                eg_segment_meter(
+                    &painter,
+                    Rect::from_min_size(
+                        master.min + Vec2::new(14.0, 58.0),
+                        Vec2::new(TRACK_HEADER_W - 28.0, 6.0),
+                    ),
+                    master_meter,
+                    24,
+                    false,
+                );
 
                 if !recording {
-                    let picker = Rect::from_min_size(master.min + Vec2::new(98.0, 8.0), Vec2::new(123.0, 18.0));
-                    ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
-                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
-                            if ui.button("master volume").clicked() {
-                                actions.automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
-                                ui.close();
-                            }
-                            if let Some(target) = automation_effect_picker(ui, &self.project.master.effects, true) {
-                                actions.automation_target = Some((MASTER_CHANNEL_KEY, target));
-                            }
-                        });
-                    });
+                    let picker = Rect::from_min_size(
+                        master.min + Vec2::new(98.0, 8.0),
+                        Vec2::new(123.0, 18.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt("master-automation-picker")
+                            .max_rect(picker),
+                        |ui| {
+                            ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+                                eg_menu_body(ui);
+                                if ui.button("master volume").clicked() {
+                                    actions.automation_target =
+                                        Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
+                                    ui.close();
+                                }
+                                if let Some(target) =
+                                    automation_effect_picker(ui, &self.project.master.effects, true)
+                                {
+                                    actions.automation_target = Some((MASTER_CHANNEL_KEY, target));
+                                }
+                            });
+                        },
+                    );
                 }
 
-                let play_x = canvas.left() + TRACK_HEADER_W +
-                    play_tick as f32 / PPQ as f32 * self.zoom;
-                draw_lane_playhead(ui, &painter, LanePlayhead {
-                    canvas,
-                    viewport,
-                    timeline_height,
-                    play_x,
-                    play_tick,
-                    zoom: self.zoom,
-                    playing: self.playing,
-                    follow: self.follow_playhead,
-                }, &mut actions);
+                let play_x =
+                    canvas.left() + TRACK_HEADER_W + play_tick as f32 / PPQ as f32 * self.zoom;
+                draw_lane_playhead(
+                    ui,
+                    &painter,
+                    LanePlayhead {
+                        canvas,
+                        viewport,
+                        timeline_height,
+                        play_x,
+                        play_tick,
+                        zoom: self.zoom,
+                        playing: self.playing,
+                        follow: self.follow_playhead,
+                    },
+                    &mut actions,
+                );
 
-                canvas_response.context_menu(|ui| { eg_menu_body(ui);
+                canvas_response.context_menu(|ui| {
+                    eg_menu_body(ui);
                     empty_track_context_menu(ui, &mut actions.track_action);
                     grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                 });
