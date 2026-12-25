@@ -419,3 +419,33 @@ fn arrangement_schedules_unswung_controllers_and_resets_bend_at_clip_end() {
         .unwrap();
     assert_eq!(modw, studio.tick_to_frame(start + PPQ / 4));
 }
+
+#[test]
+fn a_new_project_drops_the_lane_gesture_and_keeps_the_lane_settings() {
+    let mut lanes = PianoLaneState {
+        lane: PianoLane::Controller(ControllerTarget::Cc(1)),
+        height: 200.0,
+        draw: true,
+        gesture: None,
+        cc_custom: 11,
+        vel_set: 64,
+        vel_random: (10, 20),
+        vel_seed: 9,
+    };
+    lanes.set_gesture(
+        7,
+        LaneGesture::Controller {
+            lane: ControllerLane::new(ControllerTarget::Cc(1)),
+            mode: CcGesture::Paint { last: (0, 0.5) },
+        },
+    );
+    lanes.reset_for_project();
+    assert!(lanes.gesture().is_none());
+    assert_eq!(lanes.lane, PianoLane::Controller(ControllerTarget::Cc(1)));
+    assert_eq!(lanes.height(), 200.0);
+    assert!(lanes.draw);
+    assert_eq!(lanes.cc_custom, 11);
+    assert_eq!(lanes.vel_set, 64);
+    assert_eq!(lanes.vel_random, (10, 20));
+    assert_eq!(lanes.vel_seed, 9);
+}

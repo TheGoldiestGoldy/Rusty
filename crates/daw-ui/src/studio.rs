@@ -887,27 +887,9 @@ pub struct Studio {
     media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
-    /// Master output meters (left / right), fed by the engine's per-channel
-    /// block peaks.
-    master_meter_left: EgMeter,
-    master_meter_right: EgMeter,
-    /// Per-track meters fed by engine node peaks.
-    track_meters: HashMap<u64, EgMeter>,
-    /// Per-track RMS meters fed by the engine's node RMS.
-    track_rms_meters: HashMap<u64, EgMeter>,
-    /// Tracks whose meter has latched a clip since the LED was clicked.
-    track_clips: HashSet<u64>,
+    meters: studio_meters::MeterState,
     /// Show each mixer strip's input/inserts/output/sends sections.
     mixer_sections_open: bool,
-    /// Master output has latched a clip (sample or true peak at 0 dBFS).
-    master_clip: bool,
-    /// Latest live master loudness and true peak from the engine.
-    master_loudness: daw_engine::MasterLoudness,
-    meters_need_repaint: bool,
-    /// Newest master scope samples read from the engine ring (reused).
-    scope_buffer: Vec<f32>,
-    /// `scope_buffer` resampled to the scope's width (reused).
-    scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
     #[cfg(feature = "native-pipewire")]
@@ -1015,20 +997,8 @@ pub struct Studio {
     midi_port_track_flags: BTreeMap<String, Arc<AtomicBool>>,
     /// Last hotplug scan; ports are rescanned once a second.
     midi_last_scan: Option<Instant>,
-    /// The MIDI mappings window (Ctrl+M).
-    midi_mappings_panel: bool,
-    /// A target waiting for the next hardware control.
-    midi_learn: Option<MidiLearnArm>,
-    /// A captured control that collides with an existing mapping; waits for
-    /// an explicit replace / add alongside / cancel choice.
-    midi_learn_conflict: Option<MidiLearnConflict>,
-    /// Description of the most recently captured control, shown in the
-    /// mappings panel as confirmation of source and destination.
-    midi_learn_confirmed: Option<String>,
-    /// Pickup/button state per mapping ((global, index)).
-    midi_mapping_states: HashMap<(bool, usize), MidiMappingState>,
-    /// App-level transport mappings, shared by every project.
-    midi_global_mappings: Vec<MidiMapping>,
+    /// MIDI learn, the mappings window and app-level mappings.
+    midi_map: MidiMapState,
     /// Computer keyboard as a MIDI port (K): the A-K row plays notes, Z/X
     /// shifts the octave and C/V sets velocity.
     computer_keyboard: bool,
@@ -1181,14 +1151,7 @@ pub struct Studio {
     piano_velocity_colors: bool,
     piano_show_ghosts: bool,
     piano_ghost_tracks: Option<BTreeSet<u64>>,
-    piano_lane: PianoLane,
-    piano_lane_height: f32,
-    piano_lane_draw: bool,
-    piano_lane_gesture: Option<(u64, LaneGesture)>,
-    piano_cc_custom: u8,
-    piano_vel_set: u8,
-    piano_vel_random: (u8, u8),
-    piano_vel_seed: u64,
+    piano_lanes: PianoLaneState,
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
@@ -1902,7 +1865,7 @@ impl Studio {
             .unwrap_or_default();
         let next_id = project.next_object_id().unwrap();
         let midi_ports = load_midi_ports(settings.config_dir.as_deref());
-        let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
+        let midi_map = MidiMapState::load(settings.config_dir.as_deref());
         let computer_keys = ComputerKeyboardPrefs::load(settings.config_dir.as_deref());
         // An empty project selects nothing; a populated one starts on its
         // first track and clip.
@@ -1967,17 +1930,8 @@ impl Studio {
             media_search_results: Vec::new(),
             driver: None,
             parked_driver: None,
-            master_meter_left: EgMeter::default(),
-            master_meter_right: EgMeter::default(),
-            track_meters: HashMap::new(),
-            track_rms_meters: HashMap::new(),
-            track_clips: HashSet::new(),
+            meters: Default::default(),
             mixer_sections_open: true,
-            master_clip: false,
-            master_loudness: daw_engine::MasterLoudness::default(),
-            meters_need_repaint: false,
-            scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
-            scope_samples: Vec::with_capacity(512),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
@@ -2048,12 +2002,7 @@ impl Studio {
             midi_port_targets: BTreeMap::new(),
             midi_port_track_flags: BTreeMap::new(),
             midi_last_scan: None,
-            midi_mappings_panel: false,
-            midi_learn: None,
-            midi_learn_conflict: None,
-            midi_learn_confirmed: None,
-            midi_mapping_states: HashMap::new(),
-            midi_global_mappings,
+            midi_map,
             computer_keyboard: computer_keys.enabled,
             computer_keyboard_held: HashMap::new(),
             computer_key_map: computer_keys.layout,
@@ -2168,14 +2117,7 @@ impl Studio {
             piano_velocity_colors: false,
             piano_show_ghosts: false,
             piano_ghost_tracks: None,
-            piano_lane: PianoLane::Velocity,
-            piano_lane_height: LANE_HEIGHT_DEFAULT,
-            piano_lane_draw: false,
-            piano_lane_gesture: None,
-            piano_cc_custom: 74,
-            piano_vel_set: 100,
-            piano_vel_random: (60, 120),
-            piano_vel_seed: 1,
+            piano_lanes: PianoLaneState::default(),
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
@@ -5855,7 +5797,7 @@ impl Studio {
         // Release can arrive in the replacement project, where a new clip
         // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
-        self.piano_lane_gesture = None;
+        self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
         self.warp_marker_selected = None;
@@ -5871,13 +5813,7 @@ impl Studio {
         // is current, so the old job is dropped with its receiver. Its WAV
         // stays in Music/Rusty Plugin Renders; it is never added here.
         self.plugin_job = None;
-        self.track_meters.clear();
-        self.track_rms_meters.clear();
-        self.track_clips.clear();
-        self.master_meter_left = EgMeter::default();
-        self.master_meter_right = EgMeter::default();
-        self.master_clip = false;
-        self.scope_samples.clear();
+        self.meters.reset_for_project();
         self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
         self.track_rename = None;
@@ -6635,10 +6571,9 @@ impl Studio {
         flush_pending_media_retirements();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
-        self.midi_learn_shortcut(ctx);
-        self.meters_need_repaint = false;
+        self.midi_map.learn_shortcut(ctx);
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
-        if self.meters_need_repaint {
+        if self.meters.needs_repaint() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.push_master_monitor();
@@ -7018,7 +6953,7 @@ impl Studio {
             // its own stop handler; never leave its frozen snap behind.
             ctx.data_mut(clear_tempo_drag_freeze);
             self.arrange_drag.cancel_clip();
-            self.piano_lane_gesture = None;
+            self.piano_lanes.cancel_gesture();
             self.piano_rubber = None;
             self.piano_note_drag = None;
         }

@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Stretched clips keep their first beat after a rewind
+
+- Rewinding to before a time-stretched clip that has already played no longer risks a short silence at the clip's start. Rusty now gets the clip ready as the playhead approaches. Jumping straight into a stretched clip, or to just before it, can still give a short gap.
+
 ## 24 December 2026 · Steadier monitoring in the PipeWire build
 
 - In the opt-in PipeWire build, when Rusty falls back to another audio driver, a monitored input now follows the input device's clock. Before, a long session could slowly add delay or drop short gaps. The standard build already did this.
