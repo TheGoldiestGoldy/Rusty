@@ -393,6 +393,9 @@ use studio_export_lame::*;
 mod studio_instruments;
 pub(crate) use studio_instruments::*;
 
+#[path = "studio_soundfont_library.rs"]
+mod studio_soundfont_library;
+
 #[path = "studio_lnf1.rs"]
 mod studio_lnf1;
 
