@@ -193,6 +193,10 @@ mod studio_missing_media;
 mod studio_file_windows;
 use studio_file_windows::*;
 
+#[path = "studio_arrangement.rs"]
+mod studio_arrangement;
+use studio_arrangement::*;
+
 #[path = "studio_views.rs"]
 mod studio_views;
 use studio_views::*;
