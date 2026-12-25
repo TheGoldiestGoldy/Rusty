@@ -3,6 +3,7 @@
 ## 25 December 2026 · Tempo wheel outside 20-300 BPM
 
 - On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.
+- The tempo lane now shows points above 300 or below 20 BPM at their own height, and dragging one no longer pulls it back to the limit.
 
 ## 25 December 2026 · A buffer size that does not work is undone
 
