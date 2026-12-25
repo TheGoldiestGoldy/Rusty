@@ -229,18 +229,18 @@ fn replacing_project_cancels_controller_preview_even_if_clip_id_is_reused() {
 fn replacing_project_cancels_warp_edits_and_step_previews() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.state_root = Some(private_state_root("swap-warp"));
-    studio.warp_marker_selected = Some((2, 100));
-    studio.warp_marker_drag = Some(WarpMarkerDrag {
+    studio.audio_editor.start_marker_drag(Some(WarpMarkerDrag {
         clip: 2,
         source_frame: 100,
         tick: 480,
-    });
+    }));
+    assert_eq!(studio.audio_editor.selected_marker(), Some((2, 100)));
     studio.step_ui.vel_drag = Some((2, true));
     studio.step_ui.performance_cell = Some((2, 36, 0));
     studio.perform_new_project(NewProjectTarget::Blank);
     studio.finish_step_gestures(false);
-    assert!(studio.warp_marker_drag.is_none());
-    assert!(studio.warp_marker_selected.is_none());
+    assert!(studio.audio_editor.marker_drag().is_none());
+    assert!(studio.audio_editor.selected_marker().is_none());
     assert!(studio.step_ui.performance_cell.is_none());
     assert!(
         !studio.dirty,
