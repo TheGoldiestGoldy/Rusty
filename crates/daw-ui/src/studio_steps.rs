@@ -7,8 +7,8 @@
 //
 // Edits change the project at once (so a paint stroke shows as it goes)
 // and reach the sound through `restart_for_edit`, the path piano-roll note
-// edits use, when the pointer lifts. One press-drag-release is one undo
-// step because the history coalesces while a pointer is down.
+// edits use, when the pointer lifts. Each completed grid paint stroke owns
+// its note history boundary, even when two clicks arrive in one UI frame.
 
 use super::*;
 
@@ -55,6 +55,9 @@ pub(super) enum StepOp {
 #[derive(Clone, Debug)]
 pub(super) struct StepPaint {
     pub(super) clip: u64,
+    track: u64,
+    before: ProjectSnapshot,
+    selection_before: EditorSelection,
     op: StepOp,
     visited: BTreeSet<(usize, usize)>,
     last_cell: (usize, usize),
@@ -76,7 +79,7 @@ pub(super) struct StepGeometry {
 
 impl StepGeometry {
     #[cfg(test)]
-    fn cell_center(&self, row: usize, step: usize) -> Pos2 {
+    pub(super) fn cell_center(&self, row: usize, step: usize) -> Pos2 {
         Pos2::new(
             self.origin.x + (step as f32 + 0.5) * self.cell_w,
             self.origin.y + (row as f32 + 0.5) * self.row_h,
@@ -111,6 +114,7 @@ pub(super) struct StepUi {
     pub(super) paint: Option<StepPaint>,
     /// Velocity strip drag: (clip, changed anything).
     pub(super) vel_drag: Option<(u64, bool)>,
+    pub(super) vel_before: Option<(u64, ProjectSnapshot, EditorSelection)>,
     /// Pad row held for audition, as (graph node, note).
     pub(super) audition: Option<(u32, u8)>,
     pub(super) performance_cell: Option<(u64, u8, i64)>,
@@ -128,6 +132,7 @@ impl Default for StepUi {
             page_bars: 2,
             paint: None,
             vel_drag: None,
+            vel_before: None,
             audition: None,
             performance_cell: None,
             performance_draft: None,
@@ -688,9 +693,104 @@ impl Studio {
         true
     }
 
+    /// Reject changes to the clip owned by an active MIDI overdub take.
+    fn step_overdub_blocks_edit(&mut self, clip_id: u64) -> bool {
+        let blocked = self.midi_take.as_ref().is_some_and(|take| {
+            take.overdub_clip == Some(clip_id)
+                || self.session_record_target.is_some_and(|target| {
+                    target.track == take.track_id && target.overdub == Some(clip_id)
+                })
+        });
+        if blocked {
+            self.error =
+                Some("can't edit steps while overdubbing this clip. stop recording first.".into());
+            return true;
+        }
+        if self.history.structural_blocked {
+            self.error = Some("finish the current edit before changing steps.".into());
+            return true;
+        }
+        if self.piano_lanes.preview_refused {
+            self.error = Some(
+                "retry the waiting note edit in the piano roll, or press esc to cancel it.".into(),
+            );
+            return true;
+        }
+        false
+    }
+
+    fn step_history_has_capacity(&mut self, track_id: u64, new_notes: usize) -> bool {
+        if !self.history.pending_piano_history() {
+            return true;
+        }
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
+            return false;
+        };
+        let estimated = daw_core::snapshot::track_bytes(track)
+            .saturating_mul(2)
+            .saturating_add(new_notes.saturating_mul(std::mem::size_of::<MidiNote>()))
+            .saturating_add(512);
+        if self.history.note_stroke_fits(estimated) {
+            true
+        } else {
+            self.error = Some("finish the current edit before adding more note history.".into());
+            false
+        }
+    }
+
+    /// Run one STEP edit as its own undo step, after any conflicting note
+    /// gesture. `new_notes` bounds how many notes the edit can add.
+    fn recorded_step_edit(
+        &mut self,
+        clip_id: u64,
+        new_notes: usize,
+        edit: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let Some(track_id) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.all_clips().any(|clip| clip.id == clip_id))
+            .map(|track| track.id)
+        else {
+            return false;
+        };
+        if self.step_overdub_blocks_edit(clip_id)
+            || !self.finish_conflicting_note_gestures(clip_id)
+            || !self.step_history_has_capacity(track_id, new_notes)
+        {
+            return false;
+        }
+        let selection_before = self.editor_selection();
+        self.history
+            .observe(&mut self.project, selection_before.clone(), true);
+        let before = self.history.last.clone();
+        if !edit(self) {
+            return false;
+        }
+        let selection = self.editor_selection();
+        self.history.finish_step_note_stroke(
+            &mut self.project,
+            track_id,
+            clip_id,
+            &before,
+            selection_before,
+            selection,
+        );
+        true
+    }
+
     /// Apply one cell edit to the live project. Deleting notes shifts note
     /// indices, so the piano-roll selection is cleared.
     fn step_edit(&mut self, clip_id: u64, pitch: u8, start: i64, len: i64, op: StepOp) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -714,6 +814,9 @@ impl Studio {
     }
 
     fn step_half_fill(&mut self, clip_id: u64, pitch: u8, step_ticks: i64, odd: bool) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -751,6 +854,9 @@ impl Studio {
         len: i64,
         velocity: u8,
     ) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(target) = self
             .project
             .tracks
@@ -778,6 +884,9 @@ impl Studio {
         tick: i64,
         performance: daw_core::StepPerformance,
     ) {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return;
+        }
         let Some(clip) = self
             .project
             .tracks
@@ -810,6 +919,9 @@ impl Studio {
         step_ticks: i64,
         count: i64,
     ) -> bool {
+        if self.step_overdub_blocks_edit(clip_id) {
+            return false;
+        }
         let Some(clip) = self
             .project
             .tracks
@@ -898,7 +1010,9 @@ impl Studio {
                 }
             });
             if let Some(count) = repeat {
-                self.repeat_step_hit(id, pitch, tick, step_ticks, count);
+                self.recorded_step_edit(id, count as usize, |studio| {
+                    studio.repeat_step_hit(id, pitch, tick, step_ticks, count)
+                });
                 self.step_ui.performance_draft = None;
                 ui.close();
                 return;
@@ -929,16 +1043,15 @@ impl Studio {
         let apply = ui.button("apply").clicked();
         let reset = ui.button("reset").clicked();
         if apply || reset {
-            self.set_step_performance(
-                id,
-                pitch,
-                tick,
-                if reset {
-                    Default::default()
-                } else {
-                    performance
-                },
-            );
+            let performance = if reset {
+                Default::default()
+            } else {
+                performance
+            };
+            self.recorded_step_edit(id, 0, |studio| {
+                studio.set_step_performance(id, pitch, tick, performance);
+                true
+            });
             self.step_ui.performance_draft = None;
             ui.close();
         } else {
@@ -1445,22 +1558,51 @@ impl Studio {
                         {
                             self.finish_step_gestures(false);
                             if let Some((row, step)) = geometry.cell_at(pos) {
+                                if self.step_overdub_blocks_edit(clip.id) {
+                                    continue;
+                                }
+                                if !self.finish_conflicting_note_gestures(clip.id)
+                                    || !self.step_history_has_capacity(
+                                        track_id,
+                                        geometry.rows.saturating_mul(geometry.steps),
+                                    )
+                                {
+                                    continue;
+                                }
+                                let selection_before = self.editor_selection();
                                 let pitch = pads[row].0;
                                 let start = step as i64 * step_ticks;
+                                // The painting snapshot belongs to the frame, not
+                                // this press. A previous click may already have
+                                // changed this cell in the same event batch.
+                                let Some(live) = self.piano_clip(clip.id) else { continue };
+                                let ClipKind::Midi(live_midi) = &live.kind else { continue };
                                 let op = if modifiers.shift {
                                     StepOp::Accent
-                                } else if step_cell(&notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
+                                } else if step_cell(&live_midi.notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
                                     StepOp::Set(STEP_VELOCITY)
                                 } else {
                                     StepOp::Clear
                                 };
+                                let before = self.history.last.clone();
                                 self.step_ui.selected_row = row;
                                 let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
                                 self.step_ui.paint = Some(StepPaint {
-                                    clip: clip.id, op, visited: [(row, step)].into_iter().collect(),
+                                    clip: clip.id, track: track_id, before, selection_before,
+                                    op, visited: [(row, step)].into_iter().collect(),
                                     last_cell: (row, step), changed,
                                 });
                             } else if strip.contains(pos) {
+                                if self.step_overdub_blocks_edit(clip.id)
+                                    || !self.finish_conflicting_note_gestures(clip.id)
+                                    || !self.step_history_has_capacity(track_id, 0)
+                                {
+                                    continue;
+                                }
+                                let selection = self.editor_selection();
+                                self.history.observe(&mut self.project, selection.clone(), true);
+                                self.step_ui.vel_before =
+                                    Some((track_id, self.history.last.clone(), selection));
                                 self.step_ui.vel_drag = Some((clip.id, false));
                             }
                             Some((pos, false))
@@ -1476,7 +1618,9 @@ impl Studio {
                         _ => None,
                     };
                     let Some((pos, released)) = pos else { continue };
-                    if first < last {
+                    // Capture still receives movement and release outside the viewport.
+                    // Paint only rows under the visible part of the canvas.
+                    if first < last && (press_rect.top()..press_rect.bottom()).contains(&pos.y) {
                         let clamped = Pos2::new(
                             pos.x.clamp(rect.left() + first as f32 * cell_w + 0.1,
                                 rect.left() + last as f32 * cell_w - 0.1),
@@ -1559,7 +1703,12 @@ impl Studio {
         }
         if let Some((row, odd)) = half_fill {
             let step_ticks = self.step_ui.duration.ticks();
-            if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
+            let max_notes = usize::try_from(clip.duration.ticks().max(0) / step_ticks.max(1))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            if self.recorded_step_edit(clip.id, max_notes, |studio| {
+                studio.step_half_fill(clip.id, pads[row].0, step_ticks, odd)
+            }) {
                 self.step_ui.selected_row = row;
                 self.restart_for_edit();
             }
@@ -1594,13 +1743,37 @@ impl Studio {
         if let Some(held) = self.step_ui.audition.take() {
             self.stop_audition_note(held);
         }
-        let painted = self.step_ui.paint.take().is_some_and(|paint| paint.changed);
-        let velocity = self
-            .step_ui
-            .vel_drag
-            .take()
-            .is_some_and(|(_, changed)| changed);
-        if painted || velocity {
+        let painted = self.step_ui.paint.take().is_some_and(|paint| {
+            if paint.changed {
+                let selection = self.editor_selection();
+                self.history.finish_step_note_stroke(
+                    &mut self.project,
+                    paint.track,
+                    paint.clip,
+                    &paint.before,
+                    paint.selection_before,
+                    selection,
+                );
+            }
+            paint.changed
+        });
+        let velocity = self.step_ui.vel_drag.take();
+        let velocity_before = self.step_ui.vel_before.take();
+        let velocity_changed = velocity.is_some_and(|(clip, changed)| {
+            if changed && let Some((track, before, selection_before)) = velocity_before {
+                let selection = self.editor_selection();
+                self.history.finish_step_note_stroke(
+                    &mut self.project,
+                    track,
+                    clip,
+                    &before,
+                    selection_before,
+                    selection,
+                );
+            }
+            changed
+        });
+        if painted || velocity_changed {
             self.dirty = true;
             self.restart_for_edit();
         }

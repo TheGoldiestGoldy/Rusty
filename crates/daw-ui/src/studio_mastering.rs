@@ -177,8 +177,8 @@ impl Studio {
     }
 
     fn mastering_capture_active(&self) -> bool {
-        self.recorder.is_some()
-            || self.midi_take.is_some()
+        self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
             || self.session_record_target.is_some()
             || self.waiting_for_record_start()
@@ -921,7 +921,7 @@ impl Studio {
         let latency_frames = chain_latency_frames(effects, self.sample_rate);
         let latency_ms = latency_frames as f32 * 1000.0 / self.sample_rate.max(1) as f32;
         if target.is_master() {
-            let loudness = self.master_loudness;
+            let loudness = self.meters.loudness();
             let true_peak = if loudness.true_peak > 0.0 {
                 format!("{:.1} dB", 20.0 * loudness.true_peak.log10())
             } else {

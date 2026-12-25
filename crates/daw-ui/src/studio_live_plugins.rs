@@ -49,6 +49,19 @@ fn write_live_block(input: &mut std::process::ChildStdin, bytes: &[u8], timeout:
     true
 }
 
+/// The audio of a worker's reply. A broken or hostile plug-in never hands
+/// NaN or infinity to the mix.
+fn decode_reply_audio(bytes: &[u8], frames: &mut [StereoFrame; LIVE_BLOCK]) {
+    let sample = |bytes: &[u8]| {
+        let value = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
+        if value.is_finite() { value } else { 0.0 }
+    };
+    for (frame, encoded) in frames.iter_mut().zip(bytes.chunks_exact(8)) {
+        frame.left = sample(&encoded[..4]);
+        frame.right = sample(&encoded[4..]);
+    }
+}
+
 /// Read an entire audio block with one absolute deadline. A plugin might
 /// write only some bytes and freeze: poll+read_exact would wait forever.
 /// The stdout pipe must be nonblocking before calling this function.
@@ -122,8 +135,8 @@ fn read_live_worker_ready<R: Read + AsRawFd>(
 }
 
 /// A timing trailer belongs to the audio block immediately before it.
-fn read_plugin_timing(
-    output: &mut std::process::ChildStdout,
+fn read_plugin_timing<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
     timing: &mut PluginTiming,
@@ -138,8 +151,8 @@ fn read_plugin_timing(
 }
 
 /// Read a `len:u32` + payload message from the worker, bounded by `limit`.
-fn read_sized_message(
-    output: &mut std::process::ChildStdout,
+fn read_sized_message<R: Read + AsRawFd>(
+    output: &mut R,
     limit: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
@@ -165,8 +178,8 @@ fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -
     pending.is_some()
 }
 
-fn read_param_replacement(
-    output: &mut std::process::ChildStdout,
+fn read_param_replacement<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
 ) -> bool {
@@ -181,8 +194,8 @@ fn read_param_replacement(
 
 /// Read what follows a reply's status (and audio): a state answer, a value
 /// report and notices, in that order. False when the worker broke framing.
-fn read_reply_trailers(
-    output: &mut std::process::ChildStdout,
+fn read_reply_trailers<R: Read + AsRawFd>(
+    output: &mut R,
     status: u8,
     control: &LivePluginControl,
     timeout: Duration,
@@ -235,8 +248,8 @@ fn read_reply_trailers(
     status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout, &report)
 }
 
-fn read_editor_notices(
-    output: &mut std::process::ChildStdout,
+fn read_editor_notices<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     timeout: Duration,
     report: &[daw_engine::plugin_params::PluginParamValue],
@@ -305,18 +318,31 @@ pub(super) struct LivePluginRuntime {
     pub(super) bridge: std::thread::JoinHandle<()>,
     pub(super) missed_blocks: Arc<std::sync::atomic::AtomicU64>,
     pub(super) class_id: String,
+    /// The insert this worker was started for, and the class it asked for: the
+    /// worker may answer with a more exact `class_id`. See `serves`.
+    pub(super) uid: u64,
+    pub(super) asked_class: String,
+    /// The saved state in the project that this worker continues from. It
+    /// differs from the insert's when undo or a preset replaced that state.
+    pub(super) continues: std::cell::RefCell<Option<daw_core::plugin_state::PluginStateBlob>>,
+    /// Values set by hand that the project's state may lack.
+    pub(super) hand_set: std::cell::RefCell<HandSet>,
     /// Control side of this bridge: state capture, parameter table, latency.
     pub(super) control: LivePluginControl,
     /// Stable running-worker identity (`live_adoption_key`). A graph edit
     /// whose insert keeps this key adopts the running worker and bridge
     /// instead of respawning them.
     pub(super) adoption_key: u64,
+    /// `plugin_identity` of the insert this worker was started for.
+    pub(super) identity: u64,
     pub(super) bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pub(super) pid: Arc<std::sync::atomic::AtomicU32>,
     pub(super) bundle: PathBuf,
     pub(super) failure: Arc<std::sync::OnceLock<String>>,
     pub(super) failure_reported: bool,
+    /// Its worker was started with limits on.
+    pub(super) limited: bool,
     /// Track (or group) the insert lives on, for offline failure reports
     /// and span lookups, plus its chain slot.
     pub(super) track: u64,
@@ -326,23 +352,56 @@ pub(super) struct LivePluginRuntime {
     pub(super) instrument: bool,
 }
 
+impl LivePluginRuntime {
+    /// Whether this worker runs `insert` of `track`. The project can change
+    /// while the graph still plays the previous one.
+    pub(super) fn serves(&self, track: u64, insert: &ClapLiveInsert) -> bool {
+        self.track == track
+            && self.uid == insert.uid
+            && self.bundle == insert.bundle
+            && (insert.class_id == self.class_id || insert.class_id == self.asked_class)
+    }
+}
+
+/// The worker that answers for an insert: its state, values and card. This is
+/// the only way from the project to a running worker. `controls` is by track
+/// and insert uid, because an index means another insert after an edit.
+pub(super) fn running_insert<'a>(
+    runtimes: &'a HashMap<u64, LivePluginRuntime>,
+    controls: &HashMap<(u64, u64), u64>,
+    track: u64,
+    insert: &ClapLiveInsert,
+) -> Option<&'a LivePluginRuntime> {
+    runtimes
+        .get(controls.get(&(track, insert.uid))?)
+        .filter(|runtime| runtime.serves(track, insert))
+}
+
 /// A stable identity for a running live worker: everything that must stay
 /// the same for an edit to adopt the worker instead of respawning it —
 /// the insert's [`ClapLiveInsert::runtime_key`] (track, chain place, bundle,
-/// class), the node it renders in (a Session track's monitor and lane are
+/// class) and uid, its role, the node it renders in (a Session track's monitor and lane are
 /// separate instances) and the sample rate the child was opened at.
 pub(crate) fn live_adoption_key(
     insert: &ClapLiveInsert,
     track: u64,
     index: usize,
     node_id: u32,
+    instrument: bool,
     rate: u32,
 ) -> u64 {
     let base = insert.runtime_key(track, index);
-    // Second FNV-1a round folds the node id and rate in without clashing
+    // Second FNV-1a round folds the rest in without clashing
     // with `runtime_key` values themselves.
     let mut hash = 0x6c69_7665_5f6b_6579_u64; // "live_key"
-    for value in [base, u64::from(node_id), u64::from(rate)] {
+    for value in [
+        base,
+        insert.uid,
+        u64::from(node_id),
+        u64::from(instrument),
+        u64::from(rate),
+        u64::from(plugin_limits_on()),
+    ] {
         for byte in value.to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -368,6 +427,7 @@ pub(super) fn rack_live_adoption_key(
         node,
         rate,
         instrument,
+        plugin_limits_on(),
     )
         .hash(&mut hash);
     hash.finish()
@@ -415,10 +475,13 @@ pub(super) fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+/// With Session automation the state needs a second worker, which can take
+/// seconds to start. Without `second_worker` that is an error instead.
 pub(super) fn capture_running_insert(
     insert: &mut ClapLiveInsert,
     rate: u32,
     runtime: &LivePluginRuntime,
+    second_worker: bool,
 ) -> Result<(), String> {
     if runtime.bridge.is_finished() {
         return Err("worker stopped".into());
@@ -430,14 +493,23 @@ pub(super) fn capture_running_insert(
     };
     let control = &runtime.control;
     control.take_params_dirty();
-    let bytes = capture_project_insert_state(
-        insert,
-        rate,
-        control,
-        format,
-        &runtime.class_id,
-        runtime.instrument,
-    )?;
+    let bytes = if second_worker {
+        capture_project_insert_state(
+            insert,
+            rate,
+            control,
+            format,
+            &runtime.class_id,
+            runtime.instrument,
+        )?
+    } else {
+        let bytes = control.capture_state(STATE_TIMEOUT)?;
+        // Asked last: the audio thread can start the automation at any time.
+        if control.has_session_automation() {
+            return Err("a session clip moves the plug-in".into());
+        }
+        bytes
+    };
     let state = if bytes.is_empty() {
         None
     } else {
@@ -453,6 +525,8 @@ pub(super) fn capture_running_insert(
     Ok(())
 }
 
+const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
 /// initialized with the freshly captured opaque state. A live modulation value can
@@ -465,7 +539,7 @@ fn capture_project_insert_state(
     class_id: &str,
     instrument: bool,
 ) -> Result<Vec<u8>, String> {
-    let timeout = Duration::from_millis(1_200);
+    let timeout = STATE_TIMEOUT;
     let opaque = live.capture_state(timeout)?;
     if !live.has_session_automation() {
         return Ok(opaque);
@@ -550,8 +624,8 @@ fn decode_state_for_insert(
 
 /// Deliver a state reply. A broken frame ends the stream, since later
 /// messages cannot be safely distinguished from the rest of that frame.
-fn deliver_shm_state(
-    output: &mut std::process::ChildStdout,
+fn deliver_shm_state<R: Read + AsRawFd>(
+    output: &mut R,
     control: &LivePluginControl,
     pending_state: &mut Option<u64>,
 ) -> bool {
@@ -596,7 +670,7 @@ pub(super) fn prepare_live_plugin(
     instrument: bool,
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
-    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false, plugin_limits_on())
         .map_err(|error| error.message)
 }
 
@@ -644,6 +718,7 @@ pub(super) fn prepare_live_plugin_with_transport(
     instrument: bool,
     offline: bool,
     force_pipe: bool,
+    limited: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
     if !insert.enabled {
         return Err(String::from("inactive live clap insert").into());
@@ -661,7 +736,7 @@ pub(super) fn prepare_live_plugin_with_transport(
     if (is_clap || is_lv2) && insert.class_id.trim().is_empty() {
         return Err(String::from("select a plug-in class before enabling live processing").into());
     }
-    let host = crate::plugin_worker_path()?;
+    let host = studio_plugin_start::plugin_host_path()?;
     if !host.is_file() {
         return Err(format!("live plug-in helper missing: {}", host.display()).into());
     }
@@ -723,6 +798,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
             let mut command = Command::new(host);
+            limit_plugin_worker(&mut command, limited);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_lv2 {
                 command
@@ -781,12 +857,15 @@ pub(super) fn prepare_live_plugin_with_transport(
             // O_NONBLOCK prevents the final read from blocking after a partial
             // plugin response, even if the plugin stops mid-frame.
             let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+            // SAFETY: reads the flags of our owned child stdin descriptor.
             let input_flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
             if flags < 0
                 || input_flags < 0
+                // SAFETY: changes only the flags of the owned stdout descriptor.
                 || unsafe {
                     libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
                 } < 0
+                // SAFETY: changes only the flags of the owned stdin descriptor.
                 || unsafe {
                     libc::fcntl(input.as_raw_fd(), libc::F_SETFL, input_flags | libc::O_NONBLOCK)
                 } < 0
@@ -934,6 +1013,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                     first_block = false;
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
+                    processed.param_serial = block.param_serial;
                     if output_flags & PluginTiming::SHM_FLAG != 0
                         && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
                     {
@@ -1115,17 +1195,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                 first_block = false;
                 last_exchange = std::time::Instant::now();
                 let mut processed = block;
-                for (i, frame) in processed.frames.iter_mut().enumerate() {
-                    let at = i * 8;
-                    frame.left = f32::from_le_bytes(encoded[at..at + 4].try_into().unwrap());
-                    frame.right = f32::from_le_bytes(encoded[at + 4..at + 8].try_into().unwrap());
-                    if !frame.left.is_finite() {
-                        frame.left = 0.0;
-                    }
-                    if !frame.right.is_finite() {
-                        frame.right = 0.0;
-                    }
-                }
+                decode_reply_audio(&encoded[..AUDIO_BYTES], &mut processed.frames);
                 if status[0] & PluginTiming::STATUS != 0
                     && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
                 {
@@ -1189,15 +1259,21 @@ pub(super) fn prepare_live_plugin_with_transport(
     effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
         class_id,
+        uid: insert.uid,
+        asked_class: insert.class_id.clone(),
+        continues: std::cell::RefCell::new(insert.state.clone()),
+        hand_set: std::cell::RefCell::new(HandSet::new(&control)),
         bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),
         control: control.clone(),
         adoption_key: 0,
+        identity: 0,
         pid: child_pid,
         bundle: insert.bundle.clone(),
         failure,
         failure_reported: false,
+        limited,
         track: 0,
         slot: 0,
         rack_uid: None,
@@ -1417,6 +1493,10 @@ pub(crate) fn probe_live_clap_instrument(
 }
 
 #[cfg(test)]
+#[path = "studio_live_plugins_hostile_tests.rs"]
+mod hostile_tests;
+
+#[cfg(test)]
 mod live_worker_pipe_safety_tests {
     use super::*;
     #[test]
@@ -1428,8 +1508,10 @@ mod live_worker_pipe_safety_tests {
             .spawn()
             .expect("spawn unread pipe");
         let mut input = child.stdin.take().unwrap();
+        // SAFETY: reads the flags of the pipe this test owns.
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
+        // SAFETY: changes only the flags of the same owned pipe.
         assert!(
             unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0
         );

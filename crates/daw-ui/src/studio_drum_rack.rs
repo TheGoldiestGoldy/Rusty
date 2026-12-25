@@ -1147,13 +1147,14 @@ impl Studio {
             };
             if let (Some(rack), Some(handle)) = (
                 instrument.drum_rack.as_ref(),
-                self.drum_rack_handles.get(&(track.id, instrument.uid)),
+                self.instrument_handles
+                    .drum_rack(&(track.id, instrument.uid)),
             ) {
                 handle.set_params(daw_engine::DrumRackParams::from_state(rack));
             }
             if let (Some(state), Some(handle)) = (
                 instrument.sampler.as_ref(),
-                self.sampler_handles.get(&(track.id, instrument.uid)),
+                self.instrument_handles.sampler(&(track.id, instrument.uid)),
             ) {
                 handle.set_params(daw_engine::SamplerParams::from_state(state));
             }
@@ -1166,7 +1167,7 @@ impl Studio {
     /// Put a native device on `target` (a MIDI track), or on a new MIDI
     /// track when `target` is `None`, then show it in the DEVICE tab.
     pub(super) fn load_native_device(&mut self, target: Option<u64>, bank: &str) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -1244,7 +1245,10 @@ impl Studio {
             .get_or_insert_with(DrumRackState::default);
         edit(rack);
         let params = daw_engine::DrumRackParams::from_state(rack);
-        if let Some(handle) = self.drum_rack_handles.get(&(track_id, instrument.uid)) {
+        if let Some(handle) = self
+            .instrument_handles
+            .drum_rack(&(track_id, instrument.uid))
+        {
             handle.set_params(params);
         }
         self.dirty = true;
@@ -1277,7 +1281,9 @@ impl Studio {
         slot: usize,
         choice: PadOutputChoice,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        if self.audio_take_present()
+            || self.midi_take_present()
+            || self.session_performance.is_some()
         {
             self.status = "finish the take before changing pad routing".into();
             return;
@@ -1430,7 +1436,7 @@ impl Studio {
             };
             if let Some(handle) = self
                 .instrument_key(track_id)
-                .and_then(|key| self.drum_rack_handles.get(&key))
+                .and_then(|key| self.instrument_handles.drum_rack(&key))
             {
                 self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
             }
@@ -1443,7 +1449,7 @@ impl Studio {
             self.drum_ui.lit_until.fill(0.0);
             self.drum_ui.seen_hits = self
                 .instrument_key(track_id)
-                .and_then(|key| self.drum_rack_handles.get(&key))
+                .and_then(|key| self.instrument_handles.drum_rack(&key))
                 .map_or([0; DRUM_PADS], |handle| {
                     std::array::from_fn(|pad| handle.hits(offset + pad))
                 });
@@ -1455,7 +1461,7 @@ impl Studio {
         let now = ui.input(|input| input.time);
         if let Some(handle) = self
             .instrument_key(track_id)
-            .and_then(|key| self.drum_rack_handles.get(&key))
+            .and_then(|key| self.instrument_handles.drum_rack(&key))
         {
             for pad in 0..DRUM_PADS {
                 let hits = handle.hits(offset + pad);
@@ -1530,10 +1536,10 @@ impl Studio {
                 painter.rect_filled(scope_rect, 2.0, EG_VOID);
                 painter.rect_stroke(scope_rect, 2.0, Stroke::new(1.5_f32, EG_LINE2),
                     egui::StrokeKind::Inside);
-                let live = ui.ctx().style().animation_time > 0.0 && (self.playing || !self.master_meters_idle());
+                let live = ui.ctx().style().animation_time > 0.0 && (self.playing || !self.meters.master_idle());
                 self.refresh_master_scope(scope_rect.width().round() as usize, live);
                 let inner = scope_rect.shrink2(Vec2::new(3.0, 8.0));
-                eg_scope(&painter, inner, &self.scope_samples);
+                eg_scope(&painter, inner, self.meters.scope());
                 eg_scanlines(&painter, inner);
                 painter.text(scope_rect.left_top() + Vec2::new(4.0, 3.0),
                     egui::Align2::LEFT_TOP, "OUT · SCOPE", eg_mono(7.5), EG_ASH);

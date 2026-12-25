@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 00:57  /  LISBON",
-  "note": "Q08: distinct offline worker identity fix merged; complete H11 Cue comparison, paired installation and listening remain open.",
+  "asof": "25 DEC 2026 11:24  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -40,20 +40,69 @@
             [
               8,
               25
+            ],
+            [
+              18,
+              25
+            ],
+            [
+              20,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 20:37 UTC: local 577c739 scoped I1 candidate passed 19 input picker, track and group tests, including ten fake-device cases; first/second mono, ask/cancel/share, stable identity and saved choice. Physical disconnect and replug, I2/I3, device-loss clarity and owner acceptance remain open.",
+          "evidence": "24 Dec 05:25 UTC: #283 merged at 7929428 after exact integrated Rust and DevSkim checks passed for c465f94. Test-first regressions reproduced and fixed both previously open #276 review findings: same-poll AUTO MON rebinding isolates the replacement ring from the fading graph; successful missing route retires idle probe while failed discovery preserves it. Existing capture ownership and second Record confirmation preserved. Integrated 1631 UI tests passed, including both focused regressions and #267 confirmation. #276 previously delivered input assignment, session-only MON, per-track previews and recovery wording; earlier owner AIR tests and simulated multi-track drawing were on older revisions. Matched installed app/worker, final physical input/device loss/reconnection and 092-0 clarity remain open. Prior I1 test evidence retained.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/276",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496702245",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496702234",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/276#pullrequestreview-6489931499",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/283",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581097",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581051",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51513581097/job/159200546121"
           ]
         },
         {
           "id": "03",
           "desc": "Explain real latency and apply buffers safely",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              23,
+              25
+            ],
+            [
+              25,
+              25
+            ],
+            [
+              30,
+              20
+            ],
+            [
+              33,
+              15
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 20:36 UTC: #310 merged at a668ee1 after exact head 22e0c6b passed Rust checks, DevSkim and Speed and coverage and independent review. Failed atomic preference save preserves prior preference, live stream and queued intent; stopped buffer changes request fresh rewarm, native PipeWire requires explicit fixed-size choice (even same size), ALSA actual period and native PipeWire mode/quantum identify applicable calibration. Focused native suite 76 passed, zero failed, one ignored; hosted UI 1734 passed, zero failed, 38 ignored. Prior #295 readout labels predicted delay versus actual block duration. Transactional rollback after backend rejection/deferred reopen, real native server, matched installed AIR round-trip/bridge timing and owner acceptance remain open. 25 Dec 10:43 UTC: #353 merged at 95c2eeb after exact head c8df8b8 passed Rust checks, DevSkim and Speed and coverage; independent code review approved with report-hygiene suggestion. Test-first fake backend refusal at stream-open proves restoration of the previous working setting, saved preference (including originally absent), stream, playback position and stopped state after delayed reopen. Superseding trials, route change and unsupported size/fallback classification covered. Rollback substantially delivered in fixture tests, not actual backend rejection. Physical AIR/real native server, stable and constrained backend, round-trip and bridge timing, matched install and owner acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/295",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51614425507",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51614425484",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/6c1ceb94c1026953e23365e1a88c7a6cca6d122e/docs/agent-reports/2026-12-24-queue-03-latency-readout-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/310",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062256",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062394",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062435",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/a668ee1db34ab897ded6c483877de235172311f6/docs/agent-reports/2026-12-24-queue-03-buffer-selection-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/353",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912912",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912961",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912994"
+          ]
         },
         {
           "id": "04",
@@ -138,15 +187,19 @@
             [
               16,
               25
+            ],
+            [
+              17,
+              50
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 00:57 UTC: #271 merged at 767eef5; Rust checks and DevSkim succeeded on c6097be and Gitar review approved. Distinct offline worker identities now preserve both processes in the default same-class CLAP regression and stream audio. This delivers the worker-retention repair. Agent reports both mixed CLAP/LV2 orders, bounce and cold-reopen diagnostics passed plus a real three-worker regression; the latter is ignored in default CI and these private runs are not independently verified. Complete H11 Cue wet-state/onset/length/tolerance evidence, paired installation and owner listening remain open.",
+          "evidence": "24 Dec 01:59 Lisbon: owner explicitly accepted all five installed application tests on 767eef5c396f after #271 merged; this closes both wet CLAP/LV2 orders, WAV mixdown, save and reopen, track bounce and listening. Paired menu installation and all five manifest hashes verified. Release diagnostics reproduced 21 WAVs byte for byte with the installed worker, and both 400-block plug-in probes had zero dry fallbacks. Post-merge Rust checks and DevSkim passed. Scoped acceptance complete.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/271",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51472278170",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51472278080",
-            "https://github.com/TheGoldiestGoldy/Rusty/commit/767eef5c396f8024b3258d9f31401c469b054e91"
+            "https://github.com/TheGoldiestGoldy/Rusty/commit/767eef5c396f8024b3258d9f31401c469b054e91",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51477803680",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51477803688"
           ]
         }
       ]
@@ -219,34 +272,130 @@
             [
               10,
               25
+            ],
+            [
+              22,
+              25
+            ],
+            [
+              29,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 22:20 UTC: local 08736ca passed 20 enabled parameter and automation cases; four external plug-in cases ignored. Search, focus and scroll follow the device instance across reorder and reopen without filtering another card. Final-base review and installed real plug-in checks remain open.",
+          "evidence": "24 Dec 20:36 UTC: #312 merged at 3899f34, exact head 5b3e954 passed Rust checks, DevSkim and Speed and coverage, independent review approved. New mandatory regression uses two distinct actual CLAP fixture workers, independent queries and painted row counts, actual channel-strip reorder and callback graph adoption, retained PIDs and search focus through card hide/reopen, then typing isolated to the correct card. Prior #278 delivered stable identity, query/focus/scroll and separate-card tests; native/filter/wheel and shared CLAP PCM checks passed. Earlier local 08736ca passed 20 enabled parameter and automation cases; four external cases ignored. This is stronger real-worker fixture evidence, not an installed vendor replay. Matched installed mixed LSP/Balance desktop and owner acceptance remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/278",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51606976381",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51606976447",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3e037d1efa1ab7d64ac27f954013099066d6ec/docs/agent-reports/2026-12-24-queue-12-parameter-search-port-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/312",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51659929748",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51659929599",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51659929626",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/3899f34b7d85784b77efdfac6cabf80f3eea6cb7/docs/agent-reports/2026-12-24-queue-12-real-worker-search-report.md"
           ]
         },
         {
           "id": "13",
           "desc": "Fix only outstanding drum step gestures",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              19,
+              25
+            ],
+            [
+              24,
+              25
+            ],
+            [
+              26,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 17:29 UTC: #297 merged at 3c0c646 after exact e9f38f5 passed Rust checks/DevSkim and independent review. Rapid/same-frame STEP clicks use actual live note state in order, and completed strokes get separate undo boundaries while preserving unrelated held TAP/text/control edits. If a pending gesture owns the same clip notes, deliberately coalesce and verify exact undo/redo ownership; all six batching regressions and prior clipped-row regression passed, hosted UI 1654 passed, zero failed, 38 ignored. #281 previously merged visible-row guard, hidden release, reopen and one-Undo checks. Both scoped implementation slices landed; installed native gestures, playback/listening, actual text focus and owner acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/281",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51497116327",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51497116487",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51615658110",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51615658171",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/05dede334a2986cfe3431e096050ea79613e63a2/docs/agent-reports/2026-12-24-queue-13-step-drag-port-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/297",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51626849070",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51626849066"
+          ]
         },
         {
           "id": "14",
           "desc": "Make wheel controls and BPM consistent",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              27,
+              50
+            ],
+            [
+              32,
+              20
+            ],
+            [
+              34,
+              10
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 18:04 UTC: #299 merged at 5f34359 after exact head 159fcd1 passed Rust checks/DevSkim and independent review. TEMPO LCD wheel previews opening BPM with fine fractional accumulation, clamp and modifiers; commits once after 180 ms idle, preserving later tempo points, drag, TAP and recording clocks. Local/mapped transport, project replacement, tiny fine-wheel inputs and one refresh/Undo regression covered; agent reported 12 tempo LCD and 22 transport tests passed, including both views. This delivers the BPM wheel component, not the complete cross-control wheel matrix. Parameter bounds/restore, pitch-zoom ownership, card discovery and gain/channel identity, matched installed physical wheel/playback and owner acceptance remain open. 25 Dec 03:23 UTC: #313 merged at b60fbe5 after exact head e205f05 passed Rust/DevSkim/Speed and independent scoped review. Actual per-event Ctrl/Cmd zoom stays separate from ordinary and Shift-fine knob/fader changes; prior raw consumption honored, bounds and mixed events checked, real Mixer track ID/reorder/master ownership verified. Shared wheel ownership now substantially delivered. Full restored-value matrix, card discovery, physical wheel/playback and owner acceptance remain open; Q07 pitch-row zoom separate. 25 Dec 11:21 UTC: #356 merged at abbfb0f after exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage; independent review approved with report-hygiene suggestion. Test-first fix prevents out-of-range opening tempos snapping in the wrong direction. Both Arrangement and Session now have drag step/bounds, one-decimal LCD and roundtrip restored opening/later tempo tests; STEP pad volume wheel bounds and serialization roundtrip also pass. Full native-control restored-value matrix, exact help-strip precision, Ctrl step/recording-lock behavior, card discovery and gain/channel identity, matched desktop/owner acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/299",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637026048",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51637025995",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/5f3435965b679ec2c9d86788c950ca9882f3d660/docs/agent-reports/2026-12-24-queue-14-tempo-wheel-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/313",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827901",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693828036",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693827896",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/356",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570208",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570238",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313"
+          ]
         },
         {
           "id": "15",
           "desc": "Check 96 kHz compensation transitions",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              28,
+              25
+            ],
+            [
+              31,
+              25
+            ],
+            [
+              34,
+              15
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 20:36 UTC: #305 merged at 9d7dd89 after exact head 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Complete queued rejection/retry and hardware/installed continuity/listening remain open. 25 Dec 11:21 UTC: #356 merged at abbfb0f, exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage and independent review approved with report-hygiene suggestion. Release no-allocation test at 48 and 96 kHz fills two waiting graph slots, rejects a third compensated graph and retries it after the first callback frees room; all stereo sibling PCM frames remain exactly [0.25, 0.125], three graph swaps settle, no allocation. This closes the scoped queued rejection/retry fixture without a production DSP change. High-end callback budget, hardware/installed continuity and listening remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/305",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701109",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701256",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701105",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/222",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/9d7dd8966c3afd50864911b1b7b9f5c80a6419be/docs/agent-reports/2026-12-24-queue-15-flanger-compensation-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/356",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570208",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570238",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313"
+          ]
         },
         {
           "id": "16",
@@ -272,12 +421,19 @@
             [
               9,
               25
+            ],
+            [
+              21,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open.",
+          "evidence": "24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/280",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719606",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600"
           ]
         },
         {
@@ -1435,6 +1591,96 @@
       "24 DEC 00:57 · EXPORT MERGE",
       "#9ab887",
       "2026-12-24T00:57:09+00:00"
+    ],
+    [
+      "24 DEC 01:59 · OWNER ACCEPTED",
+      "#83c5af",
+      "2026-12-24T01:59:00+00:00"
+    ],
+    [
+      "24 DEC 03:30 · INPUT/MON",
+      "#829dba",
+      "2026-12-24T03:30:12+00:00"
+    ],
+    [
+      "24 DEC 03:45 · DRUM STEPS",
+      "#8aa9a4",
+      "2026-12-24T03:45:00+00:00"
+    ],
+    [
+      "24 DEC 05:25 · MON ROUTES",
+      "#91a8d1",
+      "2026-12-24T05:25:28+00:00"
+    ],
+    [
+      "24 DEC 13:20 · SFZ MERGE",
+      "#6fa3be",
+      "2026-12-24T13:20:52+00:00"
+    ],
+    [
+      "24 DEC 15:06 · SEARCH MERGE",
+      "#91a3bf",
+      "2026-12-24T15:06:03+00:00"
+    ],
+    [
+      "24 DEC 15:45 · LATENCY READOUT",
+      "#82a2c6",
+      "2026-12-24T15:45:45+00:00"
+    ],
+    [
+      "24 DEC 16:17 · STEP MERGE",
+      "#83a9bf",
+      "2026-12-24T16:17:27+00:00"
+    ],
+    [
+      "24 DEC 16:24 · LATENCY MERGE",
+      "#9aaecf",
+      "2026-12-24T16:24:43+00:00"
+    ],
+    [
+      "24 DEC 17:29 · BATCH MERGE",
+      "#84a4c7",
+      "2026-12-24T17:29:45+00:00"
+    ],
+    [
+      "24 DEC 18:04 · BPM WHEEL",
+      "#8ca9ce",
+      "2026-12-24T18:04:07+00:00"
+    ],
+    [
+      "24 DEC 19:54 · COMPENSATION",
+      "#91abc8",
+      "2026-12-24T19:54:14+00:00"
+    ],
+    [
+      "24 DEC 20:36 · REAL WORKERS",
+      "#89b1c2",
+      "2026-12-24T20:36:04+00:00"
+    ],
+    [
+      "24 DEC 20:36 · BUFFER MERGE",
+      "#7dc33c",
+      "2026-12-24T20:36:40+00:00"
+    ],
+    [
+      "24 DEC 20:36 · GRAPH MERGE",
+      "#a0accb",
+      "2026-12-24T20:36:56+00:00"
+    ],
+    [
+      "25 DEC 03:23 · WHEEL",
+      "#8aa55e",
+      "2026-12-25T03:23:54+00:00"
+    ],
+    [
+      "25 DEC 10:43 · ROLLBACK",
+      "#b7c16f",
+      "2026-12-25T10:43:57+00:00"
+    ],
+    [
+      "25 DEC 11:21 · WHEEL / RETRY",
+      "#a29dd7",
+      "2026-12-25T11:21:43+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1451,16 +1697,32 @@
     "#67b7a5",
     "#9e81cb",
     "#8798d1",
+    "#8d9abf",
+    "#8da5a2",
+    "#7391ba",
+    "#9ab887",
+    "#83c5af",
+    "#829dba",
+    "#8aa9a4",
+    "#91a8d1",
+    "#6fa3be",
+    "#91a3bf",
+    "#82a2c6",
+    "#83a9bf",
+    "#9aaecf",
+    "#84a4c7",
+    "#8ca9ce",
+    "#91abc8",
+    "#89b1c2",
+    "#7dc33c",
+    "#a0accb",
+    "#8aa55e",
     "#ff6a32",
-    "#ffab68",
-    "#d94f17",
-    "#ff8739"
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    13,
-    14,
-    15,
-    16
+    33,
+    34
   ],
-  "rendered_at": "2026-12-24T00:58:00.843264+00:00"
+  "rendered_at": "2026-12-25T11:23:01.505469+00:00"
 }

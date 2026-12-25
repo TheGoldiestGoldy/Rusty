@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Dedicated acceptance tests for the local chord dictionary and voicing engine.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use daw_core::chord_dictionary::{
     Accidental, AccidentalStyle, AddedTone, Alteration, ChordCatalog, ChordConflict,
@@ -1502,11 +1502,19 @@ fn manual_editor_builds_custom_and_named_voicings_with_validation() {
     assert_invalid(&redundant_slash_manual, ConflictCode::RootSlashBass);
 }
 
+/// Processor time this thread has used, so that other work on a busy computer
+/// does not count against the budgets below. The catalog never waits or uses
+/// another thread. The kernel counts in steps of a few milliseconds.
+fn thread_cpu_time() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    Duration::from_nanos(stat.split_whitespace().next().unwrap().parse().unwrap())
+}
+
 #[test]
 fn catalog_is_bounded_deterministic_searchable_and_recognizes_only_matches() {
-    let cold_start = Instant::now();
+    let cold_start = thread_cpu_time();
     let catalog = ChordCatalog::builtin();
-    let cold_elapsed = cold_start.elapsed();
+    let cold_elapsed = thread_cpu_time() - cold_start;
     assert!(catalog.len() > 500, "catalog size {}", catalog.len());
     assert!(catalog.len() <= MAX_CATALOG_ENTRIES);
     assert!(!catalog.is_empty());
@@ -1647,22 +1655,24 @@ fn catalog_is_bounded_deterministic_searchable_and_recognizes_only_matches() {
     assert!(catalog.recognize_pitches(&[60, 61, 63, 66, 70]).is_empty());
 
     // Repeat lookups are bounded and fast; no per-lookup rebuild.
-    let lookup_start = Instant::now();
+    let lookup_start = thread_cpu_time();
     let mut found = 0_usize;
     for _ in 0..10_000 {
         if catalog.lookup_exact("Cm9").is_some() {
             found += 1;
         }
     }
-    let lookup_elapsed = lookup_start.elapsed();
+    let lookup_elapsed = thread_cpu_time() - lookup_start;
     assert_eq!(found, 10_000);
-    let search_start = Instant::now();
+    let search_start = thread_cpu_time();
     let mut hits = 0_usize;
     for _ in 0..2_000 {
         hits += catalog.search("Cm9").len();
     }
-    let search_elapsed = search_start.elapsed();
+    let search_elapsed = thread_cpu_time() - search_start;
     assert_eq!(hits, 2_000);
+    // 2,000 searches take many steps of the clock; none means it does not run.
+    assert!(search_elapsed > Duration::ZERO, "no thread processor clock");
     assert!(cold_elapsed.as_secs_f64() < 5.0, "cold {cold_elapsed:?}");
     assert!(
         lookup_elapsed.as_secs_f64() < 5.0,

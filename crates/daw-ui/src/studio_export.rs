@@ -384,7 +384,7 @@ impl Studio {
             .filter_map(|track| track.instrument.as_ref())
             .find(|instrument| {
                 instrument.native_device().is_none()
-                    && !self.soundfonts.contains_key(&instrument.bank)
+                    && !self.soundfont_library.is_loaded(&instrument.bank)
             })
         {
             return Err(format!(
@@ -395,15 +395,12 @@ impl Studio {
         // Keep playback's workers and state handles intact. The export graph
         // gets a completely separate set of fresh child processes.
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
-        let playback_controls = std::mem::take(&mut self.live_clap_controls);
-        let playback_rack_controls = std::mem::take(&mut self.live_rack_plugin_controls);
+        let playback_controls = std::mem::take(&mut self.live_plugin_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
         let compiled = self.compiled_export_routing(PluginGraphMode::Offline, false, channel);
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
-        let _ = std::mem::take(&mut self.live_clap_controls);
         self.live_plugin_runtimes = playback_runtimes;
-        self.live_clap_controls = playback_controls;
-        self.live_rack_plugin_controls = playback_rack_controls;
+        self.live_plugin_controls = playback_controls;
         self.live_plugin_errors = playback_errors;
 
         let graph = match compiled {

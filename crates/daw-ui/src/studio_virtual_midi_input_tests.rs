@@ -120,7 +120,7 @@ fn virtual_controller_connects_by_live_address_reports_activity_and_routes_to_th
         "activity is reported for the live port"
     );
     // Without a remote flag the control does not touch mappings.
-    assert!(studio.midi_global_mappings.is_empty());
+    assert!(studio.midi_map.global().is_empty());
     assert!(studio.project.midi_mappings.is_empty());
 }
 
@@ -141,14 +141,14 @@ fn appearing_or_reconnecting_controller_never_enables_remote_sync_or_recording_b
         "appearance alone never connects"
     );
     assert!(!studio.midi_ports.contains_key(&stable));
-    assert!(studio.midi_take.is_none());
+    assert!(!studio.midi_take_present());
     assert!(controller.send(&[0xfa]));
     let _ = controller.send(&[0xf8]);
     let _ = controller.send(&[0x90, 60, 100]);
     let _ = pump_until(&mut studio, |studio| {
-        studio.midi_take.is_some() || studio.clock_transport_running || studio.recorder.is_some()
+        studio.midi_take_present() || studio.clock_transport_running || studio.audio_take_present()
     });
-    assert!(studio.midi_take.is_none());
+    assert!(!studio.midi_take_present());
     assert!(!studio.clock_transport_running);
     assert!(studio.midi_port_last.is_empty());
 

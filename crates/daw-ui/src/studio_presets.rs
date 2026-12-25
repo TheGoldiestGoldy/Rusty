@@ -676,18 +676,16 @@ impl Studio {
             return;
         };
         if let Some(values) = &instrument.native_params {
-            self.native_handles
-                .entry((track_id, instrument.uid))
-                .or_insert_with(|| daw_engine::NativeParamStore::new(values))
-                .set_values(values);
+            self.instrument_handles
+                .publish_native((track_id, instrument.uid), values);
         }
         if let Some(values) = instrument.lnf1_params
-            && let Some(handle) = self.lnf1_handles.get(&(track_id, instrument.uid))
+            && let Some(handle) = self.instrument_handles.lnf1(&(track_id, instrument.uid))
         {
             handle.set_params(daw_engine::Lnf1Params::from_values(values));
         }
         if let Some(state) = &instrument.multisampler
-            && let Some(handle) = self.multi_handles.get(&(track_id, instrument.uid))
+            && let Some(handle) = self.instrument_handles.multi(&(track_id, instrument.uid))
         {
             handle.set(state);
         }
@@ -757,7 +755,9 @@ impl Studio {
                     .track_mut(track)
                     .and_then(|candidate| candidate.live_inserts.get_mut(index))
                     .ok_or("the plug-in is no longer in this track")?;
+                let uid = insert.uid;
                 let params = daw_core::apply_plugin_preset(insert, preset)?;
+                self.forget_unsaved_plugin_values(track, uid);
                 if let Some(control) = self.plugin_control(track, index) {
                     for (id, value) in params {
                         let _ = control.set_param(id, value);
@@ -1152,7 +1152,7 @@ impl Studio {
     ) -> Result<(), String> {
         preset.validate()?;
         let payload = preset.rack.as_ref().ok_or("the preset needs a rack")?;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish the take before inserting a rack".into());
         }
         let track_id = self
@@ -1174,7 +1174,7 @@ impl Studio {
         let mut banks = std::collections::BTreeSet::new();
         payload.visit_native_instruments(&mut |device| {
             if device.native_device().is_none() {
-                if self.soundfonts.contains_key(&device.bank) {
+                if self.soundfont_library.is_loaded(&device.bank) {
                     return;
                 }
                 if self

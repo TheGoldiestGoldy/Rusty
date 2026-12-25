@@ -4,6 +4,118 @@
 
 - The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and holds the current pitch area in place.
 
+## 25 December 2026 · Jumping into a stretched clip
+
+- Jumping into a time-stretched clip during Arrangement playback, or to just before one, no longer starts it with a short silence. Rusty gets the clip ready first and keeps playing where it was for that moment, usually well under a tenth of a second. If the computer is too busy to be ready within 0.1 seconds, the jump happens anyway and a short gap can remain.
+
+## 25 December 2026 · Tempo wheel outside 20-300 BPM
+
+- On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.
+- The tempo lane now shows points above 300 or below 20 BPM at their own height, and dragging one no longer pulls it back to the limit.
+
+## 25 December 2026 · A buffer size that does not work is undone
+
+- If the audio output does not open with a new buffer size, or does not offer that size, Rusty now puts your previous size back, reopens the output, resumes playback if it was playing and tells you why. Before, the new size stayed saved and the output stayed closed or ran at another size.
+
+## 25 December 2026 · Input monitoring on a different device buffer
+
+- When the audio device used a larger block than your buffer setting, a monitored input could drop out over and over. A smaller block could leave it later than needed. Rusty now sizes the monitor from the block the device really uses.
+
+## 25 December 2026 · Very large WAV samples with unusual headers
+
+- A WAV sample with an unusual header is now refused with "sample file too large" when the file is over 879 MiB, instead of being read whole into memory. The limit is on file size, so a long file with more than two channels and such a header can be refused.
+
+## 25 December 2026 · A plug-in render that stops without answering
+
+- If an offline plug-in render ended without reporting a result, Rusty kept waiting for it and refused every further render. Rusty now says that the render failed, leaves your clips as they were and lets you render again.
+
+## 25 December 2026 · Rendering a clip through an LV2 plug-in is repeatable
+
+- Some LV2 plug-ins do slow work, such as loading a file, in the background. When you rendered a clip through one, the result could arrive at a different place each time, or too late to be heard. Rusty now waits for that work before it renders the next block.
+
+## 25 December 2026 · Plug-in knobs on a busy computer and at Stop
+
+- On a busy computer, Rusty could save an older value of a plug-in knob you had just turned and still show the project as saved. Rusty now treats the value as saved only after the plug-in has confirmed it. If that takes a moment, the value is stored as soon as the plug-in has it.
+- If you pressed Stop or Pause while still holding a plug-in knob, or right after turning it with the mouse wheel, an export could use the value from before the turn. Stop and Pause now store the knob first. The exceptions are Stop during a recording, and a plug-in that a Session clip has automated: the value then stays marked as unsaved until the next Play. Turning a knob further after Stop still reaches the project at the next Play.
+
+## 25 December 2026 · Audio files dropped on the MASTER strip
+
+- An audio file dropped from your file manager on the mixer's MASTER strip now goes to the selected audio track, not to a new track. If the selected track cannot hold audio, you still get a new track.
+
+## 25 December 2026 · Undo after turning a plug-in knob while stopped
+
+- With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
+
+## 25 December 2026 · Waiting and rejected piano edits
+
+- Dragging a note so its clip would grow over a trimmed note says why nothing moved.
+- Retrying a waiting note edit works while another clip is open, and waits until every clip it changes is selected again.
+
+## 25 December 2026 · STEP edits during other gestures
+
+- Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
+- STEP edits to a clip being overdubbed are refused with a message; recording continues.
+- If an unfinished change cannot safely be separated, Rusty asks you to finish it before editing steps. It also asks you to finish a note edit before adding more when pending note history reaches its memory limit. A released piano drag that cannot be recorded yet stays on screen with retry and cancel.
+
+## 24 December 2026 · Stretched clips keep their first beat after a rewind
+
+- Rewinding to before a time-stretched clip that has already played no longer risks a short silence at the clip's start. Rusty now gets the clip ready as the playhead approaches. Jumping straight into a stretched clip, or to just before it, can still give a short gap.
+
+## 24 December 2026 · Steadier monitoring in the PipeWire build
+
+- In the opt-in PipeWire build, when Rusty falls back to another audio driver, a monitored input now follows the input device's clock. Before, a long session could slowly add delay or drop short gaps. The standard build already did this.
+
+## 24 December 2026 · SFZ file limits
+
+- An SFZ instrument, or a file it includes, larger than 8 MiB (16 MiB together), or one that is a device or pipe, is now refused with a message instead of being read without limit.
+
+## 24 December 2026 · Held SoundFont notes survive edits
+
+- Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A SoundFont still starts fresh if its controllers, pedal or pitch wheel sit away from their starting values, or if its preset or tone was changed during playback without a rebuild. This also applies to SoundFonts in racks, which before kept playing regardless.
+
+## 24 December 2026 · Optional limits on plug-ins
+
+- Plug-ins > manager has a new choice, “limit plug-ins”. It is off by default. When on, a plug-in cannot read common places for keys, passwords and browser data, change your projects or documents, or open ordinary TCP connections. It keeps its existing settings folders. The lists of protected places cannot be complete, and this contains mistakes and nosy plug-ins, not a hostile one.
+- With limits on, online activation fails and a plug-in cannot make its first settings folder. Turn limits off, set the plug-in up once, then turn them on again. A plug-in blocked because it failed with limits on is unblocked when you turn them off. Commercial plug-ins and Windows plug-ins through yabridge are not tested with limits.
+- Limits need Linux 6.7 or newer with Landlock. Elsewhere Rusty says so and the choice cannot be turned on. A project or preset cannot change it.
+
+## 24 December 2026 · Buffer selection and recording offsets
+
+- If Rusty cannot save a new buffer setting, it keeps the old setting and open audio stream. A stopped output requests a fresh warm-up with the new buffer, and the status distinguishes the request from an actual reported period.
+- Opening the audio settings no longer switches native PipeWire from server-managed to fixed mode. Choosing a fixed size explicitly, even the current saved size, still works.
+- A known changed ALSA period or native PipeWire quantum/mode no longer inherits an ambiguous old recording offset. Older measurements remain saved; measure or enter a manual offset for the identified route.
+
+## 24 December 2026 · Audio loads in the background
+
+- Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.
+
+## 24 December 2026 · Plug-ins start in the background
+
+- Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off; if a waiting recording is cancelled, Rusty explains that the take did not start, and distinguishes stopping playback from changing projects.
+- Several plug-ins start side by side, so ones that fail no longer add their waits together.
+- Removing one of two copies of the same plug-in during playback no longer gives the other copy the removed one's settings.
+- A plug-in knob you turn while playback is stopped, or while Play waits for plug-ins, is no longer lost. It reaches the project once playback runs. If you save before that, Rusty says that those values are not saved yet and keeps the project marked as changed.
+
+## 24 December 2026 · Damaged audio files
+
+- A damaged audio file is now an error message. Some could stop Rusty, or make it ask for gigabytes of memory because the file claimed an impossible sample rate.
+- Custom impulse responses load again at every project rate and room size. Some were refused at 176.4 and 192 kHz.
+- A float audio file holding "not a number" or infinity now plays silence at those points. Before, one such value could spread into effects.
+- More AIFF files load in streaming mode and previews. Rusty refused some whole files as cut short.
+- Audio cached by an earlier version no longer plays "not a number" or infinity.
+
+## 24 December 2026 · Drum step drags stay in view
+
+- Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.
+
+## 24 December 2026 · Plug-in parameter searches stay with their device
+
+- Each plug-in card keeps its own search, focus and scroll position when you reorder, close or reopen the card. Removing or replacing a plug-in discards its search. Searches are not saved to the project.
+
+## 24 December 2026 · `--check-project` judges files as the app does
+
+- `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.
+
 ## 24 December 2026 · Damaged files and a crash log
 
 - Rusty no longer writes a project file that it could not open again. If a value inside the project is broken, the save stops with a message and the last good file stays as it was.
@@ -30,9 +142,29 @@
 - When several armed tracks record together, every one of them draws its take while it grows.
 - Recover Session says why a session can't be recovered and what you can still open.
 
+## 24 December 2026 · Quick drum step edits undo separately
+
+- Two rapid clicks on a drum step now apply in order, even when both arrive together. Each completed grid paint stroke is one Undo step, without ending a separate tempo or text edit.
+
+## 24 December 2026 · Clearer audio latency status
+
+- Audio Settings labels the predicted output delay separately from callback, backend or saved buffer duration. A stalled stream marks its last readings. None of these numbers is a measured round trip; the existing recording correction is separate.
+
 ## 24 December 2026 · Safer multi-core audio
 
 - An internal failure in one instrument or effect no longer freezes audio or crashes Rusty when several CPU cores render. Audio goes silent and **restart audio** is offered. An export in progress stops with an error instead of running forever.
+
+## 24 December 2026 · Scroll to adjust the opening tempo
+
+- Hover over TEMPO and scroll to preview the opening tempo by 1 BPM per notch; hold Shift for 0.1 BPM. The preview applies once scrolling stops, without changing recording clocks mid-gesture.
+
+## 24 December 2026 · Keep parallel tracks audible through Flanger mode changes
+
+- Switching an existing Flanger in or out of Through Zero now retains the compensation history of competing audio routes instead of briefly dropping unaffected tracks at 48 or 96 kHz.
+
+## 24 December 2026 · Keep zoom separate from control wheels
+
+- Ctrl/Cmd wheel zoom no longer changes a hovered knob or fader. Ordinary scrolling and Shift fine adjustments still turn only the intended control, even when zoom and control wheel events arrive together.
 
 ## 23 December 2026 · Drop where you release, swap from the device
 

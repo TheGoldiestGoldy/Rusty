@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+const TIME_STEP: f64 = 0.5;
+
+struct Rows {
+    ctx: egui::Context,
+    studio: Studio,
+    time: f64,
+    size: Vec2,
+}
+
+fn clip(id: u64, start: i64, beats: i64, kind: ClipKind) -> Clip {
+    Clip {
+        id,
+        start: MusicalTime::from_ticks(start * PPQ),
+        duration: MusicalTime::from_ticks(beats * PPQ),
+        kind,
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+    }
+}
+
+impl Rows {
+    /// A MIDI track with one clip above an audio track with two overlapping ones.
+    fn new() -> Self {
+        let mut studio = Studio::with_project(48_000, Studio::empty_project());
+        studio.view = View::Arrangement;
+        studio.zoom = 40.0;
+        studio.snap = false;
+        let mut keys = Track::new(1, "Keys", TrackKind::Midi);
+        keys.clips
+            .push(clip(2, 0, 4, ClipKind::Midi(MidiClip::default())));
+        let audio = |name: &str| ClipKind::Audio(AudioClip::new(name.into()));
+        let mut vocal = Track::new(3, "Vocal", TrackKind::Audio);
+        vocal.clips.push(clip(4, 0, 8, audio("first.wav")));
+        vocal.clips.push(clip(5, 4, 8, audio("second.wav")));
+        studio.project.tracks = vec![keys, vocal];
+        studio.next_id = 100;
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut rows = Self {
+            ctx: eg_test_context(),
+            studio,
+            time: 0.0,
+            size: Vec2::new(1100.0, 700.0),
+        };
+        rows.frame(vec![]);
+        rows.frame(vec![]);
+        rows.studio.dirty = false;
+        rows
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += TIME_STEP;
+        self.frame_now(events)
+    }
+
+    fn frame_now(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.01;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+        })
+    }
+
+    fn head(&self, track: u64) -> Rect {
+        self.ctx
+            .read_response(egui::Id::new(("arrangement_track_head", track)))
+            .unwrap()
+            .rect
+    }
+
+    /// The middle of a control on a track header, from the header's corner.
+    fn on_head(&self, track: u64, x: f32, y: f32) -> Pos2 {
+        self.head(track).min + Vec2::new(x, y)
+    }
+
+    fn track(&self, id: u64) -> &Track {
+        self.studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap()
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// The text drawn on the left at `at`.
+fn text_at(output: &egui::FullOutput, at: Pos2) -> String {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text)
+                if text.visual_bounding_rect().expand(2.0).contains(at) =>
+            {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text at {at:?}"))
+}
+
+fn filled(output: &egui::FullOutput, rect: Rect) -> Vec<Color32> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Rect(drawn) if drawn.rect == rect => Some(drawn.fill),
+            _ => None,
+        })
+        .collect()
+}
+
+const VOLUME_KNOB: Vec2 = Vec2::new(25.0, 53.0);
+const VOLUME_TEXT: Vec2 = Vec2::new(50.0, 61.0);
+const PAN_KNOB: Vec2 = Vec2::new(117.0, 53.0);
+const PAN_TEXT: Vec2 = Vec2::new(142.0, 61.0);
+const MUTE: Vec2 = Vec2::new(174.0, 18.0);
+
+fn volume_text(track: &Track) -> String {
+    format!("{:.0}%", track.volume * 100.0)
+}
+
+fn pan_text(track: &Track) -> String {
+    if track.pan.abs() < 0.02 {
+        "C".into()
+    } else if track.pan < 0.0 {
+        format!("L{:.0}", track.pan.abs() * 100.0)
+    } else {
+        format!("R{:.0}", track.pan * 100.0)
+    }
+}
+
+/// Every frame of a drag shows the value that same frame stores.
+#[test]
+fn a_header_knob_shows_the_value_it_stores_in_the_same_frame() {
+    type Read = fn(&Track) -> String;
+    let knobs: [(Vec2, Vec2, Read); 2] = [
+        (VOLUME_KNOB, VOLUME_TEXT, volume_text),
+        (PAN_KNOB, PAN_TEXT, pan_text),
+    ];
+    for track in [1, 3] {
+        for (knob, text, read) in knobs {
+            let mut rows = Rows::new();
+            let at = rows.on_head(track, knob.x, knob.y);
+            let text = rows.on_head(track, text.x, text.y);
+            rows.frame(vec![egui::Event::PointerMoved(at)]);
+            rows.frame(vec![button(at, true)]);
+            let mut last = read(rows.track(track));
+            for step in 1..=4 {
+                // Leaves the knob after a while: the drag must stay its own.
+                let to = at + Vec2::new(0.0, 12.0 * step as f32);
+                let output = rows.frame(vec![egui::Event::PointerMoved(to)]);
+                let now = read(rows.track(track));
+                assert_ne!(now, last, "track {track}, step {step}");
+                assert_eq!(text_at(&output, text), now, "track {track}, step {step}");
+                assert!(rows.studio.dirty);
+                last = now;
+            }
+            let to = at + Vec2::new(0.0, 48.0);
+            rows.frame(vec![button(to, false)]);
+            assert_eq!(read(rows.track(track)), last);
+            assert!(!rows.studio.arrange_drag.is_dragging());
+        }
+    }
+}
+
+#[test]
+fn a_double_click_resets_a_header_knob_and_shows_it_at_once() {
+    let mut rows = Rows::new();
+    rows.studio.project.tracks[0].volume = 0.4;
+    rows.studio.project.tracks[0].pan = -0.6;
+    for (knob, text, shown) in [
+        (VOLUME_KNOB, VOLUME_TEXT, "100%"),
+        (PAN_KNOB, PAN_TEXT, "C"),
+    ] {
+        let at = rows.on_head(1, knob.x, knob.y);
+        let text = rows.on_head(1, text.x, text.y);
+        // Apart from the last knob's clicks, or egui counts a triple click.
+        rows.frame(vec![]);
+        rows.frame(vec![egui::Event::PointerMoved(at)]);
+        rows.frame_now(vec![button(at, true)]);
+        rows.frame_now(vec![button(at, false)]);
+        rows.frame_now(vec![button(at, true)]);
+        let output = rows.frame_now(vec![button(at, false)]);
+        assert_eq!(text_at(&output, text), shown);
+    }
+    assert_eq!((rows.track(1).volume, rows.track(1).pan), (1.0, 0.0));
+    assert!(rows.studio.dirty);
+}
+
+#[test]
+fn mute_greys_the_tracks_clips_in_the_frame_that_mutes_it() {
+    let mut rows = Rows::new();
+    let body = rows
+        .ctx
+        .read_response(egui::Id::new(("slate-clip", 2_u64)))
+        .unwrap()
+        .rect;
+    let grey = eg_shade(EG_SMOKE, 0.13);
+    let at = rows.on_head(1, MUTE.x, MUTE.y);
+    for muted in [true, false] {
+        rows.studio.dirty = false;
+        rows.frame(vec![egui::Event::PointerMoved(at)]);
+        let output = rows.frame(vec![button(at, true)]);
+        assert_eq!(filled(&output, body).contains(&grey), !muted);
+        let output = rows.frame(vec![button(at, false)]);
+        assert_eq!(rows.track(1).muted, muted);
+        assert_eq!(filled(&output, body).contains(&grey), muted);
+        assert!(rows.studio.dirty);
+        assert!(!rows.track(3).muted);
+    }
+}
+
+#[test]
+fn a_routed_drum_mix_refuses_mute_while_a_performance_records() {
+    let mut rows = Rows::new();
+    let (control, _) = daw_engine::create_engine(rows.studio.compiled_graph().unwrap());
+    rows.studio.session_performance = Some(SessionPerformanceCapture {
+        ticket: 1,
+        telemetry: Arc::clone(control.telemetry()),
+        graph_swaps: 0,
+        awaiting_fresh_graph: false,
+        interrupted_end: None,
+        tracks: Vec::new(),
+        mix: None,
+        ending: false,
+        return_to_arrangement: false,
+        failure: None,
+    });
+    rows.studio.live_pad_routes = vec![LivePadRoute {
+        from: 0,
+        pad: 0,
+        source: 1,
+        destination: 3,
+        audible: true,
+    }];
+    let body = rows
+        .ctx
+        .read_response(egui::Id::new(("slate-clip", 2_u64)))
+        .unwrap()
+        .rect;
+    let at = rows.on_head(1, MUTE.x, MUTE.y);
+    rows.frame(vec![egui::Event::PointerMoved(at)]);
+    rows.frame(vec![button(at, true)]);
+    let output = rows.frame(vec![button(at, false)]);
+    assert!(!rows.track(1).muted);
+    assert!(!filled(&output, body).contains(&eg_shade(EG_SMOKE, 0.13)));
+    assert_eq!(
+        rows.studio.status,
+        "end arrangement recording before changing mute on a routed drum mix"
+    );
+}
+
+#[test]
+fn a_crossfade_drag_stores_its_length_in_every_frame() {
+    let mut rows = Rows::new();
+    let handle = rows
+        .ctx
+        .read_response(egui::Id::new(("arrangement_crossfade", 5_u64)))
+        .unwrap()
+        .rect
+        .center();
+    let fade = |rows: &Rows| match &rows.track(3).clips[1].kind {
+        ClipKind::Audio(audio) => audio.crossfade_in_ms,
+        ClipKind::Midi(_) => unreachable!(),
+    };
+    assert_eq!(fade(&rows), None);
+    rows.frame(vec![egui::Event::PointerMoved(handle)]);
+    rows.frame(vec![button(handle, true)]);
+    // The overlap is four beats of 40 points, at half a second a beat.
+    for (dx, ms) in [(40.0, 1_500), (80.0, 1_000), (120.0, 500)] {
+        rows.studio.dirty = false;
+        rows.frame(vec![egui::Event::PointerMoved(handle + Vec2::new(dx, 0.0))]);
+        assert_eq!(fade(&rows), Some(ms));
+        assert!(rows.studio.dirty && rows.studio.arrange_drag.is_dragging());
+    }
+    rows.frame(vec![button(handle + Vec2::new(120.0, 0.0), false)]);
+    assert_eq!(fade(&rows), Some(500));
+    assert!(!rows.studio.arrange_drag.is_dragging());
+}

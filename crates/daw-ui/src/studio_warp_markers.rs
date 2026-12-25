@@ -410,21 +410,21 @@ impl Studio {
     /// Announce the tempo of the last imported file once it is known.
     /// Returns true while the analysis is still running.
     pub(super) fn poll_import_tempo(&mut self) -> bool {
-        let Some(path) = self.import_tempo_notice.clone() else {
+        let Some(path) = self.audio_editor.import_tempo_notice() else {
             return false;
         };
         let Some(asset) = self.media.get(&path).map(|media| Arc::clone(&media.asset)) else {
-            self.import_tempo_notice = None;
+            self.audio_editor.set_import_tempo_notice(None);
             return false;
         };
         if !matches!(asset.as_ref(), AudioAsset::Resident(_)) {
-            self.import_tempo_notice = None;
+            self.audio_editor.set_import_tempo_notice(None);
             return false;
         }
-        let Some(estimate) = self.tempo_analyses.request(&asset, self.sample_rate) else {
+        let Some(estimate) = self.audio_editor.request_tempo(&asset, self.sample_rate) else {
             return true;
         };
-        self.import_tempo_notice = None;
+        self.audio_editor.set_import_tempo_notice(None);
         if let Some(estimate) = estimate {
             self.status = format!(
                 "imported audio measures {:.1} bpm, {:.0}% sure · nothing was changed",
@@ -455,7 +455,9 @@ impl Studio {
         let source_frames = asset.frame_count();
         let saved = audio.warp.as_ref().and_then(|warp| warp.map.clone());
         let offset = audio.source_offset_frames;
-        let estimate = self.tempo_analyses.request(&asset, self.sample_rate)??;
+        let estimate = self
+            .audio_editor
+            .request_tempo(&asset, self.sample_rate)??;
         // The trimmed range in analysis-rate frames. Without a map the clip
         // plays from its offset to the end of the file.
         let (map_rate, start, end) = match &saved {
@@ -548,22 +550,6 @@ impl Studio {
             })
     }
 
-    /// The map as the editor should draw it: the saved map with a marker that
-    /// is being dragged shown where it would land.
-    pub(super) fn warp_preview_map(
-        &self,
-        clip_id: u64,
-        map: &daw_core::WarpMap,
-    ) -> daw_core::WarpMap {
-        let mut preview = map.clone();
-        if let Some(drag) = self.warp_marker_drag
-            && drag.clip == clip_id
-        {
-            let _ = preview.move_marker(drag.source_frame, drag.tick);
-        }
-        preview
-    }
-
     /// Apply one pointer event on the open clip's waveform. Returns whether
     /// the project changed.
     pub(super) fn warp_pointer(
@@ -580,8 +566,8 @@ impl Studio {
         };
         match event {
             WarpPointer::Click(x) => {
-                self.warp_marker_selected =
-                    near(self, x).map(|anchor| (clip_id, anchor.source_frame));
+                let marker = near(self, x).map(|anchor| (clip_id, anchor.source_frame));
+                self.audio_editor.select_marker(marker);
                 false
             }
             WarpPointer::DoubleClick(x) => {
@@ -592,32 +578,32 @@ impl Studio {
                 let Some(source_frame) = self.warp_add_marker_at_tick(clip_id, tick) else {
                     return false;
                 };
-                self.warp_marker_selected = Some((clip_id, source_frame));
+                self.audio_editor
+                    .select_marker(Some((clip_id, source_frame)));
                 true
             }
             WarpPointer::SecondaryClick(x) => {
                 let Some(anchor) = near(self, x) else {
                     return false;
                 };
-                self.warp_marker_drag = None;
-                if self.warp_marker_selected == Some((clip_id, anchor.source_frame)) {
-                    self.warp_marker_selected = None;
+                self.audio_editor.cancel_marker_drag();
+                if self.audio_editor.selected_marker() == Some((clip_id, anchor.source_frame)) {
+                    self.audio_editor.select_marker(None);
                 }
                 self.warp_delete_marker(clip_id, anchor.source_frame)
             }
             WarpPointer::DragStart(x) => {
-                self.warp_marker_drag = near(self, x).map(|anchor| WarpMarkerDrag {
+                let drag = near(self, x).map(|anchor| WarpMarkerDrag {
                     clip: clip_id,
                     source_frame: anchor.source_frame,
                     tick: anchor.tick,
                 });
-                if let Some(drag) = self.warp_marker_drag {
-                    self.warp_marker_selected = Some((clip_id, drag.source_frame));
-                }
+                self.audio_editor.start_marker_drag(drag);
                 false
             }
             WarpPointer::DragMove(x) => {
-                let (Some(mut drag), Some(map)) = (self.warp_marker_drag, saved.as_ref()) else {
+                let (Some(mut drag), Some(map)) = (self.audio_editor.marker_drag(), saved.as_ref())
+                else {
                     return false;
                 };
                 if drag.clip != clip_id {
@@ -630,18 +616,18 @@ impl Studio {
                     preview.move_marker(drag.source_frame, self.warp_snapped_tick_at_x(geometry, x))
                 {
                     drag.tick = tick;
-                    self.warp_marker_drag = Some(drag);
+                    self.audio_editor.move_marker_drag(drag);
                 }
                 false
             }
             WarpPointer::DragEnd => {
-                let Some(drag) = self.warp_marker_drag.take() else {
+                let Some(drag) = self.audio_editor.take_marker_drag() else {
                     return false;
                 };
                 drag.clip == clip_id && self.warp_move_marker(clip_id, drag.source_frame, drag.tick)
             }
             WarpPointer::DragCancel => {
-                self.warp_marker_drag = None;
+                self.audio_editor.cancel_marker_drag();
                 false
             }
         }

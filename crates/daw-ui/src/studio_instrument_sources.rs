@@ -10,10 +10,121 @@
 
 use super::*;
 
-/// The parts of `Studio` an instrument source may read or update. Built from
-/// disjoint field borrows so graph compilation can keep iterating the project's
-/// tracks while sources are created.
+/// A track and the instrument on it.
 pub(super) type InstrumentKey = (u64, u64);
+
+/// The stores the audio thread reads through shared atomics, one for each
+/// instrument. A rebuild reuses them; an offline build fills its own set.
+#[derive(Default)]
+pub(super) struct KeyedHandles {
+    lnf1: HashMap<InstrumentKey, Lnf1ParamHandle>,
+    native: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
+    multi: HashMap<InstrumentKey, MultiSamplerHandle>,
+    drum_rack: HashMap<InstrumentKey, DrumRackHandle>,
+    sampler: HashMap<InstrumentKey, SamplerHandle>,
+}
+
+/// What the interface holds to reach the instruments that are playing.
+#[derive(Default)]
+pub(super) struct InstrumentHandles {
+    /// By graph node. Each live build replaces them all.
+    soundfont: HashMap<u32, SoundFontHandle>,
+    /// SoundFont controller settings by track.
+    tones: HashMap<u64, SoundFontTone>,
+    keyed: KeyedHandles,
+}
+
+impl InstrumentHandles {
+    pub(super) fn lnf1(&self, key: &InstrumentKey) -> Option<&Lnf1ParamHandle> {
+        self.keyed.lnf1.get(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn native(&self, key: &InstrumentKey) -> Option<&daw_engine::NativeParamHandle> {
+        self.keyed.native.get(key)
+    }
+
+    pub(super) fn multi(&self, key: &InstrumentKey) -> Option<&MultiSamplerHandle> {
+        self.keyed.multi.get(key)
+    }
+
+    pub(super) fn drum_rack(&self, key: &InstrumentKey) -> Option<&DrumRackHandle> {
+        self.keyed.drum_rack.get(key)
+    }
+
+    pub(super) fn sampler(&self, key: &InstrumentKey) -> Option<&SamplerHandle> {
+        self.keyed.sampler.get(key)
+    }
+
+    /// Publish to the live LNF-1 store, making it if this is the first value.
+    pub(super) fn publish_lnf1(&mut self, key: InstrumentKey, params: daw_engine::Lnf1Params) {
+        self.keyed
+            .lnf1
+            .entry(key)
+            .or_insert_with(|| Lnf1ParamStore::new(params))
+            .set_params(params);
+    }
+
+    /// The same for a native instrument.
+    pub(super) fn publish_native(&mut self, key: InstrumentKey, values: &[f32]) {
+        self.keyed
+            .native
+            .entry(key)
+            .or_insert_with(|| NativeParamStore::new(values))
+            .set_values(values);
+    }
+
+    pub(super) fn soundfont_mut(&mut self, node: u32) -> Option<&mut SoundFontHandle> {
+        self.soundfont.get_mut(&node)
+    }
+
+    /// Free the synths the audio thread has finished with.
+    pub(super) fn reclaim_retired(&mut self) {
+        for handle in self.soundfont.values_mut() {
+            handle.reclaim_retired();
+        }
+    }
+
+    /// Forget the SoundFont nodes before a live graph is built again.
+    pub(super) fn forget_soundfont_nodes(&mut self) {
+        self.soundfont.clear();
+    }
+
+    pub(super) fn tones(&self) -> &HashMap<u64, SoundFontTone> {
+        &self.tones
+    }
+
+    pub(super) fn tone(&self, track_id: u64) -> SoundFontTone {
+        self.tones.get(&track_id).copied().unwrap_or_default()
+    }
+
+    pub(super) fn set_tone(&mut self, track_id: u64, tone: SoundFontTone) {
+        self.tones.insert(track_id, tone);
+    }
+
+    /// The SoundFont nodes stay until the next live build.
+    pub(super) fn reset_for_project(&mut self) {
+        self.tones.clear();
+        self.keyed = KeyedHandles::default();
+    }
+
+    /// What one build borrows: the tones, the SoundFont nodes, and either the
+    /// live stores or an offline build's own.
+    pub(super) fn for_build<'a>(
+        &'a mut self,
+        offline: Option<&'a mut KeyedHandles>,
+    ) -> (
+        &'a HashMap<u64, SoundFontTone>,
+        &'a mut HashMap<u32, SoundFontHandle>,
+        &'a mut KeyedHandles,
+    ) {
+        (
+            &self.tones,
+            &mut self.soundfont,
+            offline.unwrap_or(&mut self.keyed),
+        )
+    }
+}
 
 impl Studio {
     pub(super) fn instrument_key(&self, track_id: u64) -> Option<InstrumentKey> {
@@ -39,19 +150,12 @@ impl Studio {
                 });
             }
         }
-        self.lnf1_handles.retain(|key, _| keys.contains(key));
-        self.native_handles.retain(|key, _| keys.contains(key));
-        self.drum_rack_handles.retain(|key, _| keys.contains(key));
-        self.sampler_handles.retain(|key, _| keys.contains(key));
-        self.multi_handles.retain(|key, _| keys.contains(key));
-    }
-
-    pub(super) fn clear_instrument_handles(&mut self) {
-        self.lnf1_handles.clear();
-        self.native_handles.clear();
-        self.drum_rack_handles.clear();
-        self.sampler_handles.clear();
-        self.multi_handles.clear();
+        let live = &mut self.instrument_handles.keyed;
+        live.lnf1.retain(|key, _| keys.contains(key));
+        live.native.retain(|key, _| keys.contains(key));
+        live.drum_rack.retain(|key, _| keys.contains(key));
+        live.sampler.retain(|key, _| keys.contains(key));
+        live.multi.retain(|key, _| keys.contains(key));
     }
 
     pub(super) fn can_assign_flat_instrument(&mut self, track_id: u64) -> bool {
@@ -70,21 +174,20 @@ impl Studio {
     }
 }
 
+/// The parts of `Studio` an instrument source may read or update. Built from
+/// disjoint field borrows so graph compilation can keep iterating the project's
+/// tracks while sources are created.
 pub(super) struct InstrumentSources<'a> {
     pub(super) sample_rate: u32,
     pub(super) legacy_syn1_cc74: bool,
     pub(super) soundfonts: &'a HashMap<String, SoundFontBank>,
     pub(super) instrument_tones: &'a HashMap<u64, SoundFontTone>,
-    pub(super) lnf1_handles: &'a mut HashMap<InstrumentKey, Lnf1ParamHandle>,
-    pub(super) native_handles: &'a mut HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     pub(super) soundfont_handles: &'a mut HashMap<u32, SoundFontHandle>,
     pub(super) soundfont_error: &'a mut Option<String>,
     /// Decoded or synthesized DRUM RACK / SAMPLER audio, loaded off-thread.
     pub(super) native_samples: &'a mut NativeSampleCache,
-    pub(super) drum_rack_handles: &'a mut HashMap<InstrumentKey, DrumRackHandle>,
-    pub(super) sampler_handles: &'a mut HashMap<InstrumentKey, SamplerHandle>,
     pub(super) multi_samples: &'a mut MultiSampleCache,
-    pub(super) multi_handles: &'a mut HashMap<InstrumentKey, MultiSamplerHandle>,
+    pub(super) keyed: &'a mut KeyedHandles,
 }
 
 impl InstrumentSources<'_> {
@@ -174,26 +277,12 @@ impl InstrumentSources<'_> {
                     .hash(&mut hasher);
             }
         } else {
-            device.bank.hash(&mut hasher);
-            device.preset.hash(&mut hasher);
-            self.soundfonts
-                .get(&device.bank)
-                .map_or(0, |bank| Arc::as_ptr(bank) as usize)
-                .hash(&mut hasher);
             let tone = self
                 .instrument_tones
                 .get(&track.id)
                 .copied()
                 .unwrap_or_default();
-            [
-                tone.volume,
-                tone.pan,
-                tone.modulation,
-                tone.sustain,
-                tone.reverb,
-                tone.chorus,
-            ]
-            .hash(&mut hasher);
+            hash_soundfont_source(device, self.soundfonts, tone, &mut hasher);
         }
         nonzero_midi_state_key(hasher.finish())
     }
@@ -218,7 +307,8 @@ impl InstrumentSources<'_> {
                         .map(daw_engine::Lnf1Params::from_values)
                         .unwrap_or_default();
                     let handle = self
-                        .lnf1_handles
+                        .keyed
+                        .lnf1
                         .entry(key)
                         .or_insert_with(|| Lnf1ParamStore::new(params))
                         .clone();
@@ -235,7 +325,8 @@ impl InstrumentSources<'_> {
                     let kind = daw_engine::NativeKind::from_bank(bank)?;
                     let values = native_values_for(instrument, kind);
                     let handle = self
-                        .native_handles
+                        .keyed
+                        .native
                         .entry(key)
                         .or_insert_with(|| NativeParamStore::new(&values))
                         .clone();
@@ -253,7 +344,8 @@ impl InstrumentSources<'_> {
                     let state = instrument.drum_rack.as_ref().unwrap_or(&fallback);
                     let params = daw_engine::DrumRackParams::from_state(state);
                     let handle = self
-                        .drum_rack_handles
+                        .keyed
+                        .drum_rack
                         .entry(key)
                         .or_insert_with(|| DrumRackShared::new(params))
                         .clone();
@@ -313,7 +405,7 @@ impl InstrumentSources<'_> {
                 }
                 daw_core::MULTISAMPLER_BANK => build_multisampler_source(
                     self.multi_samples,
-                    self.multi_handles,
+                    &mut self.keyed.multi,
                     self.sample_rate,
                     key,
                     instrument.multisampler.as_ref()?,
@@ -324,7 +416,8 @@ impl InstrumentSources<'_> {
                     let state = instrument.sampler.as_ref().unwrap_or(&fallback);
                     let params = daw_engine::SamplerParams::from_state(state);
                     let handle = self
-                        .sampler_handles
+                        .keyed
+                        .sampler
                         .entry(key)
                         .or_insert_with(|| SamplerShared::new(params))
                         .clone();
@@ -415,6 +508,7 @@ impl InstrumentSources<'_> {
         ) {
             Ok(synth) => {
                 let (instrument, handle) = SoundFontInstrument::with_synth(synth, preset.channel);
+                let instrument = instrument.built_with(tone);
                 if enable_live {
                     self.soundfont_handles.insert(node_id, handle);
                 }
@@ -433,3 +527,7 @@ impl InstrumentSources<'_> {
 #[cfg(test)]
 #[path = "studio_instrument_source_isolation_tests.rs"]
 mod instrument_source_isolation_tests;
+
+#[cfg(test)]
+#[path = "studio_instrument_handles_tests.rs"]
+mod instrument_handles_tests;

@@ -243,8 +243,9 @@ pub struct HostShm {
     slot_last: [u64; SHM_SLOTS as usize],
 }
 
-// The mapping is process-local and the descriptors are owned; the slots are
-// only dereferenced on the bridge thread that owns `HostShm`.
+// SAFETY: the mapping is process-local and the descriptors are owned; the slots are
+// only dereferenced on the bridge thread that owns `HostShm`. The type is not Sync,
+// so only one thread at a time uses the raw pointer.
 unsafe impl Send for HostShm {}
 
 /// The descriptors a child needs, in `pre_exec` dup2 order (fds 3, 4, 5).
@@ -556,7 +557,8 @@ pub struct ChildShm {
     answered: u64,
 }
 
-// The mapping and descriptors are owned by the child's audio thread alone.
+// SAFETY: the mapping and descriptors are owned by the child's audio thread alone.
+// The type is not Sync, so only that thread uses the raw pointer.
 unsafe impl Send for ChildShm {}
 
 impl ChildShm {
@@ -830,6 +832,9 @@ impl BlockJob<'_> {
     /// Copy and validate the transport header published with this block.
     pub fn transport(&self) -> Option<PluginTransport> {
         let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        // SAFETY: the slot pointer lies inside the mapping. attach_fds accepts only a region of
+        // shm_region_bytes(), and slot_offset keeps every slot inside it. The 80 transport bytes
+        // at INPUT_TRANSPORT_AT fit in the slot, and the mapping outlives this job.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (self.slot as *const u8).add(INPUT_TRANSPORT_AT),
@@ -933,6 +938,10 @@ impl Drop for BlockJob<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "live_shm_hostile_tests.rs"]
+mod hostile_tests;
 
 #[cfg(test)]
 mod tests {

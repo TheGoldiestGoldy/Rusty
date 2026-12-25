@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Plug-in values set by hand that the project does not hold yet.
+//!
+//! The project keeps such a value only inside the state its worker saves. A
+//! worker gets values from the audio thread, so without a running stream (Play
+//! waits, or playback is stopped) no state holds them. They are then unsaved:
+//! the project stays marked as changed, the next worker started for the insert
+//! gets them, and its state is captured once it has them.
+
+use super::*;
+use std::collections::BTreeSet;
+
+/// Values set by hand, here or in the plug-in's window, by parameter.
+/// Automation never writes them.
+pub(super) type ByHand = Vec<(u32, f64)>;
+
+/// What Rusty knows about a running worker's unsaved values.
+#[derive(Default)]
+pub(super) struct HandSet {
+    seen: ByHand,
+    /// Set since the last state that surely holds them, and since the last undo
+    /// or preset. By id: a knob turned away and back still counts.
+    unsaved: BTreeSet<u32>,
+    /// The worker started with unsaved values, or was too busy to take one in
+    /// time; capture them once it has them.
+    capture_due: bool,
+    /// The knob that is being turned on Rusty's own card, until it is let go.
+    held: Option<u32>,
+    /// The plug-in said its state changed, a preset in its window say, and no
+    /// capture has stored that yet.
+    announced: bool,
+}
+
+impl HandSet {
+    pub(super) fn new(control: &LivePluginControl) -> Self {
+        Self {
+            seen: control.manual_parameter_values().unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+}
+
+impl LivePluginRuntime {
+    pub(super) fn unsaved_values(&self) -> ByHand {
+        let now = self.control.manual_parameter_values().unwrap_or_default();
+        let mut hand_set = self.hand_set.borrow_mut();
+        let hand_set = &mut *hand_set;
+        if now != hand_set.seen {
+            for &(id, value) in &now {
+                let seen = &hand_set.seen;
+                let at = seen.binary_search_by_key(&id, |&(id, _)| id);
+                if !at.is_ok_and(|at| seen[at].1 == value) {
+                    hand_set.unsaved.insert(id);
+                }
+            }
+            hand_set.seen = now;
+        }
+        let unsaved = &hand_set.unsaved;
+        let values = hand_set.seen.iter();
+        values
+            .filter(|(id, _)| unsaved.contains(id))
+            .copied()
+            .collect()
+    }
+
+    /// The project's state now holds every value `unsaved_values` returned.
+    pub(super) fn values_saved(&self) {
+        self.hand_set.borrow_mut().unsaved.clear();
+    }
+
+    /// The project's state holds all but the values in `untaken`.
+    pub(super) fn values_saved_except(&self, untaken: &BTreeSet<u32>) {
+        let mut hand_set = self.hand_set.borrow_mut();
+        hand_set.unsaved.retain(|id| untaken.contains(id));
+    }
+
+    pub(super) fn state_announced(&self) {
+        self.hand_set.borrow_mut().announced = true;
+    }
+
+    pub(super) fn state_stored(&self) {
+        self.hand_set.borrow_mut().announced = false;
+    }
+
+    pub(super) fn has_announced_state(&self) -> bool {
+        self.hand_set.borrow().announced
+    }
+
+    /// Store the unsaved values once the plug-in has them.
+    pub(super) fn capture_later(&self) {
+        self.hand_set.borrow_mut().capture_due = true;
+    }
+
+    /// Give unsaved values to this worker, which has just started.
+    pub(super) fn hand_over(&self, values: &[(u32, f64)]) {
+        for &(id, value) in values {
+            self.control.set_param(id, value);
+        }
+        self.hand_set.borrow_mut().capture_due |= !values.is_empty();
+    }
+
+    /// Whether the plug-in itself has every value set so far. Gives it a moment
+    /// if not. `callback` is the length of one audio callback; without a running
+    /// stream none arrives.
+    pub(super) fn has_taken_values(&self, callback: Option<Duration>) -> bool {
+        let Some(callback) = callback else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(40).max(callback * 2);
+        loop {
+            self.control.resend_params();
+            if self.control.params_delivered() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Every plug-in of the track, in its chain and in its racks.
+fn visit_inserts<'a>(track: &'a Track, mut visit: impl FnMut(&'a ClapLiveInsert)) {
+    track.live_inserts.iter().for_each(&mut visit);
+    for rack in &track.racks {
+        rack.visit_plugins(&mut |insert, _instrument| visit(insert));
+    }
+}
+
+struct Kept {
+    bundle: PathBuf,
+    classes: [String; 2],
+    values: ByHand,
+}
+
+/// Unsaved values that outlive their worker, by track and insert uid. They
+/// matter only while no worker runs for the insert: a start failed, say.
+#[derive(Default)]
+pub(super) struct KeptValues(HashMap<(u64, u64), Kept>);
+
+impl KeptValues {
+    /// Call before running workers are replaced.
+    pub(super) fn keep(
+        &mut self,
+        runtimes: &HashMap<u64, LivePluginRuntime>,
+        controls: &HashMap<(u64, u64), u64>,
+    ) {
+        for (&at, key) in controls {
+            let Some(runtime) = runtimes.get(key) else {
+                continue;
+            };
+            let values = runtime.unsaved_values();
+            if values.is_empty() {
+                self.0.remove(&at);
+                continue;
+            }
+            self.0.insert(
+                at,
+                Kept {
+                    bundle: runtime.bundle.clone(),
+                    classes: [runtime.class_id.clone(), runtime.asked_class.clone()],
+                    values,
+                },
+            );
+        }
+    }
+
+    pub(super) fn values(&self, track: u64, insert: &ClapLiveInsert) -> &[(u32, f64)] {
+        self.0
+            .get(&(track, insert.uid))
+            .filter(|kept| kept.bundle == insert.bundle && kept.classes.contains(&insert.class_id))
+            .map_or(&[], |kept| &kept.values)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Studio {
+    /// Values set by hand that this insert's saved state may lack.
+    pub(super) fn unsaved_plugin_values(&self, track: u64, insert: &ClapLiveInsert) -> ByHand {
+        match self.running_insert(track, insert) {
+            Some(runtime) => runtime.unsaved_values(),
+            None => self.plugin_starts.kept.values(track, insert).to_vec(),
+        }
+    }
+
+    pub(super) fn has_unsaved_plugin_values(&self) -> bool {
+        self.project.tracks.iter().any(|track| {
+            let mut found = false;
+            visit_inserts(track, |insert| {
+                found |= !self.unsaved_plugin_values(track.id, insert).is_empty();
+            });
+            found
+        })
+    }
+
+    /// A preset, undo or redo replaces everything set by hand before it.
+    pub(super) fn forget_unsaved_plugin_values(&mut self, track: u64, uid: u64) {
+        self.plugin_starts.kept.0.remove(&(track, uid));
+        self.plugin_starts.forget_changed((track, uid));
+        if let Some(runtime) = self
+            .live_plugin_controls
+            .get(&(track, uid))
+            .and_then(|key| self.live_plugin_runtimes.get(key))
+        {
+            runtime.unsaved_values();
+            runtime.values_saved();
+            let mut hand_set = runtime.hand_set.borrow_mut();
+            hand_set.capture_due = false;
+            hand_set.announced = false;
+        }
+    }
+
+    /// Undo and redo win over values set before them, in each insert that the
+    /// step changed. Other inserts keep theirs.
+    pub(super) fn forget_values_before_history_step(&mut self, before: &Project) {
+        let changed: Vec<(u64, u64)> = {
+            let mut old = HashMap::new();
+            for track in &before.tracks {
+                visit_inserts(track, |insert| {
+                    old.insert((track.id, insert.uid), insert);
+                });
+            }
+            let mut changed = Vec::new();
+            for track in &self.project.tracks {
+                visit_inserts(track, |insert| {
+                    let at = (track.id, insert.uid);
+                    if old.get(&at).is_some_and(|old| *old != insert) {
+                        changed.push(at);
+                    }
+                });
+            }
+            changed
+        };
+        for (track, uid) in changed {
+            self.forget_unsaved_plugin_values(track, uid);
+        }
+    }
+
+    /// Note which knob of a plug-in is held on its card; None lets go.
+    pub(super) fn hold_plugin_knob(&self, control: &LivePluginControl, held: Option<u32>) {
+        let worker = control.worker_id();
+        let mut runtimes = self.live_plugin_runtimes.values();
+        if let Some(runtime) = runtimes.find(|runtime| runtime.control.worker_id() == worker) {
+            runtime.hand_set.borrow_mut().held = held;
+        }
+    }
+
+    /// Before Stop or Pause: store what a held knob has done so far. After it,
+    /// the plug-in gets no values, and letting go would store nothing. A value
+    /// that cannot be stored soon stays unsaved.
+    pub(super) fn finish_held_plugin_knobs(&mut self) {
+        let callback = self.running_callback();
+        let held = |runtime: &LivePluginRuntime| runtime.hand_set.borrow().held.is_some();
+        if callback.is_none() || !self.live_plugin_runtimes.values().any(held) {
+            return;
+        }
+        // A take that still runs would grow by the time spent here.
+        let recording = self.audio_capture_active() || self.session_performance.is_some();
+        let rate = self.sample_rate;
+        let mut warnings = Vec::new();
+        for track in &mut self.project.tracks {
+            warnings.extend(capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    let Some(param) = runtime.hand_set.borrow_mut().held.take() else {
+                        return Ok(());
+                    };
+                    self.dirty = true;
+                    if recording
+                        || runtime.control.has_session_automation()
+                        || !runtime.has_taken_values(callback)
+                    {
+                        return Ok(());
+                    }
+                    let starts = &mut self.plugin_starts;
+                    capture_insert_with(starts, insert, rate, runtime, callback, false)?;
+                    // Both belong to one undo step.
+                    if runtime.rack_uid.is_none() {
+                        insert.last_touched = Some(param);
+                    }
+                    Ok(())
+                },
+            ));
+        }
+        if !warnings.is_empty() {
+            self.error = Some(warnings.join("; "));
+        }
+    }
+
+    /// The length of one audio callback while a stream runs.
+    pub(super) fn running_callback(&self) -> Option<Duration> {
+        self.driver.as_ref()?;
+        let seconds = f64::from(self.buffer_frames) / f64::from(self.sample_rate.max(1));
+        Some(Duration::from_secs_f64(seconds.min(0.1)))
+    }
+
+    /// Once per frame: put values that a new worker started with, or that a busy
+    /// one took late, into the project, as letting go of a knob does.
+    pub(super) fn capture_handed_over_values(&mut self) {
+        let callback = self.running_callback();
+        // A publication job is valid only for the project it was made from.
+        if callback.is_none() || self.publication_rebuild_job.is_some() {
+            return;
+        }
+        for runtime in self.live_plugin_runtimes.values() {
+            runtime.control.resend_params();
+        }
+        let due = |runtime: &LivePluginRuntime| {
+            let hand_set = runtime.hand_set.borrow();
+            // Letting go of a held knob captures it, as one undo step.
+            hand_set.capture_due && hand_set.held.is_none() && runtime.control.params_delivered()
+        };
+        let tracks: BTreeSet<u64> = self
+            .live_plugin_controls
+            .iter()
+            .filter(|(_, key)| self.live_plugin_runtimes.get(key).is_some_and(due))
+            .map(|(&(track, _), _)| track)
+            .collect();
+        let rate = self.sample_rate;
+        let mut warnings = Vec::new();
+        for track in &mut self.project.tracks {
+            if !tracks.contains(&track.id) {
+                continue;
+            }
+            warnings.extend(capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    if !due(runtime) {
+                        return Ok(());
+                    }
+                    // One try. A failed one leaves the values unsaved.
+                    runtime.hand_set.borrow_mut().capture_due = false;
+                    self.dirty |= !runtime.unsaved_values().is_empty();
+                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                },
+            ));
+        }
+        if !warnings.is_empty() {
+            self.error = Some(warnings.join("; "));
+        }
+    }
+}

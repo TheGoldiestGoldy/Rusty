@@ -243,9 +243,10 @@ fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
     let first = studio
         .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
         .unwrap();
+    let uid = studio.project.tracks[0].live_inserts[0].uid;
     let key = *studio
-        .live_clap_controls
-        .get(&(1, 0))
+        .live_plugin_controls
+        .get(&(1, uid))
         .expect("the insert registered a worker");
     let pid = |studio: &Studio| {
         studio
@@ -349,6 +350,7 @@ fn plugin_card_lists_and_filters_parameters_headless() {
             .unwrap()
             .live_inserts
             .push(insert);
+        studio.project.ensure_insert_uids();
         let (_effect, _control, runtime) = prepare_offline_plugin(
             &studio.project.track_mut(track).unwrap().live_inserts[0],
             48_000,
@@ -357,14 +359,21 @@ fn plugin_card_lists_and_filters_parameters_headless() {
         .unwrap();
         Studio::register_live_insert(
             &mut studio.live_plugin_runtimes,
-            &mut studio.live_clap_controls,
+            &mut studio.live_plugin_controls,
             track,
             0,
             runtime,
             true,
         );
         studio.selected_track = Some(track);
-        studio.param_search = "foll".into();
+        let uid = studio.param_search_uid(track, 0).unwrap();
+        studio.plugin_params.search.insert(
+            (track, uid),
+            ParamSearch {
+                text: "foll".into(),
+                ..Default::default()
+            },
+        );
         let ctx = eg_test_context();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

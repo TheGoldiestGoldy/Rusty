@@ -1364,6 +1364,50 @@ fn tempo_lane_pointer_adds_and_moves_a_point_without_losing_its_ramp() {
 }
 
 #[test]
+fn tempo_lane_draws_and_drags_points_outside_20_to_300_bpm_where_they_are() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.zoom = 80.0;
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_arrangement_tempo"), true));
+    let plain = egui::Modifiers::NONE;
+    let beat = |quarter: i64| MusicalTime::from_ticks(quarter * PPQ);
+    for (quarter, bpm) in [(0, 400.0), (4, 350.0), (8, 10.0)] {
+        let tempo = Tempo::from_bpm(bpm).unwrap();
+        studio
+            .project
+            .tempo_map
+            .insert(beat(quarter), tempo)
+            .unwrap();
+    }
+    for _ in 0..2 {
+        arrangement_frame(&ctx, &mut studio, vec![], plain);
+    }
+    let point = |quarter: i64| {
+        let id = egui::Id::new(("arrangement_tempo_point", beat(quarter).ticks()));
+        ctx.read_response(id).unwrap().rect.center()
+    };
+    assert!(point(0).y < point(4).y, "400 BPM must sit above 350 BPM");
+    for (from, to, bpm) in [(4, 5, 350.0), (8, 9, 10.0)] {
+        let start = point(from);
+        let target = start + Vec2::new(studio.zoom, 0.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button(start, true, plain),
+            ],
+            vec![egui::Event::PointerMoved(target)],
+            vec![pointer_button(target, false, plain)],
+        ] {
+            arrangement_frame(&ctx, &mut studio, events, plain);
+        }
+        let map = &studio.project.tempo_map;
+        assert!(map.changes().any(|(at, _)| at == beat(to)));
+        assert_eq!(map.tempo_at(beat(to)).unwrap().bpm(), bpm);
+        arrangement_frame(&ctx, &mut studio, vec![], plain);
+    }
+}
+
+#[test]
 fn clip_body_seeks_on_release_but_edges_modifiers_and_drags_do_not() {
     let ctx = eg_test_context();
     let mut studio = Studio::with_sample_rate(44_100);
@@ -2271,7 +2315,7 @@ fn dragging_a_track_header_reorders_tracks() {
         [order[1], order[2], order[0]],
         "first track moved below the third"
     );
-    assert!(studio.arrange_gesture.is_none());
+    assert!(studio.arrange_drag.gesture().is_none());
 }
 
 #[test]

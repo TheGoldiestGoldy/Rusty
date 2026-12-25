@@ -1710,7 +1710,8 @@ pub(super) fn library_effect_drop_on(
 }
 
 /// A track row, Session slot or mixer strip that can take a desktop file, or
-/// empty space (`track: None`), which makes a new track.
+/// empty space (`track: None`), which makes a new track. The master strip
+/// names the selected track.
 #[derive(Clone, Copy)]
 pub(super) struct FileDropZone {
     pub(super) rect: Rect,
@@ -2302,7 +2303,10 @@ impl Studio {
             };
             (uid, daw_engine::DrumRackParams::from_state(rack), mutation)
         };
-        if let Some(handle) = self.drum_rack_handles.get(&(target.track, updated.0)) {
+        if let Some(handle) = self
+            .instrument_handles
+            .drum_rack(&(target.track, updated.0))
+        {
             handle.set_params(updated.1);
         }
         if updated.2 == PadMutation::Changed {
@@ -3613,7 +3617,8 @@ impl Studio {
 
     fn audio_drop_after_import(&mut self, path: &Path) {
         if self.media.contains_key(path) {
-            self.import_tempo_notice = Some(path.to_path_buf());
+            self.audio_editor
+                .set_import_tempo_notice(Some(path.to_path_buf()));
             self.poll_import_tempo();
         }
     }

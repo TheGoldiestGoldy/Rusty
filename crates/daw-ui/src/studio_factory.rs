@@ -1591,7 +1591,7 @@ fn wav_sample_from_bytes(
     bytes: &[u8],
 ) -> Result<f32, daw_engine::AudioLoadError> {
     use daw_engine::AudioLoadError;
-    Ok(match (tag, width) {
+    let sample = match (tag, width) {
         (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
         (1, 2) => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
         (1, 3) => (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32 / 8_388_608.0,
@@ -1607,7 +1607,8 @@ fn wav_sample_from_bytes(
                 "wav: unsupported sample format".into(),
             ));
         }
-    })
+    };
+    Ok(daw_engine::audio_file::usable_sample(sample))
 }
 
 pub(super) struct PlainWavResampler {
@@ -2336,9 +2337,7 @@ pub(super) fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)
 /// as 16-bit, so its file size is the decoded size; compressed formats expand).
 fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let parsed = daw_engine::sfz_file::parse_sfz_file(path)?;
     let mut names: Vec<&str> = parsed
         .regions
         .iter()
@@ -3322,7 +3321,7 @@ impl Studio {
         sfz: &str,
         name: &str,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -3385,7 +3384,7 @@ impl Studio {
         {
             return false;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return false;
         }
@@ -4689,7 +4688,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
         let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
         let handle = self
             .instrument_key(track_id)
-            .and_then(|key| self.multi_handles.get(&key));
+            .and_then(|key| self.instrument_handles.multi(&key));
         let voices = handle.map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));

@@ -67,6 +67,8 @@ impl PluginClass {
 pub(super) struct PluginScanFailure {
     pub(super) reason: String,
     worker_failed: bool,
+    /// The inspection ran with limits on.
+    limited: bool,
 }
 
 impl PluginScanFailure {
@@ -74,6 +76,7 @@ impl PluginScanFailure {
         Self {
             reason: reason.into(),
             worker_failed: false,
+            limited: false,
         }
     }
 
@@ -91,38 +94,37 @@ impl PluginScanFailure {
             // but neither proves the plug-in crashed.
             worker_failed: status.signal().is_some()
                 || matches!(status.code(), Some(124 | 129..=192)),
+            limited: false,
         }
     }
 }
 
 impl Studio {
     pub(super) fn select_plugin_bundle(&mut self, path: PathBuf) {
-        if self.plugin_selected.as_ref() != Some(&path) {
+        if self.plugin_catalog.selected() != Some(&path) {
             self.plugin_windows.pending_insert = None;
             self.plugin_windows.class_choice = None;
             self.plugin_manager.inspect_only = false;
-            self.plugin_selected = Some(path);
+            self.plugin_catalog.select(path);
             self.inspect_plugin_bundle();
         }
     }
 
     pub(super) fn inspect_plugin_bundle(&mut self) {
-        self.plugin_classes.clear();
-        self.selected_class_id = None;
-        self.plugin_scan_error = None;
+        self.plugin_catalog.forget_inspection();
         // Keep at most one host process in flight. Polling starts the newest
         // selection after an older inspection finishes.
-        if self.plugin_scan_job.is_some() {
+        if self.plugin_catalog.scanning() {
             return;
         }
-        let Some(path) = self.plugin_selected.clone() else {
+        let Some(path) = self.plugin_catalog.selected().cloned() else {
             return;
         };
         if let Some(reason) = self.plugin_manager.blocked_reason(&path) {
             if self.plugin_windows.pending_insert.take().is_some() {
                 self.status = PluginInsertTarget::unavailable(reason);
             }
-            self.plugin_scan_error = Some(reason.to_owned());
+            self.plugin_catalog.set_scan_error(reason.to_owned());
             return;
         }
         let command = match path.extension().and_then(|ext| ext.to_str()) {
@@ -148,8 +150,11 @@ impl Studio {
         };
         let (tx, rx) = mpsc::channel();
         let scan_path = path.clone();
+        let limited = plugin_limits_on();
         let start = std::thread::Builder::new().spawn(move || {
-            let result = Command::new("timeout")
+            let mut inspection = Command::new("timeout");
+            limit_plugin_worker(&mut inspection, limited);
+            let result = inspection
                 .args(["-k", "2s", "15s"])
                 .arg(worker)
                 .arg(command)
@@ -176,10 +181,10 @@ impl Studio {
                         Ok(classes)
                     }
                 });
-            let _ = tx.send(result);
+            let _ = tx.send(result.map_err(|error| PluginScanFailure { limited, ..error }));
         });
         match start {
-            Ok(_) => self.plugin_scan_job = Some((scan_path, rx)),
+            Ok(_) => self.plugin_catalog.scan_started(scan_path, rx),
             Err(error) => self.record_plugin_scan_failure(
                 &scan_path,
                 PluginScanFailure::error(format!("could not start inspection: {error}")),
@@ -192,11 +197,7 @@ impl Studio {
     /// assign button disabled only because the previously selected track has
     /// the opposite role (instrument versus effect).
     pub(super) fn select_compatible_track_for_plugin(&mut self) {
-        let Some(class) = self
-            .plugin_classes
-            .iter()
-            .find(|class| Some(&class.id) == self.selected_class_id.as_ref())
-        else {
+        let Some(class) = self.plugin_catalog.selected_class() else {
             return;
         };
         let supported_track = |track: &&daw_core::Track| {
@@ -237,32 +238,27 @@ impl Studio {
         self.plugin_manager
             .scan_errors
             .insert(key, error.reason.clone());
-        if error.worker_failed && self.plugin_manager.record_crash(path, &error.reason, true) {
+        if error.worker_failed
+            && self
+                .plugin_manager
+                .record_crash(path, &error.reason, true, error.limited)
+        {
             self.save_plugin_policy();
         }
         if is_current {
             if self.plugin_windows.pending_insert.take().is_some() {
                 self.status = format!("plug-in not inserted: {}", error.reason);
             }
-            self.plugin_scan_error = Some(error.reason);
+            self.plugin_catalog.set_scan_error(error.reason);
             self.plugin_manager.inspect_only = false;
         }
     }
 
     pub(super) fn poll_plugin_scan(&mut self) {
-        let Some((path, job)) = &self.plugin_scan_job else {
+        let Some((path, result)) = self.plugin_catalog.take_finished_scan() else {
             return;
         };
-        let result = match job.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(PluginScanFailure::error("plug-in inspection stopped."))
-            }
-        };
-        let path = path.clone();
-        let is_current = self.plugin_selected.as_ref() == Some(&path);
-        self.plugin_scan_job = None;
+        let is_current = self.plugin_catalog.selected() == Some(&path);
         match result {
             Ok(classes) => {
                 let key = PluginManager::key(&path);
@@ -271,8 +267,7 @@ impl Studio {
                     .scanned_classes
                     .insert(key, classes.clone());
                 if is_current {
-                    self.selected_class_id = classes.first().map(|class| class.id.clone());
-                    self.plugin_classes = classes;
+                    self.plugin_catalog.accept_classes(classes);
                     if self.plugin_windows.pending_insert.is_some() {
                         self.finish_pending_plugin_insert();
                     } else if !self.plugin_manager.inspect_only {
@@ -299,20 +294,20 @@ mod plugin_discovery_tests {
         let previous = PathBuf::from("previous.clap");
         let next = PathBuf::from("next.so");
         let (sender, receiver) = mpsc::channel();
-        studio.plugin_selected = Some(previous.clone());
-        studio.plugin_scan_job = Some((previous, receiver));
+        studio.plugin_catalog.select(previous.clone());
+        studio.plugin_catalog.scan_started(previous, receiver);
 
         studio.select_plugin_bundle(next.clone());
-        assert!(studio.plugin_scan_job.is_some());
+        assert!(studio.plugin_catalog.scanning());
         sender
             .send(Err(PluginScanFailure::error("Previous plug-in failed")))
             .unwrap();
         studio.poll_plugin_scan();
 
-        assert_eq!(studio.plugin_selected, Some(next));
-        assert!(studio.plugin_classes.is_empty());
-        assert!(studio.plugin_scan_error.is_none());
-        assert!(studio.plugin_scan_job.is_none());
+        assert_eq!(studio.plugin_catalog.selected(), Some(&next));
+        assert!(studio.plugin_catalog.classes().is_empty());
+        assert!(studio.plugin_catalog.scan_error().is_none());
+        assert!(!studio.plugin_catalog.scanning());
     }
 
     #[test]
@@ -358,14 +353,14 @@ mod plugin_discovery_tests {
         studio.add_audio_track();
         let audio_id = studio.selected_track.unwrap();
 
-        studio.plugin_classes = vec![PluginClass {
+        studio.plugin_catalog.set_classes(vec![PluginClass {
             id: "instrument".into(),
             name: "Instrument".into(),
             vendor: String::new(),
             version: String::new(),
             category: "instrument".into(),
-        }];
-        studio.selected_class_id = Some("instrument".into());
+        }]);
+        studio.plugin_catalog.choose_class("instrument".into());
         studio.select_compatible_track_for_plugin();
         let midi_id = studio.selected_track.unwrap();
         assert_ne!(midi_id, audio_id);
@@ -377,14 +372,14 @@ mod plugin_discovery_tests {
                 .any(|track| track.id == midi_id && track.kind == TrackKind::Midi)
         );
 
-        studio.plugin_classes = vec![PluginClass {
+        studio.plugin_catalog.set_classes(vec![PluginClass {
             id: "effect".into(),
             name: "Effect".into(),
             vendor: String::new(),
             version: String::new(),
             category: "audio-effect".into(),
-        }];
-        studio.selected_class_id = Some("effect".into());
+        }]);
+        studio.plugin_catalog.choose_class("effect".into());
         studio.select_compatible_track_for_plugin();
         assert_eq!(
             studio.selected_track,

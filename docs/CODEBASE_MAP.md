@@ -25,13 +25,18 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Project fields | `daw-core/src/model.rs` |
 | Opening old or damaged projects | `daw-core/src/migrate.rs`, `daw-core/tests/hostile_files.rs` |
 | Saving | `daw-core/src/snapshot.rs`, `daw-ui/src/studio_persistence.rs` |
+| Autosave, session lock, recovery offers | `daw-ui/src/studio_recovery.rs` |
+| Templates and their dialog state | `daw-ui/src/studio_templates.rs` |
+| Changing the project and marking it unsaved | `daw-ui/src/studio_document.rs` |
 | Imported and recorded media | `daw-ui/src/project_media.rs`, `daw-engine/src/media/` |
 | Audio graph and nodes | `daw-engine/src/graph.rs`, `graph/` |
+| Turning a project into a graph | `daw-ui/src/studio_graph_build.rs`; `compiled_export_routing` in `studio.rs` prepares and runs it |
 | Commands, transport and scheduling | `daw-engine/src/engine.rs`, `transport_tail.rs` |
 | Multi-core rendering | `daw-engine/src/parallel.rs` |
 | Sound devices | `daw-engine/src/driver.rs`, `driver_devices.rs` |
 | Session launching | `daw-engine/src/session.rs`, `daw-ui/src/studio_session.rs` |
 | Which plug-ins may start | `daw-ui/src/studio_plugin_manager.rs` (`blocked_reason`) |
+| What plug-ins may reach (optional limits) | `daw-engine/src/plugin_sandbox.rs`, the choice in `daw-ui/src/studio_plugin_limits.rs` |
 | Running plug-ins | `daw-ui/src/studio_live_plugins.rs`, `daw-plugin-host/src/` |
 | File dialogs | `daw-ui/src/file_window.rs`, `studio_file_windows.rs` |
 | Crash log | `daw-ui/src/crash_log.rs` |

@@ -357,7 +357,7 @@ fn free_name_in(dir: &Path, file_name: &str) -> String {
 }
 
 /// True when the project file at `saved` loads and its text never names `dir`.
-fn saved_file_is_independent_of(saved: &Path, dir: &Path) -> bool {
+pub(super) fn saved_file_is_independent_of(saved: &Path, dir: &Path) -> bool {
     let Ok(bytes) = std::fs::read(saved) else {
         return false;
     };
@@ -698,7 +698,11 @@ pub(super) fn process_start_time(pid: u32) -> Option<u64> {
 }
 
 /// Best effort: a lock is written for crash detection, never for correctness.
-fn write_session_lock(dir: &Path, project: &str, path: Option<&Path>) -> Result<(), String> {
+pub(super) fn write_session_lock(
+    dir: &Path,
+    project: &str,
+    path: Option<&Path>,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
     // Without /proc a lock could never be told from a dead one, so none is
     // written rather than risk offering a live window's work for recovery.
@@ -736,7 +740,7 @@ pub(super) fn lock_is_ours(dir: &Path) -> bool {
 
 /// True when `dir` holds a lock that some other process (or an earlier run
 /// of this PID) wrote.
-fn lock_is_foreign(dir: &Path) -> bool {
+pub(super) fn lock_is_foreign(dir: &Path) -> bool {
     read_session_lock(dir).is_some() && !lock_is_ours(dir)
 }
 
@@ -774,55 +778,16 @@ pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
 }
 
 impl Studio {
-    /// Folder holding every project's autosaves and session locks.
-    pub(super) fn autosaves_root(&self) -> PathBuf {
-        self.state_root
-            .clone()
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_default()
-                    .join(".local/share/rustie")
-            })
-            .join("autosaves")
-    }
-
     /// Publish this window's ownership of the current project. Called after a
     /// project is installed, saved or autosaved; a failed lock never blocks
     /// the project write.
     pub(super) fn write_own_lock(&mut self) {
-        if self.state_root.is_none() {
-            return;
-        }
         let dir = self.autosave_dir();
-        if self
-            .current_lock_dir
-            .as_ref()
-            .is_some_and(|current| *current != dir)
-            && let Some(previous) = self.current_lock_dir.take()
-            && lock_is_ours(&previous)
-        {
-            let _ = std::fs::remove_file(previous.join("session.lock"));
-        }
-        // A lock someone else wrote (a live window, or a crashed one not yet
-        // recovered or dismissed) is evidence, never ours to replace. The
-        // recovery offer keeps working because that lock stays.
-        if lock_is_foreign(&dir) {
-            self.current_lock_dir = None;
-            return;
-        }
-        match write_session_lock(&dir, &self.project.name, self.project_path.as_deref()) {
-            Ok(()) => self.current_lock_dir = Some(dir),
-            Err(error) => self.status = format!("Session lock not written: {error}"),
-        }
-    }
-
-    /// A clean shutdown releases only the lock this window wrote.
-    pub(super) fn release_own_lock(&mut self) {
-        if let Some(dir) = self.current_lock_dir.take()
-            && lock_is_ours(&dir)
-        {
-            let _ = std::fs::remove_file(dir.join("session.lock"));
+        let claimed =
+            self.recovery
+                .claim_lock(dir, &self.project.name, self.project_path.as_deref());
+        if let Err(error) = claimed {
+            self.status = format!("Session lock not written: {error}");
         }
     }
 
@@ -845,27 +810,18 @@ impl Studio {
     /// the first save always does, instead of asking. The saved file therefore
     /// never points into a folder that is not part of the project.
     pub(super) fn must_copy_media(&self, first_save: bool) -> bool {
-        if let Some(root) = &self.templates_root {
+        if let Some(root) = self.templates.root() {
             // Any template instance folder counts, including one a recovered
             // autosave names: the next start-up sweep may remove it.
             let instances = root.join(".instances");
             let referenced = crate::project_media::referenced_paths(&self.project)
                 .iter()
                 .any(|path| path.starts_with(&instances));
-            if referenced || (first_save && self.template_instance.is_some()) {
+            if referenced || (first_save && self.recovery.has_template_instance()) {
                 return true;
             }
         }
         false
-    }
-
-    pub(super) fn refresh_templates(&mut self) {
-        self.template_scans += 1;
-        self.templates = self
-            .templates_root
-            .as_deref()
-            .map(list_templates)
-            .unwrap_or_default();
     }
 
     pub(super) fn project_save_in_progress(&mut self) -> bool {
@@ -1036,9 +992,9 @@ impl Studio {
         if self.project_path.is_some() || self.settings.default_template.is_empty() {
             return;
         }
-        self.refresh_templates();
+        self.templates.refresh();
         let slug = self.settings.default_template.clone();
-        let Some(template) = self.template_by_slug(&slug) else {
+        let Some(template) = self.templates.by_slug(&slug) else {
             return;
         };
         if let Err(error) = self.instantiate_template(&template) {
@@ -1046,19 +1002,13 @@ impl Studio {
         }
     }
 
-    fn template_by_slug(&self, slug: &str) -> Option<TemplateEntry> {
-        self.templates
-            .iter()
-            .find(|entry| entry.slug == slug)
-            .cloned()
-    }
-
     /// File → Save as Template. The template owns copies of the media, so
     /// later edits to the project or its source files cannot change it.
     pub(super) fn save_as_template(&mut self, name: &str) -> Result<TemplateEntry, String> {
         let root = self
-            .templates_root
-            .clone()
+            .templates
+            .root()
+            .map(Path::to_path_buf)
             .ok_or("Templates need the user data folder")?;
         let slug = template_slug(name);
         if slug.is_empty() {
@@ -1115,7 +1065,7 @@ impl Studio {
             name: name.trim().to_string(),
             project: project_file,
         };
-        self.refresh_templates();
+        self.templates.refresh();
         self.status = format!("Saved template \"{}\"", template.name);
         Ok(template)
     }
@@ -1208,7 +1158,7 @@ impl Studio {
         }
         self.project_path = None;
         self.dirty = true;
-        self.template_instance = Some(instance);
+        self.recovery.set_template_instance(instance);
         self.write_own_lock();
         self.status = format!(
             "New project from template \"{}\" • Save As to keep it",
@@ -1226,56 +1176,35 @@ impl Studio {
         Ok(())
     }
 
-    /// Delete the media copies made for an instantiated template once nothing
-    /// can need them: the project was never saved, or its saved file exists
-    /// and does not mention the folder (every save of such a project collects
-    /// its media, so a healthy saved file never does). When that cannot be
-    /// shown the folder is kept and a later start-up sweep removes it after
-    /// this process is gone.
+    /// Give up this project's template media copies, deleting them when
+    /// nothing can still need them.
     pub(super) fn discard_template_instance(&mut self) {
-        let Some(dir) = self.template_instance.take() else {
-            return;
-        };
-        let safe = match &self.project_path {
-            None => true,
-            Some(saved) => saved_file_is_independent_of(saved, &dir),
-        };
-        if !safe {
-            return;
-        }
-        if self.save_job.is_some() {
-            // A collecting save may still be copying out of this folder.
-            self.deferred_instance_cleanup.push(dir);
-        } else {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        self.recovery
+            .discard_template_instance(self.project_path.as_deref(), self.save_job.is_some());
     }
 
     /// At start-up, remove template folders that no window or autosave needs.
     pub(super) fn sweep_template_instances(&self) {
-        let Some(root) = &self.templates_root else {
+        let Some(root) = self.templates.root() else {
             return;
         };
         // Reading every autosave is only worth it when something may go.
         let any = std::fs::read_dir(root.join(".instances"))
             .is_ok_and(|mut folders| folders.next().is_some());
         if any {
-            sweep_stale_template_instances(root, &autosaved_media(&self.autosaves_root()));
+            sweep_stale_template_instances(root, &autosaved_media(&self.recovery.autosaves_root()));
         }
     }
 
     /// Run cleanups that waited for a save to finish.
     pub(super) fn flush_deferred_instance_cleanup(&mut self) {
-        if self.save_job.is_none() {
-            for dir in self.deferred_instance_cleanup.drain(..) {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
+        self.recovery
+            .flush_deferred_instance_cleanup(self.save_job.is_some());
     }
 
     /// Folder holding this project's rotating autosaves.
     pub(super) fn autosave_dir(&self) -> PathBuf {
-        let base = self.autosaves_root();
+        let base = self.recovery.autosaves_root();
         let name = self
             .project
             .name
@@ -1508,6 +1437,13 @@ impl Studio {
                 if self.history.revision() == job.revision {
                     self.dirty = false;
                 }
+                if self.has_unsaved_plugin_values() {
+                    self.dirty = true;
+                    self.status = format!(
+                        "saved {} · not saved yet: plug-in values you just set. play, then save again.",
+                        job.path.display()
+                    );
+                }
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
@@ -1554,39 +1490,25 @@ impl Studio {
     }
 
     pub(super) fn poll_autosave(&mut self, ctx: &egui::Context) {
-        if let Some(job) = self.autosave_job.as_ref() {
-            let result = match job.rx.try_recv() {
-                Ok(result) => result,
-                Err(autosave_mpsc::TryRecvError::Disconnected) => {
-                    Err("background save stopped unexpectedly".into())
-                }
-                Err(autosave_mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                    return;
-                }
-            };
-            let revision = job.revision;
-            self.autosave_job = None;
-            if let Some(revision) = revision {
-                match result {
-                    Ok(_) => {
-                        self.autosaved_revision = revision;
-                        self.write_own_lock();
-                    }
-                    Err(err) => self.error = Some(format!("autosave warning: {err}")),
-                }
+        match self.recovery.poll_autosave_job() {
+            AutosavePoll::Running => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
             }
+            AutosavePoll::Saved => self.write_own_lock(),
+            AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
+            AutosavePoll::Idle => {}
         }
-        if !self.dirty || self.recorder.is_some() {
+        if !self.dirty || self.audio_take_present() {
             return;
         }
-        let revision = self.history.revision();
-        if revision == self.autosaved_revision {
-            return;
-        }
-        if self.last_autosave.elapsed() < Duration::from_secs(60) {
-            ctx.request_repaint_after(Duration::from_secs(5));
-            return;
+        match self.recovery.autosave_due(self.history.revision()) {
+            AutosaveDue::Saved => return,
+            AutosaveDue::Wait => {
+                ctx.request_repaint_after(Duration::from_secs(5));
+                return;
+            }
+            AutosaveDue::Now => {}
         }
         self.start_autosave();
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -1600,27 +1522,14 @@ impl Studio {
             return false;
         }
         let limit = Duration::from_secs(10);
-        if let Some(running) = self.autosave_job.take() {
-            let _ = running.rx.recv_timeout(limit);
-        }
+        let _ = self.recovery.wait_for_autosave(limit);
         self.start_autosave();
-        let saved = self
-            .autosave_job
-            .take()
-            .map(|job| job.rx.recv_timeout(limit));
-        let Some(Ok(Ok(path))) = saved else {
+        let Some(path) = self.recovery.wait_for_autosave(limit) else {
             eprintln!("Rusty could not autosave the song before quitting");
             return false;
         };
-        // The autosave may still play audio copied for a template. Keep that
-        // folder; the start-up sweep removes it once no autosave needs it.
-        if let Some(dir) = &self.template_instance
-            && project_file_media(&path)
-                .iter()
-                .any(|used| used.starts_with(dir))
-        {
-            self.template_instance = None;
-        }
+        // The autosave may still play audio copied for a template.
+        self.recovery.keep_instance_used_by(&path);
         true
     }
 
@@ -1636,7 +1545,7 @@ impl Studio {
         if recoverable {
             self.write_own_lock();
         } else {
-            self.release_own_lock();
+            self.recovery.release_own_lock();
         }
     }
 
@@ -1644,44 +1553,8 @@ impl Studio {
         let snapshot = self.history.snapshot(&mut self.project);
         let dir = self.autosave_dir();
         let keep = self.settings.autosave_keep;
-        let (tx, rx) = autosave_mpsc::channel();
-        self.autosave_job = Some(AutosaveJob {
-            revision: Some(self.history.revision()),
-            rx,
-        });
-        self.last_autosave = Instant::now();
-        std::thread::spawn(move || {
-            // Compact JSON: autosaves are for recovery, not for reading.
-            let result = (|| {
-                let mut project = snapshot.to_project();
-                if crate::project_media::impulse_paths(&project)
-                    .next()
-                    .is_none()
-                {
-                    return snapshot
-                        .to_json(false)
-                        .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
-                }
-                std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-                let autosave = dir.join("autosave.rusty");
-                let mut manifest = crate::project_media::read_manifest(&autosave)?;
-                crate::project_media::collect_required_impulses(
-                    &mut project,
-                    &autosave,
-                    &mut manifest,
-                )?;
-                crate::project_media::rewrite_project_references(
-                    &mut project,
-                    &autosave,
-                    &HashMap::new(),
-                )?;
-                crate::project_media::ensure_portable_impulses(&project)?;
-                let data = ProjectSnapshot::new(&project).to_json(false)?;
-                crate::project_media::write_manifest_atomic(&autosave, &manifest)?;
-                write_autosave(&dir, &data, unix_now(), keep)
-            })();
-            let _ = tx.send(result);
-        });
+        self.recovery
+            .start_autosave(snapshot, self.history.revision(), dir, keep);
     }
 
     /// File → Recover: list this project's autosaves to choose from.
@@ -1691,7 +1564,7 @@ impl Studio {
             self.error = Some("no autosave found for the current project".into());
             return;
         }
-        self.recover_list = Some(list);
+        self.recovery.offer_autosaves(list);
     }
 
     pub(super) fn recover_from(&mut self, path: PathBuf) -> bool {
@@ -1709,7 +1582,7 @@ impl Studio {
     }
 
     pub(super) fn recover_window(&mut self, ctx: &egui::Context) {
-        let Some(list) = self.recover_list.clone() else {
+        let Some(list) = self.recovery.recover_list().map(<[_]>::to_vec) else {
             return;
         };
         let mut open = true;
@@ -1756,10 +1629,10 @@ impl Studio {
                 }
             });
         if let Some(path) = chosen {
-            self.recover_list = None;
+            self.recovery.close_recover_list();
             self.recover_from(path);
         } else if !open {
-            self.recover_list = None;
+            self.recovery.close_recover_list();
         }
     }
 
@@ -1773,17 +1646,6 @@ impl Studio {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|age| age.as_secs())
-    }
-
-    /// Startup: list sessions whose lock this window does not own. A live
-    /// writer is only offered read-only access; a dead owner can be recovered.
-    pub(super) fn refresh_sessions(&mut self) {
-        if self.state_root.is_none() {
-            return;
-        }
-        let root = self.autosaves_root();
-        self.pending_sessions = scan_sessions(&root);
-        self.show_sessions = !self.pending_sessions.is_empty();
     }
 
     pub(super) fn recover_session(&mut self, session: &StaleSession) -> bool {
@@ -1825,7 +1687,7 @@ impl Studio {
     fn recover_session_and_save_as(&mut self, session: StaleSession) {
         self.choose_project_to_save(move |studio, chosen| {
             if studio.recover_session_to(&session, &chosen) {
-                studio.session_saved_as = Some(session.dir);
+                studio.recovery.note_session_saved_as(session.dir);
             }
         });
     }
@@ -1863,21 +1725,22 @@ impl Studio {
 
     /// Startup recovery offers for sessions that did not close cleanly.
     pub(super) fn sessions_window(&mut self, ctx: &egui::Context) {
-        if !self.show_sessions || self.pending_sessions.is_empty() {
+        if !self.recovery.sessions_open() || self.recovery.sessions().is_empty() {
             return;
         }
         let id = egui::Id::new("recover session");
         let saved = ctx.data(|d| d.get_temp::<(usize, Option<egui::Id>, bool)>(id));
         let (mut index, previous, focus_row) =
             saved.unwrap_or_else(|| (0, ctx.memory(|m| m.focused()), true));
-        let count = self.pending_sessions.len();
+        let count = self.recovery.sessions().len();
         index = index.min(count - 1);
         let now = unix_now();
         let mut action = None;
         let mut close = false;
-        if let Some(dir) = self.session_saved_as.take()
+        if let Some(dir) = self.recovery.take_session_saved_as()
             && let Some(saved) = self
-                .pending_sessions
+                .recovery
+                .sessions()
                 .iter()
                 .position(|session| session.dir == dir)
         {
@@ -1947,7 +1810,7 @@ impl Studio {
                 // At high scale the chosen row can scroll completely out
                 // of view. Keep the action target visible while tabbing.
                 if count as f32 * 62.0 > row_height {
-                    let session = &self.pending_sessions[index];
+                    let session = &self.recovery.sessions()[index];
                     let label = format!(
                         "SELECTED {} / {count} · {}",
                         index + 1,
@@ -1976,7 +1839,7 @@ impl Studio {
                     .max_height(row_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (i, session) in self.pending_sessions.iter().enumerate() {
+                        for (i, session) in self.recovery.sessions().iter().enumerate() {
                             let row = ui
                                 .push_id(&session.dir, |ui| {
                                     session.recovery_row(ui, now, i == index)
@@ -1991,7 +1854,7 @@ impl Studio {
                         }
                     });
 
-                let session = &self.pending_sessions[index];
+                let session = &self.recovery.sessions()[index];
                 ui.add_space(10.0);
                 let (summary, hint) = session.recovery_detail(now);
                 egui::Frame::new()
@@ -2080,7 +1943,7 @@ impl Studio {
         close |= modal.is_top_modal
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if !close && let Some(what) = action {
-            let session = self.pending_sessions[index].clone();
+            let session = self.recovery.sessions()[index].clone();
             // Return to the editor after opening a project. A second action
             // must never replace a recovered, unsaved copy. Other sessions
             // keep their locks. Cancel and failed opens leave the row intact.
@@ -2098,12 +1961,12 @@ impl Studio {
                 if what == "discard" {
                     self.release_stale_lock(&session);
                 }
-                self.pending_sessions.remove(index);
-                close = opened || self.pending_sessions.is_empty();
+                self.recovery.remove_session(index);
+                close = opened || self.recovery.sessions().is_empty();
             }
         }
         if close {
-            self.show_sessions = false;
+            self.recovery.close_sessions();
             ctx.data_mut(|d| d.remove::<(usize, Option<egui::Id>, bool)>(id));
             ctx.memory_mut(|m| {
                 if let Some(target) = previous {
@@ -2119,7 +1982,7 @@ impl Studio {
 
     /// File → Save as Template / File → New from Template dialog.
     pub(super) fn template_window(&mut self, ctx: &egui::Context) {
-        let Some(mut ui_state) = self.template_ui.clone() else {
+        let Some(mut ui_state) = self.templates.dialog() else {
             return;
         };
         let mut open = true;
@@ -2184,53 +2047,36 @@ impl Studio {
         if close {
             match ui_state.mode {
                 TemplateMode::Save => match self.save_as_template(&ui_state.name) {
-                    Ok(_) => self.template_ui = None,
+                    Ok(_) => self.templates.close_dialog(),
                     Err(error) => {
                         ui_state.error = Some(error);
-                        self.template_ui = Some(ui_state);
+                        self.templates.keep_dialog(ui_state);
                     }
                 },
                 TemplateMode::New => {
                     if let Some(index) = ui_state.selected
                         && let Some(template) = ui_state.entries.get(index).cloned()
                     {
-                        self.template_ui = None;
+                        self.templates.close_dialog();
                         self.new_project_request(NewProjectTarget::Template(template));
                     } else {
-                        self.template_ui = None;
+                        self.templates.close_dialog();
                     }
                 }
             }
         } else if !open {
-            self.template_ui = None;
+            self.templates.close_dialog();
         } else {
-            self.template_ui = Some(ui_state);
+            self.templates.keep_dialog(ui_state);
         }
     }
 
     pub(super) fn open_template_save(&mut self) {
-        self.template_ui = Some(TemplateUi {
-            mode: TemplateMode::Save,
-            name: format!("{} template", self.project.name),
-            entries: Vec::new(),
-            selected: None,
-            error: None,
-        });
-    }
-
-    pub(super) fn open_template_new(&mut self) {
-        self.refresh_templates();
-        self.template_ui = Some(TemplateUi {
-            mode: TemplateMode::New,
-            name: String::new(),
-            entries: self.templates.clone(),
-            selected: None,
-            error: None,
-        });
+        self.templates.open_save(&self.project.name);
     }
 
     pub(super) fn collect_all_and_save(&mut self) {
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.error = Some("finish the wav take before collecting project media.".into());
             return;
         }

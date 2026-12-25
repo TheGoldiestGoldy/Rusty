@@ -2,6 +2,7 @@
 //! Offline native VST2/VST3 rendering worker. The entire plugin runs OUTSIDE the GUI/audio
 //! engine process: a buggy plugin may abort this worker, but not Rustie.
 //! This is deliberately not advertised as live in-chain VST3 hosting.
+use daw_engine::plugin_sandbox;
 use serde::Deserialize;
 use std::{fs, path::Path, process::ExitCode};
 use vst3_host::{
@@ -14,6 +15,9 @@ mod clap_host;
 mod clap_render;
 mod clap_stream;
 mod editor_window;
+#[cfg(test)]
+#[path = "../../daw-core/tests/support/hostile.rs"]
+mod hostile;
 mod lv2_host;
 mod lv2_render;
 mod lv2_state;
@@ -318,8 +322,29 @@ fn write_worker_error_best_effort(message: &str) {
     }
 }
 
+/// The file that a render or a state save was asked to write.
+fn output_argument(args: &[std::ffi::OsString]) -> Option<&Path> {
+    let mode = args.get(1)?.to_str()?;
+    if mode.starts_with("render-") {
+        args.get(4).map(Path::new)
+    } else if mode.starts_with("save-state-") {
+        args.last().map(Path::new)
+    } else {
+        None
+    }
+}
+
 fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
+    // Before anything else, so no mode can load a plug-in without its limits.
+    if std::env::var_os(plugin_sandbox::LIMITS_ENV).is_some()
+        && plugin_sandbox::limit_this_process(output_argument(&args)).is_err()
+    {
+        write_worker_error_best_effort(
+            "Plugin worker error: plug-in limits could not be applied, so nothing was loaded\n",
+        );
+        return ExitCode::FAILURE;
+    }
     let status = match args.get(1).and_then(|s| s.to_str()) {
         Some("scan-clap") if args.len() == 3 =>
             clap_render::scan(Path::new(&args[2])),

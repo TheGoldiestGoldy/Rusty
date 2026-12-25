@@ -3,6 +3,7 @@
 """Exercise the isolated VST3 worker under Xvfb with gated owner-thread calls."""
 
 import argparse
+import ctypes
 import fcntl
 import mmap
 import os
@@ -1126,6 +1127,18 @@ def check_socket_stderr_fatal_diagnostics(executable, bundle, directory):
     )
 
 
+def hold_display():
+    """Keep one X client connected for the whole run.
+
+    Each editor window has its own connection. When the last client leaves, the X
+    server resets and can refuse the next editor, which then never attaches. A
+    desktop always has other clients; a bare xvfb-run does not.
+    """
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    assert x11.XOpenDisplay(None), "no X display for the editor tests"
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -1133,6 +1146,19 @@ def wait_for(description, check):
             return result
         time.sleep(0.002)
     raise AssertionError(f"Timed out waiting for {description}")
+
+
+def wait_for_editor(description, worker, block):
+    """Poll until the worker, started for this check, has said its editor is open.
+
+    That notice can come back with the very block that asked for the editor.
+    """
+    def opened():
+        if (1, 0) in worker.notice_records:
+            return True
+        block()
+
+    wait_for(description, opened)
 
 
 def arm(directory, operation):
@@ -1167,7 +1193,13 @@ def check_case(executable, bundle, directory, instrument):
         arm(directory, "format")
         gain = 0.375
         assert worker.wet(0.5, gain, gain=gain)[1] is None
-        wait_entered(directory, "format")
+        # A routine report may still be on its way, and the worker asks for the next one
+        # only after a later block has collected it. Keep playing, as the app does.
+        def formatting():
+            assert worker.wet(0.5, gain)[1] is None, "formatting callback is still held"
+            return (directory / "entered-format").exists()
+
+        wait_for("format callback", formatting)
         for level in (0.25, 0.75):
             assert worker.wet(level, gain)[1] is None, "formatting callback is still held"
         release(directory, "format")
@@ -1197,12 +1229,12 @@ def check_case(executable, bundle, directory, instrument):
         executable, bundle, directory, instrument, path, expected_exit=None
     ) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
-        wait_for("restored worker editor opening", lambda: 1 in worker.wet(0.5, gain)[2])
+        wait_for_editor("restored worker editor opening", worker, lambda: worker.wet(0.5, gain))
         worker.process.kill()
         worker.process.wait(timeout=4)
     with start_worker(executable, bundle, directory, instrument, path) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
-        wait_for("editor reopening after crash", lambda: 1 in worker.wet(0.5, gain)[2])
+        wait_for_editor("editor reopening after crash", worker, lambda: worker.wet(0.5, gain))
     print("  owner-thread formatting and save, state restore, and crash/reopen passed", flush=True)
 
 
@@ -1212,7 +1244,7 @@ def check_latency(executable, bundle, directory):
         pid = worker.process.pid
         assert worker.latency == 0
         worker.exchange(0.0, command=1)
-        wait_for("dynamic fixture editor opening", lambda: 1 in worker.exchange(0.0)[3])
+        wait_for_editor("dynamic fixture editor opening", worker, lambda: worker.exchange(0.0))
         assert set(worker.exchange(0.5)[0]) == {0.5}
 
         def change(gain, latency):
@@ -1298,6 +1330,7 @@ def main():
     options = parser.parse_args()
     global SHARED
     SHARED = options.shared
+    hold_display()
     manifest = Path(__file__).resolve().parent / "fixtures/rusty-test-vst3/Cargo.toml"
     with tempfile.TemporaryDirectory(prefix="rusty-vst3-editor-test-") as temporary:
         root = Path(temporary)

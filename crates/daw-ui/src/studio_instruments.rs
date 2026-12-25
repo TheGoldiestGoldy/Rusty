@@ -57,7 +57,7 @@ impl Studio {
     }
 
     pub(super) fn discover_soundfonts(&mut self) {
-        if self.soundfont_ready {
+        if self.soundfont_library.ready() {
             return;
         }
         let banks = Self::find_soundfont_banks();
@@ -77,76 +77,23 @@ impl Studio {
     }
 
     pub(super) fn install_soundfont_banks(&mut self, banks: Vec<PathBuf>) {
-        self.soundfont_ready = true;
-        self.soundfont_banks.extend(banks);
-        self.soundfont_banks.sort();
-        self.soundfont_banks.dedup();
-        if self.soundfont_banks.is_empty() {
-            self.soundfont_error = Some(
-                "No .sf2 SoundFont found. Drop an open-license bank into assets/soundfonts/ \
-                 (see its README), then restart or press Rescan."
-                    .into(),
-            );
-        } else {
-            self.soundfont_error = None;
-        }
+        self.soundfont_library.install(banks);
     }
 
     pub(super) fn soundfont_path(&self, bank: &str) -> Option<PathBuf> {
-        self.soundfont_banks
-            .iter()
-            .find(|path| Self::soundfont_bank_name(path) == bank)
-            .cloned()
+        self.soundfont_library.path(bank)
     }
 
     pub(super) fn default_bank_name(&self) -> Option<String> {
-        self.soundfont_banks
-            .first()
-            .map(|path| Self::soundfont_bank_name(path))
+        self.soundfont_library.default_bank_name()
     }
 
-    /// Parse a `.sf2` on a background thread. The finished bank is stored in
-    /// `self.soundfonts` by `poll_soundfont_loads`, never read on the audio path.
     pub(super) fn ensure_soundfont_loaded(&mut self, bank: &str) {
-        if self.soundfonts.contains_key(bank) || self.soundfont_loads.contains_key(bank) {
-            return;
-        }
-        let Some(path) = self.soundfont_path(bank) else {
-            return;
-        };
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(load_sound_font(&path));
-        });
-        self.soundfont_loads.insert(bank.to_string(), receiver);
+        self.soundfont_library.ensure_loaded(bank);
     }
 
     pub(super) fn poll_soundfont_loads(&mut self) {
-        let mut finished = Vec::new();
-        let mut loaded_any = false;
-        for (bank, receiver) in &self.soundfont_loads {
-            match receiver.try_recv() {
-                Ok(Ok(sound_font)) => {
-                    finished.push(bank.clone());
-                    self.soundfonts.insert(bank.clone(), sound_font);
-                    loaded_any = true;
-                    self.soundfont_error = None;
-                }
-                Ok(Err(error)) => {
-                    finished.push(bank.clone());
-                    self.soundfont_error = Some(error);
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    finished.push(bank.clone());
-                    self.soundfont_error = Some(format!("soundfont loader stopped: {bank}"));
-                }
-            }
-        }
-        for bank in finished {
-            self.soundfont_loads.remove(&bank);
-        }
-        if loaded_any {
+        if self.soundfont_library.poll_loads() {
             self.status = "soundfont bank loaded".into();
             self.soundfont_rebuild_pending = true;
         }
@@ -170,10 +117,11 @@ impl Studio {
 
     pub(super) fn load_project_soundfonts(&mut self) {
         for bank in self.project_soundfont_banks() {
-            if self.soundfonts.contains_key(&bank) || self.soundfont_path(&bank).is_some() {
+            if self.soundfont_library.is_loaded(&bank) || self.soundfont_path(&bank).is_some() {
                 self.ensure_soundfont_loaded(&bank);
             } else {
-                self.soundfont_error = Some(format!("missing soundfont bank: {bank}"));
+                self.soundfont_library
+                    .set_error(format!("missing soundfont bank: {bank}"));
             }
         }
     }
@@ -181,15 +129,16 @@ impl Studio {
     #[cfg(test)]
     fn track_instrument(&self, track: &Track) -> Option<(SoundFontBank, InstrumentPreset)> {
         let instrument = track.instrument.as_ref()?;
-        let bank = self.soundfonts.get(&instrument.bank)?.clone();
+        let bank = self
+            .soundfont_library
+            .loaded()
+            .get(&instrument.bank)?
+            .clone();
         Some((bank, instrument.resolve()))
     }
 
     fn instrument_tone(&self, track_id: u64) -> SoundFontTone {
-        self.instrument_tones
-            .get(&track_id)
-            .copied()
-            .unwrap_or_default()
+        self.instrument_handles.tone(track_id)
     }
 
     fn midi_node_ids_for_track(&self, track: &Track) -> Vec<u32> {
@@ -223,7 +172,7 @@ impl Studio {
         }
         self.dirty = true;
         self.ensure_soundfont_loaded(bank);
-        let Some(sound_font) = self.soundfonts.get(bank).cloned() else {
+        let Some(sound_font) = self.soundfont_library.loaded().get(bank).cloned() else {
             // Bank is still loading; poll_soundfont_loads triggers a rebuild.
             self.soundfont_rebuild_pending = true;
             self.status = format!("loading {bank}…");
@@ -244,7 +193,7 @@ impl Studio {
         let tone = self.instrument_tone(track_id);
         let mut rebuild = node_ids.is_empty();
         for node in &node_ids {
-            if let Some(handle) = self.soundfont_handles.get_mut(node) {
+            if let Some(handle) = self.instrument_handles.soundfont_mut(*node) {
                 match build_synth_with_tone(
                     &sound_font,
                     self.sample_rate,
@@ -283,7 +232,7 @@ impl Studio {
         if self.playing
             || self.driver.is_some()
             || self.session_performance.is_some()
-            || self.recorder.is_some()
+            || self.audio_take_present()
         {
             return;
         }
@@ -300,6 +249,9 @@ impl Studio {
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
             }
+        }
+        if publication_opening_rate.is_none() && !self.plugins_ready(StartRequest::Monitor) {
+            return;
         }
         let compiled = self.compiled_graph();
         let Some(graph) = self.apply_error(compiled) else {
@@ -422,7 +374,7 @@ impl Studio {
                 .size(10.0)
                 .color(STUDIO_DIM),
         );
-        if self.soundfont_banks.is_empty() {
+        if self.soundfont_library.banks().is_empty() {
             ui.colored_label(
                 SUNSET,
                 "no .sf2 banks found. drop one into assets/soundfonts/ and press rescan.",
@@ -437,7 +389,7 @@ impl Studio {
                 .selected_text(selected.as_str())
                 .show_ui(ui, |ui| {
                     eg_menu_body(ui);
-                    for bank in &self.soundfont_banks {
+                    for bank in self.soundfont_library.banks() {
                         let name = Self::soundfont_bank_name(bank);
                         if ui
                             .selectable_label(current_bank.as_deref() == Some(&name), &name)
@@ -448,7 +400,7 @@ impl Studio {
                     }
                 });
         }
-        if let Some(error) = &self.soundfont_error {
+        if let Some(error) = self.soundfont_library.error() {
             ui.colored_label(SUNSET, error);
         }
 
@@ -561,7 +513,7 @@ impl Studio {
         tone.sustain = if sustain { 127 } else { 0 };
 
         if changed {
-            self.instrument_tones.insert(track_id, tone);
+            self.instrument_handles.set_tone(track_id, tone);
             self.send_instrument_cc(track_id, 7, tone.volume);
             self.send_instrument_cc(track_id, 10, tone.pan);
             self.send_instrument_cc(track_id, 1, tone.modulation);
@@ -783,9 +735,7 @@ impl Studio {
     }
 
     pub(super) fn rescan_soundfonts(&mut self) {
-        self.boot_soundfont_catalog = None;
-        self.soundfont_ready = false;
-        self.soundfont_banks.clear();
+        self.soundfont_library.forget_banks();
         self.discover_soundfonts();
         self.load_project_soundfonts();
     }
@@ -839,7 +789,7 @@ impl Studio {
         mark: &mut Option<MarkAction>,
         visible: &mut Vec<(String, LibraryItem)>,
     ) {
-        if self.soundfont_banks.is_empty() {
+        if self.soundfont_library.banks().is_empty() {
             // Not an error: SoundFonts are optional. A quiet object, one line.
             if eg_empty_state(
                 ui,
@@ -992,10 +942,10 @@ mod instrument_rack_tests {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../daw-engine/tests/fixtures/qa-two-programs.sf2");
         let bank = Studio::soundfont_bank_name(&fixture);
-        studio.soundfont_banks.push(fixture.clone());
+        studio.soundfont_library.add_bank(fixture.clone());
         studio
-            .soundfonts
-            .insert(bank.clone(), load_sound_font(&fixture).unwrap());
+            .soundfont_library
+            .insert_loaded(bank.clone(), load_sound_font(&fixture).unwrap());
         assert!(studio.track_instrument(&studio.project.tracks[0]).is_none());
         studio.assign_instrument(1, &bank, PRESETS[1]);
         assert_eq!(

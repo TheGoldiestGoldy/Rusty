@@ -89,6 +89,137 @@ fn observe(studio: &mut Studio) {
 }
 
 #[test]
+fn step_overdub_guard_preserves_recording_and_targets_only_the_recorded_clip() {
+    for session in [false, true] {
+        let (mut studio, ctx, track, arrangement_clip) = drum_studio();
+        let scene = studio.project.session.as_ref().unwrap().scenes[0];
+        let mut other = studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|clip| clip.id == arrangement_clip)
+            .unwrap()
+            .clone();
+        other.id = arrangement_clip + 1;
+        let target = if session {
+            studio
+                .project
+                .track_mut(track)
+                .unwrap()
+                .session_slots
+                .insert(scene, other);
+            studio.selected_clip = Some(arrangement_clip + 1);
+            studio.session_slot = Some((track, scene));
+            studio.view = View::Session;
+            arrangement_clip + 1
+        } else {
+            studio.project.track_mut(track).unwrap().clips.push(other);
+            arrangement_clip
+        };
+        let unrelated = if session {
+            arrangement_clip
+        } else {
+            arrangement_clip + 1
+        };
+        studio.history = ProjectHistory::new(&studio.project);
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let geometry = studio.step_ui.geometry;
+        click(&ctx, &mut studio, geometry.cell_center(0, 0), none);
+        let before = notes(&studio, target);
+        let mut take = MidiTake::new(track, 0, 48_000, studio.playback_tempo_map().clone());
+        if session {
+            studio.session_record_target = Some(SessionRecordTarget {
+                track,
+                scene,
+                overdub: Some(target),
+                bars: None,
+            });
+        } else {
+            take.overdub_clip = Some(target);
+        }
+        studio.midi_take = Some(take);
+
+        click(&ctx, &mut studio, geometry.cell_center(0, 1), none);
+        assert_eq!(notes(&studio, target), before, "grid edit during overdub");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("overdubbing this clip")
+        );
+        let low = Pos2::new(
+            geometry.cell_center(0, 0).x,
+            geometry.vel_top + STEP_VEL_H - 4.0,
+        );
+        click(&ctx, &mut studio, low, none);
+        assert_eq!(
+            notes(&studio, target),
+            before,
+            "velocity edit during overdub"
+        );
+        let on_key = Pos2::new(
+            geometry.origin.x - 76.0,
+            geometry.origin.y + 0.5 * geometry.row_h,
+        );
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(on_key)], none);
+        frame(&ctx, &mut studio, vec![button(on_key, true, none)], none);
+        studio.error = None;
+        frame(&ctx, &mut studio, vec![button(on_key, false, none)], none);
+        assert_eq!(notes(&studio, target), before, "half-fill during overdub");
+        assert!(studio.error.is_some(), "pointer half-fill is rejected");
+        let half_fill_id = ctx
+            .interaction_snapshot(|interaction| interaction.clicked)
+            .expect("half-fill key received the click");
+        assert!(
+            ctx.read_response(half_fill_id)
+                .unwrap()
+                .rect
+                .contains(on_key)
+        );
+        ctx.memory_mut(|memory| memory.request_focus(half_fill_id));
+        studio.error = None;
+        frame(
+            &ctx,
+            &mut studio,
+            vec![Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            }],
+            none,
+        );
+        assert_eq!(
+            notes(&studio, target),
+            before,
+            "keyboard half-fill during overdub"
+        );
+        assert!(studio.error.is_some(), "keyboard activation is rejected");
+
+        let mut performance = before[0].step;
+        performance.probability = 50;
+        studio.set_step_performance(target, 36, 0, performance);
+        assert!(!studio.repeat_step_hit(target, 36, 0, PPQ / 4, 2));
+        assert_eq!(notes(&studio, target), before, "step menu during overdub");
+        assert!(studio.midi_take.is_some(), "recording must remain active");
+        assert!(studio.step_edit(unrelated, 36, 0, PPQ / 4, StepOp::Set(100)));
+
+        studio.midi_take.as_mut().unwrap().overdub_clip = None;
+        studio.session_record_target = None;
+        assert!(
+            studio.step_edit(target, 36, PPQ / 4, PPQ / 4, StepOp::Set(100)),
+            "a non-overdub MIDI take must not block editing"
+        );
+        assert!(studio.midi_take.is_some());
+    }
+}
+
+#[test]
 fn batched_step_bank_click_counts_once_for_change_and_same_value() {
     use egui::{Event, PointerButton, Pos2, RawInput};
 
@@ -590,6 +721,93 @@ fn half_fill_keys_in_the_pad_row_fill_the_clip_and_undo_in_one_step() {
 }
 
 #[test]
+fn repeat_is_its_own_undo_and_refused_while_a_note_edit_waits() {
+    let (mut studio, _ctx, track, clip) = drum_studio();
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    studio.history = ProjectHistory::new(&studio.project);
+    let original = studio.project.clone();
+
+    studio.piano_lanes.preview_refused = true;
+    assert!(!studio.recorded_step_edit(clip, 3, |studio| {
+        studio.repeat_step_hit(clip, pitch, 0, step, 3)
+    }));
+    assert_eq!(studio.project, original);
+    assert!(studio.error.is_some());
+    studio.piano_lanes.preview_refused = false;
+
+    studio
+        .project
+        .track_mut(track)
+        .unwrap()
+        .name
+        .push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(studio.recorded_step_edit(clip, 3, |studio| {
+        studio.repeat_step_hit(clip, pitch, 0, step, 3)
+    }));
+    assert_eq!(notes(&studio, clip).len(), 3);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 3);
+    studio.history.undo(&mut studio.project, selection);
+    assert_eq!(studio.project, original);
+}
+
+#[test]
+fn half_fill_keeps_unrelated_text_as_a_separate_undo() {
+    let (mut studio, ctx, track, clip) = drum_studio();
+    studio.history = ProjectHistory::new(&studio.project);
+    let original_name = studio.project.track_mut(track).unwrap().name.clone();
+    studio
+        .project
+        .track_mut(track)
+        .unwrap()
+        .name
+        .push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+
+    frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+    let g = studio.step_ui.geometry;
+    let on_key = Pos2::new(g.origin.x - 76.0, g.origin.y + 0.5 * g.row_h);
+    click(&ctx, &mut studio, on_key, egui::Modifiers::NONE);
+    let filled = notes(&studio, clip);
+    assert!(!filled.is_empty());
+    assert_eq!(studio.history.undo_len(), 1);
+    assert!(studio.history.pending.is_some());
+
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project.track_mut(track).unwrap().name, original_name);
+    assert_eq!(notes(&studio, clip), filled);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert!(notes(&studio, clip).is_empty());
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), filled);
+    studio.history.redo(&mut studio.project, selection);
+    assert!(
+        studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .name
+            .ends_with(" editing")
+    );
+}
+
+#[test]
 fn half_fill_in_six_eight_targets_only_the_active_bank() {
     let (mut studio, ctx, track_id, clip_id) = drum_studio();
     let none = egui::Modifiers::NONE;
@@ -604,6 +822,7 @@ fn half_fill_in_six_eight_targets_only_the_active_bank() {
         .find(|clip| clip.id == clip_id)
         .unwrap()
         .duration = MusicalTime::from_ticks(bar_ticks_for(meter));
+    studio.history = ProjectHistory::new(&studio.project);
     frame(&ctx, &mut studio, vec![], none);
     let g = studio.step_ui.geometry;
     assert_eq!(g.steps, 12);
@@ -724,6 +943,7 @@ fn off_grid_notes_show_dim_are_never_moved_and_click_deletes_them() {
     {
         midi.notes.push(off.clone());
     }
+    studio.history = ProjectHistory::new(&studio.project);
     let none = egui::Modifiers::NONE;
     frame(&ctx, &mut studio, vec![], none);
     let geometry = studio.step_ui.geometry;
@@ -1220,6 +1440,33 @@ fn step_row_volume_reaches_pad_from_wheel_keys_double_click_and_undo() {
 }
 
 #[test]
+fn step_row_volume_wheel_stops_at_its_bounds_and_survives_reopen() {
+    let (mut studio, ctx, track, _) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    frame(&ctx, &mut studio, vec![], none);
+    let g = studio.step_ui.geometry;
+    let pos = Pos2::new(g.origin.x - 132.0, g.cell_center(0, 0).y);
+    let wheel = |delta| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, delta),
+        modifiers: none,
+    };
+    let gain = |project: &daw_core::Project| {
+        let found = project.tracks.iter().find(|t| t.id == track).unwrap();
+        let rack = found.instrument.as_ref().unwrap().drum_rack.as_ref();
+        rack.unwrap().pads[0].gain
+    };
+    frame(&ctx, &mut studio, vec![Event::PointerMoved(pos)], none);
+    for (notches, bound) in [(-1000.0, 0.0), (1000.0, 2.0)] {
+        frame(&ctx, &mut studio, vec![wheel(notches)], none);
+        assert_eq!(gain(&studio.project), bound);
+        let bytes = daw_core::project_to_json(&studio.project, true).unwrap();
+        let loaded = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(gain(&loaded.project), bound);
+    }
+}
+
+#[test]
 fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
     for height in [420.0, 250.0] {
         let (mut studio, ctx, _, _) = drum_studio();
@@ -1266,6 +1513,81 @@ fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
             "last pad remains in reach at {height} px"
         );
     }
+}
+
+#[test]
+fn step_drag_skips_clipped_rows_after_scrolling_and_finishes_on_hidden_release() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    studio.detail_height = 250.0;
+    studio.select_detail_tab(Detail::DrumSequencer, false);
+    let draw = |studio: &mut Studio, events| {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| studio.detail_panel(ctx),
+        );
+    };
+
+    draw(&mut studio, vec![]);
+    let point = studio.step_ui.geometry.cell_center(1, 1);
+    draw(&mut studio, vec![Event::PointerMoved(point)]);
+    for _ in 0..7 {
+        draw(
+            &mut studio,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -180.0),
+                modifiers: none,
+            }],
+        );
+    }
+    draw(&mut studio, vec![]);
+    let g = studio.step_ui.geometry;
+    let start = g.cell_center(15, 0);
+    let end = g.cell_center(15, 3);
+    let hidden = g.cell_center(0, 4);
+    assert!(studio.detail_rect.contains(start));
+    assert!(hidden.y < studio.detail_rect.top());
+
+    let undo_before = studio.history.undo_len();
+    draw(
+        &mut studio,
+        vec![Event::PointerMoved(start), button(start, true, none)],
+    );
+    assert!(studio.step_ui.paint.is_some());
+    draw(&mut studio, vec![Event::PointerMoved(hidden)]);
+    draw(&mut studio, vec![Event::PointerMoved(end)]);
+    draw(&mut studio, vec![button(hidden, false, none)]);
+    assert!(studio.step_ui.paint.is_none());
+    let painted = notes(&studio, clip);
+    assert!(
+        painted.iter().all(|note| note.pitch == 51),
+        "no edits to the hidden pad"
+    );
+    assert_eq!(
+        painted
+            .iter()
+            .map(|note| note.start.ticks())
+            .collect::<Vec<_>>(),
+        [0, g.step_ticks, 2 * g.step_ticks, 3 * g.step_ticks],
+    );
+
+    studio.select_detail_tab(Detail::Clip, false);
+    draw(&mut studio, vec![]);
+    studio.select_detail_tab(Detail::DrumSequencer, false);
+    draw(&mut studio, vec![]);
+    assert!(studio.step_ui.paint.is_none());
+    assert_eq!(notes(&studio, clip), painted);
+    observe(&mut studio); // The detail-panel harness does not run App::update.
+    assert_eq!(studio.history.undo_len(), undo_before + 1);
+    studio
+        .history
+        .undo(&mut studio.project, EditorSelection::default());
+    assert!(notes(&studio, clip).is_empty());
 }
 
 #[test]
@@ -1639,5 +1961,431 @@ fn step_edit_reaches_the_compiled_schedule() {
                     command.engine_command(),
                     Some(EngineCommand::NoteOn { note: 38, .. })
                 ))
+    );
+}
+
+/// The backend may deliver two complete clicks in one UI frame.
+fn two_step_clicks_in_one_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    first: Pos2,
+    second: Pos2,
+) {
+    let none = egui::Modifiers::NONE;
+    frame(
+        ctx,
+        studio,
+        vec![
+            Event::PointerMoved(first),
+            button(first, true, none),
+            button(first, false, none),
+            Event::PointerMoved(second),
+            button(second, true, none),
+            button(second, false, none),
+        ],
+        none,
+    );
+}
+
+fn check_batched_double_click(initially_occupied: bool) {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    if initially_occupied {
+        assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(STEP_VELOCITY)));
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    frame(&ctx, &mut studio, vec![], none);
+    let pos = studio.step_ui.geometry.cell_center(0, 0);
+    let original = notes(&studio, clip);
+    two_step_clicks_in_one_frame(&ctx, &mut studio, pos, pos);
+    observe(&mut studio);
+    assert_eq!(
+        notes(&studio, clip),
+        original,
+        "twice toggles back (initially occupied: {initially_occupied})"
+    );
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "two completed strokes, not one net-zero frame"
+    );
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).is_empty(), initially_occupied);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).is_empty(), initially_occupied);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(notes(&studio, clip), original);
+}
+
+#[test]
+fn batched_double_click_toggles_empty_step_twice() {
+    check_batched_double_click(false);
+}
+
+#[test]
+fn batched_double_click_toggles_occupied_step_twice() {
+    check_batched_double_click(true);
+}
+
+#[test]
+fn batched_distinct_step_clicks_each_have_an_undo_boundary() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    studio.history = ProjectHistory::new(&studio.project);
+    frame(&ctx, &mut studio, vec![], none);
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 0),
+        geometry.cell_center(0, 1),
+    );
+    observe(&mut studio);
+    assert_eq!(notes(&studio, clip).len(), 2);
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "one entry for each press/release"
+    );
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    let remaining = notes(&studio, clip);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].start, MusicalTime::ZERO);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert!(notes(&studio, clip).is_empty());
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), remaining);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(notes(&studio, clip).len(), 2);
+}
+
+fn check_batched_step_clicks_keep_independent_gesture_open(tap: bool) {
+    let (mut studio, ctx, track, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    if tap {
+        // Future-dated taps keep the real burst alive on a busy runner.
+        let now = Instant::now() + Duration::from_secs(3600);
+        studio.tap_tempo(now - Duration::from_millis(600));
+        assert!(studio.tap_tempo(now));
+        assert!(studio.tap.burst_active(Instant::now()));
+    } else {
+        // Model a pending text edit on the same track, as the full
+        // frame history observer does while keyboard focus is held.
+        studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .name
+            .push_str(" editing");
+    }
+    let selection = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(studio.history.pending.is_some());
+    let unrelated = studio.project.clone();
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 0),
+        geometry.cell_center(0, 1),
+    );
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(
+        studio.history.pending.is_some(),
+        "STEP must not finalize the other gesture"
+    );
+    assert_eq!(
+        studio.history.undo_len(),
+        2,
+        "only the two STEP strokes are committed while TAP/text is active"
+    );
+    assert_eq!(notes(&studio, clip).len(), 2);
+    assert_eq!(studio.project.tempo_map, unrelated.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        unrelated
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap()
+            .name
+    );
+    studio.tap.taps.clear();
+    observe(&mut studio);
+    assert_eq!(
+        studio.history.undo_len(),
+        3,
+        "ending the other gesture adds its own entry"
+    );
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project.tempo_map, original.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        original.tracks.iter().find(|t| t.id == track).unwrap().name
+    );
+    assert_eq!(
+        notes(&studio, clip).len(),
+        2,
+        "Undo TAP/text keeps completed STEP notes"
+    );
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 1);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 1);
+    studio.history.redo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 2);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project.tempo_map, unrelated.tempo_map);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        unrelated
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap()
+            .name
+    );
+    assert_eq!(notes(&studio, clip).len(), 2);
+}
+
+#[test]
+fn batched_step_clicks_keep_tap_gesture_open() {
+    check_batched_step_clicks_keep_independent_gesture_open(true);
+}
+
+#[test]
+fn batched_step_clicks_keep_text_gesture_open() {
+    check_batched_step_clicks_keep_independent_gesture_open(false);
+}
+
+fn click_velocity_96(ctx: &egui::Context, studio: &mut Studio) {
+    let geometry = studio.step_ui.geometry;
+    let top = geometry.vel_top + 3.0;
+    let bottom = geometry.vel_top + STEP_VEL_H - 3.0;
+    let pos = Pos2::new(
+        geometry.cell_center(0, 0).x,
+        bottom - (bottom - top) * 96.0 / 127.0,
+    );
+    click(ctx, studio, pos, egui::Modifiers::NONE);
+}
+
+#[test]
+fn unknown_note_predecessor_blocks_step_until_the_pending_edit_finishes() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let prior = notes(&studio, clip);
+    frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+    let cell = studio.step_ui.geometry.cell_center(0, 1);
+    click(&ctx, &mut studio, cell, egui::Modifiers::NONE);
+    assert_eq!(notes(&studio, clip), prior);
+    assert!(
+        studio
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("finish the current")
+    );
+
+    observe(&mut studio);
+    click(&ctx, &mut studio, cell, egui::Modifiers::NONE);
+    assert_eq!(notes(&studio, clip).len(), 2);
+}
+
+#[test]
+fn batched_step_clicks_finish_pending_same_clip_note_edit() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    // Complete a velocity stroke before delivering two complete grid clicks.
+    click_velocity_96(&ctx, &mut studio);
+    let selection = EditorSelection::default();
+    let prior = notes(&studio, clip);
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].velocity, 96);
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 1),
+        geometry.cell_center(0, 2),
+    );
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let final_notes = notes(&studio, clip);
+    assert_eq!(final_notes.len(), 3);
+    assert!(
+        final_notes.contains(&prior[0]),
+        "pending note edit survives"
+    );
+    for tick in [step, 2 * step] {
+        assert!(
+            final_notes
+                .iter()
+                .any(|note| { note.start.ticks() == tick && note.velocity == STEP_VELOCITY })
+        );
+    }
+    assert!(studio.history.pending.is_some());
+    assert_eq!(studio.history.undo_len(), 3, "velocity and two strokes");
+    let final_project = studio.project.clone();
+    observe(&mut studio);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), prior);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    for _ in 0..3 {
+        studio.history.redo(&mut studio.project, selection.clone());
+    }
+    assert_eq!(studio.project, final_project);
+}
+
+#[test]
+fn switching_to_steps_finishes_piano_velocity_preview_as_one_undo() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+    studio.detail = Detail::Clip;
+    studio.step_ui.editor_choice = Some((clip, false));
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(PianoNoteId { clip, index: 0 }, 96)]),
+        },
+    );
+    studio.select_detail_tab(Detail::DrumSequencer, false);
+    assert_eq!(notes(&studio, clip)[0].velocity, 96);
+    assert!(studio.piano_lanes.gesture().is_none());
+    assert_eq!(studio.history.undo_len(), 1);
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(notes(&studio, clip)[0].velocity, 96);
+}
+
+#[test]
+fn step_click_finishes_piano_velocity_preview_before_changing_notes() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(PianoNoteId { clip, index: 0 }, 96)]),
+        },
+    );
+    let pos = studio.step_ui.geometry.cell_center(0, 1);
+    two_step_clicks_in_one_frame(&ctx, &mut studio, pos, pos);
+    observe(&mut studio);
+    assert_eq!(notes(&studio, clip)[0].velocity, 96);
+    assert_eq!(studio.history.undo_len(), 3);
+    let selection = EditorSelection::default();
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 1);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    for _ in 0..3 {
+        studio.history.redo(&mut studio.project, selection.clone());
+    }
+    assert_eq!(notes(&studio, clip)[0].velocity, 96);
+}
+
+#[test]
+fn same_clip_pending_velocity_and_batched_toggle_have_separate_history() {
+    let (mut studio, ctx, track, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    studio
+        .project
+        .track_mut(track)
+        .unwrap()
+        .name
+        .push_str(" editing");
+    click_velocity_96(&ctx, &mut studio);
+    let selection = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let pos = studio.step_ui.geometry.cell_center(0, 1);
+    two_step_clicks_in_one_frame(&ctx, &mut studio, pos, pos);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert_eq!(studio.history.undo_len(), 3);
+    assert!(studio.history.pending.is_some());
+    let after_clicks = notes(&studio, clip);
+    assert_eq!(after_clicks.len(), 1);
+    assert_eq!(after_clicks[0].velocity, 96);
+    observe(&mut studio);
+    assert_eq!(studio.history.undo_len(), 4);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        original
+            .tracks
+            .iter()
+            .find(|item| item.id == track)
+            .unwrap()
+            .name
+    );
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip), after_clicks);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    for _ in 0..4 {
+        studio.history.redo(&mut studio.project, selection.clone());
+    }
+    assert_eq!(notes(&studio, clip), after_clicks);
+    assert!(
+        studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .name
+            .ends_with(" editing")
     );
 }

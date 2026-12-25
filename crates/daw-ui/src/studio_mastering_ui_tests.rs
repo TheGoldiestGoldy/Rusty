@@ -409,9 +409,22 @@ fn small_master_dock_can_reach_devices_and_return_to_audition() {
     }
 }
 
+/// CPU time this thread has used. A cost limit measured by the wall clock also
+/// counts the time other programs held the processor.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid `timespec` for the call to fill in.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(status, 0);
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 #[test]
 fn clean_finish_stages_are_distinct_without_labels_and_sleep_at_rest() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let ctx = eg_test_context();
     ctx.style_mut(|style| style.animation_time = 0.0);
     let mut drawings = Vec::new();
@@ -426,10 +439,10 @@ fn clean_finish_stages_are_distinct_without_labels_and_sleep_at_rest() {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let rect = fx_stage(ui);
-                        let start = Instant::now();
+                        let start = thread_cpu_time();
                         paint_fx_stage(ui, rect, &effect);
                         if pass >= 4 {
-                            total += start.elapsed();
+                            total += thread_cpu_time() - start;
                         }
                     });
                 },

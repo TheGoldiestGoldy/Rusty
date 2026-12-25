@@ -157,6 +157,21 @@
         "crates/daw-engine/tests/fixtures/README.md"
       ],
       "notes": "Generated from mathematical sine and square waves; not compiled into release binaries."
+    },
+    {
+      "id": "generated-qa-audio-files",
+      "name": "Damaged-audio regression fixtures",
+      "author": "Rusty contributors",
+      "source": "crates/daw-engine/tests/fixtures/README.md",
+      "license": "GPL-3.0-or-later",
+      "status": "tests-only",
+      "files": [
+        "crates/daw-engine/tests/fixtures/audio/*"
+      ],
+      "source_files": [
+        "crates/daw-engine/tests/fixtures/README.md"
+      ],
+      "notes": "A generated 440 Hz sine encoded as AIFF, FLAC, MP3 and Ogg Vorbis; not compiled into release binaries."
     }
   ],
   "sources": [

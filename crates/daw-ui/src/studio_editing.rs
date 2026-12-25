@@ -662,7 +662,7 @@ impl Studio {
 
     /// Finish a header drag: move the dragged tracks to `insert_before`.
     pub(super) fn finish_track_move(&mut self, moving: &[u64], insert_before: usize) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "stop the current take before reordering tracks".into();
             return;
         }
@@ -716,7 +716,7 @@ impl Studio {
     /// Arrow-key clip move: one grid step (or one bar with Shift), landing on
     /// the grid when snapping is on. Returns false when nothing is selected.
     pub(super) fn nudge_selected_clips(&mut self, direction: i64, by_bar: bool) -> bool {
-        if self.view != View::Arrangement || self.recorder.is_some() || self.midi_take.is_some() {
+        if self.view != View::Arrangement || self.audio_take_present() || self.midi_take_present() {
             return false;
         }
         let Some(anchor) = self
@@ -761,7 +761,7 @@ impl Studio {
     /// Arrow up/down: move the selected clips to the nearest track of the
     /// same kind. All clips move or none do.
     pub(super) fn move_selected_clips_vertically(&mut self, direction: i64) -> bool {
-        if self.view != View::Arrangement || self.recorder.is_some() || self.midi_take.is_some() {
+        if self.view != View::Arrangement || self.audio_take_present() || self.midi_take_present() {
             return false;
         }
         let ids: Vec<u64> = self
@@ -857,17 +857,9 @@ impl Studio {
 
     /// The frozen parameters of the gesture in progress, else the live ones.
     pub(super) fn current_gesture_snap(&self) -> EditGestureSnap<ArrangeGrid> {
-        self.clip_gesture_snap
+        self.arrange_drag
+            .clip_snap()
             .unwrap_or_else(|| self.arrange_gesture_snap(0.0, 0.0))
-    }
-
-    /// Cancel an in-progress clip move or trim without committing it.
-    pub(super) fn cancel_clip_gesture(&mut self) {
-        self.clip_drag_preview = None;
-        self.clip_drag_origin_x = None;
-        self.clip_resize_preview = None;
-        self.clip_resize_drag = None;
-        self.clip_gesture_snap = None;
     }
 
     pub(super) fn set_arrange_grid_mode(&mut self, mode: EditorGridMode) {
@@ -1091,7 +1083,7 @@ impl Studio {
             ZoomTarget::Arrangement => self.zoom = ARRANGE_ZOOM_DEFAULT,
             ZoomTarget::Detail => {
                 self.piano_zoom = PIANO_ZOOM_DEFAULT;
-                self.audio_zoom = 1.0;
+                self.audio_editor.reset_zoom();
             }
         }
     }
@@ -1264,7 +1256,7 @@ impl Studio {
             return false;
         };
         let length = end - at;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before editing time".into());
             return false;
         }
@@ -1359,7 +1351,7 @@ impl Studio {
             self.error = Some("shift-drag a range on the ruler to delete time".into());
             return false;
         };
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before editing time".into());
             return false;
         }

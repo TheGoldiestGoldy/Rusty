@@ -9,6 +9,68 @@ use super::*;
 mod studio_settings_search;
 use studio_settings_search::{Destination, Entry, MANUAL_URL, SEARCH};
 
+/// Format the opened stream's telemetry, independently of a hardware driver.
+fn stream_status_metrics(
+    info: &daw_engine::driver::DriverInfo,
+    telemetry: &EngineTelemetry,
+    configured: u32,
+    stalled: bool,
+) -> String {
+    let buffer = buffer_report(
+        info,
+        Some(configured),
+        observed_callback_range(&telemetry.health),
+        stalled,
+    );
+    let delay_us = telemetry
+        .predicted_playback_delay_us
+        .load(Ordering::Relaxed);
+    let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
+    // A block duration is not latency. Only the backend's timestamp gives
+    // a callback-to-output prediction, and a stalled stream has no live value.
+    let (label, milliseconds) = if delay_us > 0 {
+        (
+            if stalled {
+                "LAST PREDICTED OUTPUT"
+            } else {
+                "PREDICTED OUTPUT"
+            },
+            delay_us as f32 / 1000.0,
+        )
+    } else if measured_frames > 0 {
+        (
+            if stalled {
+                "LAST CALLBACK BLOCK"
+            } else {
+                "CALLBACK BLOCK"
+            },
+            buffer_latency_ms(measured_frames, info.sample_rate),
+        )
+    } else if let Some(frames) = info.negotiated_buffer_frames.filter(|frames| *frames > 0) {
+        (
+            "BACKEND BUFFER",
+            buffer_latency_ms(frames, info.sample_rate),
+        )
+    } else {
+        (
+            "SET BUFFER",
+            buffer_latency_ms(configured, info.sample_rate),
+        )
+    };
+    let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
+    let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
+    let mut line = format!(
+        "{} · {} HZ · {buffer} · {label} {milliseconds:.1} MS · XRUN {xruns} · GAPS {gaps}",
+        info.backend.to_uppercase(),
+        info.sample_rate
+    );
+    if info.backend != "PipeWire" {
+        let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
+        line.push_str(&format!(" · TOTAL XRUN {xruns}"));
+    }
+    line
+}
+
 /// Fixed rates offered in Settings > AUDIO (AUTO follows the sound server).
 const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 pub(super) const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
@@ -511,7 +573,7 @@ impl Studio {
         self.settings.plugin_folders.push(folder);
         self.save_plugin_folders();
         self.refresh_library();
-        self.status = format!("{} plug-ins found", self.plugin_paths.len());
+        self.status = format!("{} plug-ins found", self.plugin_catalog.paths().len());
     }
 
     fn remove_plugin_folder(&mut self, folder: &Path) {
@@ -542,39 +604,12 @@ impl Studio {
         };
         let info = driver.info();
         let telemetry = driver.telemetry();
-        let buffer = buffer_report(
+        let mut line = stream_status_metrics(
             info,
-            Some(self.buffer_frames),
-            observed_callback_range(&telemetry.health),
+            telemetry,
+            self.buffer_frames,
             self.audio_health.stream_stalled,
         );
-        let delay_us = telemetry
-            .predicted_playback_delay_us
-            .load(Ordering::Relaxed);
-        let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
-        let latency = if delay_us > 0 {
-            delay_us as f32 / 1000.0
-        } else {
-            buffer_latency_ms(
-                if measured_frames > 0 {
-                    measured_frames
-                } else {
-                    self.buffer_frames
-                },
-                info.sample_rate,
-            )
-        };
-        let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
-        let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
-        let mut line = format!(
-            "{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns} · GAPS {gaps}",
-            info.backend.to_uppercase(),
-            info.sample_rate
-        );
-        if info.backend != "PipeWire" {
-            let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-            line.push_str(&format!(" · TOTAL XRUN {xruns}"));
-        }
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
         let server = if info.sample_rate != wanted.unwrap_or(info.sample_rate) {
@@ -862,7 +897,7 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let (buffer, restart) = ui
+        let (buffer, restart, picked) = ui
             .horizontal(|ui| {
                 let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
                 let restart = eg_key(
@@ -880,20 +915,22 @@ impl Studio {
                 if restart.clicked() {
                     self.restart_audio();
                 }
-                (buffer.rect, restart.rect)
+                (buffer.rect, restart.rect, buffer.changed())
             })
             .inner;
         self.settings_anchor(ui, "buffer size", buffer);
         self.settings_anchor(ui, "restart audio", restart);
-        self.set_buffer_frames(frames);
+        if picked {
+            self.set_buffer_frames(frames);
+        }
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);
         let (line, warning) = self.audio_status_line();
         let color = if warning { EG_AMBER } else { EG_EMBER };
         let width = (ui.available_width().max(200.0) - 20.0).max(120.0);
-        let mut job = egui::text::LayoutJob::simple(line, eg_mono(10.0), color, width);
-        job.wrap.max_rows = 3;
+        // Keep the provenance and XRUN counters visible even on narrow panels.
+        let job = egui::text::LayoutJob::simple(line, eg_mono(10.0), color, width);
         let galley = ui.painter().layout_job(job);
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(width + 20.0, (galley.size().y + 8.0).max(26.0)),
@@ -903,7 +940,7 @@ impl Studio {
         eg_lcd_backdrop(&painter, rect);
         painter.galley(rect.left_top() + Vec2::new(10.0, 4.0), galley, color);
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. the buffer line separates your setting, the request, the backend's period and the callbacks measured. xrun reports come from the backend; gaps counts inferred missed callback periods. callbacks running does not prove audible signal.");
+        response.help("STREAM STATUS", "predicted output is the backend's callback-to-output estimate. callback, backend and set buffer values are block durations, not latency measurements. LAST marks a stalled stream. none measures round-trip delay. XRUN reports come from the backend; GAPS counts inferred missed callbacks.");
         self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);
@@ -940,7 +977,8 @@ impl Studio {
             .map(|(format, count)| format!("{count} {format}"))
             .collect::<Vec<_>>();
         let hidden = self
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .len()
             .saturating_sub(self.visible_plugin_paths().count());
         let (scan, add) = ui.horizontal(|ui| {
@@ -948,7 +986,7 @@ impl Studio {
                 .help("SCAN NOW", "look again in every folder below for clap, vst3, vst2 and lv2 plug-ins.");
             if scan.clicked() {
                 self.refresh_library();
-                self.status = format!("{} plug-ins found", self.plugin_paths.len());
+                self.status = format!("{} plug-ins found", self.plugin_catalog.paths().len());
             }
             let add = eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
                 .help("ADD FOLDER", "add a folder of your own to the plug-in scan. rusty looks in it for every format.");
@@ -1157,12 +1195,13 @@ impl Studio {
         eg_group_row(ui, "default template", None);
         ui.add_space(4.0);
         if !self.settings.templates_loaded {
-            self.refresh_templates();
+            self.templates.refresh();
             self.settings.templates_loaded = true;
         }
         let choices: Vec<(String, String)> = std::iter::once((String::new(), "blank".to_string()))
             .chain(
                 self.templates
+                    .entries()
                     .iter()
                     .map(|t| (t.slug.clone(), t.name.clone())),
             )

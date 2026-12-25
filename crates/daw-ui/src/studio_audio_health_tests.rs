@@ -70,6 +70,146 @@ fn buffer_sizes_include_32_save_and_reload_and_show_latency() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn buffer_fixture_dir(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("rusty-buffer-{tag}-{}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn parked_buffer_studio() -> Studio {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::Alsa;
+    studio.settings.alsa_output = None;
+    studio.warm_output_once();
+    assert!(
+        studio.parked_driver.is_some(),
+        "private ALSA output did not open"
+    );
+    studio
+}
+
+#[test]
+fn buffer_preference_save_failure_keeps_the_open_stream_and_old_clock() {
+    let dir = buffer_fixture_dir("save-failure");
+    let mut studio = parked_buffer_studio();
+    let before = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+    let generation = studio.audio_reconfig_generation;
+    studio.settings.calibration_status = Some("loopback measured".into());
+    // A directory cannot be replaced by a preference file.
+    studio.set_buffer_frames_at(256, &dir);
+    assert_eq!(studio.buffer_frames, 128);
+    assert_eq!(studio.audio_reconfig_generation, generation);
+    assert!(Arc::ptr_eq(
+        &before,
+        studio.current_audio_driver().unwrap().telemetry()
+    ));
+    assert_eq!(
+        studio.settings.calibration_status.as_deref(),
+        Some("loopback measured")
+    );
+    assert!(
+        studio
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("could not save"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stopped_buffer_change_rewarms_output_and_invalidates_old_measurement_banner() {
+    let dir = buffer_fixture_dir("reopen");
+    let path = dir.join("frames");
+    let mut studio = parked_buffer_studio();
+    let before = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+    studio.settings.calibration_status = Some("loopback measured".into());
+    studio.set_buffer_frames_at(256, &path);
+    assert_eq!(studio.buffer_frames, 256);
+    assert_eq!(load_buffer_frames(&path), 256);
+    studio.warm_output_once();
+    let driver = studio
+        .current_audio_driver()
+        .expect("new stopped output should be reopened");
+    assert!(!Arc::ptr_eq(&before, driver.telemetry()));
+    assert_eq!(studio.parked_driver.as_ref().unwrap().buffer_frames, 256);
+    assert_ne!(
+        studio.settings.calibration_status.as_deref(),
+        Some("loopback measured")
+    );
+    assert!(!studio.playing);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn pipewire_buffer_paint_does_not_apply_until_an_explicit_same_size_choice() {
+    let dir = buffer_fixture_dir("pipewire-picker");
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::PipeWire;
+    studio.pipewire.fixed_quantum = false;
+    studio.settings.config_dir = Some(dir.clone());
+    let draw = |studio: &mut Studio, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.audio_output_controls(ui));
+            },
+        )
+    };
+    let text_pos = |out: &egui::FullOutput, label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing buffer control {label}"))
+    };
+    let click = |studio: &mut Studio, pos| {
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(studio, vec![egui::Event::PointerMoved(pos)]);
+        let _ = draw(studio, vec![event(true)]);
+        draw(studio, vec![event(false)])
+    };
+    let generation = studio.audio_reconfig_generation;
+    let _ = draw(&mut studio, vec![]);
+    let out = draw(&mut studio, vec![]);
+    assert!(
+        !studio.pipewire.fixed_quantum,
+        "painting must not change server-managed mode"
+    );
+    assert_eq!(studio.audio_reconfig_generation, generation);
+    let combo = text_pos(&out, "server managed");
+    let _ = click(&mut studio, combo);
+    let popup = draw(&mut studio, vec![]);
+    assert!(
+        !studio.pipewire.fixed_quantum,
+        "opening the list must not apply"
+    );
+    let row = text_pos(&popup, "128 frames · 2.7 ms");
+    let _ = click(&mut studio, row);
+    assert!(
+        studio.pipewire.fixed_quantum,
+        "choosing the same size explicitly enables fixed mode"
+    );
+    assert_eq!(studio.audio_reconfig_generation, generation + 1);
+    let _ = draw(&mut studio, vec![]);
+    assert_eq!(studio.audio_reconfig_generation, generation + 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_device_that_comes_back_clears_the_lost_message() {
     let mut studio = Studio::with_sample_rate(48_000);

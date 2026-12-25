@@ -3,6 +3,9 @@
 
 use super::*;
 
+pub(super) const TRIMMED_NOTE_ERROR: &str =
+    "edit would reveal a trimmed note. extend the clip first.";
+
 pub(super) const PIANO_GRIDS: [PianoGrid; 4] = [
     PianoGrid::Quarter,
     PianoGrid::Eighth,
@@ -111,6 +114,7 @@ pub(super) enum PianoToolDialog {
     },
 }
 
+#[derive(Clone)]
 pub(super) enum PianoEdit {
     Insert(u64, Vec<MidiNote>),
     /// Paste: new notes per owning clip in one undo step.
@@ -224,6 +228,25 @@ impl Studio {
     /// Gather the complete edit before writing anything. An error on one
     /// owner leaves every owner alone; a successful edit restarts once.
     pub(super) fn apply_piano_edit(&mut self, roll: &PianoRoll, edit: PianoEdit) -> bool {
+        // The waiting preview addresses notes by index; another edit would move them.
+        if self.piano_lanes.preview_refused {
+            self.error = Some("retry or cancel the waiting note edit first.".into());
+            return false;
+        }
+        self.apply_piano_edit_with_changes(roll, edit, &mut BTreeMap::new(), &mut false)
+    }
+
+    /// Reports only clips whose notes or duration actually changed.
+    pub(super) fn apply_piano_edit_with_changes(
+        &mut self,
+        roll: &PianoRoll,
+        edit: PianoEdit,
+        affected: &mut BTreeMap<u64, bool>,
+        refused: &mut bool,
+    ) -> bool {
+        // Set only when the history budget refuses; other errors are final.
+        *refused = false;
+        affected.clear();
         if self.view == View::Arrangement
             && self.project.tracks.iter().any(|track| {
                 track.frozen.is_some()
@@ -505,12 +528,63 @@ impl Studio {
                 end = end.max(span.end.saturating_sub(roll.clip_offset(id)));
             }
             if precision_edit && self.piano_growth_conflict(id, end) {
-                self.error =
-                    Some("edit would reveal a trimmed note. extend the clip first.".into());
+                self.error = Some(TRIMMED_NOTE_ERROR.into());
                 return false;
             }
             durations.insert(id, end);
         }
+        let effective = patches.iter().any(|(&id, patch)| {
+            self.piano_clip(id).is_some_and(|clip| {
+                let ClipKind::Midi(midi) = &clip.kind else {
+                    return false;
+                };
+                clip.duration.ticks() != durations[&id]
+                    || !patch
+                        .indices
+                        .iter()
+                        .map(|&index| &midi.notes[index])
+                        .eq(patch.output.iter())
+            })
+        });
+        if !effective {
+            return false;
+        }
+        let track_bytes = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.all_clips().any(|clip| patches.contains_key(&clip.id)))
+            .map(daw_core::snapshot::track_bytes)
+            .fold(0_usize, usize::saturating_add);
+        let output_bytes = patches
+            .values()
+            .flat_map(|patch| &patch.output)
+            .map(|note| {
+                std::mem::size_of::<MidiNote>().saturating_add(note.expression.as_ref().map_or(
+                    0,
+                    |expression| {
+                        (expression.pitch.len()
+                            + expression.pressure.len()
+                            + expression.timbre.len())
+                        .saturating_mul(std::mem::size_of::<daw_core::model::NoteExpressionPoint>())
+                    },
+                ))
+            })
+            .fold(0_usize, usize::saturating_add);
+        let estimated = track_bytes
+            .saturating_mul(2)
+            .saturating_add(output_bytes)
+            .saturating_add(patches.len().saturating_mul(64))
+            .saturating_add(512);
+        if !self.history.reserve_piano_edit(estimated) {
+            *refused = true;
+            self.error = Some("finish the current edit before adding more note history.".into());
+            return false;
+        }
+        let before_selection = self.editor_selection();
+        self.history
+            .observe(&mut self.project, before_selection.clone(), true);
+        let before = self.history.last.clone();
         let mut changed = false;
         let mut selection = BTreeSet::new();
         for clip in self
@@ -521,10 +595,13 @@ impl Studio {
         {
             if let Some(patch) = patches.remove(&clip.id) {
                 let end = MusicalTime::from_ticks(durations[&clip.id]);
-                changed |= end != clip.duration;
+                let duration_changed = end != clip.duration;
                 clip.duration = end;
                 let (modified, ids) = patch.apply(clip);
-                changed |= modified;
+                if modified || duration_changed {
+                    affected.insert(clip.id, duration_changed);
+                    changed = true;
+                }
                 selection.extend(ids);
             }
         }
@@ -542,9 +619,21 @@ impl Studio {
                     end: span.end.saturating_add(delta).max(0),
                 });
             }
+            let after_selection = self.editor_selection();
+            self.history
+                .observe(&mut self.project, after_selection.clone(), true);
+            let after = self.history.last.clone();
+            self.history.note_piano_edit(
+                before,
+                after,
+                before_selection,
+                after_selection,
+                affected.clone(),
+            );
             self.dirty = true;
             self.restart_for_edit();
         }
+        *refused = false;
         changed
     }
 

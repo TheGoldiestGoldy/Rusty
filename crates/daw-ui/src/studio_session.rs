@@ -61,7 +61,7 @@ impl Studio {
             self.status = "finishing arrangement recording".into();
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish the current take before returning to arrangement".into());
             return;
         }
@@ -86,11 +86,14 @@ impl Studio {
             return;
         }
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.session_record_target.is_some() {
+        if self.audio_take_present() || self.session_record_target.is_some() {
             self.error = Some("finish the take before switching views.".into());
             return;
         }
         self.cancel_pending_queued_recording(Some("queued recording canceled: the view changed."));
+        if self.cancel_waiting_take() {
+            self.error = Some("recording not started: the view changed.".into());
+        }
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.view = next;
         self.detail = if next == View::Session {
@@ -126,18 +129,23 @@ impl Studio {
     }
 
     pub(super) fn insert_session_clip(&mut self, track_id: u64, scene: u64, clip: Clip) -> bool {
-        let inserted = self.publish_session_clip(track_id, scene, clip);
+        let inserted = self.publish_session_clip_inner(track_id, scene, clip, true);
         if inserted {
             self.restart_for_edit();
         }
         inserted
     }
 
-    pub(super) fn publish_session_clip(
+    pub(super) fn publish_session_clip(&mut self, track_id: u64, scene: u64, clip: Clip) -> bool {
+        self.publish_session_clip_inner(track_id, scene, clip, false)
+    }
+
+    fn publish_session_clip_inner(
         &mut self,
         track_id: u64,
         scene: u64,
         mut clip: Clip,
+        structural: bool,
     ) -> bool {
         if self
             .project
@@ -158,7 +166,12 @@ impl Studio {
         {
             return false;
         }
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return false;
         };
         if track.session_slots.contains_key(&scene)
@@ -176,14 +189,40 @@ impl Studio {
         // a take reference would not have a lane on this Session slot.
         clip.take_id = None;
         clip.id = self.next_id;
+        if structural {
+            self.begin_structural_edit();
+        }
         self.selected_track = Some(track_id);
         self.selected_clip = Some(clip.id);
         self.next_id += 1;
-        track.session_slots.insert(scene, clip);
+        self.project
+            .track_mut(track_id)
+            .unwrap()
+            .session_slots
+            .insert(scene, clip);
         self.detail = Detail::Clip;
         self.piano_selected = None;
         self.dirty = true;
+        if structural {
+            self.finish_structural_edit();
+        }
         true
+    }
+
+    pub(super) fn append_session_scene(&mut self) {
+        let Some(layout) = self.project.session.as_ref() else {
+            return;
+        };
+        if layout.scenes.len() >= MAX_SCENES {
+            return;
+        }
+        let id = (1..=u64::MAX)
+            .find(|id| !layout.scenes.contains(id))
+            .unwrap();
+        self.begin_structural_edit();
+        self.project.session.as_mut().unwrap().scenes.push(id);
+        self.dirty = true;
+        self.finish_structural_edit();
     }
 
     pub(super) fn session_append_midi(&mut self, track: u64, scene: u64) {
@@ -326,7 +365,7 @@ impl Studio {
         if setting.tempo.is_none() && setting.time_signature.is_none() {
             return false;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before a scene tempo change".into();
             return false;
         }
@@ -612,7 +651,7 @@ impl Studio {
             self.submit_session_launch(launch);
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before switching playback to session".into());
             return;
         }
@@ -716,7 +755,7 @@ impl Studio {
     /// Dropping an audio or MIDI file on a Session slot targets that slot.
     /// Device drops continue to target the track, as on the header.
     fn apply_session_library_drop(&mut self, track_id: u64, scene: Option<u64>, item: LibraryItem) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -1012,7 +1051,7 @@ impl Studio {
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
-        let input_editable = self.recorder.is_none();
+        let input_editable = !self.audio_take_present();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
@@ -1063,11 +1102,7 @@ impl Studio {
                 .help("ADD SCENE", "add a row of clip slots.")
                 .clicked()
             {
-                let id = (1..=u64::MAX)
-                    .find(|id| !layout.scenes.contains(id))
-                    .unwrap();
-                layout.scenes.push(id);
-                self.dirty = true;
+                self.append_session_scene();
             }
             if ui
                 .button(eg_legend("CANCEL QUEUED"))
@@ -1148,8 +1183,8 @@ impl Studio {
         let focused_slot = self.session_slot;
         let active = &self.session_active;
         let meters = &self.session_meters;
-        let track_meters = self.track_meters.clone();
-        let master_meter = self.master_meter_mono();
+        let track_meters = &self.meters;
+        let master_meter = self.meters.master_mono();
 
         egui::ScrollArea::both()
             .id_salt("slate_session_surface")
@@ -1214,7 +1249,7 @@ impl Studio {
                         eg_mono(9.0), if is_selected_track { EG_EMBER } else { EG_ASH });
                     eg_segment_meter(&painter, Rect::from_min_size(
                         header.min + Vec2::new(12.0, 45.0), Vec2::new(track_w - 65.0, 4.0)),
-                        track_meters.get(&track.id).copied().unwrap_or_default(), 24, false);
+                        track_meters.track(track.id), 24, false);
                     let track_id = track.id;
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 87.0, 25.0), Vec2::new(24.0, 22.0)),

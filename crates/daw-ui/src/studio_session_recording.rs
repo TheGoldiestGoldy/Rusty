@@ -12,6 +12,28 @@ pub(super) struct SessionRecordTarget {
 
 impl Studio {
     pub(super) fn toggle_session_take(&mut self, track_id: u64, scene: u64) {
+        let starts_transport = self.session_record_target.is_none()
+            && (!self.playing || self.playback_view != View::Session)
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.session_performance.is_none()
+            && self.settings.calibration_job.is_none()
+            && self
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == track_id && track.armed);
+        let request = StartRequest::SessionTake {
+            track: track_id,
+            scene,
+        };
+        if starts_transport && !self.record_plugins_ready(request) {
+            return;
+        }
+        self.with_plugins_in_place(|studio| studio.toggle_session_take_now(track_id, scene));
+    }
+
+    fn toggle_session_take_now(&mut self, track_id: u64, scene: u64) {
         if let Some(target) = self.session_record_target {
             if (target.track, target.scene) == (track_id, scene) {
                 if self.waiting_for_record_start() {

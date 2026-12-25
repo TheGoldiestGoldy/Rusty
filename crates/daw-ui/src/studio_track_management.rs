@@ -372,7 +372,7 @@ impl Studio {
     }
 
     pub(super) fn remove_track_confirmed(&mut self, id: u64) {
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.error = Some("finish the current wav take before deleting tracks; otherwise its destination could disappear.".into());
             return;
         }
@@ -647,12 +647,9 @@ impl Studio {
         let mut arm_click = None;
         let mut monitor_click = None;
         let mut select = None;
-        let meters = self.track_meters.clone();
-        let rms_meters = self.track_rms_meters.clone();
-        let clip_latches = self.track_clips.clone();
-        let master_meters = (self.master_meter_left, self.master_meter_right);
-        let loudness = self.master_loudness;
-        let master_clip = self.master_clip;
+        let master_meters = self.meters.master();
+        let loudness = self.meters.loudness();
+        let master_clip = self.meters.master_clipped();
         let mut master_clip_reset = false;
         let mut clip_reset = None;
         let mut action = None;
@@ -684,12 +681,12 @@ impl Studio {
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
-        let input_editable = self.recorder.is_none();
+        let input_editable = !self.audio_take_present();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut output_pick = None;
         let output_pairs = self.hardware_output_device().map_or(0, |(_, pairs)| pairs);
         let output_editable =
-            input_editable && self.midi_take.is_none() && self.settings.calibration_job.is_none();
+            input_editable && !self.midi_take_present() && self.settings.calibration_job.is_none();
         // One send knob per return on every channel that can send.
         let returns: Vec<(u64, String)> = self
             .project
@@ -712,6 +709,7 @@ impl Studio {
             .iter()
             .map(|effect| effect.kind.label().to_uppercase())
             .collect::<Vec<_>>();
+        let meter_state = &self.meters;
         egui::ScrollArea::both()
             .id_salt("mixer_channel_strips")
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
@@ -737,9 +735,9 @@ impl Studio {
                         let id = track.id;
                         let group_id = track.group_id;
                         let color = eg_track_color_of(track, index);
-                        let meter = meters.get(&id).copied().unwrap_or_default();
-                        let rms = rms_meters.get(&id).copied().unwrap_or_default();
-                        let clipped = clip_latches.contains(&id);
+                        let meter = meter_state.track(id);
+                        let rms = meter_state.rms(id);
+                        let clipped = meter_state.clipped(id);
                         let strip = egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
@@ -1034,7 +1032,8 @@ impl Studio {
                                     .help("MASTER FX", "effects on the whole mix, in order. click master to edit them.");
                             });
                         }).response.rect;
-                    note_file_drop_zone(ui, master_strip, None, None);
+                    // Audio cannot go on the master, so the selected track takes it.
+                    note_file_drop_zone(ui, master_strip, self.selected_track, None);
                     master_drop = library_drop_on(ui, master_strip, Some(TrackKind::Master));
                 });
             });
@@ -1083,7 +1082,7 @@ impl Studio {
             self.toggle_input_monitor(id);
         }
         if let Some(id) = arm_click {
-            if self.recorder.is_some() || self.midi_take.is_some() {
+            if self.audio_take_present() || self.midi_take_present() {
                 self.status = "stop to change input".into();
             } else {
                 self.toggle_arm(id);

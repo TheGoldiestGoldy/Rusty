@@ -221,6 +221,161 @@ fn cc_point_at(
         .map(|(i, ..)| i)
 }
 
+/// The lane area's own state: which lane shows, its size, the gesture in
+/// progress and the velocity tool settings.
+pub(super) struct PianoLaneState {
+    lane: PianoLane,
+    height: f32,
+    draw: bool,
+    /// Keyed by the clip that owns the gesture.
+    gesture: Option<(u64, LaneGesture)>,
+    pub(super) preview_refused: bool,
+    /// Notes the refused preview addresses, as they were when it was refused.
+    pub(super) refused_notes: Vec<(u64, Vec<MidiNote>)>,
+    cc_custom: u8,
+    vel_set: u8,
+    vel_random: (u8, u8),
+    vel_seed: u64,
+}
+
+impl Default for PianoLaneState {
+    fn default() -> Self {
+        Self {
+            lane: PianoLane::Velocity,
+            height: LANE_HEIGHT_DEFAULT,
+            draw: false,
+            gesture: None,
+            preview_refused: false,
+            refused_notes: Vec::new(),
+            cc_custom: 74,
+            vel_set: 100,
+            vel_random: (60, 120),
+            vel_seed: 1,
+        }
+    }
+}
+
+impl PianoLaneState {
+    pub(super) fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// A new project drops the gesture only; the lane settings stay.
+    pub(super) fn reset_for_project(&mut self) {
+        self.cancel_gesture();
+        self.preview_refused = false;
+    }
+
+    pub(super) fn cancel_gesture(&mut self) {
+        self.gesture = None;
+        // Every discard passes here; do not keep a replaced project's notes.
+        self.refused_notes = Vec::new();
+    }
+
+    pub(super) fn gesture_affects_clip(&self, target: u64) -> bool {
+        self.gesture
+            .as_ref()
+            .is_some_and(|(owner, gesture)| match gesture {
+                LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                    *owner == target || preview.iter().any(|(id, _)| id.clip == target)
+                }
+                LaneGesture::Paint { preview, .. } => {
+                    *owner == target || preview.keys().any(|id| id.clip == target)
+                }
+                LaneGesture::Controller { .. } => false,
+            })
+    }
+
+    pub(super) fn edit_for_clip(&self, target: u64) -> Option<PianoEdit> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (_, gesture) = self.gesture.as_ref()?;
+        match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                Some(PianoEdit::Velocities(preview.clone()))
+            }
+            LaneGesture::Paint { preview, .. } => Some(PianoEdit::Velocities(
+                preview.iter().map(|(&id, &value)| (id, value)).collect(),
+            )),
+            LaneGesture::Controller { .. } => None,
+        }
+    }
+
+    pub(super) fn take_edit_for_clip(&mut self, target: u64) -> Option<(u64, PianoEdit)> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (clip, gesture) = self.gesture.take()?;
+        let edit = match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                PianoEdit::Velocities(preview)
+            }
+            LaneGesture::Paint { preview, .. } => {
+                PianoEdit::Velocities(preview.into_iter().collect())
+            }
+            LaneGesture::Controller { lane, .. } => PianoEdit::Controller(lane),
+        };
+        Some((clip, edit))
+    }
+
+    /// Velocities the gesture on this clip is previewing.
+    pub(super) fn velocity_preview(&self, clip_id: u64) -> BTreeMap<PianoNoteId, u8> {
+        self.gesture
+            .as_ref()
+            .filter(|(id, _)| *id == clip_id)
+            .and_then(|(_, gesture)| gesture.velocity_preview())
+            .unwrap_or_default()
+    }
+
+    /// Starts an Alt-drag of velocities on a note in the grid.
+    pub(super) fn begin_note_stems(
+        &mut self,
+        clip_id: u64,
+        anchor: PianoNoteId,
+        origin_y: f32,
+        base: Vec<(PianoNoteId, u8)>,
+    ) {
+        self.gesture = Some((
+            clip_id,
+            LaneGesture::Stems {
+                anchor,
+                origin_y,
+                scale: false,
+                preview: base.clone(),
+                base,
+                units_per_px: 0.5,
+            },
+        ));
+    }
+
+    /// Whether a grid Alt-drag (not a lane stem) is anchored on this note.
+    pub(super) fn drags_note_stems(&self, note: PianoNoteId) -> bool {
+        matches!(self.gesture.as_ref(),
+            Some((_, LaneGesture::Stems { anchor, units_per_px, .. }))
+                if *anchor == note && *units_per_px == 0.5)
+    }
+
+    /// Moves the dragged velocities to the pointer and returns the preview.
+    pub(super) fn drag_note_stems(&mut self, y: f32) -> BTreeMap<PianoNoteId, u8> {
+        self.gesture
+            .as_mut()
+            .and_then(|(_, gesture)| {
+                gesture.drag_stems(y);
+                gesture.velocity_preview()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn gesture(&self) -> Option<&(u64, LaneGesture)> {
+        self.gesture.as_ref()
+    }
+
+    pub(super) fn set_gesture(&mut self, clip_id: u64, gesture: LaneGesture) {
+        self.gesture = Some((clip_id, gesture));
+    }
+}
+
 impl Studio {
     /// Notes the velocity tools act on: the selection, or every note when
     /// nothing is selected.
@@ -304,13 +459,14 @@ impl Studio {
         origin_x: f32,
         px_beat: f32,
         view: Rect,
+        finish_velocity: &mut bool,
     ) -> Option<PianoEdit> {
         let ClipKind::Midi(midi) = &clip.kind else {
             return None;
         };
         let mut edit: Option<PianoEdit> = None;
         let notes = &roll.notes;
-        let lane_kind = self.piano_lane;
+        let lane_kind = self.piano_lanes.lane;
         // The lane can be inside a horizontally scrollable editor, so its
         // local available width may exceed the actual window. Use the content
         // viewport for the inline/menu decision or narrow windows get the
@@ -324,7 +480,7 @@ impl Studio {
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
             .on_hover_text("drag to make the lane taller or shorter");
         if grip_response.dragged() {
-            self.piano_lane_height = (self.piano_lane_height - grip_response.drag_delta().y)
+            self.piano_lanes.height = (self.piano_lanes.height - grip_response.drag_delta().y)
                 .clamp(LANE_HEIGHT_MIN, LANE_HEIGHT_MAX);
         }
         let grip_color = if grip_response.hovered() || grip_response.dragged() {
@@ -371,7 +527,7 @@ impl Studio {
                     PianoLane::Controller(target) => format!("show the {} lane of this clip", target.label()),
                 };
                 let response = eg_key(ui, ("piano-lane", label.as_str()), Vec2::new(width, 22.0),
-                    &label, self.piano_lane == lane, EgKeyStyle::Toggle)
+                    &label, self.piano_lanes.lane == lane, EgKeyStyle::Toggle)
                     .on_hover_text(hover);
                 // A small ember mark under a key whose lane holds data.
                 if let PianoLane::Controller(target) = lane
@@ -381,11 +537,11 @@ impl Studio {
                         Vec2::new(8.0, 2.0)), 1.0, EG_EMBER);
                 }
                 if response.clicked() {
-                    self.piano_lane = lane;
-                    self.piano_lane_gesture = None;
+                    self.piano_lanes.lane = lane;
+                    self.piano_lanes.gesture = None;
                 }
             }
-            let mut custom = self.piano_cc_custom;
+            let mut custom = self.piano_lanes.cc_custom;
             let combo = egui::ComboBox::from_id_salt("piano_lane_cc")
                 .selected_text(egui::RichText::new(format!("CC {custom}")).font(eg_mono(11.0)))
                 .width(62.0)
@@ -395,22 +551,22 @@ impl Studio {
                         let used = midi.controller(ControllerTarget::Cc(cc)).is_some();
                         let text = if used { format!("{name}  •") } else { name };
                         if ui.selectable_value(&mut custom, cc, text).clicked() {
-                            self.piano_lane = PianoLane::Controller(ControllerTarget::Cc(cc));
-                            self.piano_lane_gesture = None;
+                            self.piano_lanes.lane = PianoLane::Controller(ControllerTarget::Cc(cc));
+                            self.piano_lanes.gesture = None;
                         }
                     }
                 });
             combo.response.on_hover_text("pick any controller number 0 to 127 to show its lane");
-            self.piano_cc_custom = custom;
+            self.piano_lanes.cc_custom = custom;
             ui.add_space(EG_GRID);
-            if eg_key(ui, "piano-lane-draw", Vec2::new(50.0, 22.0), "DRAW", self.piano_lane_draw,
+            if eg_key(ui, "piano-lane-draw", Vec2::new(50.0, 22.0), "DRAW", self.piano_lanes.draw,
                 EgKeyStyle::Toggle)
                 .on_hover_text("pencil: every drag in the lane paints values, even when it starts on a stem or point")
                 .clicked() {
-                self.piano_lane_draw = !self.piano_lane_draw;
+                self.piano_lanes.draw = !self.piano_lanes.draw;
             }
             ui.add_space(EG_GRID);
-            match self.piano_lane {
+            match self.piano_lanes.lane {
                 PianoLane::Velocity => {
                     if tools_inline {
                         edit = self.velocity_tools(ui, notes);
@@ -453,7 +609,8 @@ impl Studio {
 
         // ---- the lane
         let lane_h = self
-            .piano_lane_height
+            .piano_lanes
+            .height
             .clamp(LANE_HEIGHT_MIN, LANE_HEIGHT_MAX)
             .min((ui.available_height() - 4.0).max(LANE_HEIGHT_MIN));
         let (lane_rect, response) = ui.allocate_exact_size(
@@ -533,7 +690,8 @@ impl Studio {
         let pointer = response.interact_pointer_pos().or(response.hover_pos());
         let mut readout: Option<String> = None;
         let gesture_here = self
-            .piano_lane_gesture
+            .piano_lanes
+            .gesture
             .as_ref()
             .filter(|(id, _)| *id == clip.id)
             .map(|(_, g)| g.clone());
@@ -565,7 +723,7 @@ impl Studio {
                             from: press,
                             preview: Vec::new(),
                         }
-                    } else if let (Some(anchor), false) = (hit, self.piano_lane_draw) {
+                    } else if let (Some(anchor), false) = (hit, self.piano_lanes.draw) {
                         if !self.piano_selection.contains(&anchor) {
                             self.select_note(anchor, false);
                         } else {
@@ -589,11 +747,11 @@ impl Studio {
                             preview,
                         }
                     };
-                    self.piano_lane_gesture = Some((clip.id, gesture));
+                    self.piano_lanes.gesture = Some((clip.id, gesture));
                 }
                 if response.dragged()
                     && let Some(pos) = response.interact_pointer_pos()
-                    && let Some((_, gesture)) = self.piano_lane_gesture.as_mut()
+                    && let Some((_, gesture)) = self.piano_lanes.gesture.as_mut()
                 {
                     match gesture {
                         LaneGesture::Stems { .. } => gesture.drag_stems(pos.y),
@@ -609,20 +767,15 @@ impl Studio {
                         LaneGesture::Controller { .. } => {}
                     }
                 }
-                if response.drag_stopped()
-                    && let Some((id, gesture)) = self.piano_lane_gesture.take()
-                    && id == clip.id
-                    && let Some(values) = gesture.velocity_preview()
-                    && !values.is_empty()
-                {
-                    edit = Some(PianoEdit::Velocities(values.into_iter().collect()));
+                if response.drag_stopped() && self.piano_lanes.gesture_affects_clip(clip.id) {
+                    *finish_velocity = true;
                 }
                 if response.clicked()
                     && let Some(pos) = response.interact_pointer_pos()
                 {
                     match stem_at(&stems, pos, 6.0, head_y, &self.piano_selection) {
                         // Click a stem: select its note (Ctrl/Shift adds).
-                        Some(index) if !self.piano_lane_draw => {
+                        Some(index) if !self.piano_lanes.draw => {
                             self.select_note(index, modifiers.command || modifiers.shift);
                         }
                         // Click in draw mode or between stems: set what is there.
@@ -729,7 +882,7 @@ impl Studio {
                 {
                     readout = Some(format!("{:03}", velocity_of(index)));
                 }
-                let text = if self.piano_lane_draw {
+                let text = if self.piano_lanes.draw {
                     "drag to paint velocities, shift-drag for a straight ramp. right-click for set, randomize, ramp and more."
                 } else {
                     "drag a stem to set its velocity; selected notes move together, alt-drag scales them. drag between stems to paint, shift-drag for a ramp. right-click for more."
@@ -762,19 +915,19 @@ impl Studio {
                             from: at,
                             base: stored.clone(),
                         }
-                    } else if let (Some(index), false) = (hit, self.piano_lane_draw) {
+                    } else if let (Some(index), false) = (hit, self.piano_lanes.draw) {
                         CcGesture::Point(index)
                     } else {
                         lane.paint(at, at, paint_grid);
                         CcGesture::Paint { last: at }
                     };
-                    self.piano_lane_gesture =
+                    self.piano_lanes.gesture =
                         Some((clip.id, LaneGesture::Controller { lane, mode }));
                 }
                 if response.dragged()
                     && let Some(pos) = response.interact_pointer_pos()
                     && let Some((_, LaneGesture::Controller { lane, mode })) =
-                        self.piano_lane_gesture.as_mut()
+                        self.piano_lanes.gesture.as_mut()
                 {
                     let at = (snap_tick(tick_of(pos.x)), norm_of(pos.y));
                     match mode {
@@ -812,7 +965,7 @@ impl Studio {
                 }
                 if response.drag_stopped()
                     && let Some((id, LaneGesture::Controller { mut lane, .. })) =
-                        self.piano_lane_gesture.take()
+                        self.piano_lanes.gesture.take()
                     && id == clip.id
                 {
                     lane.sort();
@@ -989,7 +1142,7 @@ impl Studio {
             );
         }
         if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(if self.piano_lane_draw {
+            ui.ctx().set_cursor_icon(if self.piano_lanes.draw {
                 egui::CursorIcon::Crosshair
             } else {
                 egui::CursorIcon::Default
@@ -1087,13 +1240,18 @@ impl Studio {
             .clicked()
         };
         ui.add(
-            egui::DragValue::new(&mut self.piano_vel_set)
+            egui::DragValue::new(&mut self.piano_lanes.vel_set)
                 .range(1..=127)
                 .speed(0.5),
         )
         .on_hover_text("velocity that set applies");
         if key(ui, "SET", 40.0, format!("set {scope} to this velocity")) {
-            edit = Some(targets.iter().map(|t| (t.0, self.piano_vel_set)).collect());
+            edit = Some(
+                targets
+                    .iter()
+                    .map(|t| (t.0, self.piano_lanes.vel_set))
+                    .collect(),
+            );
         }
         if key(ui, "-10%", 46.0, format!("make {scope} 10% softer")) {
             edit = Some(velocities_scaled(&targets, 0.9));
@@ -1102,22 +1260,27 @@ impl Studio {
             edit = Some(velocities_scaled(&targets, 1.1));
         }
         ui.add_space(4.0);
-        let (mut lo, mut hi) = self.piano_vel_random;
+        let (mut lo, mut hi) = self.piano_lanes.vel_random;
         ui.add(egui::DragValue::new(&mut lo).range(1..=127).speed(0.5))
             .on_hover_text("lowest velocity randomize may pick");
         ui.label(egui::RichText::new("–").font(eg_mono(9.0)).color(EG_ASH));
         ui.add(egui::DragValue::new(&mut hi).range(1..=127).speed(0.5))
             .on_hover_text("highest velocity randomize may pick");
-        self.piano_vel_random = (lo, hi);
+        self.piano_lanes.vel_random = (lo, hi);
         if key(
             ui,
             "RAND",
             48.0,
             format!("give {scope} random velocities in this range; each press rolls new values"),
         ) {
-            self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
+            self.piano_lanes.vel_seed = self.piano_lanes.vel_seed.wrapping_add(1);
             let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
-            edit = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
+            edit = Some(velocities_random(
+                &indices,
+                lo,
+                hi,
+                self.piano_lanes.vel_seed,
+            ));
         }
         if key(
             ui,
@@ -1187,7 +1350,7 @@ impl Studio {
         let mut values = None;
         ui.horizontal(|ui| {
             ui.add(
-                egui::DragValue::new(&mut self.piano_vel_set)
+                egui::DragValue::new(&mut self.piano_lanes.vel_set)
                     .range(1..=127)
                     .speed(0.5),
             );
@@ -1196,7 +1359,12 @@ impl Studio {
                 .on_hover_text("set the notes to this velocity")
                 .clicked()
             {
-                values = Some(targets.iter().map(|t| (t.0, self.piano_vel_set)).collect());
+                values = Some(
+                    targets
+                        .iter()
+                        .map(|t| (t.0, self.piano_lanes.vel_set))
+                        .collect(),
+                );
             }
         });
         if ui
@@ -1213,15 +1381,20 @@ impl Studio {
         {
             values = Some(velocities_scaled(&targets, 0.9));
         }
-        let (lo, hi) = self.piano_vel_random;
+        let (lo, hi) = self.piano_lanes.vel_random;
         if ui
             .button(format!("randomize {lo}–{hi}"))
             .on_hover_text("random velocities in the range set in the lane header")
             .clicked()
         {
-            self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
+            self.piano_lanes.vel_seed = self.piano_lanes.vel_seed.wrapping_add(1);
             let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
-            values = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
+            values = Some(velocities_random(
+                &indices,
+                lo,
+                hi,
+                self.piano_lanes.vel_seed,
+            ));
         }
         if ui
             .button("ramp first → last")

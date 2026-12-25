@@ -8,7 +8,7 @@ fn lane_studio(tag: &str, meter: TimeSignature) -> Studio {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let mut studio = Studio::with_project(48_000, Studio::empty_project());
-    studio.state_root = Some(root);
+    studio.recovery.set_state_root(root);
     studio.view = View::Arrangement;
     studio.project.time_signature = meter;
     studio.project.meter_changes.clear();
@@ -867,7 +867,7 @@ fn creation_reveals_a_collapsed_editor_and_a_useful_pitch_range() {
     assert!(studio.piano_note_owned);
     assert_eq!(studio.edit_focus, EditFocus::Clips);
     assert!(studio.piano_scroll_clip.is_none());
-    assert_eq!(studio.pending_piano_scroll, Some(0.0));
+    assert_eq!(studio.piano_view.pending_scroll, Some(0.0));
 
     // The Piano Roll paints keys around C4, not a blank collapsed strip.
     let output = ctx.run(

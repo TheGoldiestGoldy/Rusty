@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const LV2_BLOCK: usize = LIVE_BLOCK;
@@ -228,6 +228,8 @@ impl Default for WorkMessage {
 
 struct WorkerSchedule {
     producer: std::cell::UnsafeCell<rtrb::Producer<WorkMessage>>,
+    /// Messages scheduled but not yet worked through.
+    pending: Arc<AtomicUsize>,
 }
 
 // SAFETY: the LV2 worker contract calls schedule_work from run() only; the
@@ -257,9 +259,14 @@ impl WorkerSchedule {
         // SAFETY: the audio thread is the only producer and never calls this
         // concurrently with itself.
         let producer = unsafe { &mut *self.producer.get() };
+        // Count before the push: the worker may finish before it returns.
+        self.pending.fetch_add(1, Ordering::AcqRel);
         match producer.push(message) {
             Ok(()) => sys::LV2_WORKER_SUCCESS,
-            Err(_) => sys::LV2_WORKER_ERR_NO_SPACE,
+            Err(_) => {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                sys::LV2_WORKER_ERR_NO_SPACE
+            }
         }
     }
 }
@@ -322,6 +329,8 @@ unsafe extern "C" fn respond_work(
 // C log shim
 // ---------------------------------------------------------------------------
 
+// SAFETY: these follow the C shims `lv2_worker_shim.c` and `lv2_log_shim.c`.
+// Rust only stores the addresses of the two log functions and never calls them.
 unsafe extern "C" {
     fn rusty_lv2_worker_work(
         interface: *const c_void,
@@ -474,6 +483,8 @@ fn read_ports(plugin: *const sys::LilvPlugin, nodes: &ClassNodes) -> Vec<PortInf
             continue;
         }
         let symbol = node_string(unsafe { sys::lilv_port_get_symbol(plugin, port) });
+        // SAFETY: port is non-null (checked above) and belongs to the live plugin. Lilv returns an owned node,
+        // which owned_node_string frees.
         let name = owned_node_string(unsafe { sys::lilv_port_get_name(plugin, port) });
         let mut def = ptr::null_mut();
         let mut min = ptr::null_mut();
@@ -871,6 +882,7 @@ impl AtomPort {
 
 struct WorkerThread {
     stop: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
     join: Option<std::thread::JoinHandle<()>>,
     responses: rtrb::Consumer<WorkMessage>,
     respond: *mut RespondBox,
@@ -1032,8 +1044,10 @@ impl Lv2Instance {
 
         let (worker_tx, worker_rx) = rtrb::RingBuffer::new(WORK_QUEUE);
         let (respond_tx, respond_rx) = rtrb::RingBuffer::new(WORK_QUEUE);
+        let pending = Arc::new(AtomicUsize::new(0));
         let worker_schedule = Box::new(WorkerSchedule {
             producer: std::cell::UnsafeCell::new(worker_tx),
+            pending: Arc::clone(&pending),
         });
         let mut schedule = Box::new(sys::LV2_Worker_Schedule {
             handle: ptr::null_mut(),
@@ -1054,11 +1068,14 @@ impl Lv2Instance {
             handle: ptr::null_mut(),
             // These are the C shim's real entry points; the Rust host only
             // stores their addresses in the feature struct.
+            // SAFETY: rusty_lv2_log_printf is a real function address. The field is an opaque
+            // unsafe extern "C" fn(), and Rust only stores it. C calls it with its real signature.
             printf: Some(unsafe {
                 std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(
                     rusty_lv2_log_printf as *const c_void,
                 )
             }),
+            // SAFETY: rusty_lv2_log_vprintf is a real function address, stored the same way as printf above.
             vprintf: Some(unsafe {
                 std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(
                     rusty_lv2_log_vprintf as *const c_void,
@@ -1202,6 +1219,8 @@ impl Lv2Instance {
                 (!ptr.is_null()).then_some(ptr.cast::<sys::LV2_State_Interface>())
             })
         };
+        // SAFETY: descriptor was null-checked above and stays live while the plug-in library is loaded.
+        // extension_data is the plug-in's own query, called with a NUL-terminated URI that outlives the call.
         let worker_interface = unsafe {
             (*descriptor).extension_data.and_then(|extension| {
                 let uri = cstring(sys::LV2_WORKER__INTERFACE).ok()?;
@@ -1350,6 +1369,7 @@ impl Lv2Instance {
         } else {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_thread = Arc::clone(&stop);
+            let pending_thread = Arc::clone(&pending);
             let interface = SendPtr(worker_interface.cast_mut());
             let handle_thread = SendPtr(handle);
             let respond = SendPtr(respond_ptr);
@@ -1378,6 +1398,7 @@ impl Lv2Instance {
                                         message.data.as_ptr().cast(),
                                     );
                                 }
+                                pending_thread.fetch_sub(1, Ordering::AcqRel);
                             }
                             Err(_) => std::thread::sleep(std::time::Duration::from_micros(250)),
                         }
@@ -1393,6 +1414,7 @@ impl Lv2Instance {
                 })?;
             Some(WorkerThread {
                 stop,
+                pending,
                 join: Some(join),
                 responses: respond_rx,
                 respond: respond_ptr,
@@ -1525,6 +1547,18 @@ impl Lv2Instance {
             }
         }
         Ok(())
+    }
+
+    /// Wait until the plug-in's scheduled work is done. Only for an export:
+    /// it has no deadline, and blocks sent back to back would otherwise get
+    /// the responses at a different place each time. Never call this live.
+    pub fn finish_work(&self) {
+        let Some(worker) = &self.worker else { return };
+        while worker.pending.load(Ordering::Acquire) != 0
+            && worker.join.as_ref().is_some_and(|join| !join.is_finished())
+        {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
     }
 
     pub fn process(

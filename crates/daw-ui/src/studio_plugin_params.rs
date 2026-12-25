@@ -36,6 +36,7 @@ pub(super) enum ParamGesture {
 pub(super) struct WheelParamGesture {
     pub(super) track_id: u64,
     pub(super) index: usize,
+    uid: u64,
     pub(super) param_id: u32,
     /// Egui input time (seconds) after which the burst is idle and commits.
     pub(super) deadline: f64,
@@ -45,55 +46,202 @@ fn wheel_param_gesture_id() -> egui::Id {
     egui::Id::new("plugin-param-wheel-gesture")
 }
 
+/// One device's parameter search. Session state, never saved.
+#[derive(Debug, Default)]
+pub(super) struct ParamSearch {
+    text: String,
+    /// The field had keyboard focus when it was last drawn.
+    focused: bool,
+    /// The egui pass that last drew the field.
+    shown_pass: u64,
+}
+
+/// The search field of one device. Insert uids are unique only within a
+/// track, so the track id is part of it; the chain position never is.
+fn param_search_id(track_id: u64, uid: u64) -> egui::Id {
+    egui::Id::new(("plugin-param-search", track_id, uid))
+}
+
+/// The parameter list of one device, keyed like its search field.
+fn param_list_id(track_id: u64, uid: u64) -> egui::Id {
+    egui::Id::new(("plugin-param-list", track_id, uid))
+}
+
+/// What the parameter cards remember between frames. Session state, never saved.
+#[derive(Debug, Default)]
+pub(super) struct PluginParamUi {
+    /// Each device's own search, by (track id, insert uid).
+    search: HashMap<(u64, u64), ParamSearch>,
+    /// "AUTOMATED" key: list only automated parameters.
+    automated_only: bool,
+    /// Whether an idle engine may start to load a card's parameters. The app
+    /// allows it; headless tests do not.
+    autoload: bool,
+    /// The (track id, insert index) cards that already started the engine.
+    autoload_tried: HashSet<(u64, usize)>,
+    /// The parameter moved last on each track: (notice sequence, insert uid,
+    /// parameter id).
+    last_touch: HashMap<u64, (u64, u64, u32)>,
+}
+
+impl PluginParamUi {
+    pub(super) fn allow_autoload(&mut self) {
+        self.autoload = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn forbid_autoload(&mut self) {
+        self.autoload = false;
+    }
+
+    /// Searches and touches name the old project's devices. The "AUTOMATED"
+    /// key and the load attempts belong to the window, so they stay.
+    pub(super) fn reset_for_project(&mut self) {
+        self.last_touch.clear();
+        self.search.clear();
+    }
+
+    /// True once per card, when autoload is allowed.
+    fn take_autoload(&mut self, track_id: u64, index: usize) -> bool {
+        self.autoload && self.autoload_tried.insert((track_id, index))
+    }
+
+    /// Forget the searches of devices that left the project.
+    fn prune_searches(&mut self, tracks: &[Track]) {
+        self.search.retain(|&(track_id, uid), _| {
+            tracks.iter().any(|track| {
+                track.id == track_id && track.live_inserts.iter().any(|insert| insert.uid == uid)
+            })
+        });
+    }
+
+    /// Remember a touch unless a newer one is already known. False for a late
+    /// notice from the same device, which must change nothing.
+    fn note_touch(&mut self, track: u64, sequence: u64, uid: u64, id: u32) -> bool {
+        if let Some(&(previous, previous_uid, _)) = self.last_touch.get(&track)
+            && sequence <= previous
+        {
+            return previous_uid != uid;
+        }
+        self.last_touch.insert(track, (sequence, uid, id));
+        true
+    }
+
+    /// The (insert uid, parameter id) moved last on `track` this session.
+    fn last_touch(&self, track: u64) -> Option<(u64, u32)> {
+        self.last_touch.get(&track).map(|&(_, uid, id)| (uid, id))
+    }
+}
+
 impl Studio {
+    /// The worker that runs this insert of the track's own chain.
+    pub(super) fn running_flat_insert(
+        &self,
+        track: u64,
+        index: usize,
+    ) -> Option<&LivePluginRuntime> {
+        let model = self.project.tracks.iter().find(|model| model.id == track)?;
+        self.running_insert(track, model.live_inserts.get(index)?)
+    }
+
+    pub(super) fn running_insert(
+        &self,
+        track: u64,
+        insert: &ClapLiveInsert,
+    ) -> Option<&LivePluginRuntime> {
+        running_insert(
+            &self.live_plugin_runtimes,
+            &self.live_plugin_controls,
+            track,
+            insert,
+        )
+    }
+
+    /// The nonzero uid of insert `index`, unique within its track. Hand-built
+    /// inserts without one get it here.
+    fn param_search_uid(&mut self, track_id: u64, index: usize) -> Option<u64> {
+        let at = self
+            .project
+            .tracks
+            .iter()
+            .position(|track| track.id == track_id)?;
+        let inserts = &self.project.tracks[at].live_inserts;
+        let uid = inserts.get(index)?.uid;
+        // Don't allocate identity sets across the whole song on every card repaint.
+        if uid != 0 && inserts.iter().filter(|insert| insert.uid == uid).count() == 1 {
+            return Some(uid);
+        }
+        self.dirty |= self.project.ensure_insert_uids();
+        Some(self.project.tracks[at].live_inserts[index].uid)
+    }
+
     /// The control handle of a running insert whose worker is alive.
     pub(super) fn plugin_control(&self, track: u64, index: usize) -> Option<LivePluginControl> {
-        let key = self.live_clap_controls.get(&(track, index))?;
-        let runtime = self.live_plugin_runtimes.get(key)?;
+        let runtime = self.running_flat_insert(track, index)?;
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
     pub(super) fn rack_plugin_control(&self, track: u64, uid: u64) -> Option<LivePluginControl> {
-        let key = self.live_rack_plugin_controls.get(&(track, uid))?;
-        let runtime = self.live_plugin_runtimes.get(key)?;
-        (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
+        let mut control = None;
+        let model = self.project.tracks.iter().find(|model| model.id == track)?;
+        for rack in &model.racks {
+            rack.visit_plugins(&mut |insert, _instrument| {
+                if insert.uid == uid
+                    && let Some(runtime) = self.running_insert(track, insert)
+                    && !runtime.bridge.is_finished()
+                {
+                    control = Some(runtime.control.clone());
+                }
+            });
+        }
+        control
     }
 
-    /// Poll the mapped worker for each insert. Session lane workers may be
+    /// Poll the worker of each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     pub(super) fn poll_native_plugin_edits(&mut self) {
+        self.plugin_params.prune_searches(&self.project.tracks);
         let mut touches = Vec::new();
-        for (&(track, index), key) in &self.live_clap_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
-                continue;
+        for track in &self.project.tracks {
+            let running = |insert: &ClapLiveInsert| {
+                running_insert(
+                    &self.live_plugin_runtimes,
+                    &self.live_plugin_controls,
+                    track.id,
+                    insert,
+                )
             };
-            self.dirty |= runtime.control.take_dirty_notice();
-            if let Some((sequence, id)) = runtime.control.take_touched_notice() {
-                touches.push((sequence, track, index, id));
-            }
-        }
-        for (&(track, uid), key) in &self.live_rack_plugin_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
-                continue;
-            };
-            if !runtime.control.take_dirty_notice() {
-                continue;
-            }
-            self.dirty = true;
-            if let Some(track_model) = self.project.tracks.iter().find(|model| model.id == track) {
-                for rack in &track_model.racks {
-                    let mut contains = false;
-                    rack.visit_plugins(&mut |insert, _instrument| contains |= insert.uid == uid);
-                    if contains {
-                        self.presets.current.remove(
-                            &PresetTarget::Rack {
-                                track,
-                                uid: rack.uid,
-                            }
-                            .key(),
-                        );
-                    }
+            for (index, insert) in track.live_inserts.iter().enumerate() {
+                let Some(runtime) = running(insert) else {
+                    continue;
+                };
+                if runtime.control.take_dirty_notice() {
+                    self.dirty = true;
+                    runtime.state_announced();
+                    self.plugin_starts.state_announced((track.id, insert.uid));
                 }
+                if let Some((sequence, id)) = runtime.control.take_touched_notice() {
+                    touches.push((sequence, track.id, index, id));
+                }
+            }
+            for rack in &track.racks {
+                rack.visit_plugins(&mut |insert, _instrument| {
+                    let Some(runtime) =
+                        running(insert).filter(|runtime| runtime.control.take_dirty_notice())
+                    else {
+                        return;
+                    };
+                    runtime.state_announced();
+                    self.dirty = true;
+                    self.plugin_starts.state_announced((track.id, insert.uid));
+                    self.presets.current.remove(
+                        &PresetTarget::Rack {
+                            track: track.id,
+                            uid: rack.uid,
+                        }
+                        .key(),
+                    );
+                });
             }
         }
         for (sequence, track, index, id) in touches {
@@ -111,15 +259,11 @@ impl Studio {
             .track_mut(track)
             .and_then(|track| track.live_inserts.get_mut(index))
         {
-            if let Some(&(previous, uid, _)) = self.last_plugin_touch.get(&track)
-                && sequence <= previous
+            if !self
+                .plugin_params
+                .note_touch(track, sequence, insert.uid, id)
             {
-                if uid == insert.uid {
-                    return;
-                }
-            } else {
-                self.last_plugin_touch
-                    .insert(track, (sequence, insert.uid, id));
+                return;
             }
             if insert.last_touched != Some(id) {
                 insert.last_touched = Some(id);
@@ -165,13 +309,13 @@ impl Studio {
         let ctx = ui.ctx().clone();
         self.flush_wheel_gesture(&ctx, false);
         let Some(control) = self.plugin_control(track_id, index) else {
-            if !enabled || self.playing || self.recorder.is_some() || self.driver.is_some() {
+            if !enabled || self.playing || self.audio_take_present() || self.driver.is_some() {
                 return;
             }
             // Parameters come from the running plug-in. An idle engine starts
             // once for this card (as a MIDI keyboard would); after that, or
             // when it failed, the key retries.
-            if self.plugin_autoload && self.plugin_autoload_tried.insert((track_id, index)) {
+            if self.plugin_params.take_autoload(track_id, index) {
                 self.start_monitor_driver();
                 ui.ctx().request_repaint();
             } else if eg_key(
@@ -192,9 +336,18 @@ impl Studio {
             }
             return;
         };
-        let search = self.param_search.to_lowercase();
+        let Some(uid) = self.param_search_uid(track_id, index) else {
+            return;
+        };
+        let search_key = (track_id, uid);
+        let search = self
+            .plugin_params
+            .search
+            .get(&search_key)
+            .map(|search| search.text.to_lowercase())
+            .unwrap_or_default();
         let automated = self.automated_params(track_id, index);
-        let automated_only = self.param_automated_only;
+        let automated_only = self.plugin_params.automated_only;
         let Some((loaded, total, rows)) = control.with_params(|table| {
             let rows: Vec<usize> = table
                 .params
@@ -220,23 +373,46 @@ impl Studio {
             ui.weak("this plug-in shows no parameters.");
             return;
         }
+        let search_id = param_search_id(track_id, uid);
+        let new_device = !self.plugin_params.search.contains_key(&search_key);
+        if new_device {
+            // egui may still hold undo text and focus from another project's
+            // device with the same ids.
+            egui::text_edit::TextEditState::default().store(&ctx, search_id);
+            ctx.memory_mut(|memory| memory.surrender_focus(search_id));
+        }
+        let pass = ctx.cumulative_pass_nr();
+        let field = self.plugin_params.search.entry(search_key).or_default();
+        // egui drops the focus of a field it does not draw: a closed card, or
+        // one waiting for its worker after a reorder. Give it back unless
+        // something else took the keyboard meanwhile.
+        if field.focused
+            && field.shown_pass.saturating_add(1) < pass
+            && ctx.memory(|memory| memory.focused().is_none())
+        {
+            ctx.memory_mut(|memory| memory.request_focus(search_id));
+        }
+        let mut focused = false;
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.param_search)
-                    .text_color(EG_BONE)
-                    .hint_text("search parameters")
-                    .desired_width(170.0),
-            )
-            .help(
-                "SEARCH",
-                "show only parameters whose name contains this text.",
-            );
+            focused = ui
+                .add(
+                    egui::TextEdit::singleline(&mut field.text)
+                        .id(search_id)
+                        .text_color(EG_BONE)
+                        .hint_text("search parameters")
+                        .desired_width(170.0),
+                )
+                .help(
+                    "SEARCH",
+                    "show only parameters whose name contains this text.",
+                )
+                .has_focus();
             if eg_key(
                 ui,
                 ("plugin-automated-only", track_id, index),
                 Vec2::new(84.0, 20.0),
                 "AUTOMATED",
-                self.param_automated_only,
+                self.plugin_params.automated_only,
                 EgKeyStyle::Toggle,
             )
             .help(
@@ -245,7 +421,7 @@ impl Studio {
             )
             .clicked()
             {
-                self.param_automated_only = !self.param_automated_only;
+                self.plugin_params.automated_only = !self.plugin_params.automated_only;
             }
             ui.label(
                 egui::RichText::new(format!("{} / {total} PARAMS", rows.len()))
@@ -253,29 +429,49 @@ impl Studio {
                     .color(EG_ASH),
             );
         });
+        if focused {
+            // Only the last field typed in may take the keyboard back.
+            for other in self.plugin_params.search.values_mut() {
+                other.focused = false;
+            }
+        }
+        if let Some(field) = self.plugin_params.search.get_mut(&search_key) {
+            field.focused = focused;
+            field.shown_pass = pass;
+        }
         // Values the plug-in moves itself show up within a frame or two.
         control.request_param_refresh();
         ui.ctx().request_repaint_after(Duration::from_millis(30));
         let mut gesture = None;
-        egui::ScrollArea::vertical()
-            .id_salt(("plugin-params", track_id, index))
-            .max_height(PARAM_LIST_H)
-            .auto_shrink([false, true])
-            .show_rows(ui, PARAM_ROW_H, rows.len(), |ui, range| {
-                let visible: Vec<daw_engine::plugin_params::PluginParam> = control
-                    .with_params(|table| {
-                        rows[range]
-                            .iter()
-                            .filter_map(|at| table.params.get(*at).cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for param in &visible {
-                    if let Some(next) = plugin_param_row(ui, track_id, index, param) {
-                        gesture = Some(next);
+        // The list lives under its own absolute id: an instrument card's id
+        // holds its chain position, which must not reach the scroll state.
+        let list = egui::UiBuilder::new().id(param_list_id(track_id, uid));
+        ui.scope_builder(list, |ui| {
+            let scroll_salt = egui::Id::new("rows");
+            if new_device {
+                egui::scroll_area::State::default()
+                    .store(ui.ctx(), ui.make_persistent_id(scroll_salt));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("rows")
+                .max_height(PARAM_LIST_H)
+                .auto_shrink([false, true])
+                .show_rows(ui, PARAM_ROW_H, rows.len(), |ui, range| {
+                    let visible: Vec<daw_engine::plugin_params::PluginParam> = control
+                        .with_params(|table| {
+                            rows[range]
+                                .iter()
+                                .filter_map(|at| table.params.get(*at).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for param in &visible {
+                        if let Some(next) = plugin_param_row(ui, track_id, index, param) {
+                            gesture = Some(next);
+                        }
                     }
-                }
-            });
+                });
+        });
         if let Some(gesture) = gesture {
             self.apply_param_gesture(&ctx, track_id, index, &control, gesture);
         }
@@ -295,29 +491,43 @@ impl Studio {
             return;
         }
         ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
-        if self
-            .plugin_control(pending.track_id, pending.index)
-            .is_none()
-        {
+        // The chain may have changed since the last notch.
+        let Some(index) = self.insert_index(pending.track_id, pending.uid) else {
             return;
-        }
+        };
+        let Some(control) = self.plugin_control(pending.track_id, index) else {
+            return;
+        };
+        self.hold_plugin_knob(&control, None);
         self.record_plugin_touch(
             pending.track_id,
-            pending.index,
+            index,
             LivePluginControl::next_touch_sequence(),
             pending.param_id,
         );
         // The idle window is far longer than an audio block, so the last
         // wheel value has reached the worker; capture without another block.
-        self.capture_plugin_param_state(pending.track_id, pending.index);
+        self.capture_plugin_param_state(pending.track_id, index);
         self.dirty = true;
     }
 
+    fn insert_index(&self, track_id: u64, uid: u64) -> Option<usize> {
+        let track = self.project.tracks.iter().find(|t| t.id == track_id)?;
+        track.live_inserts.iter().position(|i| i.uid == uid)
+    }
+
     fn arm_wheel_gesture(&self, ctx: &egui::Context, track_id: u64, index: usize, param_id: u32) {
+        let Some(uid) = self
+            .running_flat_insert(track_id, index)
+            .map(|runtime| runtime.uid)
+        else {
+            return;
+        };
         let now = ctx.input(|input| input.time);
         let pending = WheelParamGesture {
             track_id,
             index,
+            uid,
             param_id,
             deadline: now + PLUGIN_WHEEL_IDLE.as_secs_f64(),
         };
@@ -357,6 +567,8 @@ impl Studio {
                 return;
             }
         };
+        let ends = matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_));
+        self.hold_plugin_knob(control, (!ends).then_some(id));
         if matches!(gesture, ParamGesture::Wheel(..)) {
             // The project's last-touched mark and state blob move together
             // when the burst ends, so the burst is one undo step.
@@ -373,7 +585,7 @@ impl Studio {
         // An explicit move in Rusty's own plug-in card is a confirmed user
         // gesture (worker feedback never is): record it for automation.
         self.automation_param_move(track_id, index, id, value);
-        if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
+        if ends {
             // One gesture, one undo step: the moved value lands in the state
             // blob once, when the hand lets go.
             self.wait_for_param_echo(control);
@@ -404,19 +616,14 @@ impl Studio {
         }
     }
 
-    /// Capture this insert's native state even while the transport is stopped
-    /// and its driver is parked: the worker's control exchange stays alive.
+    /// Capture this insert's native state after a gesture on its card. While
+    /// the stream is parked the worker cannot take the gesture's value: it stays
+    /// unsaved (see `HandSet`). A capture then would store only what the worker
+    /// took late, as an undo step newer than the user's last edit. A state the
+    /// plug-in announced is still stored, because nothing else holds it.
     fn capture_plugin_param_state(&mut self, track_id: u64, index: usize) {
-        let Some(key) = self.live_clap_controls.get(&(track_id, index)).copied() else {
-            return;
-        };
-        let Some(runtime) = self.live_plugin_runtimes.get(&key) else {
-            return;
-        };
-        if runtime.bridge.is_finished() {
-            return;
-        }
         let rate = self.sample_rate;
+        let callback = self.running_callback();
         let name = self
             .project
             .tracks
@@ -432,10 +639,22 @@ impl Studio {
         else {
             return;
         };
-        if !insert.enabled {
+        let Some(runtime) = running_insert(
+            &self.live_plugin_runtimes,
+            &self.live_plugin_controls,
+            track_id,
+            insert,
+        ) else {
+            return;
+        };
+        if !insert.enabled || runtime.bridge.is_finished() {
             return;
         }
-        if let Err(error) = capture_running_insert(insert, rate, runtime)
+        let parked = self.driver.is_none() && self.parked_driver.is_some();
+        if parked && !runtime.has_announced_state() {
+            return;
+        }
+        if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
             && let Some(name) = name
         {
             self.error = Some(format!("{name}: kept previous plug-in state ({error})"));
@@ -444,7 +663,7 @@ impl Studio {
 
     /// Give the worker a moment to apply the last value before its state is
     /// captured (the capture rides on the next block anyway).
-    fn wait_for_param_echo(&self, control: &LivePluginControl) {
+    pub(super) fn wait_for_param_echo(&self, control: &LivePluginControl) {
         let before = control.with_params(|table| table.revision).unwrap_or(0);
         let deadline = Instant::now() + Duration::from_millis(40);
         while Instant::now() < deadline
@@ -473,14 +692,7 @@ impl Studio {
         insert_uid: u64,
         param_id: u32,
     ) -> Option<daw_engine::plugin_params::PluginParam> {
-        let index = self
-            .project
-            .tracks
-            .iter()
-            .find(|track| track.id == track_id)?
-            .live_inserts
-            .iter()
-            .position(|insert| insert.uid == insert_uid)?;
+        let index = self.insert_index(track_id, insert_uid)?;
         self.plugin_control(track_id, index)?
             .with_params(|table| table.get(param_id).cloned())?
     }
@@ -577,7 +789,7 @@ impl Studio {
             .iter()
             .find(|track| track.id == track_id)
             .and_then(|track| {
-                if let Some(&(_, uid, id)) = self.last_plugin_touch.get(&track_id)
+                if let Some((uid, id)) = self.plugin_params.last_touch(track_id)
                     && let Some(index) = track
                         .live_inserts
                         .iter()
@@ -1029,3 +1241,7 @@ mod plugin_automation_tests {
         7
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_params_state_tests.rs"]
+mod plugin_param_state_tests;

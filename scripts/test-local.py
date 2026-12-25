@@ -6,8 +6,10 @@
     python3 scripts/test-local.py -p daw-ui          # one crate
     python3 scripts/test-local.py -p daw-ui -- midi  # only tests named so
 
-It builds once and runs up to three test programs side by side, on a private
-X server and without access to sound devices or the desktop's sound server.
+It builds once and runs up to three test programs side by side when xvfb-run
+can reserve a display, otherwise one at a time. Programs that pace audio work
+against the clock (ALONE) run afterwards with no other test program. Each uses a private X server
+without access to sound devices or the desktop's sound server.
 Tests with a time limit can miss it under this load, so each failure runs once
 more alone; only a test that fails twice counts. Needs bubblewrap and Xvfb.
 
@@ -22,7 +24,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +38,10 @@ ENV = {
     "RUSTY_EDITOR_TEST_USE_DISPLAY": "1",
 }
 QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
+AUTO_SERVER_LOCK = threading.Lock()
+# These time their own work against the audio clock in an unoptimized build,
+# so other test programs beside them make their worker threads fall behind.
+ALONE = {"warp_16_voice_workload"}
 
 
 def check_storage():
@@ -56,15 +64,46 @@ def build(arguments):
 
 
 def run(program, *arguments):
+    """Run one test program. Returns its own exit code and what it printed."""
     executable, folder = program
-    # Its own X server: a client that quits must not reset another's.
-    command = [*QUIET, "xvfb-run", "-a", executable, *arguments]
-    with tempfile.TemporaryFile() as output:
-        code = subprocess.run(
-            command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
-        ).returncode
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryDirectory() as scratch:
+        status = Path(scratch, "status")
+        # xvfb-run can fail while it stops its X server, after the tests have
+        # passed, so a shell inside it notes how the program itself ended.
+        record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
+        # Its own X server: a client that quits must not reset another's.
+        # Some wrappers support -d (server-selected display), but Debian's
+        # does not. Use its portable -a option one program at a time in this
+        # runner so parallel starts cannot race over the same display.
+        help_text = subprocess.run(
+            ["xvfb-run", "--help"], cwd=folder, env=ENV, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace"
+        ).stdout
+        reserves_display = re.search(r"(?m)^\s*-d(?=[,\s]|$)", help_text) is not None
+        display_option = "-d" if reserves_display else "-a"
+        command = [*QUIET, "xvfb-run", display_option, *record, executable, *arguments]
+        with nullcontext() if reserves_display else AUTO_SERVER_LOCK:
+            code = subprocess.run(
+                command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
+            ).returncode
+        # With nothing noted the program never ran to an end: always a failure.
+        code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1
         output.seek(0)
-        return code, output.read().decode(errors="replace")
+        printed = output.read().decode(errors="replace")
+        # A test program that stops early can still exit with success.
+        if not code and not re.search(r"^test result: ", printed, re.M):
+            code = 1
+        return code, printed
+
+
+def run_all(programs, *arguments):
+    """Run up to three programs side by side, then each of ALONE by itself."""
+    alone = [program for program in programs if Path(program[0]).name.rsplit("-", 1)[0] in ALONE]
+    together = [program for program in programs if program not in alone]
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(lambda program: run(program, *arguments), together))
+    results += [run(program, *arguments) for program in alone]
+    return list(zip(together + alone, results))
 
 
 def main():
@@ -85,9 +124,7 @@ def main():
     # Start with the longest.
     programs.sort(key=lambda program: "/daw_ui-" not in program[0])
     passed, broken = 0, []
-    with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(lambda program: run(program, *filters), programs))
-    for program, (code, output) in zip(programs, results):
+    for program, (code, output) in run_all(programs, *filters):
         passed += sum(map(int, re.findall(r"^test result: .*?(\d+) passed", output, re.M)))
         if not code:
             continue

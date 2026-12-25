@@ -60,8 +60,8 @@ fn audio_clip(id: u64, path: PathBuf) -> Clip {
 
 fn studio_in(root: &Path) -> Studio {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(root.join("state"));
-    studio.templates_root = Some(root.join("Templates"));
+    studio.recovery.set_state_root(root.join("state"));
+    studio.templates.set_root(root.join("Templates"));
     studio.settings.config_dir = Some(root.join("config"));
     studio
 }
@@ -128,7 +128,7 @@ fn a_repaired_autosave_still_requires_save_as() {
     let warning = studio.error.as_deref().unwrap();
     assert!(warning.contains("key range 80..=72"), "{warning}");
     assert!(warning.contains("unavailable"), "{warning}");
-    assert_eq!(studio.missing_media.len(), 1);
+    assert_eq!(studio.missing_media.files().len(), 1);
     assert!(
         studio.project_path.is_none() && studio.dirty,
         "recovery must require Save As"
@@ -210,14 +210,14 @@ fn recovery_frame(studio: &mut Studio, ctx: &egui::Context, key: Option<egui::Ke
 fn recovery_dialog_reports_older_valid_copy_and_escape_preserves_both_files() {
     let root = profile("recovery-damaged");
     let mut studio = studio_in(&root);
-    let dir = studio.autosaves_root().join("broken");
+    let dir = studio.recovery.autosaves_root().join("broken");
     write_lock_file(&dir, &lock(u32::MAX, 1, "Sketch", None));
     let valid = bytes_of(&project_named("Sketch", 2));
     let path = write_autosave(&dir, &valid, 100, 5).unwrap();
     let broken = dir.join("autosave-200.rusty");
     fs::write(&broken, b"partial").unwrap();
     let original_lock = fs::read(dir.join("session.lock")).unwrap();
-    studio.refresh_sessions();
+    studio.recovery.refresh_sessions();
     let ctx = eg_test_context();
     recovery_frame(&mut studio, &ctx, None);
     let labels = recovery_frame(&mut studio, &ctx, None);
@@ -227,14 +227,18 @@ fn recovery_dialog_reports_older_valid_copy_and_escape_preserves_both_files() {
         "{labels:?}"
     );
     recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
-    assert!(!studio.show_sessions);
+    assert!(!studio.recovery.sessions_open());
     assert_eq!(fs::read(path).unwrap(), valid);
     assert_eq!(fs::read(broken).unwrap(), b"partial");
     assert_eq!(fs::read(dir.join("session.lock")).unwrap(), original_lock);
-    studio.refresh_sessions();
-    assert!(studio.show_sessions);
+    studio.recovery.refresh_sessions();
+    assert!(studio.recovery.sessions_open());
     assert_eq!(
-        studio.pending_sessions[0].newest.as_ref().unwrap().written,
+        studio.recovery.sessions()[0]
+            .newest
+            .as_ref()
+            .unwrap()
+            .written,
         100
     );
     fs::remove_dir_all(root).unwrap();
@@ -247,7 +251,7 @@ fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
     let saved = root.join("Saved.rusty");
     fs::write(&saved, bytes_of(&project_named("Saved", 1))).unwrap();
     let session = |name: &str, path: Option<PathBuf>| {
-        let dir = studio.autosaves_root().join(name);
+        let dir = studio.recovery.autosaves_root().join(name);
         write_lock_file(&dir, &lock(u32::MAX, 1, name, path));
         dir
     };
@@ -257,16 +261,16 @@ fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
     let damaged = session("lost", None);
     fs::write(damaged.join("autosave-200.rusty"), b"partial").unwrap();
     session("saved", Some(saved));
-    studio.refresh_sessions();
-    let all = std::mem::take(&mut studio.pending_sessions);
+    studio.recovery.refresh_sessions();
+    let all = std::mem::take(studio.recovery.sessions_mut());
     assert_eq!(all.len(), 3);
     let shown = |studio: &mut Studio, name: &str| {
-        studio.pending_sessions = all
+        *studio.recovery.sessions_mut() = all
             .iter()
             .filter(|s| s.lock.project == name)
             .cloned()
             .collect();
-        studio.show_sessions = true;
+        studio.recovery.open_sessions();
         let ctx = eg_test_context();
         recovery_frame(studio, &ctx, None);
         recovery_frame(studio, &ctx, None)
@@ -305,7 +309,7 @@ fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
         "{labels:?}"
     );
     assert!(labels.iter().any(|label| label == "OPEN READ-ONLY"));
-    let session = studio.pending_sessions[0].clone();
+    let session = studio.recovery.sessions()[0].clone();
     assert!(
         studio.open_session_read_only(&session),
         "{:?}",
@@ -324,8 +328,8 @@ fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
 fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
     let root = profile("recovery-keyboard");
     let mut studio = studio_in(&root);
-    let stale = studio.autosaves_root().join("closed");
-    let live = studio.autosaves_root().join("running");
+    let stale = studio.recovery.autosaves_root().join("closed");
+    let live = studio.recovery.autosaves_root().join("running");
     let mut old = lock(u32::MAX, 1, "Closed", None);
     old.written = 200;
     write_lock_file(&stale, &old);
@@ -334,7 +338,7 @@ fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
     let mut owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
     owner.written = 100;
     write_lock_file(&live, &owner);
-    studio.refresh_sessions();
+    studio.recovery.refresh_sessions();
     let ctx = eg_test_context();
     let previous = egui::Id::new("workspace");
     ctx.memory_mut(|m| m.request_focus(previous));
@@ -356,7 +360,7 @@ fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
             .any(|s| matches!(s.as_str(), "RECOVER" | "DISCARD" | "OPEN READ-ONLY"))
     );
     recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
-    assert!(!studio.show_sessions);
+    assert!(!studio.recovery.sessions_open());
     assert_eq!(ctx.memory(|m| m.focused()), Some(previous));
     assert_eq!(read_session_lock(&stale), Some(old));
     assert_eq!(read_session_lock(&live), Some(owner));
@@ -370,9 +374,9 @@ fn recovery_dialog_keeps_focus_in_the_modal_and_enter_dismisses_only_its_row() {
     let mut studio = studio_in(&root);
     let parent = std::os::unix::process::parent_id();
     let owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
-    let live = studio.autosaves_root().join("live");
+    let live = studio.recovery.autosaves_root().join("live");
     write_lock_file(&live, &owner);
-    studio.refresh_sessions();
+    studio.recovery.refresh_sessions();
     let ctx = eg_test_context();
     recovery_frame(&mut studio, &ctx, None);
     recovery_frame(&mut studio, &ctx, None);
@@ -381,11 +385,11 @@ fn recovery_dialog_keeps_focus_in_the_modal_and_enter_dismisses_only_its_row() {
     let dismiss = ctx.memory(|m| m.focused()).unwrap();
     assert_ne!(dismiss, row);
     recovery_frame(&mut studio, &ctx, Some(egui::Key::Enter));
-    assert!(!studio.show_sessions);
-    assert!(studio.pending_sessions.is_empty());
+    assert!(!studio.recovery.sessions_open());
+    assert!(studio.recovery.sessions().is_empty());
     assert_eq!(read_session_lock(&live), Some(owner));
-    studio.refresh_sessions();
-    assert_eq!(studio.pending_sessions.len(), 1);
+    studio.recovery.refresh_sessions();
+    assert_eq!(studio.recovery.sessions().len(), 1);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -397,7 +401,7 @@ fn recovery_save_as_never_overwrites_the_current_project_or_releases_its_live_lo
     let original = bytes_of(&project_named("Live", 1));
     fs::write(&target, &original).unwrap();
     let mut studio = studio_in(&root);
-    let live = studio.autosaves_root().join("live");
+    let live = studio.recovery.autosaves_root().join("live");
     let pid = std::os::unix::process::parent_id();
     let owner = lock(
         pid,
@@ -406,12 +410,12 @@ fn recovery_save_as_never_overwrites_the_current_project_or_releases_its_live_lo
         Some(target.clone()),
     );
     write_lock_file(&live, &owner);
-    let old_dir = studio.autosaves_root().join("interrupted");
+    let old_dir = studio.recovery.autosaves_root().join("interrupted");
     let old = lock(u32::MAX, 1, "Sketch", None);
     write_lock_file(&old_dir, &old);
     let backup = bytes_of(&project_named("Sketch", 3));
     let path = write_autosave(&old_dir, &backup, 100, 5).unwrap();
-    let sessions = scan_sessions(&studio.autosaves_root());
+    let sessions = scan_sessions(&studio.recovery.autosaves_root());
     studio.open_session_read_only(sessions.iter().find(|s| s.live).unwrap());
     assert_eq!(studio.project_path.as_ref(), Some(&target));
     assert!(studio.read_only.is_some());
@@ -457,10 +461,12 @@ fn future_session(root: &Path) -> (Studio, StaleSession, Vec<u8>) {
     let bytes = serde_json::to_vec(&data).unwrap();
     let target = root.join("Future.rusty");
     fs::write(&target, &bytes).unwrap();
-    let dir = studio.autosaves_root().join("foreign");
+    let dir = studio.recovery.autosaves_root().join("foreign");
     write_lock_file(&dir, &lock(u32::MAX, 1, "Future", Some(target)));
     write_autosave(&dir, &bytes, 200, 5).unwrap();
-    let session = scan_sessions(&studio.autosaves_root()).pop().unwrap();
+    let session = scan_sessions(&studio.recovery.autosaves_root())
+        .pop()
+        .unwrap();
     (studio, session, bytes)
 }
 
@@ -566,13 +572,13 @@ fn a_window_writes_its_own_lock_and_a_clean_exit_releases_it() {
     let dir = studio.autosave_dir();
     assert!(dir.join("session.lock").is_file());
     // Our own live lock is not offered back to us at startup.
-    assert!(scan_sessions(&studio.autosaves_root()).is_empty());
+    assert!(scan_sessions(&studio.recovery.autosaves_root()).is_empty());
     // Renaming the project moves the lock instead of leaving a stale one.
     studio.project.name = "Renamed".into();
     studio.write_own_lock();
     assert!(!dir.join("session.lock").exists());
     assert!(studio.autosave_dir().join("session.lock").is_file());
-    studio.release_own_lock();
+    studio.recovery.release_own_lock();
     assert!(!studio.autosave_dir().join("session.lock").exists());
     fs::remove_dir_all(root).unwrap();
 }
@@ -598,14 +604,14 @@ fn a_crash_leaves_a_lock_that_the_next_start_offers_for_recovery() {
     fs::write(&lock_path, serde_json::to_vec(&recorded.to_json()).unwrap()).unwrap();
 
     let mut next = studio_in(&root);
-    next.refresh_sessions();
-    assert!(next.show_sessions);
-    assert_eq!(next.pending_sessions.len(), 1);
+    next.recovery.refresh_sessions();
+    assert!(next.recovery.sessions_open());
+    assert_eq!(next.recovery.sessions().len(), 1);
     assert_eq!(
-        next.pending_sessions[0].newest.as_ref().unwrap().path,
+        next.recovery.sessions()[0].newest.as_ref().unwrap().path,
         autosave
     );
-    let session = next.pending_sessions[0].clone();
+    let session = next.recovery.sessions()[0].clone();
     next.recover_session(&session);
     assert_eq!(next.project.tracks.len(), 2);
     assert!(autosave.is_file());
@@ -693,10 +699,7 @@ fn a_template_round_trips_with_its_own_media_and_its_own_ids() {
     assert!(error.contains("already exists"), "{error}");
     assert_eq!(fs::read(&template.project).unwrap(), template_bytes);
     assert!(studio.save_as_template("!!!").is_err(), "an unusable name");
-    assert_eq!(
-        list_templates(studio.templates_root.as_ref().unwrap()).len(),
-        1
-    );
+    assert_eq!(list_templates(studio.templates.root().unwrap()).len(), 1);
 
     // New from template, after the original sample is gone.
     fs::remove_file(&sample).unwrap();
@@ -733,7 +736,7 @@ fn a_template_round_trips_with_its_own_media_and_its_own_ids() {
     assert_eq!(fs::read(&clip.source).unwrap(), b"kick bytes");
     assert!(
         clip.source
-            .starts_with(studio.template_instance.as_ref().unwrap())
+            .starts_with(studio.recovery.template_instance().unwrap())
     );
     assert_eq!(
         fs::read(&template.project).unwrap(),
@@ -742,9 +745,12 @@ fn a_template_round_trips_with_its_own_media_and_its_own_ids() {
     );
 
     // A second project from the same template is independent.
-    let first_instance = studio.template_instance.clone().unwrap();
+    let first_instance = studio.recovery.template_instance().cloned().unwrap();
     studio.instantiate_template(&template).unwrap();
-    assert_ne!(studio.template_instance.as_ref().unwrap(), &first_instance);
+    assert_ne!(
+        studio.recovery.template_instance().unwrap(),
+        &first_instance
+    );
     assert!(
         !first_instance.exists(),
         "the replaced instance's copies are discarded"
@@ -791,11 +797,11 @@ fn a_template_shows_sampler_repairs_alongside_media_errors() {
         "{message}"
     );
 
-    let instance = studio.template_instance.clone();
+    let instance = studio.recovery.template_instance().cloned();
     fs::remove_file(sample).unwrap();
     let error = studio.instantiate_template(&template).unwrap_err();
     assert!(error.contains("Template media is missing:"), "{error}");
-    assert_eq!(studio.template_instance, instance);
+    assert_eq!(studio.recovery.template_instance().cloned(), instance);
     assert_eq!(fs::read(&template.project).unwrap(), template_bytes);
     fs::remove_dir_all(root).unwrap();
 }
@@ -807,8 +813,10 @@ fn failed_project_replacement_preserves_current_persistence_identity() {
     studio.project = project_named("Saved Song", 1);
     studio.history = ProjectHistory::new(&studio.project);
     studio.project_path = Some(root.join("Saved Song.rusty"));
-    studio.template_instance = Some(root.join("Templates/.instances/current"));
-    fs::create_dir_all(studio.template_instance.as_ref().unwrap()).unwrap();
+    studio
+        .recovery
+        .set_template_instance(root.join("Templates/.instances/current"));
+    fs::create_dir_all(studio.recovery.template_instance().unwrap()).unwrap();
     studio.media_transport = Some((48_000, Arc::new(MediaTransport::new(48_000))));
     let permits: Vec<_> = (0..STUDIO_MEDIA_OWNERSHIP_LIMIT)
         .filter_map(|_| studio.media_ownership.try_acquire())
@@ -816,7 +824,7 @@ fn failed_project_replacement_preserves_current_persistence_identity() {
     assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
     let saved_project = studio.project.clone();
     let saved_path = studio.project_path.clone();
-    let saved_instance = studio.template_instance.clone();
+    let saved_instance = studio.recovery.template_instance().cloned();
     let saved_dirty = studio.dirty;
     studio.perform_new_project(NewProjectTarget::Blank);
     assert_eq!(
@@ -827,7 +835,7 @@ fn failed_project_replacement_preserves_current_persistence_identity() {
         studio.project_path, saved_path,
         "failed install detached the saved path"
     );
-    assert_eq!(studio.template_instance, saved_instance);
+    assert_eq!(studio.recovery.template_instance().cloned(), saved_instance);
     assert_eq!(studio.dirty, saved_dirty);
     assert!(
         studio
@@ -856,7 +864,7 @@ fn failed_project_replacement_preserves_current_persistence_identity() {
     assert!(error.contains("audio cleanup is still running"), "{error}");
     assert_eq!(studio.project, saved_project);
     assert_eq!(studio.project_path, saved_path);
-    assert_eq!(studio.template_instance, saved_instance);
+    assert_eq!(studio.recovery.template_instance().cloned(), saved_instance);
     assert_eq!(
         instance_count(),
         before_instances,
@@ -885,14 +893,7 @@ fn a_template_refuses_to_save_when_its_media_is_missing_and_leaves_no_folder() {
     studio.history = ProjectHistory::new(&studio.project);
     let error = studio.save_as_template("Gone").unwrap_err();
     assert!(error.contains("missing"), "{error}");
-    assert!(
-        !studio
-            .templates_root
-            .as_ref()
-            .unwrap()
-            .join("Gone")
-            .exists()
-    );
+    assert!(!studio.templates.root().unwrap().join("Gone").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -996,14 +997,14 @@ fn a_foreign_lock_is_never_overwritten_or_deleted_by_this_window() {
     let stale = lock(std::process::id(), own_start + 1, "Shared", None);
     write_lock_file(&dir, &stale);
     write_autosave(&dir, &bytes_of(&studio.project), 4_000, 5).unwrap();
-    studio.refresh_sessions();
-    assert_eq!(studio.pending_sessions.len(), 1);
+    studio.recovery.refresh_sessions();
+    assert_eq!(studio.recovery.sessions().len(), 1);
     // Startup claims and a clean exit leave the offer intact.
     studio.write_own_lock();
-    studio.release_own_lock();
+    studio.recovery.release_own_lock();
     assert_eq!(read_session_lock(&dir).as_ref(), Some(&stale));
     // Recovering removes exactly that lock, and the new lock survives it.
-    let session = studio.pending_sessions[0].clone();
+    let session = studio.recovery.sessions()[0].clone();
     studio.recover_session(&session);
     assert!(lock_is_ours(&dir), "recovery leaves this window's own lock");
     assert!(dir.join("autosave-4000.rusty").is_file());
@@ -1048,7 +1049,7 @@ fn opening_a_live_session_read_only_leaves_its_lock_alone() {
             .contains("key range 80..=72")
     );
     assert!(studio.error.as_deref().unwrap().contains("unavailable"));
-    assert_eq!(studio.missing_media.len(), 1);
+    assert_eq!(studio.missing_media.files().len(), 1);
     assert!(studio.read_only.is_some(), "{:?}", studio.error);
     studio.start_save(saved.clone());
     assert!(
@@ -1057,7 +1058,7 @@ fn opening_a_live_session_read_only_leaves_its_lock_alone() {
     );
     assert_eq!(fs::read(saved).unwrap(), bytes);
     assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
-    studio.release_own_lock();
+    studio.recovery.release_own_lock();
     assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
     fs::remove_dir_all(root).unwrap();
 }
@@ -1075,7 +1076,7 @@ fn template_media_is_kept_until_a_saved_file_is_shown_independent() {
     studio.history = ProjectHistory::new(&studio.project);
     let template = studio.save_as_template("T").unwrap();
     studio.instantiate_template(&template).unwrap();
-    let instance = studio.template_instance.clone().unwrap();
+    let instance = studio.recovery.template_instance().cloned().unwrap();
     // No dialog is shown: the first save collects without asking.
     assert!(studio.must_copy_media(true));
     assert!(
@@ -1164,7 +1165,7 @@ fn a_template_project_stays_self_contained_through_repeated_saves() {
     studio.history = ProjectHistory::new(&studio.project);
     let template = studio.save_as_template("T").unwrap();
     studio.instantiate_template(&template).unwrap();
-    let instance = studio.template_instance.clone().unwrap();
+    let instance = studio.recovery.template_instance().cloned().unwrap();
     // The fixture is not decodable audio, so loading reported it.
     studio.error = None;
 
@@ -1252,15 +1253,15 @@ fn discarding_a_dead_session_stops_the_offer_but_keeps_its_autosaves() {
     let own_start = process_start_time(std::process::id()).unwrap();
     write_lock_file(&dir, &lock(std::process::id(), own_start + 1, "Gone", None));
     write_autosave(&dir, &bytes_of(&studio.project), 3_000, 5).unwrap();
-    studio.refresh_sessions();
-    assert_eq!(studio.pending_sessions.len(), 1);
-    let session = studio.pending_sessions[0].clone();
+    studio.recovery.refresh_sessions();
+    assert_eq!(studio.recovery.sessions().len(), 1);
+    let session = studio.recovery.sessions()[0].clone();
     studio.release_stale_lock(&session);
     assert!(lock_is_ours(&dir), "this window now owns the folder");
     assert!(dir.join("autosave-3000.rusty").is_file());
-    studio.release_own_lock();
+    studio.recovery.release_own_lock();
     assert!(
-        scan_sessions(&studio.autosaves_root()).is_empty(),
+        scan_sessions(&studio.recovery.autosaves_root()).is_empty(),
         "no offer next launch"
     );
     // File > Recover still lists the autosave.
@@ -1291,7 +1292,7 @@ fn drawing_the_settings_page_does_not_rescan_templates_every_frame() {
     for _ in 0..30 {
         let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
     }
-    assert_eq!(studio.template_scans, 1, "one scan for 30 frames");
+    assert_eq!(studio.templates.scans(), 1, "one scan for 30 frames");
     // Closing and reopening scans once more.
     studio.settings.open = false;
     let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
@@ -1299,7 +1300,7 @@ fn drawing_the_settings_page_does_not_rescan_templates_every_frame() {
     for _ in 0..5 {
         let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
     }
-    assert_eq!(studio.template_scans, 2);
+    assert_eq!(studio.templates.scans(), 2);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1320,7 +1321,7 @@ fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
     let mut track = Track::new(1, "A", TrackKind::Audio);
     track.clips.push(audio_clip(2, sample.clone()));
     studio.project.tracks.push(track);
-    studio.template_instance = Some(used.clone());
+    studio.recovery.set_template_instance(used.clone());
     studio.dirty = true;
     studio.write_own_lock();
 
@@ -1329,7 +1330,7 @@ fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
     // The next start offers this session once the process is gone.
     let dir = studio.autosave_dir();
     assert!(lock_is_ours(&dir), "nothing would offer the take");
-    let sessions = scan_sessions(&studio.autosaves_root());
+    let sessions = scan_sessions(&studio.recovery.autosaves_root());
     assert!(
         sessions.is_empty(),
         "our own live session is not offered to us"
@@ -1337,7 +1338,7 @@ fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
     let mut lock = read_session_lock(&dir).unwrap();
     lock.pid = u32::MAX;
     fs::write(dir.join("session.lock"), lock.to_json().to_string()).unwrap();
-    let sessions = scan_sessions(&studio.autosaves_root());
+    let sessions = scan_sessions(&studio.recovery.autosaves_root());
     assert_eq!(sessions.len(), 1);
     assert!(sessions[0].newest.is_some());
 
@@ -1353,7 +1354,7 @@ fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
     assert!(sample.exists(), "the autosave still plays this file");
     assert!(!unused.exists());
     // Once its last autosave is gone the folder goes too.
-    fs::remove_dir_all(next.autosaves_root()).unwrap();
+    fs::remove_dir_all(next.recovery.autosaves_root()).unwrap();
     next.sweep_template_instances();
     assert!(!used.exists());
     let _ = fs::remove_dir_all(&root);
@@ -1372,7 +1373,7 @@ fn the_sweep_keeps_media_a_pending_recovery_still_needs() {
     studio.history = ProjectHistory::new(&studio.project);
     let template = studio.save_as_template("R").unwrap();
     studio.instantiate_template(&template).unwrap();
-    let instance = studio.template_instance.clone().unwrap();
+    let instance = studio.recovery.template_instance().cloned().unwrap();
     let unreferenced = root.join("Templates/.instances/Other-4294967295-1");
     fs::create_dir_all(unreferenced.join("media")).unwrap();
     // The window crashed: its autosave names the instance media.
@@ -1443,7 +1444,7 @@ fn replacing_a_template_project_while_a_save_runs_defers_the_cleanup() {
     studio.history = ProjectHistory::new(&studio.project);
     let template = studio.save_as_template("D").unwrap();
     studio.instantiate_template(&template).unwrap();
-    let instance = studio.template_instance.clone().unwrap();
+    let instance = studio.recovery.template_instance().cloned().unwrap();
     // A save is running: install another project now.
     let (_tx, rx) = autosave_mpsc::channel();
     studio.save_job = Some(SaveJob {
@@ -1457,7 +1458,7 @@ fn replacing_a_template_project_while_a_save_runs_defers_the_cleanup() {
         instance.join("media/a.wav").is_file(),
         "not deleted mid-save"
     );
-    assert_eq!(studio.deferred_instance_cleanup.len(), 1);
+    assert_eq!(studio.recovery.deferred_instance_cleanup().len(), 1);
     studio.save_job = None;
     studio.flush_deferred_instance_cleanup();
     assert!(!instance.exists(), "removed once the save is over");

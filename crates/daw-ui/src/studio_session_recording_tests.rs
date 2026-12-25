@@ -15,6 +15,177 @@ fn slot_studio(kind: TrackKind) -> Studio {
     studio
 }
 
+#[test]
+fn session_creation_and_step_strokes_keep_pending_text_separate() {
+    for create_scene in [false, true] {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track = studio.selected_track.unwrap();
+        studio.view = View::Session;
+        let scene = studio.project.session.as_ref().unwrap().scenes[0];
+        if create_scene {
+            studio.session_append_midi(track, scene);
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        let original = studio.project.clone();
+        studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .name
+            .push_str(" editing");
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+
+        if create_scene {
+            studio.append_session_scene();
+        } else {
+            studio.session_append_midi(track, scene);
+        }
+        let clip = studio.selected_clip.unwrap();
+        let created = studio.project.clone();
+        assert!(studio.history.pending.is_some());
+        assert_eq!(studio.history.undo_len(), 1);
+
+        let draw = |studio: &mut Studio, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.drum_sequencer(ui);
+                    });
+                },
+            );
+        };
+        draw(&mut studio, vec![]);
+        let geometry = studio.step_ui.geometry;
+        let mut events = Vec::new();
+        for cell in [geometry.cell_center(0, 0), geometry.cell_center(0, 1)] {
+            events.push(egui::Event::PointerMoved(cell));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos: cell,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        draw(&mut studio, events);
+        let final_project = studio.project.clone();
+        assert!(studio.history.pending.is_some());
+        assert_eq!(studio.history.undo_len(), 3);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.history.undo_len(), 4);
+
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.id == track)
+                .unwrap()
+                .name,
+            original.tracks.iter().find(|t| t.id == track).unwrap().name
+        );
+        for expected in [1, 0] {
+            studio.history.undo(&mut studio.project, selection.clone());
+            let current = studio
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.id == track)
+                .unwrap()
+                .session_slots
+                .values()
+                .find(|c| c.id == clip)
+                .unwrap();
+            let ClipKind::Midi(midi) = &current.kind else {
+                panic!("expected MIDI")
+            };
+            assert_eq!(midi.notes.len(), expected);
+        }
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(studio.project, original);
+
+        studio.history.redo(&mut studio.project, selection.clone());
+        let mut expected = created.clone();
+        expected.track_mut(track).unwrap().name = original
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(studio.project, expected);
+        for expected in [1, 2] {
+            studio.history.redo(&mut studio.project, selection.clone());
+            let current = studio
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.id == track)
+                .unwrap()
+                .session_slots
+                .values()
+                .find(|c| c.id == clip)
+                .unwrap();
+            let ClipKind::Midi(midi) = &current.kind else {
+                panic!("expected MIDI")
+            };
+            assert_eq!(midi.notes.len(), expected);
+        }
+        studio.history.redo(&mut studio.project, selection);
+        assert_eq!(studio.project, final_project);
+    }
+}
+
+#[test]
+fn nested_session_creation_is_one_edit_and_rejected_slot_is_not_an_edit() {
+    let mut studio = slot_studio(TrackKind::Midi);
+    let initial = studio.project.clone();
+    studio.begin_structural_edit();
+    studio.append_session_scene();
+    let scene = *studio
+        .project
+        .session
+        .as_ref()
+        .unwrap()
+        .scenes
+        .last()
+        .unwrap();
+    studio.session_append_midi(1, scene);
+    let created = studio.project.clone();
+    let selected = studio.selected_clip;
+    studio.finish_structural_edit();
+    // With no other gesture pending, the frame's observation records it.
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio.session_append_midi(1, scene);
+    assert_eq!(studio.history.undo_len(), 1);
+    assert_eq!(studio.project, created);
+    assert_eq!(studio.selected_clip, selected);
+
+    let selection = studio.editor_selection();
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, initial);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, created);
+}
+
 /// Unique per test, removed on drop so a failing assertion cleans up too.
 struct ScratchDir {
     path: PathBuf,

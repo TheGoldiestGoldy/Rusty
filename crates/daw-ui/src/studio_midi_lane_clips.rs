@@ -445,6 +445,7 @@ impl Studio {
         else {
             return false;
         };
+        self.begin_structural_edit();
         let id = self.next_id;
         self.next_id += 1;
         let clip = Clip {
@@ -478,6 +479,7 @@ impl Studio {
         );
         self.status = format!("new midi clip · bar {}", bar + 1);
         self.reveal_created_midi_clip(id);
+        self.finish_structural_edit();
         true
     }
 
@@ -571,7 +573,7 @@ impl Studio {
         }
         // A new clip gets a fresh view centered on C4 and the start of the clip.
         self.piano_scroll_clip = None;
-        self.pending_piano_scroll = Some(0.0);
+        self.piano_view.pending_scroll = Some(0.0);
     }
 
     /// Ctrl+I at the playhead on the selected MIDI track. Returns the lane
@@ -584,10 +586,10 @@ impl Studio {
             || self.settings.open
             || self.show_devices
             || self.piano_tool_dialog.is_some()
-            || self.template_ui.is_some()
-            || self.show_sessions
-            || self.recover_list.is_some()
-            || self.show_missing_media
+            || self.templates.dialog_open()
+            || self.recovery.sessions_open()
+            || self.recovery.recover_list().is_some()
+            || self.missing_media.is_open()
             || self.track_rename.is_some()
             || self.marker_rename.is_some()
             || self.computer_key_remap.is_some()

@@ -286,7 +286,7 @@ impl Studio {
         let state = instrument.sampler.get_or_insert_with(SamplerState::default);
         edit(state);
         let params = daw_engine::SamplerParams::from_state(state);
-        if let Some(handle) = self.sampler_handles.get(&(track_id, instrument.uid)) {
+        if let Some(handle) = self.instrument_handles.sampler(&(track_id, instrument.uid)) {
             handle.set_params(params);
         }
         self.dirty = true;
@@ -340,7 +340,7 @@ impl Studio {
     }
 
     fn sampler_swap_lock(&self, track: u64) -> Option<&'static str> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             Some("finish the take before swapping instruments")
         } else if self.arrangement_frozen_track(track) {
             Some("unfreeze the track in arrangement to edit the sampler")
@@ -667,7 +667,7 @@ impl Studio {
         let content_rect = ui.ctx().content_rect();
         let playhead = self
             .instrument_key(track_id)
-            .and_then(|key| self.sampler_handles.get(&key))
+            .and_then(|key| self.instrument_handles.sampler(&key))
             .and_then(|handle| handle.playhead());
         if playhead.is_some() || self.driver.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));

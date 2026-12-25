@@ -205,7 +205,9 @@ fn wait_test_prep_gate(
         return;
     }
     waiting.store(true, std::sync::atomic::Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The test opens the gate. This limit only ends a forgotten wait, so it is
+    // far above the time a busy computer needs to reach that point.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !state.1 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -220,7 +222,7 @@ fn wait_test_prep_gate(
 }
 
 #[cfg(test)]
-fn wait_test_media_prep_gate(path: &Path) {
+pub(super) fn wait_test_media_prep_gate(path: &Path) {
     wait_test_prep_gate(&TEST_MEDIA_PREP_GATE, path, &TEST_MEDIA_PREP_WAITING);
 }
 
@@ -287,6 +289,16 @@ pub(super) struct LiveMediaSnapshot {
     pub(super) loop_start: Option<u64>,
     pub(super) tempo_map: daw_core::TempoMap,
     other_rate_assets: Vec<Arc<AudioAsset>>,
+}
+
+impl LiveMediaSnapshot {
+    /// Leave out files already known not to decode.
+    fn skip(&mut self, failed: &HashMap<PathBuf, String>) {
+        self.unresolved_clips
+            .retain(|path, _| !failed.contains_key(path));
+        self.unresolved_frozen
+            .retain(|(path, _)| !failed.contains_key(path));
+    }
 }
 
 pub(super) struct PreparedLiveMediaWork {
@@ -1378,7 +1390,8 @@ impl Studio {
             "audio cleanup is still running; wait and retry playback.".to_string()
         })?;
         let tempo_map = self.project.tempo_map.clone();
-        let snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
+        let mut snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
+        snapshot.skip(&self.plugin_starts.decode.failed);
         let work = Self::prepare_live_media_work(snapshot)?;
         Ok(self.apply_prepared_live_media(work, ownership))
     }
@@ -1418,7 +1431,7 @@ impl Studio {
     pub(super) fn settings_media(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "media", None);
         ui.add_space(4.0);
-        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let recording = self.audio_take_present() || self.midi_take_present();
         let active = self.media_loader.streaming_enabled();
         // Long files stream automatically; only an explicit older
         // preference or a troubleshooting override can change that. Neither

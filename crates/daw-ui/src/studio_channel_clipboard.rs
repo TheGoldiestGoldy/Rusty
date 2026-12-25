@@ -184,32 +184,9 @@ impl Studio {
         self.status = format!("{name}: channel");
     }
 
-    /// The track as it is now, with the running plug-ins' latest state.
-    /// The source keeps its saved state, so copying is not a project edit.
-    fn channel_snapshot(&mut self, id: u64) -> Option<Track> {
-        let saved = self
-            .project
-            .tracks
-            .iter()
-            .find(|track| track.id == id)?
-            .live_inserts
-            .clone();
-        self.capture_live_plugin_states(Some(id));
-        let track = self
-            .project
-            .tracks
-            .iter()
-            .find(|track| track.id == id)?
-            .clone();
-        if let Some(source) = self.project.track_mut(id) {
-            source.live_inserts = saved;
-        }
-        Some(track)
-    }
-
     pub(super) fn copy_channel(&mut self, id: u64) {
         self.edit_focus = EditFocus::Channel;
-        let Some(track) = self.channel_snapshot(id) else {
+        let Some(track) = self.track_with_running_states(id) else {
             return;
         };
         self.status = format!(
@@ -221,7 +198,7 @@ impl Studio {
 
     pub(super) fn duplicate_channel(&mut self, id: u64) {
         self.edit_focus = EditFocus::Channel;
-        let Some(source) = self.channel_snapshot(id) else {
+        let Some(source) = self.track_with_running_states(id) else {
             return;
         };
         if !self.can_add_channel(&source) {
@@ -263,7 +240,7 @@ impl Studio {
     }
 
     fn can_add_channel(&mut self, source: &Track) -> bool {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before adding channels".into();
             return false;
         }

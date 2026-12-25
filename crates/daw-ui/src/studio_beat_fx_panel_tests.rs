@@ -564,7 +564,7 @@ fn modulation_face_reduced_motion_and_timeout_stop_idle_repaints() {
 
 #[test]
 fn modulation_face_stage_paint_budget_is_measured() {
-    use std::time::Instant;
+    use crate::studio::test_cpu::thread_cpu_time;
     let ctx = eg_test_context();
     let mut worst = 0.0_f64;
     for kind in [
@@ -593,7 +593,7 @@ fn modulation_face_stage_paint_budget_is_measured() {
                                     Pos2::new(8.0, 8.0),
                                     Vec2::new(328.0, 108.0),
                                 );
-                                let begin = Instant::now();
+                                let begin = thread_cpu_time();
                                 modulation_face::paint_stage(
                                     ui.painter(),
                                     rect,
@@ -604,7 +604,7 @@ fn modulation_face_stage_paint_budget_is_measured() {
                                     true,
                                     0.0,
                                 );
-                                start.set(begin.elapsed());
+                                start.set(thread_cpu_time() - begin);
                             });
                     },
                 );

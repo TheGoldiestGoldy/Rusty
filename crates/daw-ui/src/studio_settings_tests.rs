@@ -38,6 +38,25 @@ fn search_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     }
 }
 
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn opening_audio_settings_leaves_server_managed_pipewire_unchanged() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::PipeWire;
+    studio.pipewire.fixed_quantum = false;
+    studio.settings.open = true;
+    studio.settings.section = SettingsSection::Audio;
+    let dir = temp_config("pipewire-auto");
+    studio.settings.config_dir = Some(dir.clone());
+    let generation = studio.audio_reconfig_generation;
+    search_frame(&ctx, &mut studio, vec![]);
+    search_frame(&ctx, &mut studio, vec![]);
+    assert!(!studio.pipewire.fixed_quantum);
+    assert_eq!(studio.audio_reconfig_generation, generation);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn help_keys_focus_search_and_enter_jumps_to_buffer() {
     for (key, modifiers) in [
@@ -192,12 +211,18 @@ fn user_plugin_folder_is_added_persisted_and_scanned() {
     studio.add_plugin_folder(folder.clone());
     assert!(
         studio
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .contains(&folder.join("Vendor/Mine.clap")),
         "{:?}",
-        studio.plugin_paths
+        studio.plugin_catalog.paths()
     );
-    assert!(studio.plugin_paths.contains(&folder.join("Other.vst3")));
+    assert!(
+        studio
+            .plugin_catalog
+            .paths()
+            .contains(&folder.join("Other.vst3"))
+    );
     let roots = plugin_scan_roots(&studio.settings.plugin_folders);
     assert!(roots.iter().any(|root| root.user && root.path == folder));
     assert!(roots.iter().any(|root| !root.user), "built-in folders stay");
@@ -208,14 +233,20 @@ fn user_plugin_folder_is_added_persisted_and_scanned() {
     fresh.sample_roots.clear();
     fresh.settings = reloaded;
     fresh.refresh_library();
-    assert!(fresh.plugin_paths.contains(&folder.join("Other.vst3")));
+    assert!(
+        fresh
+            .plugin_catalog
+            .paths()
+            .contains(&folder.join("Other.vst3"))
+    );
     // Adding it twice keeps one entry; removing stops scanning it.
     fresh.add_plugin_folder(folder.clone());
     assert_eq!(fresh.settings.plugin_folders.len(), 1);
     fresh.remove_plugin_folder(&folder);
     assert!(
         !fresh
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .iter()
             .any(|path| path.starts_with(&folder))
     );
@@ -420,4 +451,89 @@ fn existing_tutorial_marker_is_left_alone_by_settings() {
     let _ = context.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
     assert_eq!(fs::read(config.join("tutorial-seen")).unwrap(), b"1");
     fs::remove_dir_all(config).unwrap();
+}
+
+fn latency_stream_info(negotiated: Option<u32>) -> daw_engine::driver::DriverInfo {
+    use daw_engine::driver::BufferSelection;
+    daw_engine::driver::DriverInfo {
+        backend: "Alsa".into(),
+        device: "test".into(),
+        device_id: "alsa:test".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        physical_output_channels: 2,
+        requested_fixed_buffer_frames: Some(128),
+        buffer_selection: BufferSelection::Fixed,
+        negotiated_buffer_frames: negotiated,
+        jack_buffer_frames_at_open: None,
+        jack_route: None,
+        rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+        render_workers: 0,
+    }
+}
+
+#[test]
+fn stream_status_labels_prediction_not_round_trip() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .predicted_playback_delay_us
+        .store(8100, Ordering::Relaxed);
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(256, Ordering::Relaxed);
+    telemetry
+        .health
+        .callback_frames_min
+        .store(128, Ordering::Relaxed);
+    telemetry
+        .health
+        .callback_frames_max
+        .store(256, Ordering::Relaxed);
+    telemetry.health.backend_xruns.store(3, Ordering::Relaxed);
+    telemetry.health.timing_gaps.store(4, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 32, false);
+    assert!(line.contains("PREDICTED OUTPUT 8.1 MS"), "{line}");
+    assert!(line.contains("set 32, asked 128"), "{line}");
+    assert!(line.contains("backend 256"), "{line}");
+    assert!(line.contains("callback 128-256"), "{line}");
+    assert!(line.contains("XRUN 3 · GAPS 4"), "{line}");
+}
+
+#[test]
+fn stream_status_distinguishes_callback_backend_and_saved_blocks() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(512, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, false);
+    assert!(line.contains("CALLBACK BLOCK 10.7 MS"), "{line}");
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(0, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, false);
+    assert!(line.contains("BACKEND BUFFER 5.3 MS"), "{line}");
+    let line = stream_status_metrics(&latency_stream_info(None), &telemetry, 128, false);
+    assert!(line.contains("SET BUFFER 2.7 MS"), "{line}");
+}
+
+#[test]
+fn stream_status_does_not_present_stale_prediction_as_live() {
+    let telemetry = EngineTelemetry::default();
+    telemetry
+        .predicted_playback_delay_us
+        .store(8100, Ordering::Relaxed);
+    telemetry
+        .health
+        .last_buffer_frames
+        .store(256, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, true);
+    assert!(line.contains("LAST PREDICTED OUTPUT 8.1 MS"), "{line}");
+    telemetry
+        .predicted_playback_delay_us
+        .store(0, Ordering::Relaxed);
+    let line = stream_status_metrics(&latency_stream_info(Some(256)), &telemetry, 128, true);
+    assert!(line.contains("LAST CALLBACK BLOCK 5.3 MS"), "{line}");
 }

@@ -74,7 +74,7 @@ impl Studio {
     /// Put `kind` with factory preset `preset` on the selected MIDI track, or
     /// on a new MIDI track when none is selected.
     pub(super) fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing instruments".into();
             return;
         }
@@ -139,10 +139,8 @@ impl Studio {
         self.presets
             .current
             .remove(&(track_id, daw_core::INSTRUMENT_DEVICE));
-        self.native_handles
-            .entry((track_id, instrument.uid))
-            .or_insert_with(|| NativeParamStore::new(values))
-            .set_values(values);
+        self.instrument_handles
+            .publish_native((track_id, instrument.uid), values);
         self.dirty = true;
     }
 
@@ -160,7 +158,7 @@ impl Studio {
         visible: &mut Vec<(String, LibraryItem)>,
     ) {
         let query = query.to_lowercase();
-        let idle = self.recorder.is_none() && self.midi_take.is_none();
+        let idle = !self.audio_take_present() && !self.midi_take_present();
         for kind in BuiltinKind::ALL {
             let Some(device) = daw_core::native_device(kind.bank()) else {
                 continue;
@@ -691,7 +689,13 @@ mod native_device_tests {
         values[4] = 0.111;
         studio.set_native_values(id, &values, None);
         assert!(
-            (studio.native_handles[&studio.instrument_key(id).unwrap()].get(4) - 0.111).abs()
+            (studio
+                .instrument_handles
+                .native(&studio.instrument_key(id).unwrap())
+                .unwrap()
+                .get(4)
+                - 0.111)
+                .abs()
                 < 1.0e-6
         );
         let json = serde_json::to_string(&studio.project).unwrap();

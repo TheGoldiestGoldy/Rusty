@@ -55,13 +55,48 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
     wav.finalize().map_err(|e| e.to_string())
 }
 
+/// The files one offline render creates. A `None` is not ours to remove.
+struct RenderFiles {
+    request: Option<PathBuf>,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+impl Drop for RenderFiles {
+    fn drop(&mut self) {
+        for path in [&self.request, &self.input, &self.output]
+            .into_iter()
+            .flatten()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// The body of the render worker. The files are cleared before the answer is
+/// sent, and also before the channel closes if `work` panics.
+fn run_render_job(
+    files: RenderFiles,
+    tx: mpsc::Sender<Result<PathBuf, String>>,
+    work: impl FnOnce() -> Result<PathBuf, String>,
+) {
+    // A local, so that it is dropped before the `tx` parameter.
+    let mut files = files;
+    let result = work();
+    if result.is_ok() {
+        files.output = None;
+    }
+    drop(files);
+    let _ = tx.send(result);
+}
+
 impl Studio {
-    fn plugin_render_start(&mut self) {
-        if self.plugin_job.is_some() {
+    pub(super) fn plugin_render_start(&mut self) {
+        if self.plugin_catalog.rendering() {
             self.status = "a plugin render is already running".into();
             return;
         }
-        let Some(plugin) = self.plugin_selected.clone() else {
+        let Some(plugin) = self.plugin_catalog.selected().cloned() else {
             self.error = Some("select a native linux clap, vst2 or vst3 plugin first".into());
             return;
         };
@@ -71,13 +106,13 @@ impl Studio {
         }
         let is_vst3 = plugin.extension().is_some_and(|e| e == "vst3");
         let is_clap = plugin.extension().is_some_and(|e| e == "clap");
-        if is_clap && self.selected_class_id.is_none() {
+        if is_clap && self.plugin_catalog.class_id().is_none() {
             self.error = Some("choose a clap plugin class from the scan list first".into());
             return;
         }
         let is_vst2 = plugin.extension().is_some_and(|e| e == "so");
         let is_lv2 = plugin.extension().is_some_and(|e| e == "lv2");
-        if is_lv2 && self.selected_class_id.is_none() {
+        if is_lv2 && self.plugin_catalog.class_id().is_none() {
             self.error = Some("choose an lv2 plug-in from the scan list first".into());
             return;
         }
@@ -200,6 +235,12 @@ impl Studio {
                 )
             }
         };
+        // From here every way out, this function's or the worker's, clears them.
+        let files = RenderFiles {
+            request: matches!(clip.kind, ClipKind::Midi(_)).then(|| request.clone()),
+            input: prepared_audio.is_some().then(|| input.clone()),
+            output: (!out.exists()).then(|| out.clone()),
+        };
         let worker = match crate::plugin_worker_path() {
             Ok(worker) => worker,
             Err(error) => {
@@ -215,21 +256,23 @@ impl Studio {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.plugin_job = Some(rx);
+        self.plugin_catalog.render_started(rx);
         self.status = format!(
             "rendering selected clip with {} (separate plug-in worker)…",
             plugin.file_name().unwrap_or_default().to_string_lossy()
         );
         self.error = None;
-        let selected_clap_class = self.selected_class_id.clone();
-        std::thread::spawn(move || {
+        let selected_clap_class = self.plugin_catalog.class_id().cloned();
+        let limited = plugin_limits_on();
+        let work = move || {
             let prepared = prepared_audio
                 .as_ref()
                 .map_or(Ok(()), |clip| write_audio_clip_input(&input, clip));
-            let result = match prepared {
+            match prepared {
                 Err(error) => Err(error),
                 Ok(()) => {
                     let mut command = std::process::Command::new("timeout");
+                    limit_plugin_worker(&mut command, limited);
                     command
                         .arg("-k")
                         .arg("3s")
@@ -259,22 +302,13 @@ impl Studio {
                         Err(e) => Err(format!("launch plug-in worker: {e}")),
                     }
                 }
-            };
-            let _ = fs::remove_file(&request);
-            if prepared_audio.is_some() {
-                let _ = fs::remove_file(&input);
             }
-            if result.is_err() {
-                let _ = fs::remove_file(out);
-            }
-            let _ = tx.send(result);
-        });
+        };
+        std::thread::spawn(move || run_render_job(files, tx, work));
     }
 
     pub(super) fn poll_plugin_job(&mut self) {
-        let done = self.plugin_job.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(result) = done {
-            self.plugin_job = None;
+        if let Some(result) = self.plugin_catalog.take_finished_render() {
             match result {
                 Ok(path) => {
                     self.status = format!("plug-in audio render complete: {}", path.display());
@@ -294,7 +328,6 @@ impl Studio {
         &self,
         ui: &mut egui::Ui,
         id: u64,
-        slot: usize,
         saved: &ClapLiveInsert,
         instrument: bool,
     ) {
@@ -305,7 +338,7 @@ impl Studio {
             ui.weak("bypassed");
         } else if !saved.bundle.exists() {
             ui.colored_label(SUNSET, "assigned bundle missing");
-        } else if let Some(error) = self.live_plugin_errors.get(&(id, slot)) {
+        } else if let Some(error) = self.live_plugin_errors.get(&(id, saved.uid)) {
             ui.colored_label(SUNSET, "plug-in activation failed")
                 .help("ERROR", error);
         } else if self.driver.is_none() {
@@ -314,7 +347,7 @@ impl Studio {
             let runtimes: Vec<&LivePluginRuntime> = self
                 .live_plugin_runtimes
                 .values()
-                .filter(|runtime| runtime.track == id && runtime.slot == slot)
+                .filter(|runtime| runtime.serves(id, saved))
                 .collect();
             if runtimes.is_empty() {
                 ui.weak("assigned · worker is idle");
@@ -392,8 +425,8 @@ impl Studio {
         egui::ComboBox::from_id_salt("plugin_render_select")
             .width(330.0)
             .selected_text(
-                self.plugin_selected
-                    .as_ref()
+                self.plugin_catalog
+                    .selected()
                     .and_then(|p| p.file_name())
                     .map_or_else(
                         || "Choose native CLAP / VST…".into(),
@@ -409,7 +442,7 @@ impl Studio {
                         .to_string_lossy()
                         .to_string();
                     if ui
-                        .selectable_label(self.plugin_selected.as_ref() == Some(plugin), label)
+                        .selectable_label(self.plugin_catalog.selected() == Some(plugin), label)
                         .clicked()
                     {
                         choice = Some(plugin.clone());
@@ -422,18 +455,18 @@ impl Studio {
             self.select_plugin_bundle(path);
         }
         let format = self
-            .plugin_selected
-            .as_ref()
+            .plugin_catalog
+            .selected()
             .and_then(|p| p.extension()?.to_str());
         let is_clap = format == Some("clap");
         let is_vst3 = format == Some("vst3");
         let is_lv2 = format == Some("lv2");
-        let previous_class = self.selected_class_id.clone();
+        let previous_class = self.plugin_catalog.class_id().cloned();
         if is_clap || is_vst3 || is_lv2 {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        self.plugin_scan_job.is_none(),
+                        !self.plugin_catalog.scanning(),
                         egui::Button::new("inspect classes"),
                     )
                     .help("INSPECT", "read the plug-in's classes in a safe process.")
@@ -441,23 +474,21 @@ impl Studio {
                 {
                     self.inspect_plugin_bundle();
                 }
-                if self.plugin_scan_job.is_some() {
+                if self.plugin_catalog.scanning() {
                     ui.spinner();
                     ui.label("inspecting plug-in…");
                 }
-                if !self.plugin_classes.is_empty() {
-                    let selected = self
-                        .plugin_classes
-                        .iter()
-                        .find(|c| Some(&c.id) == self.selected_class_id.as_ref());
+                if !self.plugin_catalog.classes().is_empty() {
+                    let selected = self.plugin_catalog.selected_class().cloned();
                     if is_clap || is_lv2 {
                         egui::ComboBox::from_id_salt("rustie_clap_class")
-                            .selected_text(selected.map_or("select class", |c| &c.name))
+                            .selected_text(selected.as_ref().map_or("select class", |c| &c.name))
                             .show_ui(ui, |ui| {
                                 eg_menu_body(ui);
-                                for class in &self.plugin_classes {
+                                let (classes, choice) = self.plugin_catalog.class_choice();
+                                for class in classes {
                                     ui.selectable_value(
-                                        &mut self.selected_class_id,
+                                        choice,
                                         Some(class.id.clone()),
                                         &class.name,
                                     );
@@ -468,14 +499,10 @@ impl Studio {
                     }
                 }
             });
-            if previous_class != self.selected_class_id {
+            if previous_class.as_ref() != self.plugin_catalog.class_id() {
                 self.select_compatible_track_for_plugin();
             }
-            if let Some(class) = self
-                .plugin_classes
-                .iter()
-                .find(|c| Some(&c.id) == self.selected_class_id.as_ref())
-            {
+            if let Some(class) = self.plugin_catalog.selected_class() {
                 let details = [class.vendor.as_str(), class.category.as_str()]
                     .into_iter()
                     .filter(|field| !field.is_empty())
@@ -483,15 +510,15 @@ impl Studio {
                     .join("  ·  ");
                 ui.label(details).help("CLASS", &class.id);
             }
-            if let Some(error) = &self.plugin_scan_error {
+            if let Some(error) = self.plugin_catalog.scan_error() {
                 ui.colored_label(SUNSET, error);
             }
         }
-        let bundle_exists = self.plugin_selected.as_ref().is_some_and(|p| p.exists());
+        let bundle_exists = self.plugin_catalog.selected().is_some_and(|p| p.exists());
         let can_render = bundle_exists
-            && (!is_clap || self.selected_class_id.is_some())
-            && (!is_lv2 || self.selected_class_id.is_some())
-            && self.plugin_job.is_none()
+            && (!is_clap || self.plugin_catalog.class_id().is_some())
+            && (!is_lv2 || self.plugin_catalog.class_id().is_some())
+            && !self.plugin_catalog.rendering()
             && self.selected_clip_pair().is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(can_render,
@@ -501,7 +528,7 @@ impl Studio {
                 .clicked() {
                 self.plugin_render_start();
             }
-            if self.plugin_job.is_some() { ui.spinner(); ui.label("processing…"); }
+            if self.plugin_catalog.rendering() { ui.spinner(); ui.label("processing…"); }
         });
 
         ui.separator();
@@ -539,10 +566,7 @@ impl Studio {
         let saved = target_track
             .zip(saved_slot)
             .map(|(track, index)| &track.live_inserts[index]);
-        let selected_class = self
-            .plugin_classes
-            .iter()
-            .find(|class| Some(&class.id) == self.selected_class_id.as_ref());
+        let selected_class = self.plugin_catalog.selected_class();
         let class_fits = target_track
             .zip(selected_class)
             .is_some_and(|(track, class)| {
@@ -552,8 +576,8 @@ impl Studio {
             ui.weak("select a track compatible with this plug-in class.");
         }
         let same_insert = saved.is_some_and(|insert| {
-            Some(&insert.bundle) == self.plugin_selected.as_ref()
-                && (is_vst3 || Some(&insert.class_id) == self.selected_class_id.as_ref())
+            Some(&insert.bundle) == self.plugin_catalog.selected()
+                && (is_vst3 || Some(&insert.class_id) == self.plugin_catalog.class_id())
         });
         let can_change = self.plugin_graph_editable();
         let mut live_action: Option<&'static str> = None;
@@ -608,7 +632,7 @@ impl Studio {
                     live_action = Some("toggle");
                 }
                 let instrument = target_track.and_then(Track::live_instrument_index) == saved_slot;
-                self.live_insert_status(ui, id, saved_slot.unwrap_or(0), saved, instrument);
+                self.live_insert_status(ui, id, saved, instrument);
                 ui.small(if saved.state.is_some() {
                     "project contains native state"
                 } else {
@@ -624,9 +648,10 @@ impl Studio {
         });
         match (live_action, track_id) {
             (Some("attach"), Some(id)) => {
-                if let (Some(bundle), Some(class)) =
-                    (self.plugin_selected.clone(), selected_class.cloned())
-                {
+                if let (Some(bundle), Some(class)) = (
+                    self.plugin_catalog.selected().cloned(),
+                    selected_class.cloned(),
+                ) {
                     self.insert_plugin_class(PluginInsertTarget::on_track(id), bundle, &class);
                 }
             }
@@ -699,3 +724,7 @@ mod plugin_input_tests {
         let _ = fs::remove_file(file);
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_render_tests.rs"]
+mod plugin_render_tests;

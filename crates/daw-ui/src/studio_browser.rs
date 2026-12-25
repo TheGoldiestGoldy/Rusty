@@ -117,7 +117,7 @@ fn skip_hidden_row(ui: &mut egui::Ui) -> bool {
 
 impl Studio {
     pub(super) fn refresh_library(&mut self) {
-        self.boot_plugin_catalog = None;
+        self.plugin_catalog.cancel_boot_scan();
         self.rescan_library();
         self.refresh_trusted_plugin_folders();
         self.install_plugin_scan(scan_plugin_roots(&plugin_scan_roots(
@@ -471,7 +471,7 @@ impl Studio {
                                     continue;
                                 }
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let idle = !self.audio_take_present() && !self.midi_take_present();
                                 let row = eg_list_row(ui, EgGlyph::Keys, &marked_name(&self.library.marks, &id, device.name), "DRAG", is_selected, idle)
                                     .on_hover_text(format!("{} select it, then drag it onto a midi track or empty space to load it.", device.summary))
                                     .on_disabled_hover_text("finish the active take to change instruments.");
@@ -549,7 +549,7 @@ impl Studio {
                             for kind in matching {
                                 let id = format!("midi-fx:{}", kind.label());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let idle = !self.audio_take_present() && !self.midi_take_present();
                                 let row = eg_list_row(ui, EgGlyph::Dots, &marked_name(&self.library.marks, &id, kind.label()), "DRAG", is_selected, idle)
                                     .help(kind.label(), "midi processor. drag it before a midi instrument.")
                                     .on_disabled_hover_text("finish the active take to add midi effects.");
@@ -607,7 +607,7 @@ impl Studio {
                                     .font(eg_ui(11.0)).color(EG_ASH));
                             }
                             if self.visible_plugin_paths().next().is_none() {
-                                if self.plugin_paths.is_empty() {
+                                if self.plugin_catalog.paths().is_empty() {
                                     eg_empty_state(ui, EgGlyph::Plug, "no clap, vst3 or lv2 plug-ins found. install some, then rescan.", None);
                                 } else {
                                     eg_empty_state(ui, EgGlyph::Plug, "every found plug-in is hidden. show them in plug-ins > manager.", None);

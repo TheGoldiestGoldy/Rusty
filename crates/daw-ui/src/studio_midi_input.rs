@@ -4138,12 +4138,12 @@ impl Studio {
                         self.seek_to_frame(0);
                     }
                     if !self.playing {
-                        self.start_playback();
+                        self.start_playback_for_clock();
                     }
                     self.clock_transport_running = self.playing;
                 }
                 ClockMessage::Stop => {
-                    if self.playing {
+                    if self.playing || self.transport_waits_for_plugins() {
                         self.pause_playback();
                     }
                     self.clock_transport_running = false;
@@ -4574,13 +4574,13 @@ impl Studio {
                 "settings-midi-map",
                 Vec2::new(104.0, 28.0),
                 "MAPPINGS",
-                self.midi_mappings_panel,
+                self.midi_map.panel_open(),
                 EgKeyStyle::Toggle,
             )
             .help("MAPPINGS", "show the mapping list and the learn targets.")
             .clicked()
             {
-                self.midi_mappings_panel = !self.midi_mappings_panel;
+                self.midi_map.toggle_panel();
             }
             if eg_key(
                 ui,
@@ -4596,7 +4596,7 @@ impl Studio {
             )
             .clicked()
             {
-                self.midi_arm_target(MidiLearnArm {
+                self.midi_map.arm(MidiLearnArm {
                     target: MidiTarget::Param(AutomationTarget::Volume),
                     edit: None,
                     global: false,
@@ -4622,7 +4622,7 @@ impl Studio {
                     .selected_track
                     .and_then(|id| self.midi_first_device_target(id))
                 {
-                    self.midi_arm_target(MidiLearnArm {
+                    self.midi_map.arm(MidiLearnArm {
                         target: MidiTarget::Param(target),
                         edit: None,
                         global: false,
@@ -4637,7 +4637,7 @@ impl Studio {
                 eg_menu_body(ui);
                 for action in TransportAction::TRANSPORT {
                     if ui.button(action.label()).clicked() {
-                        self.midi_arm_target(MidiLearnArm {
+                        self.midi_map.arm(MidiLearnArm {
                             target: MidiTarget::Transport(action),
                             edit: None,
                             global: false,
@@ -4654,7 +4654,7 @@ impl Studio {
             );
         });
         let mut resolved = None;
-        if let Some(conflict) = &self.midi_learn_conflict {
+        if let Some(conflict) = self.midi_map.conflict() {
             ui.colored_label(
                 EG_AMBER,
                 format!(
@@ -4696,8 +4696,8 @@ impl Studio {
         }
         if let Some(choice) = resolved {
             self.midi_resolve_conflict(choice);
-        } else if let Some(confirmed) = &self.midi_learn_confirmed
-            && self.midi_learn.is_none()
+        } else if let Some(confirmed) = self.midi_map.confirmed()
+            && self.midi_map.armed().is_none()
         {
             ui.label(
                 egui::RichText::new(format!("learned · {confirmed}"))
@@ -4705,7 +4705,7 @@ impl Studio {
                     .color(EG_EMBER),
             );
         }
-        if let Some(arm) = self.midi_learn.clone() {
+        if let Some(arm) = self.midi_map.armed().cloned() {
             ui.horizontal_wrapped(|ui| {
                 let label = match arm.target {
                     MidiTarget::Transport(action) => action.label(),
@@ -4717,7 +4717,7 @@ impl Studio {
                     .help("CANCEL", "stop waiting for a control.")
                     .clicked()
                 {
-                    self.midi_learn = None;
+                    self.midi_map.disarm();
                 }
             });
         }

@@ -630,7 +630,8 @@ fn precision_gesture_snap_is_frozen_for_the_whole_drag() {
     studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::SixtyFourth));
     studio.zoom = 56.0;
     // The drag starts here: q60 at 56 px per quarter.
-    studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 140.0));
+    let snap = studio.arrange_gesture_snap(0.0, 140.0);
+    studio.arrange_drag.start_clip(0.0, snap, None);
     // Mid-drag the grid becomes q15 and the zoom changes.
     studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::TwoFiftySixth));
     studio.zoom = 512.0;
@@ -638,17 +639,17 @@ fn precision_gesture_snap_is_frozen_for_the_whole_drag() {
     let pixels = 36.0 * 56.0 / PPQ as f32;
     assert_eq!(studio.arrangement_move_delta(pixels), 60);
     // Without the frozen snapshot the live parameters would give 45 or 0.
-    studio.clip_gesture_snap = None;
+    studio.arrange_drag.release_clip_snap();
     assert_ne!(studio.arrangement_move_delta(pixels), 60);
     // Zero displacement never snaps an off-grid clip.
     assert_eq!(studio.arrangement_move_delta(0.0), 0);
     // Escape and lost pointer clear every piece of gesture state.
-    studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 0.0));
-    studio.clip_drag_origin_x = Some(10.0);
-    studio.clip_drag_preview = Some((id, 4.0));
-    studio.cancel_clip_gesture();
-    assert!(studio.clip_gesture_snap.is_none() && studio.clip_drag_origin_x.is_none());
-    assert!(studio.clip_drag_preview.is_none());
+    let snap = studio.arrange_gesture_snap(0.0, 0.0);
+    studio.arrange_drag.start_clip(10.0, snap, None);
+    studio.arrange_drag.drag_clip(id, 4.0);
+    studio.arrange_drag.cancel_clip();
+    assert!(studio.arrange_drag.clip_snap().is_none() && !studio.arrange_drag.clip_drag_started());
+    assert!(studio.arrange_drag.move_preview().is_none());
     assert_eq!(clip_start(&studio, id), start, "canceling moves nothing");
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::studio::test_cpu::BlockingClock;
 
 /// Record a committed project state the way one app frame does.
 fn observe_swap(studio: &mut Studio) {
@@ -5103,7 +5104,7 @@ fn delayed_audio_import_restores_tempo_notice() {
         1
     );
     assert_eq!(
-        studio.import_tempo_notice,
+        studio.audio_editor.import_tempo_notice(),
         Some(wav.clone()),
         "ordinary audio import tempo notice is restored"
     );
@@ -10625,7 +10626,7 @@ fn suppress_history_test_midi(studio: &mut Studio) {
     // well beyond the test timeout, without disabling injected receivers.
     studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
     studio.midi_ports.clear();
-    studio.midi_global_mappings.clear();
+    studio.midi_map.clear_global();
 }
 
 fn locate_master_fader_slot(
@@ -11584,7 +11585,7 @@ fn staged_pad_waits_for_tap_or_latch_to_end_then_undoes_separately() {
                 None,
             );
         } else {
-            let now = Instant::now();
+            let now = held_burst_time();
             studio.tap_tempo(now - Duration::from_millis(600));
             assert!(studio.tap_tempo(now));
         }
@@ -11872,25 +11873,25 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
         );
     }
     assert!(
-        studio.clip_drag_origin_x.is_some(),
+        studio.arrange_drag.clip_drag_started(),
         "real clip drag captured its origin"
     );
     assert!(
-        studio.clip_drag_preview.is_some(),
+        studio.arrange_drag.move_preview().is_some(),
         "real clip drag has one preview"
     );
-    assert!(studio.clip_gesture_snap.is_some());
+    assert!(studio.arrange_drag.clip_snap().is_some());
     assert_eq!(
         studio.project, before,
         "live drag preview does not mutate the project"
     );
     step(&mut studio, vec![escape()]);
     assert!(
-        studio.clip_drag_preview.is_none(),
+        studio.arrange_drag.move_preview().is_none(),
         "Escape releases the drag preview"
     );
-    assert!(studio.clip_drag_origin_x.is_none());
-    assert!(studio.clip_gesture_snap.is_none());
+    assert!(!studio.arrange_drag.clip_drag_started());
+    assert!(studio.arrange_drag.clip_snap().is_none());
     assert_eq!(studio.project, before);
     assert_eq!(
         studio.history.undo_len(),
@@ -11907,7 +11908,7 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
     let continued = Pos2::new(drag_to.x + 48.0, drag_to.y);
     step(&mut studio, vec![egui::Event::PointerMoved(continued)]);
     assert!(
-        studio.clip_drag_preview.is_none(),
+        studio.arrange_drag.move_preview().is_none(),
         "cancelled drag stays cancelled"
     );
     assert_eq!(studio.project, before);
@@ -11927,7 +11928,7 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
         );
     }
     assert!(
-        studio.clip_drag_preview.is_some(),
+        studio.arrange_drag.move_preview().is_some(),
         "second real drag previews"
     );
     step(&mut studio, vec![button(target, false)]);
@@ -11953,6 +11954,13 @@ fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
     studio.history_step(true);
     assert_eq!(studio.project.tracks[0].clips[0].start, moved_start);
     assert!(studio.midi_connections.is_empty());
+}
+
+/// A TAP burst ends two real seconds after its last tap, and a busy computer
+/// can spend that between two frames. Taps dated ahead keep the burst live
+/// until the test ends it with `tap.taps.clear()`.
+fn held_burst_time() -> Instant {
+    Instant::now() + Duration::from_secs(3_600)
 }
 
 struct GateTapHarness {
@@ -12015,7 +12023,7 @@ impl GateTapHarness {
         let original = studio.project.clone();
         studio.history = ProjectHistory::new(&original);
         let mut frame = eframe::Frame::_new_kittest();
-        let now = Instant::now();
+        let now = held_burst_time();
         studio.tap_tempo(now - Duration::from_millis(600));
         assert!(
             studio.tap_tempo(now),
@@ -13180,13 +13188,13 @@ fn full_frame_desktop_os_drop_batches_midi_and_audio_through_bounded_classifier(
             ..Default::default()
         },
     ];
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     studio.midi_last_scan = Some(Instant::now());
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut studio, ctx, &mut frame));
+    let spent = clock.elapsed();
     assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "desktop drop frame blocked: {:?}",
-        started.elapsed()
+        spent < Duration::from_millis(400),
+        "desktop drop frame blocked: {spent:?}"
     );
     assert_eq!(
         studio.project, before,
@@ -13260,13 +13268,13 @@ fn full_frame_desktop_os_drop_rejects_oversize_without_blocking() {
             ..Default::default()
         })
         .collect();
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     studio.midi_last_scan = Some(Instant::now());
     let _ = ctx.run(raw, |ctx| eframe::App::update(&mut studio, ctx, &mut frame));
+    let spent = clock.elapsed();
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "oversize drop frame blocked: {:?}",
-        started.elapsed()
+        spent < Duration::from_millis(500),
+        "oversize drop frame blocked: {spent:?}"
     );
     assert_eq!(studio.project, before);
     assert_eq!(studio.library.pad_load.drop_classify.outstanding, 0);
@@ -13482,11 +13490,11 @@ fn full_frame_sampler_base_drop_stays_unchanged_until_blocked_classifier_release
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(base_pos))
     });
-    assert!(started.elapsed() < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(
         studio.project, before,
         "sampler base drop cannot mutate before classification"
@@ -13558,11 +13566,11 @@ fn full_frame_sampler_zone_drop_stays_unchanged_until_blocked_classifier_release
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(zone_pos))
     });
-    assert!(started.elapsed() < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(
         studio.project, before,
         "sampler zone drop cannot mutate before classification"
@@ -14143,11 +14151,11 @@ fn full_frame_visible_pad_drop_is_nonblocking_and_targets_the_pad() {
         ..Default::default()
     }];
     studio.midi_last_scan = Some(Instant::now());
-    let started = Instant::now();
+    let clock = BlockingClock::start();
     let _ = ctx.run(raw, |ctx| {
         studio.update_with_drop_release(ctx, Some(center))
     });
-    assert!(started.elapsed() < Duration::from_millis(400));
+    assert!(clock.elapsed() < Duration::from_millis(400));
     assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
     assert_eq!(pad_sample(&studio, track, 3), old_pad);
     assert_eq!(
@@ -16318,6 +16326,52 @@ fn a_desktop_file_lands_on_the_track_under_the_pointer() {
         drop_file_at(&ctx, &mut studio, &mut frame, &wav, at);
         assert_eq!(studio.project.tracks.len(), count);
         assert!(track_clip_sources(&studio, selected).is_empty());
+    }
+}
+
+#[test]
+fn a_desktop_file_on_the_master_strip_goes_to_the_selected_track() {
+    let dir = std::env::temp_dir().join(format!("rusty-460-master-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let wav = dir.join("take.wav");
+    write_test_wav(&wav, 2_400, 48_000);
+    for master_selected in [false, true] {
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut studio, other) = audio_drop_studio(View::Arrangement, true);
+        let other = other.unwrap();
+        studio.add_audio_track();
+        let selected = studio.selected_track.unwrap();
+        studio.detail = Detail::Mixer;
+        studio.detail_height = 320.0;
+        if master_selected {
+            // Selecting MASTER opens CHANNEL, so go back to the mixer.
+            studio.select_master();
+            studio.detail = Detail::Mixer;
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        for _ in 0..3 {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        }
+
+        // MASTER is painted after every strip in the mixer panel.
+        let mixer = studio.detail_rect;
+        let at = ctx
+            .data_mut(|data| {
+                data.get_temp_mut_or_default::<FileDropZones>(egui::Id::NULL)
+                    .zones
+                    .iter()
+                    .rev()
+                    .find(|zone| mixer.contains(zone.rect.center()))
+                    .map(|zone| zone.rect.center())
+            })
+            .expect("the master strip is painted");
+        drop_file_at(&ctx, &mut studio, &mut frame, &wav, at);
+
+        assert_eq!(studio.project.tracks.len(), 2, "no new track");
+        assert_eq!(track_clip_sources(&studio, selected), vec![wav.clone()]);
+        assert!(track_clip_sources(&studio, other).is_empty());
     }
 }
 

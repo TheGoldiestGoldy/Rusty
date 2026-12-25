@@ -235,8 +235,8 @@ impl Studio {
             && !RackCardSelection::read(ui.ctx(), track_id)
                 .devices
                 .is_empty()
-            && self.recorder.is_none()
-            && self.midi_take.is_none();
+            && !self.audio_take_present()
+            && !self.midi_take_present();
         let group_shortcut = can_group
             && !ui.ctx().wants_keyboard_input()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
@@ -246,8 +246,8 @@ impl Studio {
             .iter()
             .find(|track| track.id == track_id)
             .is_some_and(track_can_create_instrument_rack)
-            && self.recorder.is_none()
-            && self.midi_take.is_none();
+            && !self.audio_take_present()
+            && !self.midi_take_present();
         let scroll_id = ui.make_persistent_id(egui::Id::new(("channel_chain", track_id)));
         let strip_id = scroll_id.with("strip");
         let ctx = ui.ctx().clone();
@@ -496,7 +496,12 @@ impl Studio {
         if self.insert_lock_reason().is_some() || Some(effect) == before {
             return false;
         }
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return false;
         };
         if self.view == View::Arrangement && track.frozen.is_some() {
@@ -519,8 +524,11 @@ impl Studio {
         }
         order.effects.remove(index);
         order.insert_effect(effect, before);
-        track.device_chain = Some(order);
-        self.dirty = true;
+        self.edit_project(|project| {
+            if let Some(track) = project.track_mut(track_id) {
+                track.device_chain = Some(order);
+            }
+        });
         if !self.playing && self.driver.is_some() {
             self.capture_live_plugin_states(Some(track_id));
             let _ = self.park_driver();
@@ -556,7 +564,9 @@ impl Studio {
                     .is_none_or(|insert| {
                         !insert.enabled
                             || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
-                            || self.live_plugin_errors.contains_key(&(track_id, index))
+                            || self
+                                .live_plugin_errors
+                                .contains_key(&(track_id, insert.uid))
                     });
                 if native_active {
                     self.channel_instrument_card(ui, track_id, has_instrument);
@@ -639,7 +649,7 @@ impl Studio {
             .iter()
             .any(|track| track.id == track_id && track.instrument.is_some())
         {
-            let editing = self.recorder.is_none() && self.midi_take.is_none();
+            let editing = !self.audio_take_present() && !self.midi_take_present();
             if let Some(info) =
                 self.preset_info(PresetTarget::Instrument { track: track_id }, editing)
                 && let Some(action) = preset_strip_ui(ui, &info)
@@ -730,9 +740,10 @@ impl Studio {
             .and_then(Track::live_instrument_index)
             == Some(index);
         let editing = self.plugin_graph_editable();
-        let failed = self.live_plugin_runtimes.values().any(|runtime| {
-            runtime.track == track_id && runtime.slot == index && runtime.failure.get().is_some()
-        });
+        let failed = self
+            .live_plugin_runtimes
+            .values()
+            .any(|runtime| runtime.serves(track_id, &saved) && runtime.failure.get().is_some());
         let can_run = self.plugin_manager.blocked_reason(&saved.bundle).is_none();
         let key_slot = plugin_key_slot(
             self.project
@@ -832,7 +843,7 @@ impl Studio {
                             .color(EG_ASH),
                     );
                 }
-                self.live_insert_status(ui, track_id, index, &saved, midi);
+                self.live_insert_status(ui, track_id, &saved, midi);
                 if failed
                     && can_run
                     && ui
@@ -859,14 +870,14 @@ impl Studio {
             self.plugin_param_section(ui, track_id, index, saved.enabled);
         });
         if key_changed {
-            if let Some(insert) = self
-                .project
-                .track_mut(track_id)
-                .and_then(|t| t.live_inserts.get_mut(index))
-            {
-                insert.sidechain = sidechain;
-            }
-            self.dirty = true;
+            self.edit_project(|project| {
+                if let Some(insert) = project
+                    .track_mut(track_id)
+                    .and_then(|t| t.live_inserts.get_mut(index))
+                {
+                    insert.sidechain = sidechain;
+                }
+            });
             self.restart_for_edit();
         }
         match action {
@@ -876,23 +887,34 @@ impl Studio {
                 if saved.enabled {
                     self.capture_live_plugin_states(Some(track_id));
                 }
-                if let Some(insert) = self
+                let found = self
                     .project
-                    .track_mut(track_id)
-                    .and_then(|t| t.live_inserts.get_mut(index))
-                {
-                    insert.enabled = !insert.enabled;
-                    self.dirty = true;
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .is_some_and(|track| track.live_inserts.get(index).is_some());
+                if found {
+                    self.edit_project(|project| {
+                        if let Some(insert) = project
+                            .track_mut(track_id)
+                            .and_then(|t| t.live_inserts.get_mut(index))
+                        {
+                            insert.enabled = !insert.enabled;
+                        }
+                    });
                     self.restart_for_edit();
                 }
             }
             Some("remove") => {
                 self.capture_live_plugin_states(Some(track_id));
-                if let Some(track) = self.project.track_mut(track_id) {
-                    track.remove_live_insert(index);
+                if self.project.tracks.iter().any(|track| track.id == track_id) {
+                    self.edit_project(|project| {
+                        if let Some(track) = project.track_mut(track_id) {
+                            track.remove_live_insert(index);
+                        }
+                    });
                     self.live_plugin_errors
                         .retain(|(track, _), _| *track != track_id);
-                    self.dirty = true;
                     self.status = "plug-in removed".into();
                     self.restart_for_edit();
                 }

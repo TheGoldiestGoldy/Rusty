@@ -27,13 +27,13 @@ If your branch has no such script, get it with `git show origin/main:scripts/ui_
 CI checks the first three with `scripts/check-source-layout.py`.
 
 - **Modules.** Declare files with `mod`. Never paste Rust source with `include!`. A new part of the interface gets its own `studio_<part>.rs` and `studio_<part>_tests.rs`.
-- **Size.** A file has a limit of 2,500 lines, and a test file 4,500. Longer files have their own limit. Don't raise it; move code out.
+- **Size.** A file has a limit of 2,500 lines, and a test file 4,500. Longer files have their own limit. Don't raise it; move code out. CI fails a change that raises any limit in `scripts/check-source-layout.py`; only the owner adds the `limits-approved` label.
 - **No waiting on the interface thread.** Don't run a program, read a large file or open a network connection there. Use a thread with a channel. File dialogs go through `FileWindow`, which also holds other input until the user answers.
 - **Visibility.** Keep items private. Use `pub(super)` only when another file needs the name.
 - **Audio thread.** No allocation, locks, logging, files or unbounded work in a callback. Cover changes in `rt_no_alloc`. A panic must stay inside the node that caused it.
 - **Plug-ins.** Every start of a plug-in goes through `blocked_reason`. Never add a second path. A project or preset must not start a program the user hasn't allowed.
 - **Project files.** Treat every file as damaged or hostile. Load through `load_project_bytes`. Write to a temporary file, sync it and its folder, then rename. Saved numbers must be finite. Extend `crates/daw-core/tests/hostile_files.rs` when the format grows, and keep old projects opening.
-- **Unsafe code** needs a `// SAFETY:` comment that says why it is sound.
+- **Unsafe code** needs a `// SAFETY:` comment that says why it is sound. `check-source-layout.py` fails for an unsafe block, impl, trait or extern block without one nearby, and allows only the exact counts still open.
 - **New source files** start with `// SPDX-License-Identifier: GPL-3.0-or-later`. A new dependency needs a compatible licence.
 - **New controls** need `.help("TITLE", "plain sentence.")`.
 

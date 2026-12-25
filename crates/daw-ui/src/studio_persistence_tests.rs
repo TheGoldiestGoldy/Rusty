@@ -5,29 +5,29 @@ use super::*;
 fn autosave_marks_only_success_and_ignores_a_previous_project() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.dirty = true;
-    studio.last_autosave = Instant::now();
+    studio.recovery.restart_autosave_clock();
     let ctx = egui::Context::default();
 
     let (tx, rx) = autosave_mpsc::channel();
     tx.send(Err("disk full".into())).unwrap();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 0);
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(studio.recovery.autosaved_revision(), 0);
+    assert!(studio.recovery.autosave_job().is_none());
     assert!(studio.error.as_deref().unwrap().contains("disk full"));
 
     let (tx, rx) = autosave_mpsc::channel();
     drop(tx);
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 0);
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(studio.recovery.autosaved_revision(), 0);
+    assert!(studio.recovery.autosave_job().is_none());
     assert!(
         studio
             .error
@@ -38,15 +38,15 @@ fn autosave_marks_only_success_and_ignores_a_previous_project() {
 
     let (tx, rx) = autosave_mpsc::channel();
     tx.send(Ok(PathBuf::from("autosave.rusty"))).unwrap();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(7),
         rx,
     });
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, 7);
+    assert_eq!(studio.recovery.autosaved_revision(), 7);
 
     let (tx, rx) = autosave_mpsc::channel();
-    studio.autosave_job = Some(AutosaveJob {
+    studio.recovery.set_autosave_job(AutosaveJob {
         revision: Some(8),
         rx,
     });
@@ -58,11 +58,14 @@ fn autosave_marks_only_success_and_ignores_a_previous_project() {
         HashMap::new(),
         Vec::new(),
     );
-    assert!(studio.autosave_job.as_ref().unwrap().revision.is_none());
+    assert!(studio.recovery.autosave_job().unwrap().revision.is_none());
     tx.send(Ok(PathBuf::from("old-song.rusty"))).unwrap();
     studio.poll_autosave(&ctx);
-    assert_eq!(studio.autosaved_revision, studio.history.revision());
-    assert!(studio.autosave_job.is_none());
+    assert_eq!(
+        studio.recovery.autosaved_revision(),
+        studio.history.revision()
+    );
+    assert!(studio.recovery.autosave_job().is_none());
 }
 
 #[test]
@@ -238,7 +241,7 @@ fn collect_all_and_save_copies_media_and_matches_export_after_reopen() {
     let mut reopened = Studio::with_sample_rate(48_000);
     reopened.load_project_path(project_file.clone());
     assert!(reopened.error.is_none(), "{:?}", reopened.error);
-    assert!(reopened.missing_media.is_empty());
+    assert!(reopened.missing_media.files().is_empty());
     let after = dir.join("after.wav");
     let graph = reopened.compiled_graph_with_live(false).unwrap();
     render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000).unwrap();
@@ -349,8 +352,8 @@ fn missing_external_media_relinks_by_hash_or_skips_silently() {
     std::fs::rename(&source, &renamed).unwrap();
     let mut reopened = Studio::with_sample_rate(48_000);
     reopened.load_project_path(project_file.clone());
-    assert_eq!(reopened.missing_media.len(), 1);
-    assert!(reopened.missing_media[0].expected.is_some());
+    assert_eq!(reopened.missing_media.files().len(), 1);
+    assert!(reopened.missing_media.files()[0].expected.is_some());
 
     // Skip keeps the reference and renders silence instead of failing.
     let skipped = dir.join("skipped.wav");
@@ -375,7 +378,7 @@ fn missing_external_media_relinks_by_hash_or_skips_silently() {
 
     reopened.relink_missing_media(&source, renamed.clone());
     assert!(reopened.error.is_none(), "{:?}", reopened.error);
-    assert!(reopened.missing_media.is_empty());
+    assert!(reopened.missing_media.files().is_empty());
     assert!(matches!(
         &reopened.project.tracks[0].clips[0].kind,
         ClipKind::Audio(audio) if audio.source == renamed

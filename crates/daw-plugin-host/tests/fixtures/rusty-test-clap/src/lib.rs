@@ -27,7 +27,8 @@ use clap_sys::{
     ext::{
         audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports},
         gui::{
-            CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_plugin_gui, clap_window,
+            CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_host_gui,
+            clap_plugin_gui, clap_window,
         },
         latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency},
         note_ports::{
@@ -235,6 +236,8 @@ impl State {
 /// The editor: an X11 connection and the child window in Rusty's window.
 #[derive(Default)]
 struct Gui {
+    self_close: Option<bool>,
+    check_lifecycle: bool,
     conn: Option<x11rb::rust_connection::RustConnection>,
     child: Option<u32>,
 }
@@ -478,7 +481,27 @@ unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
 }
 unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(_: *const clap_plugin) {}
-unsafe extern "C" fn on_main_thread(_: *const clap_plugin) {}
+unsafe extern "C" fn on_main_thread(plugin: *const clap_plugin) {
+    // SAFETY: the live plug-in and its host are valid for this main-thread callback.
+    let (host, was_destroyed) = unsafe {
+        let instance = this(plugin);
+        (instance.host, instance.gui.self_close.take())
+    };
+    let Some(was_destroyed) = was_destroyed else {
+        return;
+    };
+    // SAFETY: this is a main-thread request. The extension pointer, when present,
+    // remains live for the callback. End the instance borrow before invoking GUI APIs.
+    unsafe {
+        let ext =
+            (*host).get_extension.unwrap()(host, CLAP_EXT_GUI.as_ptr()).cast::<clap_host_gui>();
+        assert!(!ext.is_null());
+        if was_destroyed {
+            gui_destroy(plugin);
+        }
+        (*ext).closed.unwrap()(host, was_destroyed);
+    }
+}
 
 unsafe extern "C" fn process(
     plugin: *const clap_plugin,
@@ -881,7 +904,11 @@ unsafe extern "C" fn gui_create(
         return false;
     };
     // SAFETY: valid plugin for the call.
-    unsafe { this(plugin) }.gui.conn = Some(conn);
+    let gui = &mut unsafe { this(plugin) }.gui;
+    if gui.check_lifecycle {
+        assert!(gui.conn.is_none(), "previous editor was not destroyed");
+    }
+    gui.conn = Some(conn);
     true
 }
 
@@ -890,6 +917,9 @@ unsafe extern "C" fn gui_destroy(plugin: *const clap_plugin) {
     use x11rb::protocol::xproto::ConnectionExt;
     // SAFETY: valid plugin for the call.
     let gui = &mut unsafe { this(plugin) }.gui;
+    if gui.check_lifecycle {
+        assert!(gui.conn.is_some(), "editor was destroyed twice");
+    }
     if let (Some(conn), Some(child)) = (gui.conn.as_ref(), gui.child.take()) {
         let _ = conn.destroy_window(child);
         let _ = conn.flush();
@@ -977,7 +1007,15 @@ unsafe extern "C" fn gui_set_transient(_: *const clap_plugin, _: *const clap_win
 
 unsafe extern "C" fn gui_suggest_title(_: *const clap_plugin, _: *const c_char) {}
 
-unsafe extern "C" fn gui_show(_: *const clap_plugin) -> bool {
+unsafe extern "C" fn gui_show(plugin: *const clap_plugin) -> bool {
+    // SAFETY: the live plug-in and host are valid during gui.show on the main thread.
+    unsafe {
+        let instance = this(plugin);
+        if instance.gui.self_close.is_some() {
+            let host = instance.host;
+            (*host).request_callback.unwrap()(host);
+        }
+    }
     true
 }
 
@@ -1078,6 +1116,11 @@ unsafe extern "C" fn factory_create(
         ),
         _ => return null(),
     };
+    let self_close = match std::env::var("RUSTY_TEST_CLAP_GUI_SELF_CLOSE").as_deref() {
+        Ok("already-destroyed") => Some(true),
+        Ok("host-destroys") => Some(false),
+        _ => None,
+    };
     let plugin = Box::into_raw(Box::new(Plugin {
         raw: clap_plugin {
             desc: descriptor,
@@ -1093,8 +1136,15 @@ unsafe extern "C" fn factory_create(
             get_extension: Some(get_extension),
             on_main_thread: Some(on_main_thread),
         },
-        state: State::default(),
-        gui: Gui::default(),
+        state: State {
+            level: if self_close.is_some() { 0.25 } else { 0.0 },
+            ..State::default()
+        },
+        gui: Gui {
+            check_lifecycle: self_close.is_some(),
+            self_close,
+            ..Gui::default()
+        },
         delay,
         transport_and_callbacks: std::env::var_os("RUSTY_TEST_CLAP_TRANSPORT").is_some(),
         raw_midi: std::env::var_os("RUSTY_TEST_CLAP_RAW_MIDI").is_some(),
@@ -1119,7 +1169,57 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
     create_plugin: Some(factory_create),
 };
 
+/// Try what the lines of `RUSTY_TEST_CLAP_PROBE` name ("read /path") and write
+/// "read /path: ok" or the error to `RUSTY_TEST_CLAP_PROBE_REPORT`. This runs
+/// as the bundle loads, the earliest that plug-in code can act.
+fn probe() {
+    use std::{fs, io::Write, net, os::unix::fs::PermissionsExt, os::unix::net::UnixStream};
+    let (Ok(probes), Some(report)) = (
+        std::env::var("RUSTY_TEST_CLAP_PROBE"),
+        std::env::var_os("RUSTY_TEST_CLAP_PROBE_REPORT"),
+    ) else {
+        return;
+    };
+    let mut lines = String::new();
+    for line in probes.lines() {
+        let (what, target) = line.split_once(' ').unwrap();
+        let done = match what {
+            "read" => fs::read(target).map(drop),
+            "write" => fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target)
+                .and_then(|mut file| file.write_all(b"plug-in")),
+            "remove" => fs::remove_file(target),
+            "folder" => fs::create_dir(target),
+            "list" => fs::read_dir(target).map(drop),
+            "chmod" => fs::set_permissions(target, fs::Permissions::from_mode(0o640)),
+            "tcp" => net::TcpStream::connect(target).map(drop),
+            "listen" => net::TcpListener::bind(target).map(drop),
+            "udp" => net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|socket| socket.send_to(b"plug-in", target))
+                .map(drop),
+            "unix" => UnixStream::connect(target).map(drop),
+            "child" => std::process::Command::new("cat")
+                .arg(target)
+                .output()
+                .and_then(|done| match done.status.success() {
+                    true => Ok(()),
+                    false => Err(std::io::ErrorKind::PermissionDenied.into()),
+                }),
+            _ => panic!("unknown probe {what}"),
+        };
+        let result = match done {
+            Ok(()) => "ok".to_owned(),
+            Err(error) => format!("{:?}", error.kind()),
+        };
+        lines += &format!("{line}: {result}\n");
+    }
+    fs::write(report, lines).unwrap();
+}
+
 unsafe extern "C" fn entry_init(_: *const c_char) -> bool {
+    probe();
     true
 }
 unsafe extern "C" fn entry_deinit() {}

@@ -114,6 +114,7 @@ pub fn render_effect(
             left[index] = frame.map_or(0.0, |f| f.left);
             right[index] = frame.map_or(0.0, |f| f.right);
         }
+        rig.0.finish_work();
         let (out_l, out_r) =
             rig.0
                 .process(&left, &right, transport(cursor as u64, bpm), &[], &[])?;
@@ -174,6 +175,7 @@ pub fn render_midi(bundle: &Path, request: &Path, out: &Path, uri: &str) -> Resu
                 kind: u8::from(event.on),
             });
         }
+        rig.0.finish_work();
         let (out_l, out_r) = rig.0.process(
             &silence,
             &silence,

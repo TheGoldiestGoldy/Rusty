@@ -1,0 +1,84 @@
+nodes [990000, 1074671828, 3867391221, 2876306470, 2976572978, 930004, 930013, 930012, 1074671829, 4139494969, 2351010429, 3106381830, 930005, 500007, 2000007, 500002, 3155168010, 4190291196, 2594137134, 2152319443, 3310368016, 1074241826, 4164811973, 2000002, 3769384979, 3166775893, 2389125203, 2414096113, 2372388574, 1075741826, 3243419972, 500011, 2000011, 870009, 10009, 850003, 1074591827, 4113529093, 2241003638, 2786671267, 2637956031, 870003, 10003, 870008, 870010, 10010, 870006, 870015, 870014, 1000008, 1000006, 1000015, 1000014, 900000]
+870008>1000015 gain 1.0000 send None tap Some(8) pre false lane None session None
+870009>1000014 gain 0.0000 send None tap Some(9) pre false lane None session None
+930004>930012 gain 0.2500 send Some((4, 12)) tap None pre false lane None session None
+930004>1074671829 gain 0.0000 send Some((4, 5)) tap None pre false lane None session None
+500007>930012 gain 0.3000 send Some((7, 12)) tap None pre false lane None session None
+2000007>930012 gain 0.3000 send Some((7, 12)) tap None pre false lane None session None
+500007>1074671829 gain 0.5000 send Some((7, 5)) tap None pre true lane None session Some(true)
+2000007>1074671829 gain 0.5000 send Some((7, 5)) tap None pre true lane None session Some(true)
+1074241826>930012 gain 0.0000 send Some((2, 12)) tap None pre false lane None session None
+1075741826>930012 gain 0.0000 send Some((2, 12)) tap None pre false lane None session None
+1074241826>1074671829 gain 0.4000 send Some((2, 5)) tap None pre false lane None session None
+1075741826>1074671829 gain 0.4000 send Some((2, 5)) tap None pre false lane None session None
+500011>930012 gain 0.0000 send Some((11, 12)) tap None pre false lane None session None
+2000011>930012 gain 0.0000 send Some((11, 12)) tap None pre false lane None session None
+500011>1074671829 gain 0.0000 send Some((11, 5)) tap None pre false lane None session None
+2000011>1074671829 gain 0.0000 send Some((11, 5)) tap None pre false lane None session None
+870009>930012 gain 0.0000 send Some((9, 12)) tap None pre true lane None session Some(false)
+10009>930012 gain 0.7000 send Some((9, 12)) tap None pre true lane None session Some(true)
+870009>1074671829 gain 0.0000 send Some((9, 5)) tap None pre false lane None session None
+10009>1074671829 gain 0.0000 send Some((9, 5)) tap None pre false lane None session None
+850003>930012 gain 0.0000 send Some((3, 12)) tap None pre false lane None session None
+850003>1074671829 gain 0.0000 send Some((3, 5)) tap None pre false lane None session None
+930013>930012 gain 0.0000 send Some((13, 12)) tap None pre false lane None session None
+930013>1074671829 gain 0.0000 send Some((13, 5)) tap None pre false lane None session None
+870008>930012 gain 0.0000 send Some((8, 12)) tap None pre false lane None session None
+870008>1074671829 gain 0.0000 send Some((8, 5)) tap None pre false lane None session None
+870010>930012 gain 0.0000 send Some((10, 12)) tap None pre false lane None session None
+10010>930012 gain 0.0000 send Some((10, 12)) tap None pre false lane None session None
+870010>1074671829 gain 0.2000 send Some((10, 5)) tap None pre false lane None session None
+10010>1074671829 gain 0.2000 send Some((10, 5)) tap None pre false lane None session None
+870006>930012 gain 0.0000 send Some((6, 12)) tap None pre false lane None session None
+870006>1074671829 gain 0.0000 send Some((6, 5)) tap None pre false lane None session None
+870015>930012 gain 0.0000 send Some((15, 12)) tap None pre false lane None session None
+870015>1074671829 gain 0.0000 send Some((15, 5)) tap None pre false lane None session None
+870014>930012 gain 0.0000 send Some((14, 12)) tap None pre false lane None session None
+870014>1074671829 gain 0.0000 send Some((14, 5)) tap None pre false lane None session None
+930013>900000 gain 1.0000 send None tap None pre false lane None session None
+1074241826>900000 gain 1.0000 send None tap None pre false lane None session None
+1075741826>900000 gain 1.0000 send None tap None pre false lane None session None
+500011>900000 gain 1.0000 send None tap None pre false lane None session None
+2000011>900000 gain 1.0000 send None tap None pre false lane None session None
+870009>900000 gain 1.0000 send None tap None pre false lane None session None
+10009>900000 gain 1.0000 send None tap None pre false lane None session None
+870008>900000 gain 1.0000 send None tap None pre false lane None session None
+870010>900000 gain 1.0000 send None tap None pre false lane None session None
+10010>900000 gain 1.0000 send None tap None pre false lane None session None
+870006>900000 gain 1.0000 send None tap None pre false lane None session None
+870015>900000 gain 1.0000 send None tap None pre false lane None session None
+870014>900000 gain 1.0000 send None tap None pre false lane None session None
+pad 500011:0 of 11 to 4 true
+pad 500011:1 of 11 to 5 true
+pad 2000011:0 of 11 to 4 true
+pad 2000011:1 of 11 to 5 true
+key 870009>500007
+key 870009>2000007
+key 870009>4113529093
+key 10009>500007
+key 10009>2000007
+key 10009>4113529093
+sound -0.1135807 -0.0924598 53.6736098 63.8758453
+sound -0.2741396 -0.2561126 63.4286578 75.2302437
+sound -0.1891564 -0.2039629 56.3572486 69.4942126
+sound 0.1569214 0.1379351 58.6135066 71.5742447
+sound 0.2230355 0.1734268 62.6513830 74.2497086
+sound 0.0507412 0.0008606 53.7170921 65.9702404
+sound -0.3335611 -0.4071403 59.0951934 71.3680322
+sound -0.4017503 -0.4687947 62.5158893 74.5610914
+sound -0.2172747 -0.2979864 52.1015946 63.6065984
+sound 0.1392910 0.0729372 59.9178029 71.9633913
+sound 0.1780166 0.1089098 61.8615518 73.7696823
+sound -0.0276078 -0.0757557 54.7868460 68.4316643
+sound -0.3312867 -0.3727357 62.1160802 74.4070016
+sound -0.3015258 -0.3186691 59.9253180 71.6049878
+sound -0.0127351 -0.0170855 50.9649352 61.8584980
+sound 0.3119294 0.3306820 62.2972424 74.3422538
+sound 0.3094867 0.3427685 59.8642769 72.1260852
+sound 0.0411151 0.0914998 52.2553029 65.0741250
+sound -0.1867281 -0.1232719 58.1334702 70.0545113
+sound -0.1047985 -0.0345411 52.9703706 65.2435838
+sound 0.2118423 0.2881692 50.9893326 63.7899611
+sound 0.4034358 0.4746095 58.3929357 70.2460224
+sound 0.3020348 0.3726986 50.6026695 62.1674622
+sound 0.2454807 0.3159374 59.6089590 75.0401662
