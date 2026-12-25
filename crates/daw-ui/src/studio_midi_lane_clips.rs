@@ -584,9 +584,9 @@ impl Studio {
             || self.settings.open
             || self.show_devices
             || self.piano_tool_dialog.is_some()
-            || self.template_ui.is_some()
-            || self.show_sessions
-            || self.recover_list.is_some()
+            || self.templates.dialog_open()
+            || self.recovery.sessions_open()
+            || self.recovery.recover_list().is_some()
             || self.missing_media.is_open()
             || self.track_rename.is_some()
             || self.marker_rename.is_some()

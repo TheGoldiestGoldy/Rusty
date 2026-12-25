@@ -8,7 +8,7 @@ fn lane_studio(tag: &str, meter: TimeSignature) -> Studio {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let mut studio = Studio::with_project(48_000, Studio::empty_project());
-    studio.state_root = Some(root);
+    studio.recovery.set_state_root(root);
     studio.view = View::Arrangement;
     studio.project.time_signature = meter;
     studio.project.meter_changes.clear();
