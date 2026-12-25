@@ -189,7 +189,7 @@ impl Studio {
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
-        let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+        let driver = start_stream(graph, config)?;
         // A fresh, open stream supersedes a previous stall or panic report.
         self.audio_health.engine_failed = false;
         self.audio_health.stream_stalled = false;

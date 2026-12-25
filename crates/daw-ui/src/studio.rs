@@ -184,6 +184,9 @@ mod first_song_tests;
 #[path = "studio_audio_health.rs"]
 mod studio_audio_health;
 use studio_audio_health::*;
+#[path = "studio_buffer_change.rs"]
+mod studio_buffer_change;
+use studio_buffer_change::*;
 
 #[path = "studio_persistence.rs"]
 mod studio_persistence;

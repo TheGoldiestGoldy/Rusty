@@ -32,7 +32,7 @@ pub(super) fn saved_buffer_frames(path: &Path) -> Option<u32> {
         .filter(|frames| AUDIO_BUFFER_SIZES.contains(frames))
 }
 
-fn save_buffer_frames(path: &Path, frames: u32) -> Result<(), String> {
+pub(super) fn save_buffer_frames(path: &Path, frames: u32) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
