@@ -61,15 +61,25 @@ fn a_finished_inspection_chooses_the_first_class() {
 }
 
 #[test]
-fn a_render_that_ends_without_an_answer_stays_pending() {
+fn a_render_that_ends_without_an_answer_fails_and_is_cleared() {
     let mut studio = Studio::with_sample_rate(48_000);
     let (sender, receiver) = mpsc::channel();
     studio.plugin_catalog.render_started(receiver);
+    studio.poll_plugin_job();
+    assert!(studio.plugin_catalog.rendering(), "still waiting");
     drop(sender);
     studio.poll_plugin_job();
-    assert!(studio.plugin_catalog.rendering());
+    assert!(!studio.plugin_catalog.rendering());
+    assert_eq!(studio.error.as_deref(), Some("plug-in render stopped."));
+    assert_eq!(
+        studio.status,
+        "plug-in render failed; original clips untouched"
+    );
     studio.plugin_render_start();
-    assert_eq!(studio.status, "a plugin render is already running");
+    assert_eq!(
+        studio.error.as_deref(),
+        Some("select a native linux clap, vst2 or vst3 plugin first")
+    );
 }
 
 #[test]

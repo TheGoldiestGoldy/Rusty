@@ -55,6 +55,41 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
     wav.finalize().map_err(|e| e.to_string())
 }
 
+/// The files one offline render creates. A `None` is not ours to remove.
+struct RenderFiles {
+    request: Option<PathBuf>,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+impl Drop for RenderFiles {
+    fn drop(&mut self) {
+        for path in [&self.request, &self.input, &self.output]
+            .into_iter()
+            .flatten()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// The body of the render worker. The files are cleared before the answer is
+/// sent, and also before the channel closes if `work` panics.
+fn run_render_job(
+    files: RenderFiles,
+    tx: mpsc::Sender<Result<PathBuf, String>>,
+    work: impl FnOnce() -> Result<PathBuf, String>,
+) {
+    // A local, so that it is dropped before the `tx` parameter.
+    let mut files = files;
+    let result = work();
+    if result.is_ok() {
+        files.output = None;
+    }
+    drop(files);
+    let _ = tx.send(result);
+}
+
 impl Studio {
     pub(super) fn plugin_render_start(&mut self) {
         if self.plugin_catalog.rendering() {
@@ -200,6 +235,12 @@ impl Studio {
                 )
             }
         };
+        // From here every way out, this function's or the worker's, clears them.
+        let files = RenderFiles {
+            request: matches!(clip.kind, ClipKind::Midi(_)).then(|| request.clone()),
+            input: prepared_audio.is_some().then(|| input.clone()),
+            output: (!out.exists()).then(|| out.clone()),
+        };
         let worker = match crate::plugin_worker_path() {
             Ok(worker) => worker,
             Err(error) => {
@@ -223,11 +264,11 @@ impl Studio {
         self.error = None;
         let selected_clap_class = self.plugin_catalog.class_id().cloned();
         let limited = plugin_limits_on();
-        std::thread::spawn(move || {
+        let work = move || {
             let prepared = prepared_audio
                 .as_ref()
                 .map_or(Ok(()), |clip| write_audio_clip_input(&input, clip));
-            let result = match prepared {
+            match prepared {
                 Err(error) => Err(error),
                 Ok(()) => {
                     let mut command = std::process::Command::new("timeout");
@@ -261,16 +302,9 @@ impl Studio {
                         Err(e) => Err(format!("launch plug-in worker: {e}")),
                     }
                 }
-            };
-            let _ = fs::remove_file(&request);
-            if prepared_audio.is_some() {
-                let _ = fs::remove_file(&input);
             }
-            if result.is_err() {
-                let _ = fs::remove_file(out);
-            }
-            let _ = tx.send(result);
-        });
+        };
+        std::thread::spawn(move || run_render_job(files, tx, work));
     }
 
     pub(super) fn poll_plugin_job(&mut self) {
@@ -690,3 +724,7 @@ mod plugin_input_tests {
         let _ = fs::remove_file(file);
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_render_tests.rs"]
+mod plugin_render_tests;
