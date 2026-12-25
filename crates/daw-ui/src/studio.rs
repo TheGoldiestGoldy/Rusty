@@ -188,7 +188,6 @@ use studio_persistence::*;
 
 #[path = "studio_missing_media.rs"]
 mod studio_missing_media;
-use studio_missing_media::*;
 
 #[path = "studio_file_windows.rs"]
 mod studio_file_windows;
@@ -877,14 +876,7 @@ pub struct Studio {
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
-    /// Files that failed to decode on open. Their references stay untouched
-    /// until the user relinks a checksum-verified candidate or skips them.
-    missing_media: Vec<crate::project_media::MissingMedia>,
-    show_missing_media: bool,
-    /// A recursive search for one missing file, on a worker thread.
-    media_search_job: Option<MediaSearchJob>,
-    /// Verified candidates offered after a search (missing path, candidate).
-    media_search_results: Vec<(PathBuf, PathBuf)>,
+    missing_media: studio_missing_media::MissingMediaState,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     meters: studio_meters::MeterState,
@@ -1924,10 +1916,7 @@ impl Studio {
             audio_reconfig_generation: 0,
             recording_plan_revision: 0,
             media_other_rate: None,
-            missing_media: Vec::new(),
-            show_missing_media: false,
-            media_search_job: None,
-            media_search_results: Vec::new(),
+            missing_media: Default::default(),
             driver: None,
             parked_driver: None,
             meters: Default::default(),
@@ -5934,17 +5923,14 @@ impl Studio {
             .first()
             .and_then(|t| t.playback_clips(self.view == View::Session).next())
             .map(|c| c.id);
-        self.missing_media = missing;
-        self.show_missing_media = !self.missing_media.is_empty();
-        self.media_search_job = None;
-        self.media_search_results.clear();
-        if self.missing_media.is_empty() {
+        self.missing_media.load(missing);
+        if self.missing_media.files().is_empty() {
             self.status = "project opened • audio waveforms ready".into();
         } else {
             self.error = Some(format!(
                 "{} audio file(s) unavailable: {}",
-                self.missing_media.len(),
-                self.missing_media[0].path.display()
+                self.missing_media.files().len(),
+                self.missing_media.files()[0].path.display()
             ));
             self.status = "project opened with missing audio".into();
         }

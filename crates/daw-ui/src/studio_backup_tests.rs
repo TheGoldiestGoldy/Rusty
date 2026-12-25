@@ -128,7 +128,7 @@ fn a_repaired_autosave_still_requires_save_as() {
     let warning = studio.error.as_deref().unwrap();
     assert!(warning.contains("key range 80..=72"), "{warning}");
     assert!(warning.contains("unavailable"), "{warning}");
-    assert_eq!(studio.missing_media.len(), 1);
+    assert_eq!(studio.missing_media.files().len(), 1);
     assert!(
         studio.project_path.is_none() && studio.dirty,
         "recovery must require Save As"
@@ -1048,7 +1048,7 @@ fn opening_a_live_session_read_only_leaves_its_lock_alone() {
             .contains("key range 80..=72")
     );
     assert!(studio.error.as_deref().unwrap().contains("unavailable"));
-    assert_eq!(studio.missing_media.len(), 1);
+    assert_eq!(studio.missing_media.files().len(), 1);
     assert!(studio.read_only.is_some(), "{:?}", studio.error);
     studio.start_save(saved.clone());
     assert!(
