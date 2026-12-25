@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · Rendering a clip through an LV2 plug-in is repeatable
+
+- Some LV2 plug-ins do slow work, such as loading a file, in the background. When you rendered a clip through one, the result could arrive at a different place each time, or too late to be heard. Rusty now waits for that work before it renders the next block.
+
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Undo now takes back the edit, and the knob keeps its value.
