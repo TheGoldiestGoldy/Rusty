@@ -4203,6 +4203,85 @@ fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
     warped_voice_plays_and_seeks_without_allocating(voice);
 }
 
+/// A rewind to before a warped clip restarts its voice from the callback while
+/// the playhead approaches. That must not allocate either.
+#[test]
+fn rewinding_before_a_warped_clip_does_not_allocate_in_the_callback() {
+    use daw_engine::{ClipPlayback, LaneClipPlacement, WarpMode, WarpParams, WarpedLaneClip};
+    let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let start = 20_000_u64;
+    let voice = WarpedLaneClip::new(
+        LaneClipPlacement {
+            start_frame: start,
+            end_frame: start + 30_000,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        },
+        source,
+        48_000,
+        WarpParams {
+            speed: 1.0,
+            semitones: 4.0,
+            seed: 5,
+            accurate_pitch: false,
+            tonality_hz: 0.0,
+        },
+        WarpMode::Realtime,
+        0,
+    )
+    .unwrap();
+    let underruns = voice.underrun_counter();
+    let lane =
+        Source::prepared_clip_lane(vec![daw_engine::LaneClipSource::Warped(Box::new(voice))]);
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, lane))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    let mut pcm = [0.0; 256];
+    // First pass: into the clip, so the voice is left past its start.
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: start,
+        })
+        .unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    for _ in 0..20 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    }
+    // Rewind: 10 112 frames before the clip, in blocks of 128.
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: start - 79 * 128,
+        })
+        .unwrap();
+    for _ in 0..79 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let before = underruns.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..8 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    }
+    assert_eq!(
+        underruns.load(std::sync::atomic::Ordering::Relaxed),
+        before,
+        "the clip's first frames were silent after a rewind"
+    );
+    assert!(pcm.iter().any(|sample| sample.abs() > 0.01));
+}
+
 /// The same play and seek check for a warp voice that reads a streamed media
 /// cache: its disk reads run on the warp worker, never in the callback.
 #[test]
