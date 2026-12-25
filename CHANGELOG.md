@@ -2,7 +2,7 @@
 
 ## 25 December 2026 · Very large WAV samples with unusual headers
 
-- A WAV sample with an unusual header is now refused with "sample file too large" when the file is over 879 MiB, instead of being read whole into memory.
+- A WAV sample with an unusual header is now refused with "sample file too large" when the file is over 879 MiB, instead of being read whole into memory. The limit is on file size, so a long file with more than two channels and such a header can be refused.
 
 ## 25 December 2026 · A plug-in render that stops without answering
 
