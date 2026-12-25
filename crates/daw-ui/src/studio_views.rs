@@ -7,8 +7,6 @@ use super::*;
 pub(super) const TRACK_HEADER_W: f32 = 226.0;
 pub(super) const TIMELINE_TOP: f32 = 38.0;
 pub(super) const MARKER_STRIP_H: f32 = 22.0;
-/// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
-pub(super) type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, Option<u32>);
 pub(super) const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
 const BG_CANVAS: Color32 = INK_0;
@@ -19,7 +17,6 @@ pub(super) const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
 /// Match egui's default double-click window so a single MIDI-lane click can
 /// be delayed without changing when egui recognizes the second click.
 pub(super) const MIDI_LANE_DOUBLE_CLICK_DELAY: f64 = 0.3;
-const MIDI_LANE_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 
 /// Wheel input previews the opening tempo until the gesture is idle. No
 /// audio/recording clock sees this proposed value until a single commit.
@@ -1983,11 +1980,10 @@ impl Studio {
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
         let mut row_spans: Vec<(u64, f32, f32)> = Vec::new();
-        let mut clip_rects: Vec<(u64, u64, Rect)> = Vec::new();
+        let mute_locked = self.routed_mix_locked();
         let gesture = self.arrange_drag.gesture().cloned();
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
-        let primary = self.selected_clip;
         let master_meter = self.meters.master_mono();
         let lane_labels: Vec<Vec<_>> = self
             .project
@@ -2016,11 +2012,6 @@ impl Studio {
             data.remove::<(u64, AutomationTarget)>(key);
             lane
         });
-        let selected_ids = self.arrangement_selection.clone();
-        let is_clip_selected = |id| {
-            primary == Some(id)
-                || (selected_ids.last().copied() == primary && selected_ids.contains(&id))
-        };
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let automation_returns: Vec<_> = self
@@ -2029,9 +2020,6 @@ impl Studio {
             .map(|track| (track.id, track.name.clone()))
             .collect();
         self.arrangement_overview(ui, end_tick);
-        let effective_grid = self.effective_arrange_grid();
-        let live_plugin_controls = &self.live_plugin_controls;
-        let live_plugin_runtimes = &self.live_plugin_runtimes;
         let ruler_before = (self.project.arrangement_loop, self.project.punch_range);
         let ruler_snap = self
             .arrange_drag
@@ -2042,13 +2030,9 @@ impl Studio {
         let initial_meter = self.project.time_signature;
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
         let play_tick = self.playback_tick_at(self.playhead_frame);
-        // Automation point selection and the paste position, snapshotted for
-        // the lane loop inside the scroll closure.
-        let automation_selected_snapshot = self.automation_selected.clone();
         let tempo_map = &self.project.tempo_map;
         ui.input(|input| self.arrange_drag.note_pointer(input));
         let plain_click = self.arrange_drag.plain_press();
-        let meters = &self.meters;
         let mut last_viewport: Option<(f32, f32)> = None;
         let mut marker_lane_rect: Option<Rect> = None;
         let pending_scroll = self.pending_arrange_scroll.take();
@@ -2064,27 +2048,38 @@ impl Studio {
         surface
             .id_salt("slate_arrangement_surface")
             // Dragging clips must not also drag the entire viewport sideways.
-            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR |
-                egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR
+                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                let (canvas, canvas_response) = ui.allocate_exact_size(
-                    Vec2::new(width, height), Sense::click_and_drag()
-                );
+                let (canvas, canvas_response) =
+                    ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
                     self.pending_empty_lane_seek = None;
                     actions.band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
-                if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Arrangement,
-                    ui.clip_rect()).or(key_zoom) {
+                if let Some(request) =
+                    wheel_zoom_request(ui, ZoomTarget::Arrangement, ui.clip_rect()).or(key_zoom)
+                {
                     let new_zoom = zoom_by(self.zoom, request.factor, ARRANGE_ZOOM);
                     let view_left = canvas.left() + viewport.min.x;
-                    let anchor_view_x = request.anchor_x
+                    let anchor_view_x = request
+                        .anchor_x
                         .filter(|x| *x >= view_left + TRACK_HEADER_W)
                         .map_or(TRACK_HEADER_W, |x| x - view_left);
-                    actions.zoom_result = Some((new_zoom, zoom_anchor_offset(self.zoom, new_zoom,
-                        TRACK_HEADER_W, viewport.min.x, anchor_view_x)));
+                    actions.zoom_result = Some((
+                        new_zoom,
+                        zoom_anchor_offset(
+                            self.zoom,
+                            new_zoom,
+                            TRACK_HEADER_W,
+                            viewport.min.x,
+                            anchor_view_x,
+                        ),
+                    ));
                 }
                 let viewport_clip = ui.clip_rect();
                 last_viewport = Some((viewport.min.x, viewport.width()));
@@ -2092,24 +2087,39 @@ impl Studio {
                 // Pin the ruler in the viewport, with the same horizontally
                 // scrolled origin as the lanes. Clip lane painting AND input below it.
                 let ruler_band = Rect::from_min_size(
-                    Pos2::new(canvas.left(), ruler_y), Vec2::new(canvas.width(), timeline_height));
+                    Pos2::new(canvas.left(), ruler_y),
+                    Vec2::new(canvas.width(), timeline_height),
+                );
                 ui.set_clip_rect(viewport_clip.intersect(Rect::from_min_max(
-                    Pos2::new(viewport_clip.left(), ruler_band.bottom()), viewport_clip.max)));
+                    Pos2::new(viewport_clip.left(), ruler_band.bottom()),
+                    viewport_clip.max,
+                )));
                 let painter = ui.painter_at(canvas);
                 painter.rect_filled(canvas, 0.0, BG_CANVAS);
-                let header = Rect::from_min_max(canvas.min,
-                    Pos2::new(canvas.left() + TRACK_HEADER_W, canvas.bottom()));
+                let header = Rect::from_min_max(
+                    canvas.min,
+                    Pos2::new(canvas.left() + TRACK_HEADER_W, canvas.bottom()),
+                );
                 painter.rect_filled(header, 0.0, BG_HEADER);
 
                 let first_beat = ((ui.clip_rect().left() - canvas.left() - TRACK_HEADER_W)
-                    / self.zoom).floor().max(0.0) as usize;
+                    / self.zoom)
+                    .floor()
+                    .max(0.0) as usize;
                 let last_beat = ((ui.clip_rect().right() - canvas.left() - TRACK_HEADER_W)
-                    / self.zoom).ceil().max(0.0) as usize + 1;
+                    / self.zoom)
+                    .ceil()
+                    .max(0.0) as usize
+                    + 1;
                 let first_tick = first_beat as i64 * PPQ;
                 let last_tick = last_beat.min(beats) as i64 * PPQ;
                 let bars: Vec<_> = daw_core::meter::bars_in_tick_range(
-                    meter_changes, initial_meter, first_tick, last_tick + 1,
-                ).collect();
+                    meter_changes,
+                    initial_meter,
+                    first_tick,
+                    last_tick + 1,
+                )
+                .collect();
                 let bright_every = match grid_now {
                     ArrangeGrid::TwoBars => 2,
                     _ => 4,
@@ -2119,1110 +2129,227 @@ impl Studio {
                     let x = canvas.left() + TRACK_HEADER_W + start as f32 / PPQ as f32 * self.zoom;
                     // Ember/Grid: hairline bars, a brighter rule every 4 bars
                     // (or every grid step when the grid is 2 or 4 bars).
-                    painter.line_segment([Pos2::new(x, canvas.top() + timeline_height),
-                        Pos2::new(x, canvas.bottom())],
-                        Stroke::new(1.0_f32, if bar % bright_every == 0 { EG_LINE2 } else { EG_LINE }));
-                }
-
-                let mut next_row_y = canvas.top() + timeline_height;
-                for &(track_idx, depth) in &visible_tracks {
-                    let track = &mut self.project.tracks[track_idx];
-                    let row_y = next_row_y;
-                    let row_h = arrangement_track_height(track);
-                    next_row_y += row_h + under_track_height(track);
-                    let row_rect = Rect::from_min_size(
-                        Pos2::new(canvas.left(), row_y),
-                        Vec2::new(canvas.width(), row_h),
-                    );
-                    // A row scrolled out of view gets no widgets or paint,
-                    // only its span and clip rectangles for band selection.
-                    let row_seen = Rect::from_min_size(row_rect.min, Vec2::new(
-                        canvas.width(), row_h + under_track_height(track)));
-                    if !ui.is_rect_visible(row_seen) && !ui.ctx().is_being_dragged(
-                        egui::Id::new(("arrangement_track_head", track.id)))
-                    {
-                        row_spans.push((track.id, row_y, row_seen.bottom()));
-                        for clip in &track.clips {
-                            let start = clip.start.ticks() as f32 / PPQ as f32;
-                            let duration = clip.duration.ticks() as f32 / PPQ as f32;
-                            let x = canvas.left() + TRACK_HEADER_W + start * self.zoom;
-                            clip_rects.push((track.id, clip.id, Rect::from_min_size(
-                                Pos2::new(x, row_y + 6.0),
-                                Vec2::new((duration * self.zoom).max(14.0), row_h - 12.0))));
-                        }
-                        continue;
-                    }
-                    // Pure black lanes; grid steps are dots, bars are lines.
-                    painter.rect_filled(row_rect, 0.0, EG_VOID);
-                    let lane_dots = Rect::from_min_max(
-                        Pos2::new(canvas.left() + TRACK_HEADER_W, row_y),
-                        Pos2::new(canvas.right(), row_y + row_h));
-                    let zoom = self.zoom;
-                    eg_dot_grid(&painter, lane_dots, grid_dots.iter()
-                        .map(|&tick| canvas.left() + TRACK_HEADER_W + tick as f32 / PPQ as f32 * zoom));
-                    for &(bar, start, _) in &bars {
-                        let x = canvas.left() + TRACK_HEADER_W + start as f32 / PPQ as f32 * self.zoom;
-                        painter.line_segment([Pos2::new(x, row_y), Pos2::new(x, row_y + row_h)],
-                            Stroke::new(1.0_f32, if bar % bright_every == 0 { EG_LINE2 } else { EG_LINE }));
-                    }
-                    let head_rect = Rect::from_min_size(row_rect.min,
-                        Vec2::new(TRACK_HEADER_W, row_h));
-                    let track_selected = self.selected_track == Some(track.id)
-                        || self.selected_tracks.contains(&track.id);
-                    painter.rect_filled(head_rect, 0.0, EG_CARBON);
-                    if track_selected {
-                        eg_selected_header(&painter, head_rect);
-                    }
-                    row_spans.push((track.id, row_y, row_y + row_h + under_track_height(track)));
-                    // The header body: click selects (Shift/Ctrl adds), drag
-                    // moves the selected tracks. Buttons and sliders added
-                    // after this sit on top of it and keep working.
-                    let head_response = ui.interact(head_rect,
-                        egui::Id::new(("arrangement_track_head", track.id)), Sense::click_and_drag())
-                        .on_hover_cursor(egui::CursorIcon::Grab);
-                    help_at(ui, head_rect, "TRACK",
-                        "click selects, shift adds, drag reorders. double-click opens its channel.");
-                    if head_response.clicked() {
-                        actions.header_click = Some((track.id, ui.input(|input|
-                            input.modifiers.shift || input.modifiers.command)));
-                    }
-                    if head_response.double_clicked() {
-                        actions.open_channel = Some(track.id);
-                    }
-                    if head_response.drag_started_by(egui::PointerButton::Primary) {
-                        self.pending_empty_lane_seek = None;
-                        actions.header_drag = Some(track.id);
-                    }
                     painter.line_segment(
-                        [Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
-                         Pos2::new(row_rect.right(), row_rect.bottom() - 0.5)],
-                        Stroke::new(1.0_f32, EG_LINE2),
-                    );
-                    painter.line_segment(
-                        [Pos2::new(head_rect.right() - 0.5, row_y),
-                         Pos2::new(head_rect.right() - 0.5, row_y + row_h)],
-                        Stroke::new(1.0_f32, EG_LINE2),
-                    );
-                    // The timeline *lane* belongs to this track, including
-                    // empty spaces between clips. Right-click anywhere here
-                    // must show this track's actions, not "create new track".
-                    let lane = Rect::from_min_size(
-                        Pos2::new(canvas.left() + TRACK_HEADER_W, row_y),
-                        Vec2::new((canvas.right() - canvas.left() - TRACK_HEADER_W).max(1.0), row_h)
-                    );
-                    let lane_response = ui.interact(lane,
-                        egui::Id::new(("arrangement_track_lane", track.id)), Sense::click_and_drag());
-                    let id = track.id;
-                    let kind = track.kind;
-                    let parent = track.group_id;
-                    if lane_response.drag_started_by(egui::PointerButton::Primary) {
-                        self.pending_empty_lane_seek = None;
-                        let press = ui.input(|input| input.pointer.press_origin());
-                        let plain_drag = self.arrange_drag.plain_press()
-                            && ui.input(|input| {
-                                !input.modifiers.shift && !input.modifiers.command && !input.modifiers.alt
-                            });
-                        let over_clip_at_press = press.is_some_and(|press| {
-                            lane_pointer_over_clip(
-                                track,
-                                press,
-                                canvas.left(),
-                                row_y,
-                                row_h,
-                                self.zoom,
-                                self.selected_clip,
-                                &self.arrangement_selection,
-                                move_preview,
-                                self.arrange_drag.resize_preview(),
-                                self.arrange_drag.resize_edge(),
-                            )
-                        });
-                        if kind == TrackKind::Midi
-                            && plain_drag
-                            && !over_clip_at_press
-                            && let Some(press) = press
-                        {
-                            let zoom = self.zoom.max(f32::EPSILON);
-                            let origin_raw_tick = ((press.x
-                                - (canvas.left() + TRACK_HEADER_W))
-                                / zoom
-                                * PPQ as f32)
-                                .round()
-                                .max(0.0) as i64;
-                            let drag = MidiLaneClipDrag {
-                                track: id,
-                                origin: press,
-                                origin_raw_tick,
-                                lane_top: row_y,
-                                lane_bottom: row_y + row_h,
-                                snap: EditGestureSnap {
-                                    grid: effective_grid,
-                                    enabled: self.snap,
-                                    px_per_quarter: self.zoom,
-                                    scroll_x: viewport.min.x,
-                                    time_origin_x: canvas.left() + TRACK_HEADER_W,
-                                },
-                                signature: initial_meter,
-                                meters: meter_changes.clone(),
-                                project_token: midi_lane_track_token(midi_drag_prefix, track),
-                                band_fallback: false,
-                            };
-                            store_midi_lane_drag_state(ui.ctx(), drag);
-                        } else {
-                            actions.band_start = press;
-                        }
-                    }
-                    help_at(ui, lane, "LANE", if recording {
-                        "drag to select clips. no seeking while recording."
-                    } else if kind == TrackKind::Midi {
-                        "click seeks. double-click or drag creates a midi clip; shift-drag selects; right-click opens lane actions. ctrl+i creates one at the playhead."
-                    } else {
-                        "click to seek, drag to select. right-click: actions."
-                    });
-                    if lane_response.secondary_clicked() {
-                        self.pending_empty_lane_seek = None;
-                        if let Some(pos) = lane_response.interact_pointer_pos() {
-                            ui.ctx().data_mut(|data| {
-                                data.insert_temp(
-                                    midi_lane_menu_x_id(id),
-                                    pos.x - (canvas.left() + TRACK_HEADER_W),
-                                );
-                            });
-                        }
-                    }
-                    lane_response.context_menu(|ui| { eg_menu_body(ui);
-                        if kind == TrackKind::Midi {
-                            let remembered = ui.ctx().data(|data| {
-                                data.get_temp::<f32>(midi_lane_menu_x_id(id))
-                            });
-                            if let Some(x_offset) = remembered.or_else(|| {
-                                ui.ctx().input(|input| input.pointer.latest_pos()).map(|pos| {
-                                    pos.x - (canvas.left() + TRACK_HEADER_W)
-                                })
-                            }) {
-                                if ui
-                                    .add(
-                                        egui::Button::new("create midi clip here")
-                                            .shortcut_text("ctrl+i"),
-                                    )
-                                    .help(
-                                        "CREATE MIDI CLIP",
-                                        "add one empty bar at this spot on this midi track. ctrl+i does the same at the playhead.",
-                                    )
-                                    .clicked()
-                                {
-                                    actions.midi_clip_request = Some((id, x_offset));
-                                    ui.close();
-                                }
-                                ui.separator();
-                            }
-                        }
-                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut actions.track_action);
-                        grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
-                    });
-                    if lane_response.clicked() {
-                        actions.selected_track = Some(id);
-                        if let Some(pos) = lane_response.interact_pointer_pos() {
-                            // The clip owns selection and seeking inside its body.
-                            // Keep the lane fallback out of clip and trim hit targets.
-                            let over_clip = lane_pointer_over_clip(
-                                track,
-                                pos,
-                                canvas.left(),
-                                row_y,
-                                row_h,
-                                self.zoom,
-                                self.selected_clip,
-                                &self.arrangement_selection,
-                                move_preview,
-                                self.arrange_drag.resize_preview(),
-                                self.arrange_drag.resize_edge(),
-                            );
-                            if !over_clip {
-                                actions.clicked_empty_lane = true;
-                                let now = ui.ctx().input(|input| input.time);
-                                // egui counts releases globally. The first
-                                // click must also belong to this same lane
-                                // and be near the second click.
-                                let create_clip = kind == TrackKind::Midi
-                                    && lane_response.double_clicked()
-                                    && self.pending_empty_lane_seek.is_some_and(|pending| {
-                                        pending.track == id && now <= pending.deadline
-                                            && pending.position.distance(pos)
-                                                <= MIDI_LANE_DOUBLE_CLICK_DISTANCE
-                                    });
-                                if !plain_click {
-                                    self.pending_empty_lane_seek = None;
-                                } else if create_clip {
-                                    self.pending_empty_lane_seek = None;
-                                    if recording {
-                                        self.error = Some(
-                                            "stop the current take before adding a midi clip.".into(),
-                                        );
-                                    } else {
-                                        actions.midi_clip_request = Some((
-                                            id,
-                                            pos.x - (canvas.left() + TRACK_HEADER_W),
-                                        ));
-                                    }
-                                } else if kind == TrackKind::Midi || !lane_response.double_clicked() {
-                                    let frame = timeline_seek_frame(
-                                        pos.x, canvas.left(), self.zoom,
-                                        tempo_map, self.sample_rate,
-                                    );
-                                    if kind == TrackKind::Midi {
-                                        // A pending click is already a new transport
-                                        // intent: cancel any queued auto-take now so
-                                        // it cannot start before the double-click
-                                        // deadline resolves or a finalizer finishes.
-                                        actions.pending_seek_transport_change = true;
-                                        self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
-                                            frame,
-                                            deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
-                                            track: id,
-                                            position: pos,
-                                        });
-                                        ui.ctx().request_repaint_after(
-                                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
-                                        );
-                                    } else {
-                                        actions.seek_to = Some(frame);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color_of(track, track_idx) };
-                    painter.rect_filled(
-                        Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h)),
-                        0.0, if track.muted { EG_SMOKE } else { color });
-                    let track_tag = match track.kind {
-                        TrackKind::Midi => "MIDI",
-                        TrackKind::Group => "GRP",
-                        TrackKind::Return => "RET",
-                        _ => "AUD",
-                    };
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 13.0),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{:02}", track_idx + 1), eg_mono(10.0),
-                        if self.selected_track == Some(track.id) { EG_EMBER } else { EG_ASH });
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 25.0),
-                        egui::Align2::LEFT_CENTER, track_tag, eg_mono(7.5), EG_SMOKE);
-                    let indent = depth.min(3) as f32 * 6.0;
-                    let group_button_width = if track.kind == TrackKind::Group { 19.0 } else { 0.0 };
-                    if track.kind == TrackKind::Group {
-                        let folded = self.folded_arrangement_groups.contains(&track.id);
-                        let rect = Rect::from_min_size(
-                            row_rect.min + Vec2::new(37.0 + indent, 8.0), Vec2::new(17.0, 20.0)
-                        );
-                        let fold_button = ui.put(rect, |ui: &mut egui::Ui| {
-                            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
-                            ui.add(egui::Button::new(if folded { "+" } else { "-" }).small())
-                        });
-                        if fold_button.help("GROUP FOLD", "show or hide this group’s tracks in arrangement.")
-                            .clicked() {
-                            actions.fold_toggle = Some(track.id);
-                        }
-                    }
-                    let track_name = track.name.clone();
-                    let recordable = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
-                    let title_width = match track.kind {
-                        TrackKind::Audio => 62.0,
-                        _ if recordable => 95.0,
-                        _ => 121.0,
-                    };
-                    let title_rect = Rect::from_min_size(
-                        row_rect.min + Vec2::new(38.0 + indent + group_button_width, 7.0),
-                        Vec2::new(title_width - indent - group_button_width, 24.0)
-                    );
-                    let title_response = ui.put(title_rect, |ui: &mut egui::Ui| {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(track_name)
-                                .color(if track_selected { EG_EMBER } else { EG_BONE })
-                                .font(eg_display(13.5)))
-                                .sense(Sense::click()).truncate())
-                        }).inner
-                    });
-                    let title_response = title_response.help("TRACK NAME",
-                        "Click selects, double-click opens its channel. Right-click to copy, rename or group.");
-                    if title_response.clicked() {
-                        actions.header_click = Some((track.id, ui.input(|input|
-                            input.modifiers.shift || input.modifiers.command)));
-                    }
-                    if title_response.double_clicked() {
-                        actions.open_channel = Some(track.id);
-                    }
-                    let id = track.id;
-                    let kind = track.kind;
-                    let parent = track.group_id;
-                    title_response.context_menu(|ui| { eg_menu_body(ui);
-                        track_print_menu(ui, track, &mut actions.track_action);
-                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut actions.track_action);
-                    });
-                    if track.kind == TrackKind::Audio {
-                        // Small input drop-down right on the track (1.A).
-                        let mut view = TrackInputView::of(track);
-                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
-                            view.channels = channels;
-                        }
-                        let id = track.id;
-                        let picked = ui.put(
-                            Rect::from_min_size(
-                                Pos2::new(row_rect.left() + 102.0, row_y + 7.0),
-                                Vec2::new(33.0, 22.0),
-                            ),
-                            |ui: &mut egui::Ui| {
-                                let picked = input_dropdown(ui, ("arrange-input", id), &view,
-                                    input_devices.as_ref(), &tap_sources, input_editable);
-                                if let Some(choice) = picked {
-                                    actions.input_pick = Some((id, choice));
-                                }
-                                ui.allocate_response(Vec2::ZERO, Sense::hover())
-                            },
-                        );
-                        let _ = picked;
-                    }
-                    let key_track = track.id;
-                    if recordable {
-                        let rect = Rect::from_min_size(
-                            Pos2::new(row_rect.left() + 137.0, row_y + 7.0), Vec2::splat(22.0));
-                        let armed = track.armed;
-                        if ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, ("arm", key_track),
-                            Vec2::splat(22.0), "●", armed,
-                            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
-                            .help("ARM", match (armed, track.kind) {
-                                (true, TrackKind::Audio) => "armed: rec records this input. click to disarm. mon is the switch for hearing it.",
-                                (false, TrackKind::Audio) => "arm this track so rec records its input. mon is the switch for hearing it.",
-                                (true, _) => "armed: rec records into this track. click to disarm.",
-                                (false, _) => "arm this track so rec records into it.",
-                            }).clicked() {
-                            actions.arm_toggle = Some(track.id);
-                        }
-                    }
-                    let mut btn = |label: &str, x: f32, on: bool, title: &str, body: &str| {
-                        let rect = Rect::from_min_size(
-                            Pos2::new(row_rect.left() + x, row_y + 7.0),
-                            Vec2::new(22.0, 22.0));
-                        ui.put(rect, |ui: &mut egui::Ui| eg_key(ui, (label, key_track),
-                            Vec2::splat(22.0), label, on, EgKeyStyle::Toggle))
-                            .help(title, body).clicked()
-                    };
-                    if btn("M", 163.0, track.muted, "MUTE", "silence this track. its clips stay in place.") {
-                        if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
-                            self.status = "end arrangement recording before changing mute on a routed drum mix".into();
-                        } else {
-                            track.muted = !track.muted;
-                        }
-                        actions.changed_tracks.push(track.id);
-                    }
-                    if btn("S", 189.0, track.solo, "SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.") {
-                        actions.solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
-                        actions.changed_tracks.push(track.id);
-                    }
-                    // Two Rusty knobs, volume and pan: drag, Shift-drag for
-                    // fine, the mouse wheel, double-click resets. Each knob
-                    // has its label and value beside it in one 88 px cell.
-                    let knob_cell = |ui: &mut egui::Ui, x: f32, id: egui::Id, normal: &mut f32, color: Color32, bipolar: bool| {
-                        ui.put(Rect::from_min_size(Pos2::new(row_rect.left() + x, row_y + 36.0), Vec2::splat(34.0)),
-                            |ui: &mut egui::Ui| ui.push_id(id, |ui| if bipolar {
-                                eg_knob_bipolar(ui, normal, 28.0, color)
+                        [
+                            Pos2::new(x, canvas.top() + timeline_height),
+                            Pos2::new(x, canvas.bottom()),
+                        ],
+                        Stroke::new(
+                            1.0_f32,
+                            if bar % bright_every == 0 {
+                                EG_LINE2
                             } else {
-                                eg_knob_wired(ui, normal, 28.0, false, color)
-                            }).inner)
-                    };
-                    let mut volume_normal = (track.volume / 1.5).clamp(0.0, 1.0);
-                    let volume_response = knob_cell(ui, 8.0, egui::Id::new(("head-vol", track.id)), &mut volume_normal, EG_EMBER, false)
-                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain. wheel or drag; double-click resets.", track.volume * 100.0));
-                    let volume_changed = if volume_response.double_clicked() {
-                        track.volume = 1.0;
-                        true
-                    } else if volume_response.changed() {
-                        track.volume = volume_normal * 1.5;
-                        true
-                    } else {
-                        false
-                    };
-                    if volume_changed {
-                        actions.changed_tracks.push(track.id);
-                        actions.automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
-                    }
-                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 46.0),
-                        egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0),
-                        if volume_response.hovered() { EG_COBALT } else { EG_ASH });
-                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 61.0),
-                        egui::Align2::LEFT_CENTER, format!("{:.0}%", track.volume * 100.0),
-                        eg_mono(11.0), EG_BONE);
-                    let mut pan_normal = ((track.pan + 1.0) * 0.5).clamp(0.0, 1.0);
-                    let pan_response = knob_cell(ui, 100.0, egui::Id::new(("head-pan", track.id)), &mut pan_normal, EG_COBALT, true)
-                        .help("PAN", "place the track between the left and right speakers. wheel or drag; double-click centres.");
-                    let pan_changed = if pan_response.double_clicked() {
-                        track.pan = 0.0;
-                        true
-                    } else if pan_response.changed() {
-                        track.pan = pan_normal * 2.0 - 1.0;
-                        true
-                    } else {
-                        false
-                    };
-                    if pan_changed {
-                        actions.changed_tracks.push(track.id);
-                        actions.automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
-                    }
-                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 46.0),
-                        egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0),
-                        if pan_response.hovered() { EG_COBALT } else { EG_ASH });
-                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 61.0),
-                        egui::Align2::LEFT_CENTER,
-                        if track.pan.abs() < 0.02 { "C".into() } else if track.pan < 0.0 {
-                            format!("L{:.0}", track.pan.abs() * 100.0)
-                        } else { format!("R{:.0}", track.pan * 100.0) },
-                        eg_mono(11.0), EG_BONE);
-                    // Real post-fader level of this track's graph nodes.
-                    let meter_rect = Rect::from_min_max(
-                        Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
-                        Pos2::new(head_rect.right() - 6.0, row_y + row_h - 8.0));
-                    eg_segment_meter(&painter, meter_rect,
-                        meters.track(track.id), 12, true);
-                    help_at(ui, meter_rect.expand2(Vec2::new(3.0, 0.0)), "TRACK METER", "level of this track after its fader.");
-                    let picker = Rect::from_min_size(row_rect.min + Vec2::new(12.0, row_h - 21.0), Vec2::new(145.0, 18.0));
-                    if !recording {
-                        ui.scope_builder(egui::UiBuilder::new().id_salt(("automation-picker", track.id)).max_rect(picker), |ui| {
-                            if let Some(target) = automation_track_picker(ui, track, &automation_returns, |index| {
-                                let runtime = running_insert(live_plugin_runtimes, live_plugin_controls,
-                                    track.id, track.live_inserts.get(index)?)?;
-                                (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
-                            }) {
-                                actions.automation_target = Some((track.id, target));
-                            }
-                        });
-                    }
-                    let active_take = takes.iter().find(|take| take.track_id == track.id);
-                    if track.kind == TrackKind::Audio {
-                        let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(TRACK_HEADER_W - 66.0, 17.0));
-                        let monitor_rect = Rect::from_min_size(
-                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(36.0, 17.0));
-                        let on = self.input_monitors.live(track);
-                        if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
-                            input_monitor_key(ui, "arrange-monitor", track, on, monitor_rect.size())
-                        }).inner {
-                            actions.monitor_toggle = Some(track.id);
-                        }
-                        paint_input_meter(
-                            ui,
-                            meter_rect,
-                            track.id,
-                            lane_input_meter(&input_meters, track.id),
-                            active_take.map(|take| take.elapsed.as_str()),
-                        );
-                    }
-
-                    note_file_drop_zone(ui, row_seen, Some(track.id), None);
-                    if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
-                        actions.library_drop = Some((Some(track.id), item));
-                    }
-                    for clip in &track.clips {
-                        let start = clip.start.ticks() as f32 / PPQ as f32;
-                        let duration = clip.duration.ticks() as f32 / PPQ as f32;
-                        let start_x = canvas.left() + TRACK_HEADER_W + start * self.zoom;
-                        let full_width = (duration * self.zoom).max(14.0);
-                        let is_selected = is_clip_selected(clip.id);
-                        let preview_delta = if is_selected { move_preview } else { 0.0 };
-                        let trim_preview = self.arrange_drag.trim_preview_for(clip.id);
-                        let (preview_left, shown_width) = clip_preview_bounds(
-                            start_x, full_width, preview_delta, trim_preview, 14.0);
-                        let x = preview_left.max(canvas.left() + TRACK_HEADER_W);
-                        let clip_rect = Rect::from_min_size(
-                            Pos2::new(x, row_y + 6.0),
-                            Vec2::new(shown_width, row_h - 12.0));
-                        clip_rects.push((track.id, clip.id, clip_rect));
-                        // Off-screen clips are neither painted nor given
-                        // widgets: 4,000 clips cost what the visible ones cost.
-                        // A selected or dragged clip keeps its widget so a
-                        // drag that leaves the view still ends normally.
-                        if !is_selected
-                            && !ui.is_rect_visible(clip_rect)
-                            && !ui.ctx().is_being_dragged(egui::Id::new(("slate-clip", clip.id)))
-                        {
-                            continue;
-                        }
-                        // Content is anchored to the timeline: a move drags it
-                        // along, an edge drag only changes the visible window.
-                        let content_x = if trim_preview.is_some() { start_x }
-                            else { start_x + preview_delta };
-                        // Ember/Grid clip: dark body tinted by the track colour
-                        // (or the clip's own override), a solid header band,
-                        // black mono name, hairline edge.
-                        let clip_color = clip.color.map(eg_timeline_color).unwrap_or(color);
-                        let tone = if track.muted { EG_SMOKE }
-                            else if is_selected { EG_EMBER } else { clip_color };
-                        let ink = if track.muted { EG_ASH } else { tone };
-                        painter.rect_filled(clip_rect, 2.0, eg_shade(tone, 0.13));
-                        painter.rect_stroke(clip_rect, 2.0, Stroke::new(1.0_f32, tone.gamma_multiply(if is_selected { 0.9 } else { 0.45 })),
-                            egui::StrokeKind::Inside);
-                        let band = Rect::from_min_size(clip_rect.min,
-                            Vec2::new(clip_rect.width(), 14.0));
-                        painter.rect_filled(band, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
-                            if is_selected { tone } else { tone.gamma_multiply(0.9) });
-                        if track.muted {
-                            eg_hatch(&painter, Rect::from_min_max(
-                                band.left_bottom(), clip_rect.max), 7.0,
-                                Color32::from_white_alpha(14));
-                        }
-                        let clip_title = match &clip.kind {
-                            ClipKind::Audio(a) => a.source.file_name()
-                                .unwrap_or_default().to_string_lossy().to_string(),
-                            ClipKind::Midi(_) => track.name.clone(),
-                        };
-                        painter.with_clip_rect(band.intersect(painter.clip_rect())).text(
-                            band.left_center() + Vec2::new(6.0, 0.5),
-                            egui::Align2::LEFT_CENTER,
-                            clip_title.to_uppercase(), eg_mono(9.5), EG_VOID);
-                        let warp_note = match &clip.kind {
-                            ClipKind::Audio(a) if warp_unavailable(&self.media, a) => {
-                                Some("warp not available for this clip".to_string())
-                            }
-                            _ => None,
-                        };
-                        let clip_tag = match &clip.kind {
-                            ClipKind::Audio(a) => audio_clip_tag(a),
-                            ClipKind::Midi(_) => None,
-                        };
-                        let tag = [clip_tag, warp_note]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join("  ");
-                        if !tag.is_empty() {
-                            painter.with_clip_rect(band.intersect(painter.clip_rect())).text(
-                                band.right_center() - Vec2::new(6.0, -0.5),
-                                egui::Align2::RIGHT_CENTER, tag, eg_mono(9.0), EG_VOID);
-                        }
-                        match &clip.kind {
-                            ClipKind::Audio(a) => {
-                                if let Some(audio) = self.media.get(&a.source) {
-                                    let middle_y = clip_rect.center().y + 9.0;
-                                    let usable_h = clip_rect.height() * 0.28;
-                                    let frames_per_pixel = frames_per_tick * PPQ as f64
-                                        / f64::from(self.zoom.max(f32::EPSILON));
-                                    let length_frames = (clip.duration.ticks() as f64 * frames_per_tick)
-                                        .round().max(1.0) as u64;
-                                    let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
-                                    let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
-                                    let columns = arrangement_waveform_columns(
-                                        audio, clip, a, &self.project.tempo_map, self.sample_rate, frames_per_tick,
-                                        clip_rect.left()..clip_rect.right(),
-                                        painter.clip_rect().left()..painter.clip_rect().right(),
-                                        WaveformViewport { visible: 0.0..0.0, clip_x: content_x, frames_per_pixel, length_frames },
-                                    );
-                                    for (sample_x, source_peak) in columns
-                                    {
-                                        // Fades follow the committed clip until the trim is released.
-                                        let relative = (f64::from(sample_x - content_x) * frames_per_pixel).floor() as i64;
-                                        let fade = if (0..length_frames as i64).contains(&relative) {
-                                            let relative = relative as u64;
-                                            let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
-                                            let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
-                                            fade_in.min(fade_out)
-                                        } else { 1.0 };
-                                        let amp = (source_peak.min(1.0) * a.gain * fade).min(1.0);
-                                        painter.line_segment([
-                                            Pos2::new(sample_x, middle_y - amp * usable_h),
-                                            Pos2::new(sample_x, middle_y + amp * usable_h),
-                                        ], Stroke::new(1.25_f32, ink));
-                                    }
-                                } else {
-                                    missing_media_body(&painter, clip_rect, band.bottom());
-                                }
-                            }
-                            ClipKind::Midi(midi) => {
-                                // The window the (possibly previewed) clip shows,
-                                // so notes appear and vanish live during a trim.
-                                let (window_lo, window_hi) = clip_preview_tick_window(
-                                    clip.duration.ticks(), trim_preview.is_some(), content_x,
-                                    preview_left, shown_width, self.zoom);
-                                let clip_painter = painter.with_clip_rect(clip_rect);
-                                for note in &midi.notes {
-                                    if note.muted { continue; }
-                                    // Like playback: a note shows when it starts
-                                    // inside the window, cut at the window end.
-                                    let begin = note.start.ticks();
-                                    if !(window_lo..window_hi).contains(&begin) { continue; }
-                                    let end = begin.saturating_add(note.duration.ticks()).min(window_hi);
-                                    let rel_x = begin as f32 / PPQ as f32 * self.zoom;
-                                    let note_w = ((end - begin) as f32 / PPQ as f32 * self.zoom).max(2.0);
-                                    let note_y = (88.0 - note.pitch as f32).clamp(0.0, 38.0) * 0.55;
-                                    let note_rect = Rect::from_min_size(
-                                        Pos2::new(content_x + rel_x, row_y + 26.0 + note_y),
-                                        Vec2::new(note_w.min(clip_rect.width()), 3.0));
-                                    clip_painter.rect_filled(note_rect, 0.0, ink);
-                                }
-                            }
-                        }
-                        painter.rect_stroke(clip_rect, 2.0, Stroke::new(1.0_f32, EG_LINE2),
-                            egui::StrokeKind::Inside);
-                        if is_selected {
-                            eg_crop_marks(&painter, clip_rect, EG_EMBER);
-                        }
-                        let response = ui.interact(clip_rect,
-                            egui::Id::new(("slate-clip", clip.id)), Sense::click_and_drag())
-                            .help(if matches!(clip.kind, ClipKind::Midi(_)) { "MIDI CLIP" } else { "AUDIO CLIP" },
-                                if recording {
-                                    "click selects, drag moves. no seeking while recording."
-                                } else {
-                                    "click selects and seeks. drag moves. right-click: actions."
-                                });
-                        let pointer = response.interact_pointer_pos();
-                        let edge_width = (clip_rect.width() / 3.0).min(12.0);
-                        for edge in [
-                            Rect::from_min_max(clip_rect.min, Pos2::new(clip_rect.left() + edge_width, clip_rect.bottom())),
-                            Rect::from_min_max(Pos2::new(clip_rect.right() - edge_width, clip_rect.top()), clip_rect.max),
-                        ] {
-                            help_at(ui, edge, "CLIP EDGE", "drag to trim or extend. content stays in place; trimmed parts come back when you drag out again.");
-                        }
-                        if response.hover_pos().is_some_and(|pos| {
-                            (pos.x - clip_rect.left()).abs().min(
-                                (pos.x - clip_rect.right()).abs()) <= edge_width
-                        }) {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        }
-                        if response.clicked() {
-                            actions.clip_click = Some((track.id, clip.id, ui.input(|input| input.modifiers.shift)));
-                            // egui resolves clicked on release and rejects a drag.
-                            // Trim edges remain selection-only, even without movement.
-                            if plain_click && let Some(pos) = pointer
-                                && pos.x > clip_rect.left() + edge_width
-                                && pos.x < clip_rect.right() - edge_width
-                                && ui.input(|input| input.pointer.press_origin()).is_none_or(|press|
-                                    press.x > clip_rect.left() + edge_width
-                                    && press.x < clip_rect.right() - edge_width)
-                            {
-                                actions.seek_to = Some(timeline_seek_frame(pos.x, canvas.left(), self.zoom,
-                                    tempo_map, self.sample_rate));
-                            }
-                        }
-                        if response.drag_started_by(egui::PointerButton::Primary) {
-                            // `interact_pointer_pos` is the current drag position.
-                            // Reconstruct the press position, not an intermediate position.
-                            if let Some(pos) = pointer {
-                                let delta = response.total_drag_delta().map_or(0.0, |d| d.x);
-                                let press_x = pos.x - delta;
-                                let snap = EditGestureSnap {
-                                    grid: effective_grid, enabled: self.snap, px_per_quarter: self.zoom,
-                                    scroll_x: viewport.min.x, time_origin_x: canvas.left() + TRACK_HEADER_W,
-                                };
-                                let dl = (press_x - clip_rect.left()).abs();
-                                let dr = (press_x - clip_rect.right()).abs();
-                                let edge = (dl.min(dr) <= edge_width).then_some({
-                                    if dl <= dr { ClipTrimEdge::Left }
-                                    else { ClipTrimEdge::Right }
-                                });
-                                self.arrange_drag.start_clip(press_x, snap, edge);
-                            }
-                            actions.drag_selection = Some((track.id, clip.id,
-                                self.arrange_drag.resize_edge().is_none() && is_selected));
-                        }
-                        if response.dragged_by(egui::PointerButton::Primary) {
-                            let delta = response.total_drag_delta().map_or(0.0, |d| d.x);
-                            self.arrange_drag.drag_clip(clip.id, delta);
-                        }
-                        if response.drag_stopped_by(egui::PointerButton::Primary) {
-                            match self.arrange_drag.release_clip(clip.id, pointer.map(|pos| pos.x)) {
-                                ClipRelease::Trim(trim) => actions.drop_trim = trim,
-                                ClipRelease::Move(moved) => actions.drop_move = moved,
-                            }
-                        }
-                        // The clip itself covers most of the lane. Give it
-                        // the same track menu without swallowing left drags.
-                        response.context_menu(|ui| { eg_menu_body(ui);
-                            clip_context_menu(
-                                ui, ClipMenuTarget { track: id, clip: clip.id, kind,
-                                    parent, can_split: true, can_paste_channel: can_paste,
-                                    audio_reversed: audio_reversed(&clip.kind),
-                                    color: clip.color,
-                                    crossfade_curve: match &clip.kind {
-                                        ClipKind::Audio(audio) => Some(audio.crossfade_curve),
-                                        ClipKind::Midi(_) => None,
-                                    } }, &groups,
-                                &mut actions.track_action, &mut actions.clip_action);
-                            grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
-                        });
-                    }
-                    if kind == TrackKind::Midi
-                        && track.clips.is_empty()
-                        && !recording
-                    {
-                        let lane_clip = Rect::from_min_max(
-                            Pos2::new(canvas.left() + TRACK_HEADER_W, row_y),
-                            Pos2::new(canvas.right(), row_y + row_h),
-                        )
-                        .intersect(painter.clip_rect());
-                        if lane_clip.width() > 220.0 {
-                            painter.with_clip_rect(lane_clip).text(
-                                Pos2::new(lane_clip.left() + 10.0, row_y + row_h * 0.5),
-                                egui::Align2::LEFT_CENTER,
-                                "double-click, drag or right-click to add a midi clip",
-                                eg_mono(9.0),
-                                EG_ASH,
-                            );
-                        }
-                    }
-                    if let Some(take) = active_take {
-                        let pixels_per_frame = self.zoom / (seconds_per_beat * f64::from(self.sample_rate)) as f32;
-                        let x = lane.left() + take.start_frame as f32 * pixels_per_frame;
-                        let preview = Rect::from_min_size(Pos2::new(x, row_y + 6.0),
-                            Vec2::new((take.frames as f32 * pixels_per_frame).max(2.0), row_h - 12.0));
-                        if painter.clip_rect().intersects(preview) {
-                            painter.rect_filled(preview, 6.0, RECORDING_FILL);
-                            painter.rect_stroke(preview, 6.0, Stroke::new(1.0_f32, RECORDING_RED),
-                                egui::StrokeKind::Inside);
-                            paint_recording_waveform(&painter, preview, take, pixels_per_frame);
-                        }
-                    }
+                                EG_LINE
+                            },
+                        ),
+                    );
                 }
 
-                // Crossfades between overlapping audio clips on each track.
-                let mut crossfades: Vec<CrossfadeDraw> = Vec::new();
-                for &(track_idx, _) in &visible_tracks {
-                    let track = &self.project.tracks[track_idx];
-                    let Some((_, row_top, _)) = row_spans.iter()
-                        .find(|(id, _, _)| *id == track.id).copied() else { continue };
-                    let top = row_top + 9.0;
-                    let bottom = row_top + arrangement_track_height(track) - 9.0;
-                    let mut audio: Vec<_> = track.clips.iter().filter(|clip| {
-                        matches!(clip.kind, ClipKind::Audio(_))
-                    }).collect();
-                    audio.sort_by_key(|clip| clip.start.ticks());
-                    for pair in audio.windows(2) {
-                        let (first, second) = (pair[0], pair[1]);
-                        let first_end = first.start.ticks() + first.duration.ticks();
-                        let second_end = second.start.ticks() + second.duration.ticks();
-                        let overlap_end = first_end.min(second_end);
-                        let overlap = overlap_end - second.start.ticks();
-                        if overlap <= 0 {
-                            continue;
-                        }
-                        let ClipKind::Audio(audio) = &second.kind else { continue };
-                        let fade_ms = audio.crossfade_in_ms;
-                        let fade_ticks = match fade_ms {
-                            None | Some(0) => overlap,
-                            Some(ms) => ((f64::from(ms) / 1000.0
-                                * f64::from(self.sample_rate) / frames_per_tick).round() as i64)
-                                .clamp(1, overlap),
-                        };
-                        let lanes_x = canvas.left() + TRACK_HEADER_W;
-                        let x0 = lanes_x + second.start.ticks() as f32 / PPQ as f32 * self.zoom;
-                        let x1 = lanes_x + overlap_end as f32 / PPQ as f32 * self.zoom;
-                        let handle = x1 - fade_ticks as f32 / PPQ as f32 * self.zoom;
-                        crossfades.push((second.id, x0, x1, handle, top, bottom, overlap, fade_ms));
-                    }
-                }
-                for (clip_id, x0, x1, handle, top, bottom, overlap, fade_ms) in &crossfades {
-                    let enabled = fade_ms.is_some();
-                    let stroke = Stroke::new(1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 143, 82, if enabled { 150 } else { 55 }));
-                    painter.line_segment([Pos2::new(*x0, *top), Pos2::new(*x1, *bottom)], stroke);
-                    painter.line_segment([Pos2::new(*x0, *bottom), Pos2::new(*x1, *top)], stroke);
-                    painter.line_segment([Pos2::new(*handle, *top), Pos2::new(*handle, *bottom)],
-                        Stroke::new(1.5_f32, if enabled { EG_EMBER } else { EG_SMOKE }));
-                    painter.circle_filled(Pos2::new(*handle, (*top + *bottom) / 2.0), 3.5,
-                        if enabled { EG_EMBER } else { EG_SMOKE });
-                    let handle_rect = Rect::from_center_size(
-                        Pos2::new(*handle, (*top + *bottom) / 2.0), Vec2::new(14.0, 22.0));
-                    let response = ui.interact(handle_rect,
-                        egui::Id::new(("arrangement_crossfade", *clip_id)), Sense::drag())
-                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                        .help("CROSSFADE", "drag to set or change the crossfade length. it ends at the overlap's end.");
-                    if response.drag_started_by(egui::PointerButton::Primary) {
-                        self.arrange_drag.start_crossfade(*clip_id);
-                    }
-                    if response.dragged_by(egui::PointerButton::Primary)
-                        && let Some(pos) = response.interact_pointer_pos() {
-                        let ticks = ((*x1 - pos.x) / self.zoom * PPQ as f32)
-                            .round().clamp(0.0, *overlap as f32) as i64;
-                        let ms = if ticks >= *overlap { Some(0) } else {
-                            Some((ticks as f64 * frames_per_tick
-                                / f64::from(self.sample_rate) * 1000.0)
-                                .round().max(1.0) as u32)
-                        };
-                        if let Some(clip) = self.project.tracks.iter_mut()
-                            .flat_map(|track| &mut track.clips)
-                            .find(|clip| clip.id == *clip_id)
-                            && let ClipKind::Audio(audio) = &mut clip.kind {
-                            audio.crossfade_in_ms = ms;
-                            self.dirty = true;
-                        }
-                    }
-                    if response.drag_stopped_by(egui::PointerButton::Primary) {
-                        self.arrange_drag.end_crossfade();
-                        actions.crossfade_commit = true;
-                    }
-                }
-                // Track lanes sit under their clip rows, master lanes below all tracks.
-                let mut lane_y = canvas.top() + timeline_height;
-                let master_index = self.project.tracks.len();
-                let owners = visible_tracks.iter().map(|&(index, _)| {
-                    let track = &self.project.tracks[index];
-                    (track.id, arrangement_track_height(track), track.automation.as_slice(), index)
-                }).chain(std::iter::once((
-                    MASTER_CHANNEL_KEY,
-                    TRACK_ROW_H + (track_height.max(TRACK_ROW_H) - track_height),
-                    self.project.master.automation.as_slice(), master_index,
-                )));
-                for (owner, row_height, lanes, index) in owners {
-                    lane_y += row_height;
-                    for (lane_index, (lane, (label, parameter))) in lanes.iter().zip(&lane_labels[index]).enumerate() {
-                        let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
-                            Vec2::new(canvas.width(), AUTOMATION_LANE_H));
-                        lane_y += AUTOMATION_LANE_H;
-                        if reveal_lane == Some((owner, lane.target)) {
-                            let x = ui.clip_rect().center().x;
-                            ui.scroll_to_rect(Rect::from_min_max(
-                                Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()),
-                            ), None);
-                        }
-                        if !ui.is_rect_visible(rect) {
-                            continue;
-                        }
-                        let selected_points: Vec<usize> = automation_selected_snapshot.iter()
-                            .filter(|(owner_id, lane_id, _)| *owner_id == owner && *lane_id == lane_index)
-                            .map(|(_, _, point)| *point)
-                            .collect();
-                        if let Some(edit) = automation_lane_ui(ui, &painter, owner, lane,
-                            label, lane_index, rect,
-                            canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
-                            &mut self.automation_drag, *parameter, &selected_points,
-                            play_tick)
-                        {
-                            actions.automation_edit = Some(edit);
-                        }
-                    }
-                    // Loop-recorded take lanes follow the automation lanes.
-                    if index < master_index {
-                        let (tempo_map, rate) = (&self.project.tempo_map, self.sample_rate);
-                        let tick_to_frame = |tick: i64| tempo_map
-                            .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), rate).unwrap_or(0);
-                        let (signature, meters, grid, snap) = (self.project.time_signature,
-                            &self.project.meter_changes, effective_grid, self.snap);
-                        let snap = |tick| snap_timeline_tick(signature, meters, grid, snap, tick);
-                        let geometry = TakeLaneGeometry {
-                            left: canvas.left(), right: canvas.right(), zoom: self.zoom,
-                            tick_to_frame: &tick_to_frame, snap: &snap,
-                        };
-                        if let Some((take, start, end)) = take_lanes_ui(ui, &painter,
-                            &self.project.tracks[index], &self.media, &geometry, &mut lane_y)
-                        {
-                            actions.take_comp = Some((owner, take, start, end));
-                        }
-                    }
-                }
-                draw_range_washes(&painter, canvas, timeline_height, self.zoom,
-                    self.time_selection, self.project.arrangement_loop);
+                let rows = RowFrame {
+                    project: &self.project,
+                    canvas,
+                    viewport,
+                    timeline_height,
+                    visible_tracks: &visible_tracks,
+                    track_height,
+                    zoom: self.zoom,
+                    sample_rate: self.sample_rate,
+                    seconds_per_beat,
+                    frames_per_tick,
+                    play_tick,
+                    bars: &bars,
+                    bright_every,
+                    grid_dots: &grid_dots,
+                    grid: grid_now,
+                    snap: snap_now,
+                    recording,
+                    read_only: self.read_only.is_some(),
+                    plain_click,
+                    next_id: self.next_id,
+                    history_revision: self.history.revision(),
+                    midi_drag_identity,
+                    midi_drag_prefix,
+                    move_preview,
+                    selected_track: self.selected_track,
+                    selected_tracks: &self.selected_tracks,
+                    selected_clip: self.selected_clip,
+                    arrangement_selection: &self.arrangement_selection,
+                    folded_groups: &self.folded_arrangement_groups,
+                    groups: &groups,
+                    can_paste,
+                    mute_locked,
+                    media: &self.media,
+                    meters: &self.meters,
+                    takes: &takes,
+                    input_meters: &input_meters,
+                    input_monitors: &self.input_monitors,
+                    input_devices: input_devices.as_ref(),
+                    input_editable,
+                    session_input_channels: &self.session_input_channels,
+                    tap_sources: &tap_sources,
+                    live_plugin_runtimes: &self.live_plugin_runtimes,
+                    live_plugin_controls: &self.live_plugin_controls,
+                    automation_returns: &automation_returns,
+                    lane_labels: &lane_labels,
+                    reveal_lane,
+                    automation_selected: &self.automation_selected,
+                };
+                let mut row_state = RowState {
+                    arrange_drag: &mut self.arrange_drag,
+                    pending_seek: &mut self.pending_empty_lane_seek,
+                    error: &mut self.error,
+                };
+                let places = draw_rows(ui, &painter, &rows, &mut row_state, &mut actions);
+                draw_crossfades(
+                    ui,
+                    &painter,
+                    &rows,
+                    &mut self.arrange_drag,
+                    &places.row_spans,
+                    &mut actions,
+                );
+                draw_under_lanes(ui, &painter, &rows, &mut self.automation_drag, &mut actions);
+                draw_range_washes(
+                    &painter,
+                    canvas,
+                    timeline_height,
+                    self.zoom,
+                    self.time_selection,
+                    self.project.arrangement_loop,
+                );
                 if visible_tracks.is_empty() {
-                    painter.text(Pos2::new(canvas.left() + TRACK_HEADER_W + 50.0,
-                        canvas.top() + timeline_height + 42.0),
+                    painter.text(
+                        Pos2::new(
+                            canvas.left() + TRACK_HEADER_W + 50.0,
+                            canvas.top() + timeline_height + 42.0,
+                        ),
                         egui::Align2::LEFT_CENTER,
                         "no tracks yet. add a midi instrument or import an audio file.",
-                        FontId::proportional(15.0), Color32::from_gray(151));
+                        FontId::proportional(15.0),
+                        Color32::from_gray(151),
+                    );
                 }
-                // Track move: an ember rule marks where the tracks will land.
-                // Rubber band: a faint box selects the tracks and clips it touches.
-                let pointer = ui.input(|input| input.pointer.latest_pos());
-                let released = ui.input(|input| input.pointer.primary_released());
-                match (&gesture, pointer) {
-                    (Some(ArrangeGesture::MoveTracks(ids)), Some(pos)) if !row_spans.is_empty() => {
-                        let index = track_insertion_index(&row_spans, pos.y);
-                        let y = if index == 0 { row_spans[0].1 } else { row_spans[index - 1].2 };
-                        painter.line_segment([Pos2::new(canvas.left(), y), Pos2::new(canvas.right(), y)],
-                            Stroke::new(2.0_f32, EG_EMBER));
-                        if released {
-                            let insert_before = visible_tracks.get(index)
-                                .map_or(self.project.tracks.len(), |&(track_index, _)| track_index);
-                            actions.gesture_done = Some(GestureDone::Move(ids.clone(), insert_before));
-                        }
-                    }
-                    (Some(ArrangeGesture::Band(origin)), Some(pos)) => {
-                        let band = Rect::from_two_pos(*origin, pos);
-                        painter.rect_filled(band, 0.0, EG_EMBER.gamma_multiply(0.08));
-                        painter.rect_stroke(band, 0.0, Stroke::new(1.0_f32, EG_EMBER),
-                            egui::StrokeKind::Inside);
-                        if released {
-                            let clips = clip_rects.iter().filter(|(_, _, rect)| rect.intersects(band))
-                                .map(|(track, clip, _)| (*track, *clip)).collect();
-                            actions.gesture_done = Some(GestureDone::Band(
-                                tracks_in_band(&row_spans, band.top(), band.bottom()), clips));
-                        }
-                    }
-                    _ => {}
-                }
-                // Empty MIDI lane drag: create a custom-length clip, or fall
-                // back to the marquee once the pointer leaves the origin row.
-                if let Some(mut drag) = midi_lane_drag_state(ui.ctx()) {
-                    let pointer_now = ui.input(|input| input.pointer.latest_pos());
-                    let primary_down = ui.input(|input| input.pointer.primary_down());
-                    let escape_now = ui.input(|input| input.key_pressed(egui::Key::Escape));
-                    let stale = midi_lane_drag_token(
-                        midi_drag_identity,
-                        &self.project.name,
-                        self.project.time_signature,
-                        meter_changes,
-                        self.next_id,
-                        self.history.revision(),
-                        &self.project.tracks,
-                        drag.track,
-                    ) != drag.project_token;
-                    if stale
-                        || escape_now
-                        || pointer_now.is_none()
-                        || (!primary_down && !released)
-                    {
-                        clear_midi_lane_drag_state(ui.ctx());
-                        if escape_now {
-                            ui.ctx().stop_dragging();
-                            self.status = "clip creation canceled".into();
-                        }
-                    } else if let Some(pointer_now) = pointer_now {
-                        let stored_h = (drag.lane_bottom - drag.lane_top).max(1.0);
-                        let (row_top, row_h) = row_spans
-                            .iter()
-                            .find(|(id, _, _)| *id == drag.track)
-                            .map(|(_, top, _)| (*top, stored_h))
-                            .unwrap_or((drag.lane_top, stored_h));
-                        if drag.band_fallback
-                            || pointer_now.y < row_top
-                            || pointer_now.y > row_top + row_h
-                        {
-                            drag.band_fallback = true;
-                            let band = Rect::from_two_pos(drag.origin, pointer_now);
-                            painter.rect_filled(band, 0.0, EG_EMBER.gamma_multiply(0.08));
-                            painter.rect_stroke(
-                                band,
-                                0.0,
-                                Stroke::new(1.0_f32, EG_EMBER),
-                                egui::StrokeKind::Inside,
-                            );
-                            if released {
-                                let clips = clip_rects
-                                    .iter()
-                                    .filter(|(_, _, rect)| rect.intersects(band))
-                                    .map(|(track, clip, _)| (*track, *clip))
-                                    .collect();
-                                actions.gesture_done = Some(GestureDone::Band(
-                                    tracks_in_band(&row_spans, band.top(), band.bottom()),
-                                    clips,
-                                ));
-                                clear_midi_lane_drag_state(ui.ctx());
-                            } else {
-                                store_midi_lane_drag_state(ui.ctx(), drag);
-                            }
-                        } else {
-                            let (start, end) = midi_lane_drag_range(&drag, pointer_now.x);
-                            let problem = midi_lane_span_problem_for(
-                                &self.project.tracks,
-                                self.project.time_signature,
-                                meter_changes,
-                                self.read_only.is_some(),
-                                recording,
-                                self.next_id,
-                                drag.track,
-                                start,
-                                end,
-                            );
-                            let label = midi_clip_range_label(
-                                &drag.meters,
-                                drag.signature,
-                                start,
-                                end,
-                            );
-                            let lanes_left = canvas.left() + TRACK_HEADER_W;
-                            let lane_clip = Rect::from_min_max(
-                                Pos2::new(lanes_left, canvas.top() + timeline_height),
-                                Pos2::new(canvas.right(), canvas.bottom()),
-                            )
-                            .intersect(ui.clip_rect());
-                            paint_midi_lane_drag_preview(
-                                &painter,
-                                lanes_left,
-                                row_top,
-                                row_h,
-                                drag.snap.px_per_quarter,
-                                lane_clip,
-                                start,
-                                end,
-                                &label,
-                                problem.is_none(),
-                            );
-                            if released {
-                                actions.midi_clip_span_request = Some((drag.track, start, end));
-                                clear_midi_lane_drag_state(ui.ctx());
-                            } else {
-                                store_midi_lane_drag_state(ui.ctx(), drag);
-                            }
-                        }
-                    }
-                }
+                draw_lane_gestures(
+                    ui,
+                    &painter,
+                    &rows,
+                    gesture.as_ref(),
+                    &mut self.status,
+                    &places,
+                    &mut actions,
+                );
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
                 let master_y = canvas.top() + timeline_height + track_height.max(TRACK_ROW_H);
                 let empty_top = if master_lane_height > 0.0 {
                     master_y + TRACK_ROW_H + master_lane_height
                 } else {
-                    next_row_y
+                    places.bottom
                 };
-                let empty_space = Rect::from_min_max(
-                    Pos2::new(canvas.left(), empty_top), canvas.max);
-                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
-                    "EMPTY SPACE", "drop an instrument or sample here for a new track.");
+                let empty_space =
+                    Rect::from_min_max(Pos2::new(canvas.left(), empty_top), canvas.max);
+                help_at(
+                    ui,
+                    Rect::from_min_max(
+                        Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top),
+                        canvas.max,
+                    ),
+                    "EMPTY SPACE",
+                    "drop an instrument or sample here for a new track.",
+                );
                 note_file_drop_zone(ui, empty_space, None, None);
                 if empty_space.height() > 4.0
-                    && let Some(item) = library_drop_on(ui, empty_space, None) {
+                    && let Some(item) = library_drop_on(ui, empty_space, None)
+                {
                     actions.library_drop = Some((None, item));
                 }
-                let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
-                    Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
+                let master = Rect::from_min_size(
+                    Pos2::new(canvas.left(), master_y),
+                    Vec2::new(TRACK_HEADER_W, TRACK_ROW_H),
+                );
                 painter.rect_filled(master, 0.0, EG_CARBON);
                 help_at(ui, master, "MASTER", "the stereo mix of all tracks.");
-                painter.line_segment([master.left_top(), master.right_top()],
-                    Stroke::new(1.0_f32, EG_LINE2));
-                painter.rect_filled(Rect::from_min_size(master.min,
-                    Vec2::new(3.0, master.height())), 0.0, EG_EMBER);
-                painter.text(master.min + Vec2::new(14.0, 18.0),
-                    egui::Align2::LEFT_TOP, "MASTER", eg_display(14.0), EG_PHOSPHOR);
-                painter.text(master.min + Vec2::new(14.0, 42.0),
-                    egui::Align2::LEFT_TOP, "STEREO OUT · 0 dB", eg_mono(9.0), EG_ASH);
-                eg_segment_meter(&painter, Rect::from_min_size(
-                    master.min + Vec2::new(14.0, 58.0), Vec2::new(TRACK_HEADER_W - 28.0, 6.0)),
-                    master_meter, 24, false);
+                painter.line_segment(
+                    [master.left_top(), master.right_top()],
+                    Stroke::new(1.0_f32, EG_LINE2),
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(master.min, Vec2::new(3.0, master.height())),
+                    0.0,
+                    EG_EMBER,
+                );
+                painter.text(
+                    master.min + Vec2::new(14.0, 18.0),
+                    egui::Align2::LEFT_TOP,
+                    "MASTER",
+                    eg_display(14.0),
+                    EG_PHOSPHOR,
+                );
+                painter.text(
+                    master.min + Vec2::new(14.0, 42.0),
+                    egui::Align2::LEFT_TOP,
+                    "STEREO OUT · 0 dB",
+                    eg_mono(9.0),
+                    EG_ASH,
+                );
+                eg_segment_meter(
+                    &painter,
+                    Rect::from_min_size(
+                        master.min + Vec2::new(14.0, 58.0),
+                        Vec2::new(TRACK_HEADER_W - 28.0, 6.0),
+                    ),
+                    master_meter,
+                    24,
+                    false,
+                );
 
                 if !recording {
-                    let picker = Rect::from_min_size(master.min + Vec2::new(98.0, 8.0), Vec2::new(123.0, 18.0));
-                    ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
-                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
-                            if ui.button("master volume").clicked() {
-                                actions.automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
-                                ui.close();
-                            }
-                            if let Some(target) = automation_effect_picker(ui, &self.project.master.effects, true) {
-                                actions.automation_target = Some((MASTER_CHANNEL_KEY, target));
-                            }
-                        });
-                    });
+                    let picker = Rect::from_min_size(
+                        master.min + Vec2::new(98.0, 8.0),
+                        Vec2::new(123.0, 18.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt("master-automation-picker")
+                            .max_rect(picker),
+                        |ui| {
+                            ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+                                eg_menu_body(ui);
+                                if ui.button("master volume").clicked() {
+                                    actions.automation_target =
+                                        Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
+                                    ui.close();
+                                }
+                                if let Some(target) =
+                                    automation_effect_picker(ui, &self.project.master.effects, true)
+                                {
+                                    actions.automation_target = Some((MASTER_CHANNEL_KEY, target));
+                                }
+                            });
+                        },
+                    );
                 }
 
-                let play_x = canvas.left() + TRACK_HEADER_W +
-                    play_tick as f32 / PPQ as f32 * self.zoom;
-                draw_lane_playhead(ui, &painter, LanePlayhead {
-                    canvas,
-                    viewport,
-                    timeline_height,
-                    play_x,
-                    play_tick,
-                    zoom: self.zoom,
-                    playing: self.playing,
-                    follow: self.follow_playhead,
-                }, &mut actions);
+                let play_x =
+                    canvas.left() + TRACK_HEADER_W + play_tick as f32 / PPQ as f32 * self.zoom;
+                draw_lane_playhead(
+                    ui,
+                    &painter,
+                    LanePlayhead {
+                        canvas,
+                        viewport,
+                        timeline_height,
+                        play_x,
+                        play_tick,
+                        zoom: self.zoom,
+                        playing: self.playing,
+                        follow: self.follow_playhead,
+                    },
+                    &mut actions,
+                );
 
-                canvas_response.context_menu(|ui| { eg_menu_body(ui);
+                canvas_response.context_menu(|ui| {
+                    eg_menu_body(ui);
                     empty_track_context_menu(ui, &mut actions.track_action);
                     grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                 });
@@ -3261,6 +2388,7 @@ impl Studio {
                     error: &mut self.error,
                 };
                 marker_lane_rect = draw_ruler(ui, &ruler, state, &mut actions);
+                row_spans = places.row_spans;
             });
         let frame = ArrangementFrame {
             marker_ui,
