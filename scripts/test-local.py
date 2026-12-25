@@ -64,7 +64,8 @@ def run(program, *arguments):
         # passed, so a shell inside it notes how the program itself ended.
         record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
         # Its own X server: a client that quits must not reset another's.
-        command = [*QUIET, "xvfb-run", "-a", *record, executable, *arguments]
+        # -d lets the server reserve a free display; -a can pick one twice.
+        command = [*QUIET, "xvfb-run", "-d", *record, executable, *arguments]
         code = subprocess.run(
             command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
         ).returncode

@@ -5031,7 +5031,7 @@ fn full_ui_frames_keep_async_recording_commit_separate_from_open_history() {
     let rate = 48_000_u32;
     let frames = 512_usize;
     let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "history-frame");
-    studio.state_root = Some(dir.dir.clone());
+    studio.recovery.set_state_root(dir.dir.clone());
     let _fanout = FakeFanoutGuard::enable().enable_transport();
     studio.playing = true;
     studio.toggle_recording();
@@ -5534,9 +5534,9 @@ fn the_idle_record_key_names_what_it_will_record() {
 fn quitting_during_a_take_leaves_an_autosave_with_its_clip() {
     let rate = 48_000_u32;
     let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "quit-mid-take");
-    studio.state_root = Some(dir.dir.clone());
+    studio.recovery.set_state_root(dir.dir.clone());
     // The take's folder stands in for audio copied from a template.
-    studio.template_instance = Some(dir.dir.clone());
+    studio.recovery.set_template_instance(dir.dir.clone());
     studio.project.name = format!("Quit mid take {}", std::process::id());
     studio.project.tracks[1].armed = false;
     studio.history = ProjectHistory::new(&studio.project);
@@ -6337,7 +6337,7 @@ fn second_stop_during_blocked_drain_cancels_queued_intent_without_joining() {
 fn shared_capture_meters_publish_current_block_and_secondary_display_path() {
     let rate = 48_000_u32;
     let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "meter-lanes");
-    studio.state_root = Some(dir.dir.clone());
+    studio.recovery.set_state_root(dir.dir.clone());
     let _fanout = FakeFanoutGuard::enable().enable_transport();
     studio.playing = true;
     studio.toggle_recording();
@@ -16673,7 +16673,11 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    for _ in 0..3 {
+    // The teardown thread reports completion after the stream is dropped, so
+    // the writers stop on a later poll.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut polls_after_stop = 0;
+    while polls_after_stop < 3 {
         let started = Instant::now();
         studio.poll_recording_input();
         assert!(
@@ -16683,14 +16687,16 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
         );
         assert!(studio.recorder_is_finalizing());
         assert!(!writer_done.load(Ordering::Acquire));
+        if retained_work(&studio).stop {
+            polls_after_stop += 1;
+        } else {
+            assert_eq!(polls_after_stop, 0, "writer stop was withdrawn");
+            assert!(
+                Instant::now() < deadline,
+                "writers were not stopped after callback retirement"
+            );
+        }
         std::thread::sleep(Duration::from_millis(2));
-    }
-    {
-        let work = retained_work(&studio);
-        assert!(
-            work.stop,
-            "writers were not stopped after callback retirement"
-        );
     }
     {
         let (lock, cvar) = &*writer_gate;

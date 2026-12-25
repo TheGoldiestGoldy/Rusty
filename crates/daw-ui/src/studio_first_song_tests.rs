@@ -13,7 +13,7 @@ fn private_state_root(tag: &str) -> PathBuf {
 
 fn empty_studio(tag: &str) -> Studio {
     let mut studio = Studio::with_project(48_000, Studio::empty_project());
-    studio.state_root = Some(private_state_root(tag));
+    studio.recovery.set_state_root(private_state_root(tag));
     studio.view = View::Arrangement;
     studio
 }
@@ -97,7 +97,7 @@ fn empty_arrangement_and_session_render_one_frame() {
 fn ctrl_n_starts_a_new_project_even_with_computer_midi_keys_on() {
     let ctx = eg_test_context();
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("ctrl-n"));
+    studio.recovery.set_state_root(private_state_root("ctrl-n"));
     studio.computer_keyboard = true;
     studio.dirty = true;
     let command = egui::Modifiers {
@@ -128,8 +128,10 @@ fn ctrl_n_starts_a_new_project_even_with_computer_midi_keys_on() {
 #[test]
 fn empty_project_saves_reopens_and_makes_a_template() {
     let mut studio = empty_studio("roundtrip");
-    studio.templates_root = Some(private_state_root("roundtrip-templates"));
-    let path = studio.state_root.clone().unwrap().join("empty.rusty");
+    studio
+        .templates
+        .set_root(private_state_root("roundtrip-templates"));
+    let path = studio.recovery.state_root().unwrap().join("empty.rusty");
     atomic_save_project(
         &path,
         &daw_core::project_to_json(&studio.project, false).unwrap(),
@@ -153,7 +155,9 @@ fn empty_project_saves_reopens_and_makes_a_template() {
 #[test]
 fn new_project_discard_resets_identity_selection_and_history() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("discard"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("discard"));
     studio.dirty = true;
     studio.project_path = Some(PathBuf::from("/tmp/previous.rusty"));
     studio.selected_clip = Some(2);
@@ -228,7 +232,9 @@ fn replacing_project_cancels_controller_preview_even_if_clip_id_is_reused() {
 #[test]
 fn replacing_project_cancels_warp_edits_and_step_previews() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("swap-warp"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("swap-warp"));
     studio.audio_editor.start_marker_drag(Some(WarpMarkerDrag {
         clip: 2,
         source_frame: 100,
@@ -251,7 +257,7 @@ fn replacing_project_cancels_warp_edits_and_step_previews() {
 #[test]
 fn a_take_blocks_new_project() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("take"));
+    studio.recovery.set_state_root(private_state_root("take"));
     studio.dirty = true;
     // A MIDI take marker is enough: the guard checks the take fields.
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
@@ -264,7 +270,9 @@ fn a_take_blocks_new_project() {
 #[test]
 fn pending_new_project_waits_for_a_successful_save() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("pending"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("pending"));
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     studio.dirty = true;
     studio.complete_pending_new_project();
@@ -282,7 +290,9 @@ fn pending_new_project_waits_for_a_successful_save() {
 #[test]
 fn a_failed_save_keeps_the_project_and_drops_the_pending_new() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("failed-save"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("failed-save"));
     studio.dirty = true;
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -301,7 +311,9 @@ fn a_failed_save_keeps_the_project_and_drops_the_pending_new() {
 #[test]
 fn a_disconnected_save_drops_the_pending_new_project() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("disconnected-save"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("disconnected-save"));
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     let (tx, rx) = std::sync::mpsc::channel();
     drop(tx);
@@ -323,7 +335,7 @@ fn a_disconnected_save_drops_the_pending_new_project() {
 #[test]
 fn open_request_during_save_keeps_the_originating_project() {
     let mut studio = midi_studio("open-during-save", TimeSignature::default());
-    let original = studio.state_root.as_ref().unwrap().join("original.rusty");
+    let original = studio.recovery.state_root().unwrap().join("original.rusty");
     studio.project_path = Some(original.clone());
     let (_tx, rx) = std::sync::mpsc::channel();
     studio.save_job = Some(SaveJob {
@@ -344,7 +356,9 @@ fn open_request_during_save_keeps_the_originating_project() {
 #[test]
 fn a_take_started_while_saving_keeps_the_pending_project() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.state_root = Some(private_state_root("take-during-save"));
+    studio
+        .recovery
+        .set_state_root(private_state_root("take-during-save"));
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     studio.dirty = false;
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
@@ -359,7 +373,7 @@ fn a_take_started_while_saving_keeps_the_pending_project() {
 #[test]
 fn opening_or_recovering_another_project_cannot_replace_a_midi_take() {
     let mut studio = midi_studio("take-and-open", TimeSignature::default());
-    let other = studio.state_root.as_ref().unwrap().join("other.rusty");
+    let other = studio.recovery.state_root().unwrap().join("other.rusty");
     atomic_save_project(
         &other,
         &daw_core::project_to_json(&Studio::empty_project(), false).unwrap(),
@@ -375,7 +389,7 @@ fn opening_or_recovering_another_project_cannot_replace_a_midi_take() {
 #[test]
 fn new_prompt_owns_the_project_until_the_user_chooses() {
     let mut studio = midi_studio("prompt-owner", TimeSignature::default());
-    let path = studio.state_root.as_ref().unwrap().join("other.rusty");
+    let path = studio.recovery.state_root().unwrap().join("other.rusty");
     atomic_save_project(
         &path,
         &daw_core::project_to_json(&Studio::empty_project(), false).unwrap(),
@@ -793,7 +807,9 @@ fn unrelated_control_release_cancels_the_pending_lane_seek() {
 #[test]
 fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
     let mut studio = midi_studio("template-prompt", TimeSignature::default());
-    studio.templates_root = Some(private_state_root("prompt-templates"));
+    studio
+        .templates
+        .set_root(private_state_root("prompt-templates"));
     let template = studio.save_as_template("First song").unwrap();
     let (_sender, receiver) = std::sync::mpsc::channel();
     studio.plugin_job = Some(receiver);
@@ -810,7 +826,7 @@ fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
     studio.complete_pending_new_project();
     assert_eq!(studio.project.tracks[0].name, "Keys");
     assert!(studio.dirty && studio.project_path.is_none());
-    assert!(studio.template_instance.is_some());
+    assert!(studio.recovery.has_template_instance());
     assert!(studio.plugin_job.is_none());
     studio.discard_template_instance();
 }
@@ -818,7 +834,9 @@ fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
 #[test]
 fn template_cannot_replace_a_recording_project() {
     let mut studio = midi_studio("template-take", TimeSignature::default());
-    studio.templates_root = Some(private_state_root("take-templates"));
+    studio
+        .templates
+        .set_root(private_state_root("take-templates"));
     let template = studio.save_as_template("Before recording").unwrap();
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
     assert!(studio.instantiate_template(&template).is_err());

@@ -543,10 +543,10 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
         || studio.settings.open
         || studio.show_devices
         || studio.piano_tool_dialog.is_some()
-        || studio.template_ui.is_some()
+        || studio.templates.dialog_open()
         || studio.new_project_prompt.is_some()
-        || studio.show_sessions
-        || studio.recover_list.is_some()
+        || studio.recovery.sessions_open()
+        || studio.recovery.recover_list().is_some()
         || studio.missing_media.is_open()
         || studio.track_rename.is_some()
         || studio.marker_rename.is_some()
@@ -1315,7 +1315,7 @@ impl Studio {
             Some("collect_media") => self.collect_all_and_save(),
             Some("recover") => self.recover_autosave(),
             Some("save_template") => self.open_template_save(),
-            Some("new_template") => self.open_template_new(),
+            Some("new_template") => self.templates.open_new(),
             Some("audio") => {
                 self.choose_audio_file(Self::import_audio);
             }

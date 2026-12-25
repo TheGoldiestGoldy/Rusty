@@ -1085,7 +1085,7 @@ impl Boot {
         studio.soundfont_rebuild_pending = false;
         // Crash recovery: look for sessions that did not close cleanly before
         // this window publishes its own lock, then honour the default template.
-        studio.refresh_sessions();
+        studio.recovery.refresh_sessions();
         studio.sweep_template_instances();
         if self.initial_demo {
             // The explicit example path: a fresh unsaved demo song.

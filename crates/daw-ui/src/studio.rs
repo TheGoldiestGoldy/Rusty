@@ -186,6 +186,14 @@ use studio_audio_health::*;
 mod studio_persistence;
 use studio_persistence::*;
 
+#[path = "studio_recovery.rs"]
+mod studio_recovery;
+use studio_recovery::*;
+
+#[path = "studio_templates.rs"]
+mod studio_templates;
+use studio_templates::*;
+
 #[path = "studio_missing_media.rs"]
 mod studio_missing_media;
 
@@ -346,7 +354,7 @@ use studio_plugin_hand_set::*;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_insert_with, capture_track, plugin_identity,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -810,45 +818,20 @@ struct PublicationFailure {
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
-    /// History revision last written to an autosave.
-    autosaved_revision: u64,
     /// A save running on a background thread.
     save_job: Option<SaveJob>,
     file_window: Option<OpenFileWindow>,
     /// Counts project replacements.
     project_generation: u64,
-    /// The interrupted session that a recovered copy was just saved from.
-    session_saved_as: Option<PathBuf>,
     /// Set when the open file came from a newer Rusty: Save refuses to
     /// overwrite it (Save As still works).
     read_only: Option<String>,
-    /// Autosaves offered by File → Recover, newest first.
-    recover_list: Option<Vec<AutosaveEntry>>,
-    last_autosave: Instant,
-    autosave_job: Option<AutosaveJob>,
     /// View → History panel open.
     history_panel_open: bool,
-    /// App state root (~/.local/share/rustie). None in unit tests so they
-    /// never read or write the real user profile.
-    state_root: Option<PathBuf>,
-    /// User template folder. None in unit tests.
-    templates_root: Option<PathBuf>,
-    /// Known templates, refreshed when a dialog or Settings needs them.
-    templates: Vec<TemplateEntry>,
-    /// How many times the template folder was scanned (tests assert it).
-    template_scans: usize,
-    /// Instance folders whose removal waits for a running save to finish.
-    deferred_instance_cleanup: Vec<PathBuf>,
-    /// Stale session locks found at startup, with their best autosave.
-    pending_sessions: Vec<StaleSession>,
-    show_sessions: bool,
-    /// Session lock this session owns, so a clean exit can remove it.
-    current_lock_dir: Option<PathBuf>,
-    /// File → Save as Template / New from Template dialog.
-    template_ui: Option<TemplateUi>,
-    /// Media copies made when a template was instantiated. A collected save
-    /// folds them into the new project folder.
-    template_instance: Option<PathBuf>,
+    /// Autosaves, the session lock and recovery offers.
+    recovery: RecoveryState,
+    /// User templates and their dialog.
+    templates: TemplateState,
     /// New Project target waiting on the save / discard / cancel prompt.
     new_project_prompt: Option<NewProjectTarget>,
     /// New Project that starts only after an in-flight save succeeds.
@@ -1883,26 +1866,13 @@ impl Studio {
             .map(|clip| clip.id);
         let mut studio = Self {
             history: ProjectHistory::new(&project),
-            autosaved_revision: 0,
             save_job: None,
             file_window: None,
             project_generation: 0,
-            session_saved_as: None,
             read_only: None,
-            recover_list: None,
-            last_autosave: Instant::now(),
-            autosave_job: None,
             history_panel_open: false,
-            state_root: default_state_root(),
-            templates_root: default_templates_root(),
-            templates: Vec::new(),
-            template_scans: 0,
-            deferred_instance_cleanup: Vec::new(),
-            pending_sessions: Vec::new(),
-            show_sessions: false,
-            current_lock_dir: None,
-            template_ui: None,
-            template_instance: None,
+            recovery: RecoveryState::default(),
+            templates: TemplateState::default(),
             new_project_prompt: None,
             pending_after_save: None,
             project,
@@ -3448,6 +3418,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.finish_recording();
         }
+        self.finish_held_plugin_knobs();
         let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
@@ -3493,6 +3464,10 @@ impl Studio {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
+        // The outgoing project of a replacement needs nothing more.
+        if restart_monitor {
+            self.finish_held_plugin_knobs();
+        }
         let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
@@ -4347,13 +4322,8 @@ impl Studio {
         self.library.pad_load.cancel_pending();
         self.library.hot_swap = None;
         self.history = ProjectHistory::new(&project);
-        if let Some(job) = &mut self.autosave_job {
-            // Let the old write finish without applying it to the new history.
-            job.revision = None;
-        }
-        self.autosaved_revision = self.history.revision();
+        self.recovery.reset_for_project(self.history.revision());
         self.read_only = None;
-        self.last_autosave = Instant::now();
         self.project = project;
         self.project_generation = self.project_generation.wrapping_add(1);
         self.presets.reset_session_state();

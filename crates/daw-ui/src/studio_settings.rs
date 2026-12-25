@@ -1194,12 +1194,13 @@ impl Studio {
         eg_group_row(ui, "default template", None);
         ui.add_space(4.0);
         if !self.settings.templates_loaded {
-            self.refresh_templates();
+            self.templates.refresh();
             self.settings.templates_loaded = true;
         }
         let choices: Vec<(String, String)> = std::iter::once((String::new(), "blank".to_string()))
             .chain(
                 self.templates
+                    .entries()
                     .iter()
                     .map(|t| (t.slug.clone(), t.name.clone())),
             )
