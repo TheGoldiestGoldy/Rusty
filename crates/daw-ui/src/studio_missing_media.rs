@@ -35,12 +35,12 @@ pub(super) struct MissingMediaState {
 }
 
 impl MissingMediaState {
-    /// Take the list of a newly installed project. The outgoing search and its
-    /// matches are dropped, so an old result cannot reach the new project.
+    /// Take the list of a newly installed project. Cancel the outgoing search
+    /// and discard its matches so it cannot reach the new project.
     pub(super) fn load(&mut self, files: Vec<crate::project_media::MissingMedia>) {
         self.files = files;
         self.open = !self.files.is_empty();
-        self.search_job = None;
+        self.cancel_search();
         self.results.clear();
     }
 
@@ -500,14 +500,17 @@ mod missing_media_tests {
         // A finished search waiting to be polled, and matches from before it.
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(vec![candidate.clone()])).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         studio.missing_media.search_job = Some(MediaSearchJob {
             missing: source.clone(),
-            cancel: Default::default(),
+            cancel: std::sync::Arc::clone(&cancel),
             rx,
         });
         studio.missing_media.results = vec![(source.clone(), candidate.clone())];
 
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
         assert!(studio.install_project_at(None, project, HashMap::new(), vec![missing]));
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
         assert!(studio.missing_media.results.is_empty());
         studio.poll_media_search(&egui::Context::default());
 
