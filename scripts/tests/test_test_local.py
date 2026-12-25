@@ -30,7 +30,7 @@ class ExitCodeTests(unittest.TestCase):
             with mock.patch.object(test_local, "QUIET", []), mock.patch.object(test_local, "ENV", env):
                 return test_local.run((str(Path(folder, "program")), folder), "one two", "three")
 
-    # `shift` drops the -a that run() passes.
+    # `shift` drops the -d that run() passes.
     WORKS = 'shift; "$@"'
     CLEANUP_FAILS = 'shift; "$@"; echo "kill: No such process" >&2; exit 1'
 
@@ -56,6 +56,13 @@ class ExitCodeTests(unittest.TestCase):
     def test_a_program_that_never_ran_is_a_failure(self):
         for wrapper in ("exit 3", "exit 0"):
             self.assertNotEqual(self.run_program("exit 0", wrapper)[0], 0, wrapper)
+
+    def test_the_x_server_reserves_its_own_display(self):
+        # With -a, programs that start together all get the same display, and
+        # the first to finish stops the server that the others still use.
+        code, output = self.run_program('echo "test result: ok."', 'echo "flag $1"; shift; "$@"')
+        self.assertEqual(code, 0, output)
+        self.assertIn("flag -d\n", output)
 
 
 if __name__ == "__main__":
