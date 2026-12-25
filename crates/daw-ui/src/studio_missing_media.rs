@@ -371,4 +371,83 @@ mod missing_media_tests {
         assert!(crate::project_media::verify_candidate(&wrong, &expected).is_err());
         let _ = std::fs::remove_dir_all(&temp);
     }
+
+    #[test]
+    fn an_old_search_result_never_lands_in_a_newly_installed_project() {
+        let dir = std::env::temp_dir().join(format!("rusty-stale-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("gone.wav");
+        let candidate = dir.join("found.wav");
+        let mut wav = hound::WavWriter::create(
+            &candidate,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..64 {
+            wav.write_sample(0.25_f32).unwrap();
+        }
+        wav.finalize().unwrap();
+        let fingerprint = crate::project_media::fingerprint(&candidate).unwrap();
+        let missing = crate::project_media::MissingMedia {
+            path: source.clone(),
+            reason: "gone".into(),
+            expected: Some(crate::project_media::MediaAsset {
+                path: source.clone(),
+                size_bytes: fingerprint.size_bytes,
+                quick_xxh3: fingerprint.quick_xxh3,
+                full_xxh3_128: fingerprint.full_xxh3_128,
+            }),
+        };
+        // Both projects reference the same missing file, so a stale result
+        // would pass every check in relink if it survived the install.
+        let mut project = Project::new("Song", daw_core::time::Tempo::default());
+        let mut track = daw_core::Track::new(1, "Audio", daw_core::TrackKind::Audio);
+        track.clips.push(daw_core::Clip {
+            id: 2,
+            start: daw_core::time::MusicalTime::ZERO,
+            duration: daw_core::time::MusicalTime::from_ticks(daw_core::time::PPQ),
+            kind: ClipKind::Audio(daw_core::AudioClip::new(source.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        project.tracks.push(track);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        assert!(studio.install_project_at(
+            None,
+            project.clone(),
+            HashMap::new(),
+            vec![missing.clone()]
+        ));
+        // A finished search waiting to be polled, and matches from before it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![candidate.clone()])).unwrap();
+        studio.media_search_job = Some(MediaSearchJob {
+            missing: source.clone(),
+            cancel: Default::default(),
+            rx,
+        });
+        studio.media_search_results = vec![(source.clone(), candidate.clone())];
+
+        assert!(studio.install_project_at(None, project, HashMap::new(), vec![missing]));
+        assert!(studio.media_search_results.is_empty());
+        studio.poll_media_search(&egui::Context::default());
+
+        assert!(matches!(
+            &studio.project.tracks[0].clips[0].kind,
+            ClipKind::Audio(audio) if audio.source == source
+        ));
+        assert_eq!(studio.missing_media.len(), 1);
+        assert!(!studio.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
