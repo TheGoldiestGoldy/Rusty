@@ -225,6 +225,11 @@ impl Studio {
     /// Gather the complete edit before writing anything. An error on one
     /// owner leaves every owner alone; a successful edit restarts once.
     pub(super) fn apply_piano_edit(&mut self, roll: &PianoRoll, edit: PianoEdit) -> bool {
+        // The waiting preview addresses notes by index; another edit would move them.
+        if self.piano_lanes.preview_refused {
+            self.error = Some("retry or cancel the waiting note edit first.".into());
+            return false;
+        }
         self.apply_piano_edit_with_changes(roll, edit, &mut BTreeMap::new(), &mut false)
     }
 

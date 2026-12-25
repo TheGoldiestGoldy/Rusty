@@ -45,6 +45,9 @@ pub(super) struct HistorySnapshot {
 
 struct StructuralEdit {
     depth: usize,
+    /// Whether another gesture was already pending. Without one there is
+    /// nothing to separate, and the next frame records the edit as usual.
+    independent: bool,
     before: ProjectSnapshot,
     selection: EditorSelection,
 }
@@ -627,6 +630,7 @@ impl Studio {
             .observe(&mut self.project, selection.clone(), true);
         self.history.structural_edit = Some(StructuralEdit {
             depth: 1,
+            independent: self.history.pending.is_some(),
             before: self.history.last.clone(),
             selection,
         });
@@ -643,6 +647,9 @@ impl Studio {
             return;
         }
         let edit = self.history.structural_edit.take().expect("checked above");
+        if !edit.independent {
+            return;
+        }
         let selection_after = self.editor_selection();
         self.history
             .observe(&mut self.project, selection_after.clone(), true);
@@ -766,6 +773,10 @@ impl Studio {
     pub(super) fn history_step(&mut self, redo: bool) {
         if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before undo or redo".into());
+            return;
+        }
+        if self.piano_lanes.preview_refused {
+            self.error = Some("retry or cancel the waiting note edit first.".into());
             return;
         }
         let selection = self.editor_selection();

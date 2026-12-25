@@ -41,7 +41,7 @@
 
 - Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
 - STEP edits to a clip being overdubbed are refused with a message; recording continues.
-- If an unfinished change cannot safely be separated, Rusty asks you to finish it before editing steps. It also asks you to finish a note edit before adding more when pending note history reaches its memory limit.
+- If an unfinished change cannot safely be separated, Rusty asks you to finish it before editing steps. It also asks you to finish a note edit before adding more when pending note history reaches its memory limit. A released piano drag that cannot be recorded yet stays on screen with retry and cancel.
 
 ## 24 December 2026 · Stretched clips keep their first beat after a rewind
 

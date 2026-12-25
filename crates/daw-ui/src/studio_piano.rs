@@ -749,6 +749,30 @@ impl Studio {
     }
 
     pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        if self.piano_lanes.preview_refused {
+            let mut retry = false;
+            let mut cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            ui.horizontal(|ui| {
+                ui.label("note edit not applied yet.");
+                retry = ui
+                    .button("retry")
+                    .help("RETRY", "try to apply the waiting note edit again.")
+                    .clicked();
+                cancel |= ui
+                    .button("cancel")
+                    .help("CANCEL", "discard the waiting note edit.")
+                    .clicked();
+            });
+            if cancel {
+                self.piano_note_drag = None;
+                self.piano_lanes.cancel_gesture();
+                self.piano_lanes.preview_refused = false;
+                ui.ctx().stop_dragging();
+                self.status = "note edit canceled".into();
+            } else if retry {
+                let _ = self.finish_piano_gestures(clip.id);
+            }
+        }
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
         let mut scale = self.piano_scale(clip);
@@ -756,6 +780,7 @@ impl Studio {
         let mut mode = scale.mode;
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
+        let mut finish_gesture = false;
         let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
         let playhead = self.piano_playhead(&roll, clip);
         let mut groove = BTreeMap::new();
@@ -1280,13 +1305,12 @@ impl Studio {
                                          }
                                      }
                                      if stopped {
-                                         action = self.piano_note_drag.take().and_then(|drag| drag.preview);
+                                         finish_gesture = true;
                                      }
                                  } else if self.piano_lanes.drags_note_stems(id) {
                                     preview_velocity = self.piano_lanes.drag_note_stems(pos.y);
                                      if stopped {
-                                         action = Some(PianoEdit::Velocities(preview_velocity.iter().map(|(&id, &value)| (id, value)).collect()));
-                                         self.piano_lanes.cancel_gesture();
+                                         finish_gesture = true;
                                      }
                                  }
                              }
@@ -1608,6 +1632,7 @@ impl Studio {
                     origin_x,
                     px_beat,
                     scroll_output.inner_rect,
+                    &mut finish_gesture,
                 );
             });
             if let Some((owner, gesture)) = gesture {
@@ -1621,8 +1646,17 @@ impl Studio {
             origin_x,
             px_beat,
             scroll_output.inner_rect,
+            &mut finish_gesture,
         ) {
             action = Some(edit);
+        }
+        if finish_gesture
+            && let Ok(changed) = self.finish_piano_gestures(clip.id)
+            && !changed.is_empty()
+        {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
         }
         if let Some(action) = action
             && self.apply_piano_edit(&roll, action)

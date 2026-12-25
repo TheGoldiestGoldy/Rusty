@@ -168,6 +168,11 @@ fn nested_session_creation_is_one_edit_and_rejected_slot_is_not_an_edit() {
     let created = studio.project.clone();
     let selected = studio.selected_clip;
     studio.finish_structural_edit();
+    // With no other gesture pending, the frame's observation records it.
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
     assert_eq!(studio.history.undo_len(), 1);
     studio.session_append_midi(1, scene);
     assert_eq!(studio.history.undo_len(), 1);

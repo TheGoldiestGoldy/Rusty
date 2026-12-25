@@ -281,6 +281,100 @@ fn capacity_refusal_preserves_piano_previews_until_history_has_room() {
 }
 
 #[test]
+fn released_piano_previews_can_be_retried_or_canceled_after_history_refusal() {
+    use egui::{Event, Modifiers, PointerButton};
+    for mode in ["move", "resize", "velocity"] {
+        for retry in [false, true] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            prime_editor(&mut studio, &ctx);
+            let id = PianoNoteId { clip, index: 0 };
+            studio.history.set_memory_limit(1);
+            let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+            assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+            let before = studio.project.clone();
+            let original_note = studio.piano_note(id).unwrap();
+
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = if mode == "resize" {
+                rect.right_center() - Vec2::new(1.0, 0.0)
+            } else {
+                rect.center()
+            };
+            let end = if mode == "velocity" {
+                start - Vec2::new(0.0, 40.0)
+            } else {
+                start + Vec2::new(10.0, 0.0)
+            };
+            let modifiers = if mode == "velocity" {
+                Modifiers::ALT
+            } else {
+                Modifiers::NONE
+            };
+            for events in [
+                vec![Event::PointerMoved(start)],
+                vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                vec![Event::PointerMoved(end)],
+                vec![Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            ] {
+                let _ = editor_frame_with_modifiers(&mut studio, &ctx, events, modifiers);
+            }
+            assert_eq!(studio.project, before, "{mode}");
+            assert!(studio.piano_lanes.preview_refused, "{mode}");
+            // Undo must not move the notes the retained preview addresses.
+            studio.history_step(false);
+            assert_eq!(studio.project, before, "{mode}: undo while waiting");
+            let output = editor_frame(&mut studio, &ctx, vec![]);
+            if retry {
+                let retry_pos = text_shape_center(&output, "retry").unwrap();
+                click_at(&mut studio, &ctx, retry_pos);
+                assert_eq!(studio.project, before, "{mode}: retry while full");
+                assert!(studio.piano_lanes.preview_refused);
+                // Finishing the pending gesture frees the history room.
+                let selection = studio.editor_selection();
+                studio
+                    .history
+                    .observe(&mut studio.project, selection, false);
+                let output = editor_frame(&mut studio, &ctx, vec![]);
+                click_at(
+                    &mut studio,
+                    &ctx,
+                    text_shape_center(&output, "retry").unwrap(),
+                );
+                assert!(!studio.piano_lanes.preview_refused);
+                let note = studio.piano_note(id).unwrap();
+                match mode {
+                    "move" => assert_ne!(note.start, original_note.start),
+                    "resize" => assert_ne!(note.duration, original_note.duration),
+                    _ => assert_ne!(note.velocity, original_note.velocity),
+                }
+            } else {
+                click_at(
+                    &mut studio,
+                    &ctx,
+                    text_shape_center(&output, "cancel").unwrap(),
+                );
+                assert!(!studio.piano_lanes.preview_refused);
+                assert_eq!(studio.project, before);
+                assert!(studio.piano_note_drag.is_none());
+                assert!(studio.piano_lanes.gesture().is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_and_unchanged_piano_edits_preserve_redo() {
     let mut studio = studio_with_open_clips();
     let original = studio.project.clone();
@@ -1523,6 +1617,15 @@ fn editor_frame(
             _ => None,
         })
         .unwrap_or_default();
+    editor_frame_with_modifiers(studio, ctx, events, modifiers)
+}
+
+fn editor_frame_with_modifiers(
+    studio: &mut Studio,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
     ctx.run(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 750.0))),

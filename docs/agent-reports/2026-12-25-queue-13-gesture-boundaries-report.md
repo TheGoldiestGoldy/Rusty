@@ -20,8 +20,10 @@ The compiled development app opened a disposable copy of the legacy drum fixture
 
 | Check | Result |
 | --- | --- |
+| Xvfb/bubblewrap `rusty-cargo +1.97.0 test -p daw-ui --locked` (whole UI crate, after the release-path and hosted-failure repairs) | 1,855 passed, 0 failed, 38 ignored |
+| `rusty-cargo +1.97.0 test -p daw-core --locked`; workspace strict Clippy; `fmt --all -- --check`; layout and license checks | Passed |
 | Xvfb/bubblewrap `rusty-cargo +1.97.0 test -p daw-ui --locked step_sequencer_tests:: -- --test-threads=1` | 40 passed, 0 failed |
-| Same command, `piano_tool_tests::` | 77 passed, 0 failed |
+| Same command, `piano_tool_tests::` | 78 passed, 0 failed |
 | Same command, `history_tests::` | 13 passed, 0 failed |
 | Same command, `midi_lane_tests::` | 14 passed, 0 failed |
 | Same command, `session_recording_tests::`, `midi_lane_clip_tests::`, `clip_edit_tests::` | 20, 16 and 28 passed respectively |
@@ -30,7 +32,7 @@ The compiled development app opened a disposable copy of the legacy drum fixture
 | Native build | Passed before the final preview-state relocation; not repeated after it |
 | Native audio, hardware and listening | Not tested |
 
-Earlier scoped runs exposed fixture and source-layout failures; they were repaired before the passing runs. ALSA emitted missing-device diagnostics inside the isolated environment.
+The hosted run on `3e415303` failed two library pad-load tests: a track added with no other gesture pending left history open, which deferred the load. A structural boundary now applies only when another gesture is already pending. Normal piano release also keeps a preview the history budget refuses, with retry and cancel. Earlier scoped runs exposed fixture and source-layout failures; they were repaired before the passing runs. ALSA emitted missing-device diagnostics inside the isolated environment.
 
 ## 4. Known issues and limitations
 

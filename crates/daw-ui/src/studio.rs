@@ -4750,9 +4750,11 @@ impl Studio {
         }
         // Note IDs contain vector indices. A cut, paste or history step must
         // never change the owner of the handle under a held pointer.
-        if self.piano_note_drag.is_some() {
+        if self.piano_note_drag.is_some() || self.piano_lanes.preview_refused {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.piano_note_drag = None;
+                self.piano_lanes.cancel_gesture();
+                self.piano_lanes.preview_refused = false;
                 ctx.stop_dragging();
                 self.status = "note edit canceled".into();
             }

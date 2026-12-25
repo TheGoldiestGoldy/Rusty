@@ -454,6 +454,7 @@ impl Studio {
         origin_x: f32,
         px_beat: f32,
         view: Rect,
+        finish_velocity: &mut bool,
     ) -> Option<PianoEdit> {
         let ClipKind::Midi(midi) = &clip.kind else {
             return None;
@@ -761,13 +762,8 @@ impl Studio {
                         LaneGesture::Controller { .. } => {}
                     }
                 }
-                if response.drag_stopped()
-                    && let Some((id, gesture)) = self.piano_lanes.gesture.take()
-                    && id == clip.id
-                    && let Some(values) = gesture.velocity_preview()
-                    && !values.is_empty()
-                {
-                    edit = Some(PianoEdit::Velocities(values.into_iter().collect()));
+                if response.drag_stopped() && self.piano_lanes.gesture_affects_clip(clip.id) {
+                    *finish_velocity = true;
                 }
                 if response.clicked()
                     && let Some(pos) = response.interact_pointer_pos()
