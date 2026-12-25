@@ -305,6 +305,8 @@ use studio_beat_fx::*;
 
 #[path = "studio_audio_editor.rs"]
 mod studio_audio_editor;
+#[path = "studio_audio_editor_state.rs"]
+mod studio_audio_editor_state;
 
 #[path = "studio_warp_markers.rs"]
 mod studio_warp_markers;
