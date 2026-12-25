@@ -21,7 +21,7 @@ fn same_kind_replacement_has_its_own_state_key_and_live_handle() {
         midi_source_state_key(
             &studio.project.tracks[0],
             &mut studio.native_samples,
-            &studio.soundfonts,
+            studio.soundfont_library.loaded(),
             &studio.instrument_tones,
             true,
         )
@@ -324,7 +324,7 @@ fn soundfont_studio() -> Studio {
         .join("../daw-engine/tests/fixtures")
         .join(BANK);
     let parsed = daw_engine::instruments::load_sound_font(&fixture).unwrap();
-    studio.soundfonts.insert(BANK.into(), parsed);
+    studio.soundfont_library.insert_loaded(BANK, parsed);
     studio.project = Project::new("Held SoundFont voice", Tempo::default());
     let mut track = Track::new(1, "Keys", TrackKind::Midi);
     track.instrument = Some(BuiltinInstrument::new(BANK, "Acoustic Grand Piano"));
@@ -427,9 +427,13 @@ fn a_preset_change_after_a_live_edit_reaches_the_running_soundfont() {
         .as_ref()
         .unwrap()
         .resolve();
-    let synth =
-        daw_engine::instruments::build_synth(&studio.soundfonts[BANK], 48_000, preset.channel, 1)
-            .unwrap();
+    let synth = daw_engine::instruments::build_synth(
+        &studio.soundfont_library.loaded()[BANK],
+        48_000,
+        preset.channel,
+        1,
+    )
+    .unwrap();
     studio
         .soundfont_handles
         .get_mut(&playing.node)
@@ -604,7 +608,7 @@ fn undoing_a_preset_change_does_not_keep_the_replaced_soundfont() {
             .unwrap()
             .resolve();
         let synth = daw_engine::instruments::build_synth(
-            &studio.soundfonts[BANK],
+            &studio.soundfont_library.loaded()[BANK],
             48_000,
             preset.channel,
             1,

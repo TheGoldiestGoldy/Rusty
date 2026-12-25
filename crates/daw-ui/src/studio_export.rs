@@ -384,7 +384,7 @@ impl Studio {
             .filter_map(|track| track.instrument.as_ref())
             .find(|instrument| {
                 instrument.native_device().is_none()
-                    && !self.soundfonts.contains_key(&instrument.bank)
+                    && !self.soundfont_library.is_loaded(&instrument.bank)
             })
         {
             return Err(format!(

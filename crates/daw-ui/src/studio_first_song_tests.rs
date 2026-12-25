@@ -1006,10 +1006,12 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
         receiver,
     });
     let (bank_sender, bank_receiver) = std::sync::mpsc::channel();
-    studio.boot_soundfont_catalog = Some(BootCatalogJob {
-        started: Instant::now(),
-        receiver: bank_receiver,
-    });
+    studio
+        .soundfont_library
+        .wait_for_boot_search(BootCatalogJob {
+            started: Instant::now(),
+            receiver: bank_receiver,
+        });
     studio.poll_boot_catalogs(&ctx);
     assert!(studio.plugin_catalog.paths().is_empty());
     assert!(studio.plugin_catalog.booting());
@@ -1023,7 +1025,7 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
         HashMap::new(),
         Vec::new(),
     );
-    assert!(studio.soundfont_loads.is_empty());
+    assert!(!studio.soundfont_library.loading());
     let path = PathBuf::from("fixture.clap");
     sender.send(vec![path.clone()]).unwrap();
     bank_sender
@@ -1032,10 +1034,13 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
     studio.poll_boot_catalogs(&ctx);
     assert_eq!(studio.plugin_catalog.paths(), vec![path]);
     assert!(!studio.plugin_catalog.booting());
-    assert!(studio.soundfont_ready);
-    assert_eq!(studio.soundfont_banks, vec![PathBuf::from("fixture.sf2")]);
-    assert!(studio.boot_soundfont_catalog.is_none());
-    assert!(studio.soundfont_loads.contains_key("fixture.sf2"));
+    assert!(studio.soundfont_library.ready());
+    assert_eq!(
+        studio.soundfont_library.banks(),
+        vec![PathBuf::from("fixture.sf2")]
+    );
+    assert!(!studio.soundfont_library.booting());
+    assert!(studio.soundfont_library.is_loading("fixture.sf2"));
 }
 
 #[test]

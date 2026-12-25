@@ -1176,7 +1176,7 @@ impl Studio {
         let mut banks = std::collections::BTreeSet::new();
         payload.visit_native_instruments(&mut |device| {
             if device.native_device().is_none() {
-                if self.soundfonts.contains_key(&device.bank) {
+                if self.soundfont_library.is_loaded(&device.bank) {
                     return;
                 }
                 if self
