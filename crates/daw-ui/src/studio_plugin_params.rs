@@ -1188,3 +1188,7 @@ mod plugin_automation_tests {
         7
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_params_state_tests.rs"]
+mod plugin_param_state_tests;
