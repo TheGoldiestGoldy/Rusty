@@ -56,6 +56,15 @@ class CheckLimitsTests(unittest.TestCase):
         self.assertTrue(self.raised("STUDIO_FIELDS = 266", "STUDIO_FIELDS = 133 * 3"))
         self.assertTrue(self.raised("STUDIO_DIRTY = 163\n", ""))
 
+    def test_a_name_containing_tests_is_not_a_test_file(self):
+        self.assertTrue(self.raised('{"a.rs": 4000}', '{"a.rs": 4000, "src/contests.rs": 4500}'))
+        for name in ["src/a_tests.rs", "crate/tests/a.rs", "src/tests.rs"]:
+            self.assertEqual(self.raised('{"a.rs": 4000}', '{"a.rs": 4000, "%s": 4500}' % name), [], name)
+
+    def test_reports_writes_through_another_name(self):
+        for extra in ['t = LONG_FILES\nt["b.rs"] = 99999\n', 'globals()["STUDIO_FIELDS"] = 999\n']:
+            self.assertTrue(limits.raised(BASE, BASE + extra), extra)
+
     def test_reads_the_real_script(self):
         real = (SCRIPTS / "check-source-layout.py").read_text()
         self.assertEqual(limits.raised(real, real), [])

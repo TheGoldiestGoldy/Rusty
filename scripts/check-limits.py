@@ -44,6 +44,11 @@ def read(source):
                 target = node.func.value
         if isinstance(target, ast.Name) and target.id in NUMBERS + TABLES:
             unclear.add(target.id)
+        # A second name for a table, or names reached as strings, hide a write.
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in TABLES:
+            unclear.add(node.value.id)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("globals", "vars", "exec", "eval", "setattr"):
+            unclear.update(NUMBERS + TABLES)
     unclear.update(name for name in NUMBERS + TABLES if name not in values)
     return values, unclear
 
@@ -64,7 +69,9 @@ def raised(base_source, head_source):
         for key, value in sorted(head[name].items()):
             default = 0
             if name == "LONG_FILES":
-                default = base["TEST_LIMIT"] if "tests" in key else base["LIMIT"]
+                # The same rule as `is_test` in the layout check.
+                test = "/tests/" in key or key.endswith(("_tests.rs", "/tests.rs"))
+                default = base["TEST_LIMIT"] if test else base["LIMIT"]
             allowed = base[name].get(key, default)
             if value > allowed:
                 found.append(f"{name}: {key} raised from {allowed} to {value}.")

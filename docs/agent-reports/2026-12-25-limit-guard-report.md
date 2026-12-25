@@ -21,7 +21,7 @@ No interface change. The check prints `No limit was raised.` against `origin/mai
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Script tests | `python3 -m unittest discover -s scripts/tests` | 82 passed |
+| Script tests | `python3 -m unittest discover -s scripts/tests` | 84 passed |
 | Layout | `python3 scripts/check-source-layout.py` | Passed |
 | Licences | `python3 scripts/check-license-compliance.py` | Passed |
 | Rust | not run | No Rust source changed |
