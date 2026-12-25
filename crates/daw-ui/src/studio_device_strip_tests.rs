@@ -149,7 +149,7 @@ fn all_devices() -> Vec<Device> {
 }
 
 /// Labels of the pages that some devices have.
-const PAGES: [&str; 19] = [
+const PAGES: [&str; 14] = [
     "time",
     "key",
     "low",
@@ -158,18 +158,23 @@ const PAGES: [&str; 19] = [
     "mid out",
     "high",
     "high out",
-    "2 motion",
-    "2 clock",
     "shape",
     "hall",
     "timing",
     "expression",
     "velocities",
     "options",
-    "2 env",
-    "4 fx",
-    "5 room",
 ];
+
+/// Whether `text` names a page. Most devices number theirs, as in "2 filter".
+fn is_page(text: &str) -> bool {
+    let numbered = text.split_once(' ').is_some_and(|(number, name)| {
+        matches!(number.as_bytes(), [b'1'..=b'9'])
+            && name != "ms"
+            && name.chars().all(|c| c.is_ascii_lowercase())
+    });
+    numbered || PAGES.contains(&text)
+}
 
 impl Strip {
     /// How far the contents of any box reach past it in the next frame.
@@ -186,22 +191,25 @@ impl Strip {
 #[test]
 fn every_device_shows_its_whole_face_in_its_box() {
     let mut cut = Vec::new();
+    let mut opened = HashMap::new();
     for (name, kind, add) in all_devices() {
         let mut strip = Strip::new(kind, 420.0, add);
-        let mut pages = vec!["first page"];
+        let mut pages = vec!["first page".to_owned()];
         let shapes = strip.frame(vec![]);
         assert!(!boxes(&shapes).is_empty(), "{name} has no box");
         let shown = texts(&shapes);
         pages.extend(
-            PAGES
-                .iter()
-                .filter(|page| shown.iter().any(|(text, ..)| text == *page)),
+            shown
+                .into_iter()
+                .map(|(text, ..)| text)
+                .filter(|text| is_page(text)),
         );
+        opened.insert(name.clone(), pages.len());
         for page in pages {
             if page != "first page" {
                 let shown = texts(&strip.frame(vec![]));
                 // A knob can have a page's name and leave with its own page.
-                let Some((_, rect, _)) = shown.iter().find(|(text, ..)| text == page) else {
+                let Some((_, rect, _)) = shown.iter().find(|(text, ..)| *text == page) else {
                     continue;
                 };
                 strip.click(rect.center());
@@ -218,6 +226,14 @@ fn every_device_shows_its_whole_face_in_its_box() {
                 }
             }
         }
+    }
+    for kind in daw_engine::NativeKind::ALL {
+        assert_eq!(
+            opened[kind.bank()],
+            kind.pages().len() + 1,
+            "{}",
+            kind.bank()
+        );
     }
     assert!(cut.is_empty(), "cut off:\n{}", cut.join("\n"));
 }

@@ -108,7 +108,7 @@ impl Studio {
                     });
                 });
                 ui.add_space(6.0);
-                ui.with_layout(native_columns(ui), |ui| {
+                ui.with_layout(native_columns(ui, 880.0), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(LNF_DISPLAY_WIDTH.min(ui.available_width()));
                         ui.horizontal(|ui| {

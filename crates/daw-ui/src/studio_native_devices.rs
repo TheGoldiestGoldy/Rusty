@@ -52,8 +52,8 @@ pub(super) struct NativePanelState {
 
 /// Display and controls side by side, or stacked where they don't fit, as in
 /// the devices window.
-pub(super) fn native_columns(ui: &egui::Ui) -> egui::Layout {
-    if ui.available_width() >= 880.0 {
+pub(super) fn native_columns(ui: &egui::Ui, needed: f32) -> egui::Layout {
+    if ui.available_width() >= needed {
         egui::Layout::left_to_right(egui::Align::TOP)
     } else {
         egui::Layout::top_down(egui::Align::Min)
@@ -340,7 +340,7 @@ impl Studio {
                 });
                 ui.add_space(6.0);
                 let gap = ui.spacing().item_spacing.y;
-                ui.with_layout(native_columns(ui), |ui| {
+                ui.with_layout(native_columns(ui, 990.0), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(NATIVE_LEFT_WIDTH.min(ui.available_width()));
                         ui.spacing_mut().item_spacing.y = gap;
