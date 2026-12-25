@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "25 DEC 2026 03:26  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: buffer preference guard and calibration identity merged; transactional stream rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo wheel and shared control/zoom ownership merged; full restored-value matrix and installed desktop acceptance open. Q15: 96 kHz compensation repair merged; high-end timing and installed acceptance open.",
+  "asof": "25 DEC 2026 10:45  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: tempo wheel and shared control/zoom ownership merged; full restored-value matrix and installed desktop acceptance open. Q15: 96 kHz compensation repair merged; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -80,10 +80,14 @@
             [
               30,
               20
+            ],
+            [
+              33,
+              15
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 20:36 UTC: #310 merged at a668ee1 after exact head 22e0c6b passed Rust checks, DevSkim and Speed and coverage and independent review. Failed atomic preference save preserves prior preference, live stream and queued intent; stopped buffer changes request fresh rewarm, native PipeWire requires explicit fixed-size choice (even same size), ALSA actual period and native PipeWire mode/quantum identify applicable calibration. Focused native suite 76 passed, zero failed, one ignored; hosted UI 1734 passed, zero failed, 38 ignored. Prior #295 readout labels predicted delay versus actual block duration. Transactional rollback after backend rejection/deferred reopen, real native server, matched installed AIR round-trip/bridge timing and owner acceptance remain open.",
+          "evidence": "24 Dec 20:36 UTC: #310 merged at a668ee1 after exact head 22e0c6b passed Rust checks, DevSkim and Speed and coverage and independent review. Failed atomic preference save preserves prior preference, live stream and queued intent; stopped buffer changes request fresh rewarm, native PipeWire requires explicit fixed-size choice (even same size), ALSA actual period and native PipeWire mode/quantum identify applicable calibration. Focused native suite 76 passed, zero failed, one ignored; hosted UI 1734 passed, zero failed, 38 ignored. Prior #295 readout labels predicted delay versus actual block duration. Transactional rollback after backend rejection/deferred reopen, real native server, matched installed AIR round-trip/bridge timing and owner acceptance remain open. 25 Dec 10:43 UTC: #353 merged at 95c2eeb after exact head c8df8b8 passed Rust checks, DevSkim and Speed and coverage; independent code review approved with report-hygiene suggestion. Test-first fake backend refusal at stream-open proves restoration of the previous working setting, saved preference (including originally absent), stream, playback position and stopped state after delayed reopen. Superseding trials, route change and unsupported size/fallback classification covered. Rollback substantially delivered in fixture tests, not actual backend rejection. Physical AIR/real native server, stable and constrained backend, round-trip and bridge timing, matched install and owner acceptance remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/295",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51614425507",
@@ -93,7 +97,11 @@
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062256",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062394",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51658062435",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/a668ee1db34ab897ded6c483877de235172311f6/docs/agent-reports/2026-12-24-queue-03-buffer-selection-report.md"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/a668ee1db34ab897ded6c483877de235172311f6/docs/agent-reports/2026-12-24-queue-03-buffer-selection-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/353",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912912",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912961",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51768912994"
           ]
         },
         {
@@ -1647,6 +1655,11 @@
       "25 DEC 03:23 · WHEEL",
       "#8aa55e",
       "2026-12-25T03:23:54+00:00"
+    ],
+    [
+      "25 DEC 10:43 · ROLLBACK",
+      "#b7c16f",
+      "2026-12-25T10:43:57+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1682,10 +1695,11 @@
     "#89b1c2",
     "#7dc33c",
     "#a0accb",
+    "#8aa55e",
     "#ff6a32"
   ],
   "ember_session_indexes": [
-    32
+    33
   ],
-  "rendered_at": "2026-12-25T03:26:14.145685+00:00"
+  "rendered_at": "2026-12-25T10:45:32.191685+00:00"
 }
