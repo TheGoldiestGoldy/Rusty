@@ -751,8 +751,8 @@ impl Studio {
         // A take that had to wait again has not failed.
         if request.is_take()
             && self.plugin_starts.pending().is_none()
-            && self.recorder.is_none()
-            && self.midi_take.is_none()
+            && !self.audio_take_present()
+            && !self.midi_take_present()
             && self.session_performance.is_none()
         {
             self.status = NOT_RECORDING.into();

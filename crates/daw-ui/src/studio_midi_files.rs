@@ -71,7 +71,7 @@ impl Studio {
         target: Option<u64>,
         preferred_scene: Option<u64>,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before importing midi".into();
             return;
         }

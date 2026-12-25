@@ -524,7 +524,7 @@ impl Studio {
         start: i64,
         end: i64,
     ) -> Result<(), String> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish recording before comping".into());
         }
         if !self.arrangement_tracks_unfrozen([track_id]) {

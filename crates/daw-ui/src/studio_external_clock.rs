@@ -57,8 +57,8 @@ impl Studio {
     fn projected_loop_range(&self, map: &daw_core::TempoMap) -> Option<(u64, u64)> {
         if self.active_loop_pass().is_some()
             || self.playback_view != View::Arrangement
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return None;
         }

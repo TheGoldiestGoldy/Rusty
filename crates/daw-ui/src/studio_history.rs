@@ -449,7 +449,7 @@ impl Studio {
     }
 
     pub(super) fn history_step(&mut self, redo: bool) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before undo or redo".into());
             return;
         }

@@ -72,7 +72,7 @@ impl Studio {
         &mut self,
         track_id: u64,
     ) -> Result<(), &'static str> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish the take before changing the rack");
         }
         let track = self
@@ -96,7 +96,7 @@ impl Studio {
         rack_uid: u64,
         edit: RackEdit,
     ) -> Result<(), &'static str> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish the take before changing the rack");
         }
         let live_parameter = matches!(&edit, RackEdit::EffectValue { .. });

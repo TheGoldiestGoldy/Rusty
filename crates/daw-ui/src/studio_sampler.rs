@@ -340,7 +340,7 @@ impl Studio {
     }
 
     fn sampler_swap_lock(&self, track: u64) -> Option<&'static str> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             Some("finish the take before swapping instruments")
         } else if self.arrangement_frozen_track(track) {
             Some("unfreeze the track in arrangement to edit the sampler")

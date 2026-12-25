@@ -235,8 +235,8 @@ impl Studio {
             && !RackCardSelection::read(ui.ctx(), track_id)
                 .devices
                 .is_empty()
-            && self.recorder.is_none()
-            && self.midi_take.is_none();
+            && !self.audio_take_present()
+            && !self.midi_take_present();
         let group_shortcut = can_group
             && !ui.ctx().wants_keyboard_input()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
@@ -246,8 +246,8 @@ impl Studio {
             .iter()
             .find(|track| track.id == track_id)
             .is_some_and(track_can_create_instrument_rack)
-            && self.recorder.is_none()
-            && self.midi_take.is_none();
+            && !self.audio_take_present()
+            && !self.midi_take_present();
         let scroll_id = ui.make_persistent_id(egui::Id::new(("channel_chain", track_id)));
         let strip_id = scroll_id.with("strip");
         let ctx = ui.ctx().clone();
@@ -641,7 +641,7 @@ impl Studio {
             .iter()
             .any(|track| track.id == track_id && track.instrument.is_some())
         {
-            let editing = self.recorder.is_none() && self.midi_take.is_none();
+            let editing = !self.audio_take_present() && !self.midi_take_present();
             if let Some(info) =
                 self.preset_info(PresetTarget::Instrument { track: track_id }, editing)
                 && let Some(action) = preset_strip_ui(ui, &info)

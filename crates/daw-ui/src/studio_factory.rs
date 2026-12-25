@@ -3321,7 +3321,7 @@ impl Studio {
         sfz: &str,
         name: &str,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -3384,7 +3384,7 @@ impl Studio {
         {
             return false;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return false;
         }

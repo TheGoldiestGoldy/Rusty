@@ -382,7 +382,7 @@ fn opening_or_recovering_another_project_cannot_replace_a_midi_take() {
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
     assert!(!studio.load_project_path(other.clone()));
     assert!(!studio.recover_from(other));
-    assert!(studio.midi_take.is_some());
+    assert!(studio.midi_take_present());
     assert_eq!(studio.project.tracks[0].name, "Keys");
 }
 
@@ -444,7 +444,7 @@ fn discard_does_not_replace_a_take_started_while_the_prompt_was_open() {
 
     studio.perform_new_project(target);
 
-    assert!(studio.midi_take.is_some());
+    assert!(studio.midi_take_present());
     assert_eq!(studio.project.tracks[0].name, "Keys");
     assert!(studio.dirty);
     assert!(studio.error.as_deref().unwrap().contains("active take"));
@@ -840,7 +840,7 @@ fn template_cannot_replace_a_recording_project() {
     let template = studio.save_as_template("Before recording").unwrap();
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
     assert!(studio.instantiate_template(&template).is_err());
-    assert!(studio.midi_take.is_some());
+    assert!(studio.midi_take_present());
     assert_eq!(studio.project.tracks[0].name, "Keys");
 }
 
@@ -1116,7 +1116,7 @@ fn delayed_midi_lane_seek_survives_finalization_and_double_click_still_creates()
     // start a take, and the expired single click still seeks.
     sender.send(Err("simulated finalizer end".into())).unwrap();
     studio.poll_recording_input();
-    assert!(studio.recorder.is_none());
+    assert!(!studio.audio_take_present());
     assert_eq!(studio.playhead_frame, 0);
     timed_frame(&ctx, &mut studio, vec![], 0.50);
     assert!(

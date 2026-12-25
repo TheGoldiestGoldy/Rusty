@@ -368,7 +368,7 @@ impl Studio {
     /// Mixer header and track menus: a new return below every track, with
     /// VOCAL REVERB fully wet, selected so its chain shows at once.
     pub(super) fn add_return_track(&mut self) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before adding a return".into();
             return;
         }
@@ -450,7 +450,7 @@ impl Studio {
             self.status = reason.into();
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
