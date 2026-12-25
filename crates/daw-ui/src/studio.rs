@@ -464,6 +464,10 @@ use studio_loss_notice::*;
 mod studio_hardware_output;
 use studio_hardware_output::*;
 
+#[cfg(test)]
+#[path = "studio_graph_build_tests.rs"]
+mod graph_build_tests;
+
 #[path = "studio_plugins_menu.rs"]
 mod studio_plugins_menu;
 use studio_plugins_menu::*;
