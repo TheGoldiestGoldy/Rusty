@@ -428,6 +428,7 @@ fn a_new_project_drops_the_lane_gesture_and_keeps_the_lane_settings() {
         draw: true,
         gesture: None,
         preview_refused: true,
+        refused_notes: Vec::new(),
         cc_custom: 11,
         vel_set: 64,
         vel_random: (10, 20),

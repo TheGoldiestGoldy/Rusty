@@ -241,7 +241,8 @@ impl Studio {
         affected: &mut BTreeMap<u64, bool>,
         refused: &mut bool,
     ) -> bool {
-        *refused = true;
+        // Set only when the history budget refuses; other errors are final.
+        *refused = false;
         affected.clear();
         if self.view == View::Arrangement
             && self.project.tracks.iter().any(|track| {
@@ -544,7 +545,6 @@ impl Studio {
             })
         });
         if !effective {
-            *refused = false;
             return false;
         }
         let track_bytes = self
@@ -575,6 +575,7 @@ impl Studio {
             .saturating_add(patches.len().saturating_mul(64))
             .saturating_add(512);
         if !self.history.reserve_piano_edit(estimated) {
+            *refused = true;
             self.error = Some("finish the current edit before adding more note history.".into());
             return false;
         }

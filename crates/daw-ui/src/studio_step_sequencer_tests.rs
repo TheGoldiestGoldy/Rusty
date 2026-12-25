@@ -721,6 +721,47 @@ fn half_fill_keys_in_the_pad_row_fill_the_clip_and_undo_in_one_step() {
 }
 
 #[test]
+fn repeat_is_its_own_undo_and_refused_while_a_note_edit_waits() {
+    let (mut studio, _ctx, track, clip) = drum_studio();
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    studio.history = ProjectHistory::new(&studio.project);
+    let original = studio.project.clone();
+
+    studio.piano_lanes.preview_refused = true;
+    assert!(!studio.recorded_step_edit(clip, 3, |studio| {
+        studio.repeat_step_hit(clip, pitch, 0, step, 3)
+    }));
+    assert_eq!(studio.project, original);
+    assert!(studio.error.is_some());
+    studio.piano_lanes.preview_refused = false;
+
+    studio
+        .project
+        .track_mut(track)
+        .unwrap()
+        .name
+        .push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    assert!(studio.recorded_step_edit(clip, 3, |studio| {
+        studio.repeat_step_hit(clip, pitch, 0, step, 3)
+    }));
+    assert_eq!(notes(&studio, clip).len(), 3);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(notes(&studio, clip).len(), 3);
+    studio.history.undo(&mut studio.project, selection);
+    assert_eq!(studio.project, original);
+}
+
+#[test]
 fn half_fill_keeps_unrelated_text_as_a_separate_undo() {
     let (mut studio, ctx, track, clip) = drum_studio();
     studio.history = ProjectHistory::new(&studio.project);

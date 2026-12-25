@@ -34,7 +34,11 @@ The compiled development app opened a disposable copy of the legacy drum fixture
 
 The hosted run on `3e415303` failed two library pad-load tests: a track added with no other gesture pending left history open, which deferred the load. A structural boundary now applies only when another gesture is already pending. Normal piano release also keeps a preview the history budget refuses, with retry and cancel. Earlier scoped runs exposed fixture and source-layout failures; they were repaired before the passing runs. ALSA emitted missing-device diagnostics inside the isolated environment.
 
+Two independent reviews of `edf879ade0c02c760d4ee5adac3695a60259bf04` requested changes: a release on a second open clip dropped its drag, any rejected drop stayed waiting, and STEP repeat or performance edits could shift the notes a waiting preview named. The repairs and their tests were written after local usage passed the 70 GB build limit, so they were **not built or run locally**; hosted CI is their only execution. The counts above predate them.
+
 ## 4. Known issues and limitations
+- A structural edit that cannot be separated from a pending gesture (for example, splitting two clips on one track during a tap-tempo burst) still joins that gesture's undo step, without a message.
+
 
 Independent review of `3300e8711a05032ee290033a4fc7542973324c3e` requested changes for multi-clip atomicity and stale drag previews. A recheck of `5b825e3f855084f26bb6e390462d408f71fa0f46` found unrelated pending piano edits grouped together. Review of `1ca8ab296984b17fee2c650502f4bf3134c361fc` found no-op ownership, missing creation baselines and same-field duration risks. Johnny authorized the broader History design. Independent review of `4ea967a8d8f68645bbb4d23eb709a6c4c1ade350` then found that capacity refusal could discard a preview and that a later unrelated edit could be pulled into a prerequisite closure. Repairs require a fresh exact-commit review and hosted CI. Unsupported or conflicting predecessor states are retained and STEP is refused until the pending edit finishes. The earlier native screenshot predates these changes; the latest native attempt reached a recovery dialog instead of verifying gestures. Physical acceptance and installation remain unverified.
 

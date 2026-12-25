@@ -710,6 +710,12 @@ impl Studio {
             self.error = Some("finish the current edit before changing steps.".into());
             return true;
         }
+        if self.piano_lanes.preview_refused {
+            self.error = Some(
+                "retry the waiting note edit in the piano roll, or press esc to cancel it.".into(),
+            );
+            return true;
+        }
         false
     }
 
@@ -735,6 +741,48 @@ impl Studio {
             self.error = Some("finish the current edit before adding more note history.".into());
             false
         }
+    }
+
+    /// Run one STEP edit as its own undo step, after any conflicting note
+    /// gesture. `new_notes` bounds how many notes the edit can add.
+    fn recorded_step_edit(
+        &mut self,
+        clip_id: u64,
+        new_notes: usize,
+        edit: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let Some(track_id) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.all_clips().any(|clip| clip.id == clip_id))
+            .map(|track| track.id)
+        else {
+            return false;
+        };
+        if self.step_overdub_blocks_edit(clip_id)
+            || !self.finish_conflicting_note_gestures(clip_id)
+            || !self.step_history_has_capacity(track_id, new_notes)
+        {
+            return false;
+        }
+        let selection_before = self.editor_selection();
+        self.history
+            .observe(&mut self.project, selection_before.clone(), true);
+        let before = self.history.last.clone();
+        if !edit(self) {
+            return false;
+        }
+        let selection = self.editor_selection();
+        self.history.finish_step_note_stroke(
+            &mut self.project,
+            track_id,
+            clip_id,
+            &before,
+            selection_before,
+            selection,
+        );
+        true
     }
 
     /// Apply one cell edit to the live project. Deleting notes shifts note
@@ -962,7 +1010,9 @@ impl Studio {
                 }
             });
             if let Some(count) = repeat {
-                self.repeat_step_hit(id, pitch, tick, step_ticks, count);
+                self.recorded_step_edit(id, count as usize, |studio| {
+                    studio.repeat_step_hit(id, pitch, tick, step_ticks, count)
+                });
                 self.step_ui.performance_draft = None;
                 ui.close();
                 return;
@@ -993,16 +1043,15 @@ impl Studio {
         let apply = ui.button("apply").clicked();
         let reset = ui.button("reset").clicked();
         if apply || reset {
-            self.set_step_performance(
-                id,
-                pitch,
-                tick,
-                if reset {
-                    Default::default()
-                } else {
-                    performance
-                },
-            );
+            let performance = if reset {
+                Default::default()
+            } else {
+                performance
+            };
+            self.recorded_step_edit(id, 0, |studio| {
+                studio.set_step_performance(id, pitch, tick, performance);
+                true
+            });
             self.step_ui.performance_draft = None;
             ui.close();
         } else {
@@ -1657,27 +1706,11 @@ impl Studio {
             let max_notes = usize::try_from(clip.duration.ticks().max(0) / step_ticks.max(1))
                 .unwrap_or(usize::MAX)
                 .saturating_add(1);
-            if !self.step_overdub_blocks_edit(clip.id)
-                && self.finish_conflicting_note_gestures(clip.id)
-                && self.step_history_has_capacity(track_id, max_notes)
-            {
-                let selection_before = self.editor_selection();
-                self.history
-                    .observe(&mut self.project, selection_before.clone(), true);
-                let before = self.history.last.clone();
-                if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
-                    self.step_ui.selected_row = row;
-                    let selection = self.editor_selection();
-                    self.history.finish_step_note_stroke(
-                        &mut self.project,
-                        track_id,
-                        clip.id,
-                        &before,
-                        selection_before,
-                        selection,
-                    );
-                    self.restart_for_edit();
-                }
+            if self.recorded_step_edit(clip.id, max_notes, |studio| {
+                studio.step_half_fill(clip.id, pads[row].0, step_ticks, odd)
+            }) {
+                self.step_ui.selected_row = row;
+                self.restart_for_edit();
             }
         }
         if let Some(row) = mute_pad {

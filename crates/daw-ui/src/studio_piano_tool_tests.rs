@@ -375,6 +375,86 @@ fn released_piano_previews_can_be_retried_or_canceled_after_history_refusal() {
 }
 
 #[test]
+fn releasing_a_drag_on_a_second_open_clip_applies_it() {
+    for resize in [false, true] {
+        let (mut studio, clip, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        let mut other = studio.project.tracks[0].clone();
+        other.id = 90;
+        other.clips[0].id = 91;
+        other.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(55, 240, 480)]));
+        studio.project.tracks.push(other);
+        studio.arrangement_selection = vec![clip, 91];
+        studio.history = ProjectHistory::new(&studio.project);
+        prime_editor(&mut studio, &ctx);
+        let id = PianoNoteId { clip: 91, index: 0 };
+        let before = studio.piano_note(id).unwrap();
+
+        // The second clip's only note is the lowest one painted.
+        let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))
+            .into_iter()
+            .max_by(|a, b| a.center().y.total_cmp(&b.center().y))
+            .unwrap();
+        let start = if resize {
+            rect.right_center() - Vec2::new(1.0, 0.0)
+        } else {
+            rect.center()
+        };
+        drag_band(&mut studio, &ctx, start, start + Vec2::new(40.0, 0.0));
+        let after = studio.piano_note(id).unwrap();
+        if resize {
+            assert_ne!(after.duration, before.duration);
+        } else {
+            assert_ne!(after.start, before.start);
+        }
+    }
+}
+
+#[test]
+fn a_drop_the_editor_rejects_is_not_kept_waiting() {
+    let (mut studio, clip, ctx) = phrase_studio();
+    studio.piano_snap = false;
+    studio.piano_zoom = 480.0;
+    prime_editor(&mut studio, &ctx);
+    let before = studio.project.clone();
+    let rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+    // Drop the second note exactly onto the first.
+    drag_band(&mut studio, &ctx, rects[1].center(), rects[0].center());
+    assert_eq!(studio.project, before, "clip {clip}");
+    assert!(!studio.piano_lanes.preview_refused);
+    assert!(studio.piano_note_drag.is_none());
+}
+
+#[test]
+fn a_waiting_preview_is_discarded_when_its_notes_change() {
+    let (mut studio, clip, _ctx) = phrase_studio();
+    studio.history.set_memory_limit(1);
+    let id = PianoNoteId { clip, index: 0 };
+    let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(id, 96)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(clip).is_err());
+
+    let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes.remove(0);
+    let changed = studio.project.clone();
+    studio.history.set_memory_limit(usize::MAX);
+    assert_eq!(studio.finish_piano_gestures(clip), Ok(BTreeMap::new()));
+    assert_eq!(studio.project, changed);
+    assert!(!studio.piano_lanes.preview_refused);
+    assert!(studio.piano_lanes.gesture().is_none());
+}
+
+#[test]
 fn rejected_and_unchanged_piano_edits_preserve_redo() {
     let mut studio = studio_with_open_clips();
     let original = studio.project.clone();

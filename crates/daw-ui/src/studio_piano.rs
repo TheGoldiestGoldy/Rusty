@@ -209,6 +209,21 @@ impl Studio {
         &mut self,
         clip_id: u64,
     ) -> Result<BTreeMap<u64, bool>, ()> {
+        // The preview names notes by index, so it is void once they change.
+        if self.piano_lanes.preview_refused
+            && self.piano_lanes.refused_notes.iter().any(|(id, notes)| {
+                !matches!(
+                    self.piano_clip(*id).map(|clip| &clip.kind),
+                    Some(ClipKind::Midi(midi)) if midi.notes == *notes
+                )
+            })
+        {
+            self.piano_note_drag = None;
+            self.piano_lanes.cancel_gesture();
+            self.piano_lanes.preview_refused = false;
+            self.error = Some("the notes changed, so the waiting note edit was discarded.".into());
+            return Ok(BTreeMap::new());
+        }
         let note_matches = self.piano_note_drag.as_ref().is_some_and(|drag| {
             drag.id.clip == clip_id
                 || !drag.resize && self.piano_selection.iter().any(|id| id.clip == clip_id)
@@ -219,7 +234,7 @@ impl Studio {
         }
         // Two independent previews cannot be applied atomically.
         if note_matches && lane_matches {
-            self.piano_lanes.preview_refused = true;
+            self.refuse_piano_preview([clip_id]);
             return Err(());
         }
         let active = self
@@ -227,10 +242,16 @@ impl Studio {
             .map(|(_, clip)| clip.id)
             .unwrap_or(clip_id);
         let Some(clip) = self.piano_clip(active).cloned() else {
-            self.piano_lanes.preview_refused = true;
+            self.refuse_piano_preview([clip_id]);
             return Err(());
         };
-        let roll = self.piano_roll(&clip);
+        let mut roll = self.piano_roll(&clip);
+        // The selection may have moved on since the preview was made.
+        if !roll.clip_ids().contains(&clip_id)
+            && let Some(owner) = self.piano_clip(clip_id).cloned()
+        {
+            roll = self.piano_roll(&owner);
+        }
         let edit = if note_matches {
             self.piano_note_drag
                 .as_ref()
@@ -243,7 +264,7 @@ impl Studio {
             let mut refused = false;
             self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
             if refused {
-                self.piano_lanes.preview_refused = true;
+                self.refuse_piano_preview(roll.clip_ids());
                 return Err(());
             }
         }
@@ -254,6 +275,27 @@ impl Studio {
         }
         self.piano_lanes.preview_refused = false;
         Ok(changed)
+    }
+
+    /// Keep a preview the history budget refused until retry or cancel.
+    fn refuse_piano_preview(&mut self, clips: impl IntoIterator<Item = u64>) {
+        if !self.piano_lanes.preview_refused {
+            self.piano_lanes.refused_notes = clips
+                .into_iter()
+                .filter_map(|id| match &self.piano_clip(id)?.kind {
+                    ClipKind::Midi(midi) => Some((id, midi.notes.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.piano_lanes.preview_refused = true;
+        }
+    }
+
+    /// The clip that owns the held note drag, which need not be the active one.
+    fn piano_preview_owner(&self, active: u64) -> u64 {
+        self.piano_note_drag
+            .as_ref()
+            .map_or(active, |drag| drag.id.clip)
     }
 
     fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
@@ -770,7 +812,7 @@ impl Studio {
                 ui.ctx().stop_dragging();
                 self.status = "note edit canceled".into();
             } else if retry {
-                let _ = self.finish_piano_gestures(clip.id);
+                let _ = self.finish_piano_gestures(self.piano_preview_owner(clip.id));
             }
         }
         let roll = self.piano_roll(clip);
@@ -1651,7 +1693,7 @@ impl Studio {
             action = Some(edit);
         }
         if finish_gesture
-            && let Ok(changed) = self.finish_piano_gestures(clip.id)
+            && let Ok(changed) = self.finish_piano_gestures(self.piano_preview_owner(clip.id))
             && !changed.is_empty()
         {
             self.piano_keyboard_focus = true;

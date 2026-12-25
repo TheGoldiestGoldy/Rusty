@@ -230,6 +230,8 @@ pub(super) struct PianoLaneState {
     /// Keyed by the clip that owns the gesture.
     gesture: Option<(u64, LaneGesture)>,
     pub(super) preview_refused: bool,
+    /// Notes the refused preview addresses, as they were when it was refused.
+    pub(super) refused_notes: Vec<(u64, Vec<MidiNote>)>,
     cc_custom: u8,
     vel_set: u8,
     vel_random: (u8, u8),
@@ -244,6 +246,7 @@ impl Default for PianoLaneState {
             draw: false,
             gesture: None,
             preview_refused: false,
+            refused_notes: Vec::new(),
             cc_custom: 74,
             vel_set: 100,
             vel_random: (60, 120),
