@@ -201,6 +201,7 @@ fn undo_restores_a_pad_edit_in_the_live_handle() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.load_native_device(None, DRUM_RACK_BANK);
     let track_id = studio.selected_track.unwrap();
+    let mixed = default_drum_rack().pads[0].gain;
     let _ = studio.compiled_graph_with_live(true);
     let selection = studio.editor_selection();
     studio
@@ -230,7 +231,7 @@ fn undo_restores_a_pad_edit_in_the_live_handle() {
             .params()
             .pads[0]
             .gain,
-        1.0
+        mixed
     );
 }
 

@@ -3126,36 +3126,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// The drum rack a factory kit describes. Pads keep the kit's GM notes; a
-/// kit pad outside the 16 pads goes to the first free one.
-fn drum_rack_from_content_kit(pack: &str, kit: &daw_core::content::KitDef) -> DrumRackState {
-    let mut rack = DrumRackState {
-        kit: Some(kit.name.clone()),
-        ..DrumRackState::default()
-    };
-    let mut pending = Vec::new();
-    for pad in &kit.pads {
-        let sample = SampleRef::Content {
-            pack: pack.to_string(),
-            path: pad.path.clone(),
-        };
-        match rack.pad_for_note(pad.note) {
-            Some(index) if rack.pads[index].sample.is_none() => {
-                rack.pads[index].sample = Some(sample);
-                rack.pads[index].choke = pad.choke;
-            }
-            _ => pending.push((sample, pad.choke)),
-        }
-    }
-    for (sample, choke) in pending {
-        if let Some(free) = rack.pads.iter_mut().find(|pad| pad.sample.is_none()) {
-            free.sample = Some(sample);
-            free.choke = choke;
-        }
-    }
-    rack
-}
-
 /// Every factory file a project uses, as `(pack id, path)`.
 fn project_content_refs(project: &Project) -> BTreeSet<(String, String)> {
     let mut used = BTreeSet::new();
@@ -3321,7 +3291,7 @@ impl Studio {
         sfz: &str,
         name: &str,
     ) {
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -3384,7 +3354,7 @@ impl Studio {
         {
             return false;
         }
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return false;
         }

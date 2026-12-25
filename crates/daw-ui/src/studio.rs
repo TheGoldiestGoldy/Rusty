@@ -545,6 +545,14 @@ use studio_beats::*;
 mod studio_steps;
 use studio_steps::*;
 
+#[path = "studio_step_lanes.rs"]
+mod studio_step_lanes;
+use studio_step_lanes::*;
+
+#[path = "studio_drum_kits.rs"]
+mod studio_drum_kits;
+use studio_drum_kits::*;
+
 #[path = "studio_sends.rs"]
 mod studio_sends;
 use studio_sends::*;
@@ -1832,6 +1840,7 @@ impl Studio {
         let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
             .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
         let (duration, step_pref_result) = StepDivision::load(&settings, grid);
+        let step_drums = StepDrumCount::load(&settings);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
@@ -1999,6 +2008,7 @@ impl Studio {
             drum_ui: DrumRackUi::default(),
             step_ui: StepUi {
                 duration,
+                lanes: StepLanes::with_count(step_drums),
                 ..StepUi::default()
             },
             sampler_ui: SamplerUi::default(),
@@ -4373,6 +4383,7 @@ impl Studio {
         self.step_ui = StepUi {
             duration: self.step_ui.duration,
             page_bars: self.step_ui.page_bars,
+            lanes: StepLanes::with_count(self.step_ui.lanes.count),
             ..StepUi::default()
         };
         self.next_id = self.project.next_object_id().unwrap();

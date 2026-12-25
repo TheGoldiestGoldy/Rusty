@@ -80,6 +80,8 @@ pub struct PreviewPad {
     pub note: u8,
     pub role: String,
     pub source: PadSource,
+    /// Volume the pad gets when the kit loads into a rack.
+    pub gain: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -380,7 +382,7 @@ pub fn native_candidates() -> Vec<PreviewCandidate> {
             source: PreviewSource::NativeDrumKit {
                 kit: kit.name.into(),
             },
-            source_hash: fingerprint(&["native-drum-kit", kit.name, &voices]),
+            source_hash: fingerprint(&["native-drum-kit", "mixed", kit.name, &voices]),
         });
     }
     out
@@ -489,10 +491,15 @@ fn content_candidates_inner(
                 .pads
                 .iter()
                 .filter_map(|pad| {
+                    let gain = crate::drum_mix::mixed_gain(&daw_core::SampleRef::Content {
+                        pack: pack.manifest.id.clone(),
+                        path: pad.path.clone(),
+                    });
                     Some(PreviewPad {
                         note: pad.note,
                         role: pad.role.clone(),
                         source: PadSource::File(pack.file(&pad.path)?),
+                        gain: gain.unwrap_or(1.0),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -515,6 +522,7 @@ fn content_candidates_inner(
                 source: PreviewSource::DrumKit { pads },
                 source_hash: fingerprint(&[
                     "kit",
+                    "mixed",
                     &pack.manifest.id,
                     &pack.manifest.version,
                     &kit.name,
@@ -712,7 +720,7 @@ fn build_source(
                 .iter()
                 .find(|candidate| candidate.name == kit)
                 .ok_or_else(|| format!("Unknown factory kit {kit}"))?;
-            let rack = DrumRackState::default();
+            let mut rack = DrumRackState::default();
             let mut samples: [Option<Arc<[StereoFrame]>>; daw_core::DRUM_PADS] =
                 core::array::from_fn(|_| None);
             for (voice, note) in factory.voices {
@@ -722,7 +730,12 @@ fn build_source(
                 let frames = crate::drum_synth::render_factory_voice(kit, voice, rate)
                     .ok_or_else(|| format!("Render factory voice {kit}/{voice}"))?;
                 samples[pad_index] = Some(Arc::from(frames.into_boxed_slice()));
+                rack.pads[pad_index].sample = Some(daw_core::SampleRef::Factory {
+                    kit: kit.clone(),
+                    voice: (*voice).into(),
+                });
             }
+            crate::drum_mix::mix_kit(&mut rack.pads);
             let params = DrumRackParams::from_state(&rack);
             let shared = DrumRackShared::new(params);
             Ok(Source::SoundFont {
@@ -740,6 +753,7 @@ fn build_source(
                     .or_else(|| used.iter().position(|used| !used));
                 let Some(index) = index else { continue };
                 rack.pads[index].note = pad.note;
+                rack.pads[index].gain = pad.gain;
                 used[index] = true;
                 let frames = match &pad.source {
                     PadSource::File(path) => match decode_preview_source(path, rate)? {

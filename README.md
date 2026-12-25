@@ -62,7 +62,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 <td><img src="site/media/closeup-effects.png" alt="The effects chain with the COMP device and its gain-reduction needle"></td>
 </tr>
 <tr>
-<td><b>Drum rack.</b> Sixteen pads with LEDs that light on every hit. Your own samples or five factory kits, with tune, decay, pan and choke per pad.</td>
+<td><b>Drum rack.</b> Sixteen pads with LEDs that light on every hit. Your own samples, nine synthesized kits or two recorded ones, with tune, decay, pan and choke per pad.</td>
 <td><b>Effects that show their work.</b> EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction. Key it from another track for sidechain ducking: here the pad breathes with the kick.</td>
 </tr>
 <tr>

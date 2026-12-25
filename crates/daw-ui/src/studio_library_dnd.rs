@@ -2070,7 +2070,7 @@ impl Studio {
                         "select a chain inside the instrument rack to change its device".into();
                     return true;
                 }
-                if self.recorder.is_some() || self.midi_take.is_some() {
+                if self.audio_take_active() {
                     self.status = "finish the take before swapping instruments".into();
                     return true;
                 }
@@ -2285,16 +2285,8 @@ impl Studio {
                 .drum_rack
                 .get_or_insert_with(DrumRackState::default);
             let kit_changed = target.bank == daw_core::drum_rack::DrumBank::A && rack.kit.is_some();
-            let slot = rack.pad_mut(target.bank, target.pad)?;
-            slot.sample = Some(sample);
-            slot.layers = None;
-            slot.region = None;
-            slot.fade_in_ms = 0;
-            slot.fade_out_ms = 0;
-            slot.reversed = false;
-            if target.bank == daw_core::drum_rack::DrumBank::A {
-                rack.kit = None;
-            }
+            rack.pad_mut(target.bank, target.pad)?;
+            replace_pad_sound(rack, target.bank, target.pad, Some(sample));
             let after_pad = PadSwapPadSnapshot::capture(rack.pad(target.bank, target.pad));
             let mutation = if kit_changed || after_pad != target.expected_pad {
                 PadMutation::Changed
@@ -2396,7 +2388,7 @@ impl Studio {
         intent_seq: u64,
         intent_view: Option<View>,
     ) -> PadSwapOutcome {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing pad samples".into();
             return PadSwapOutcome::Rejected;
         }
@@ -2596,7 +2588,7 @@ impl Studio {
     }
 
     fn finish_pad_swap(&mut self, pending: PadLoadPending, decoded: NativeSample) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "pad unchanged: finish the take before changing pad samples".into();
             self.prune_native_sample_cache();
             return;
@@ -4271,7 +4263,7 @@ impl Studio {
         if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return;
         }

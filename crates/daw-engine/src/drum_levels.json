@@ -1,0 +1,2062 @@
+{
+  "content": {
+    "octal-house-core": {
+      "samples/claps/classic-01.wav": {
+        "role": "clap",
+        "lufs": -8.2,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "samples/claps/classic-02.wav": {
+        "role": "clap",
+        "lufs": -7.6,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "samples/claps/classic-03.wav": {
+        "role": "clap",
+        "lufs": -9.0,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "samples/fx/noise-01.wav": {
+        "role": "percussion",
+        "lufs": -14.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "samples/hats/closed-01.wav": {
+        "role": "closed_hat",
+        "lufs": -13.3,
+        "peak_db": -0.7,
+        "kick": -8.0
+      },
+      "samples/hats/closed-02.wav": {
+        "role": "closed_hat",
+        "lufs": -13.0,
+        "peak_db": -2.6,
+        "kick": -8.0
+      },
+      "samples/hats/closed-03.wav": {
+        "role": "closed_hat",
+        "lufs": -11.9,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "samples/hats/open-01.wav": {
+        "role": "open_hat",
+        "lufs": -9.4,
+        "peak_db": -1.7,
+        "kick": -8.0
+      },
+      "samples/hats/open-02.wav": {
+        "role": "open_hat",
+        "lufs": -8.9,
+        "peak_db": -1.2,
+        "kick": -8.0
+      },
+      "samples/hats/open-03.wav": {
+        "role": "open_hat",
+        "lufs": -7.3,
+        "peak_db": -1.3,
+        "kick": -8.0
+      },
+      "samples/kicks/deep-01.wav": {
+        "role": "kick",
+        "lufs": -6.8,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "samples/kicks/deep-02.wav": {
+        "role": "kick",
+        "lufs": -6.5,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "samples/kicks/punch-01.wav": {
+        "role": "kick",
+        "lufs": -7.7,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "samples/percs/blip-01.wav": {
+        "role": "percussion",
+        "lufs": -8.8,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/percs/blip-02.wav": {
+        "role": "percussion",
+        "lufs": -8.4,
+        "peak_db": -1.3,
+        "kick": -8.0
+      },
+      "samples/percs/blip-03.wav": {
+        "role": "percussion",
+        "lufs": -7.5,
+        "peak_db": -1.3,
+        "kick": -8.0
+      },
+      "samples/percs/shaker-01.wav": {
+        "role": "percussion",
+        "lufs": -7.2,
+        "peak_db": -1.5,
+        "kick": -8.0
+      },
+      "samples/percs/shaker-02.wav": {
+        "role": "percussion",
+        "lufs": -7.6,
+        "peak_db": -1.6,
+        "kick": -8.0
+      },
+      "samples/percs/tick-01.wav": {
+        "role": "percussion",
+        "lufs": -13.5,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/percs/tick-02.wav": {
+        "role": "percussion",
+        "lufs": -13.2,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/percs/tom-01.wav": {
+        "role": "tom",
+        "lufs": -5.0,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/percs/tom-02.wav": {
+        "role": "tom",
+        "lufs": -4.9,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/percs/tom-03.wav": {
+        "role": "tom",
+        "lufs": -4.4,
+        "peak_db": -1.4,
+        "kick": -8.0
+      },
+      "samples/snares/body-01.wav": {
+        "role": "snare",
+        "lufs": -5.8,
+        "peak_db": 0.0,
+        "kick": -8.0
+      }
+    },
+    "phazite-sounds": {
+      "pack/Drums/Claps/Clap Electronic.flac": {
+        "role": "clap",
+        "lufs": -11.1,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Claps/Clap Studio.flac": {
+        "role": "clap",
+        "lufs": -15.4,
+        "peak_db": -0.8,
+        "kick": -13.1
+      },
+      "pack/Drums/Cymbals/Crash Electronic.flac": {
+        "role": "crash",
+        "lufs": -8.1,
+        "peak_db": -0.5,
+        "kick": -13.1
+      },
+      "pack/Drums/Cymbals/Ride Bell.flac": {
+        "role": "ride",
+        "lufs": -13.1,
+        "peak_db": -1.2,
+        "kick": -13.1
+      },
+      "pack/Drums/Hats/Hat Closed Acoustic.flac": {
+        "role": "closed_hat",
+        "lufs": -13.2,
+        "peak_db": -1.1,
+        "kick": -13.1
+      },
+      "pack/Drums/Hats/Hat Closed Electronic.flac": {
+        "role": "closed_hat",
+        "lufs": -14.1,
+        "peak_db": -1.1,
+        "kick": -13.1
+      },
+      "pack/Drums/Hats/Hat Open Acoustic.flac": {
+        "role": "open_hat",
+        "lufs": -10.6,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Hats/Hat Open Electronic.flac": {
+        "role": "open_hat",
+        "lufs": -6.7,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Hats/Hat Pedal.flac": {
+        "role": "pedal_hat",
+        "lufs": -11.6,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Kicks/Kick Acoustic Big.flac": {
+        "role": "kick",
+        "lufs": -13.1,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Kicks/Kick Electronic Hard.flac": {
+        "role": "kick",
+        "lufs": -8.4,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Percussion/Bongo High.flac": {
+        "role": "percussion",
+        "lufs": -11.9,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Percussion/Bongo Low.flac": {
+        "role": "percussion",
+        "lufs": -10.7,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Percussion/Claves.flac": {
+        "role": "percussion",
+        "lufs": -13.3,
+        "peak_db": -0.9,
+        "kick": -13.1
+      },
+      "pack/Drums/Percussion/Conga Low.flac": {
+        "role": "percussion",
+        "lufs": -9.4,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Percussion/Cowbell Analog.flac": {
+        "role": "percussion",
+        "lufs": -14.3,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Snares/Rim Side Stick.flac": {
+        "role": "rim",
+        "lufs": -16.0,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Snares/Snare Acoustic.flac": {
+        "role": "snare",
+        "lufs": -12.3,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Snares/Snare Electronic.flac": {
+        "role": "snare",
+        "lufs": -12.4,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Toms/Tom Electronic.flac": {
+        "role": "tom",
+        "lufs": -7.3,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Toms/Tom Floor.flac": {
+        "role": "tom",
+        "lufs": -10.9,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Toms/Tom High.flac": {
+        "role": "tom",
+        "lufs": -11.0,
+        "peak_db": -1.0,
+        "kick": -13.1
+      },
+      "pack/Drums/Toms/Tom Low.flac": {
+        "role": "tom",
+        "lufs": -11.8,
+        "peak_db": -1.0,
+        "kick": -13.1
+      }
+    },
+    "stargate-sample-pack": {
+      "stargate-sample-pack/freesound/drums/bongo/219157__jagadamba__bongo01.wav": {
+        "role": "percussion",
+        "lufs": -6.8,
+        "peak_db": -0.8,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/bongo/579853__curesforbrokenhearts__lp-matador-bongo-drum-hembra.wav": {
+        "role": "percussion",
+        "lufs": -11.5,
+        "peak_db": -0.4,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/bongo/99752__menegass__bongo2.wav": {
+        "role": "percussion",
+        "lufs": -16.3,
+        "peak_db": -4.8,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/bongo/99754__menegass__bongo4.wav": {
+        "role": "percussion",
+        "lufs": -9.8,
+        "peak_db": -3.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/bongo/99755__menegass__bngoh.wav": {
+        "role": "percussion",
+        "lufs": -13.3,
+        "peak_db": -0.9,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/clap/388042__sami-kullstrom__clap.wav": {
+        "role": "clap",
+        "lufs": -15.1,
+        "peak_db": -0.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/clap/448221__toxicfilmzsrsounds__hip-hop-clap.wav": {
+        "role": "clap",
+        "lufs": -9.0,
+        "peak_db": 0.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/clap/493707__bastianpusch__handclap01.wav": {
+        "role": "clap",
+        "lufs": -20.5,
+        "peak_db": -8.6,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/closed/132415__sajmund__hi-hat-hit.aiff": {
+        "role": "closed_hat",
+        "lufs": -11.5,
+        "peak_db": -1.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/closed/339278__cabled-mess__hihat-closed-raw-03-gate-eq.wav": {
+        "role": "closed_hat",
+        "lufs": -8.5,
+        "peak_db": -1.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/closed/439766__twentytwentymusic__electronic-closed-hat-9.wav": {
+        "role": "closed_hat",
+        "lufs": -13.4,
+        "peak_db": -4.3,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/crash/104210__minorr__crash-paiste-pst5-17-left-ff.wav": {
+        "role": "crash",
+        "lufs": -11.9,
+        "peak_db": -5.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/crash/104217__minorr__crash-zildian-a-custom-16-centr-f.wav": {
+        "role": "crash",
+        "lufs": -20.3,
+        "peak_db": -13.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/crash/140153__stomachache__analog-cymbal.wav": {
+        "role": "percussion",
+        "lufs": -8.3,
+        "peak_db": -0.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/crash/261413__veiler__crash.wav": {
+        "role": "crash",
+        "lufs": -13.1,
+        "peak_db": -7.6,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/open/165027__rodrigo-the-mad__mini-open-hihat.wav": {
+        "role": "open_hat",
+        "lufs": -10.5,
+        "peak_db": 0.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/open/165028__rodrigo-the-mad__mini-909ish-open-hat.wav": {
+        "role": "open_hat",
+        "lufs": -7.4,
+        "peak_db": 0.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/cymbal/open/317097__shpira__hat-open3.wav": {
+        "role": "open_hat",
+        "lufs": -24.0,
+        "peak_db": -16.4,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/kick/192512__nabz871__knife-party-like-kick.wav": {
+        "role": "kick",
+        "lufs": -4.2,
+        "peak_db": 0.9,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/kick/266764__hard3eat__synth-kick-3.wav": {
+        "role": "kick",
+        "lufs": -3.7,
+        "peak_db": 0.5,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/kick/347166__dvbeats__kick-drum-1.wav": {
+        "role": "kick",
+        "lufs": -5.6,
+        "peak_db": -0.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/rimshot/132418__sajmund__rimshot-sweet.aiff": {
+        "role": "rim",
+        "lufs": -14.9,
+        "peak_db": -0.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/rimshot/455640__uberproduktion__fd808a-rimshot.wav": {
+        "role": "rim",
+        "lufs": -16.1,
+        "peak_db": 0.1,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/rimshot/511382__pjhedman__se1-rim.wav": {
+        "role": "rim",
+        "lufs": -17.1,
+        "peak_db": -2.9,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/snare/173087__yellowtree__wood-snare-sample-3.wav": {
+        "role": "snare",
+        "lufs": -13.9,
+        "peak_db": -0.0,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/snare/212211__alexthegr81__tapesnare-18.wav": {
+        "role": "snare",
+        "lufs": -2.9,
+        "peak_db": -0.2,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/freesound/drums/snare/212233__alexthegr81__tapesnare-5.wav": {
+        "role": "snare",
+        "lufs": -5.5,
+        "peak_db": -0.2,
+        "kick": -11.9
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/claps/distkit-clap.wav": {
+        "role": "clap",
+        "lufs": -3.6,
+        "peak_db": 1.2,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/claps/sdbkit-clap.wav": {
+        "role": "clap",
+        "lufs": -1.9,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/claps/synthkit-clap.wav": {
+        "role": "clap",
+        "lufs": -13.4,
+        "peak_db": -0.9,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/claps/x0xproc1-clap.wav": {
+        "role": "clap",
+        "lufs": -8.3,
+        "peak_db": -0.8,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/claps/x0xproc2-clap.wav": {
+        "role": "clap",
+        "lufs": -7.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/distkit-crash.wav": {
+        "role": "crash",
+        "lufs": -3.8,
+        "peak_db": -0.6,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/distkit-ride.wav": {
+        "role": "ride",
+        "lufs": -7.3,
+        "peak_db": -0.9,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/synthkit-crash.wav": {
+        "role": "crash",
+        "lufs": -8.2,
+        "peak_db": -0.8,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/synthkit-ride.wav": {
+        "role": "ride",
+        "lufs": -9.3,
+        "peak_db": -1.0,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/x0xproc1-crash.wav": {
+        "role": "crash",
+        "lufs": -3.3,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/x0xproc1-ride.wav": {
+        "role": "ride",
+        "lufs": -3.4,
+        "peak_db": -0.6,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/cymbals/x0xproc2-cymbal.wav": {
+        "role": "crash",
+        "lufs": -5.6,
+        "peak_db": -0.7,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/distkit-hatclsd.wav": {
+        "role": "closed_hat",
+        "lufs": -16.5,
+        "peak_db": -0.9,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/distkit-hatopen.wav": {
+        "role": "open_hat",
+        "lufs": -9.6,
+        "peak_db": 0.7,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/sdbkit-hatclsd.wav": {
+        "role": "closed_hat",
+        "lufs": -11.0,
+        "peak_db": -0.2,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/sdbkit-hatopen.wav": {
+        "role": "open_hat",
+        "lufs": -3.5,
+        "peak_db": -0.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/synthkit-hatclsd.wav": {
+        "role": "closed_hat",
+        "lufs": -16.2,
+        "peak_db": -0.4,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/synthkit-hatopen.wav": {
+        "role": "open_hat",
+        "lufs": -8.1,
+        "peak_db": -0.3,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/x0xproc1-hatclsd.wav": {
+        "role": "closed_hat",
+        "lufs": -5.3,
+        "peak_db": -0.2,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/x0xproc1-hatopen.wav": {
+        "role": "open_hat",
+        "lufs": -5.4,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/x0xproc2-hatclsd.wav": {
+        "role": "closed_hat",
+        "lufs": -11.1,
+        "peak_db": -0.1,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/hihats/x0xproc2-hatopen.wav": {
+        "role": "open_hat",
+        "lufs": -4.8,
+        "peak_db": 0.2,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/kicks/distkit-kick.wav": {
+        "role": "kick",
+        "lufs": -7.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/kicks/sdbkit-kick.wav": {
+        "role": "kick",
+        "lufs": -5.5,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/kicks/synthkit-kick.wav": {
+        "role": "kick",
+        "lufs": -6.9,
+        "peak_db": -1.0,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/kicks/x0xproc1-kick.wav": {
+        "role": "kick",
+        "lufs": -2.6,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/kicks/x0xproc2-kick.wav": {
+        "role": "kick",
+        "lufs": -4.2,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/distkit-claves.wav": {
+        "role": "percussion",
+        "lufs": -13.7,
+        "peak_db": -0.6,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/distkit-cowbell.wav": {
+        "role": "percussion",
+        "lufs": -11.8,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/distkit-zap.wav": {
+        "role": "percussion",
+        "lufs": -10.5,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/sdbkit-fmperc.wav": {
+        "role": "percussion",
+        "lufs": -3.2,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/synthkit-8bit.wav": {
+        "role": "percussion",
+        "lufs": -6.9,
+        "peak_db": -1.0,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/x0xproc1-rimshot.wav": {
+        "role": "rim",
+        "lufs": -14.2,
+        "peak_db": -0.3,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/x0xproc2-claves.wav": {
+        "role": "percussion",
+        "lufs": -10.9,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/x0xproc2-cowbell.wav": {
+        "role": "percussion",
+        "lufs": -13.2,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/x0xproc2-maracas.wav": {
+        "role": "percussion",
+        "lufs": -12.1,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/percussion/x0xproc2-rimshot.wav": {
+        "role": "rim",
+        "lufs": -13.6,
+        "peak_db": -0.8,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/snares/distkit-snare.wav": {
+        "role": "snare",
+        "lufs": -6.2,
+        "peak_db": -1.1,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/snares/sdbkit-snare.wav": {
+        "role": "snare",
+        "lufs": -4.0,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/snares/synthkit-snare.wav": {
+        "role": "snare",
+        "lufs": -11.3,
+        "peak_db": -1.0,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/snares/x0xproc1-snare.wav": {
+        "role": "snare",
+        "lufs": -8.9,
+        "peak_db": -0.2,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/snares/x0xproc2-snare.wav": {
+        "role": "snare",
+        "lufs": -6.0,
+        "peak_db": -0.9,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/distkit-hitom.wav": {
+        "role": "tom",
+        "lufs": -7.5,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/distkit-lotom.wav": {
+        "role": "tom",
+        "lufs": -7.4,
+        "peak_db": -0.8,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/distkit-midtom.wav": {
+        "role": "tom",
+        "lufs": -8.2,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/sdbkit-hitom.wav": {
+        "role": "tom",
+        "lufs": -5.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/sdbkit-lotom.wav": {
+        "role": "tom",
+        "lufs": -5.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/sdbkit-midtom.wav": {
+        "role": "tom",
+        "lufs": -5.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/synthkit-hitom.wav": {
+        "role": "tom",
+        "lufs": -6.6,
+        "peak_db": -1.0,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/synthkit-lotom.wav": {
+        "role": "tom",
+        "lufs": -7.1,
+        "peak_db": -0.9,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/synthkit-midtom.wav": {
+        "role": "tom",
+        "lufs": -7.2,
+        "peak_db": -0.9,
+        "kick": -8.3
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc1-hitom.wav": {
+        "role": "tom",
+        "lufs": -8.4,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc1-lotom.wav": {
+        "role": "tom",
+        "lufs": -8.2,
+        "peak_db": -0.8,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc1-midtom.wav": {
+        "role": "tom",
+        "lufs": -8.3,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc2-hitom.wav": {
+        "role": "tom",
+        "lufs": -6.8,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc2-lotom.wav": {
+        "role": "tom",
+        "lufs": -6.7,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/fugue-state-audio/drums/toms/x0xproc2-midtom.wav": {
+        "role": "tom",
+        "lufs": -7.0,
+        "peak_db": -1.0,
+        "kick": -8.0
+      },
+      "stargate-sample-pack/karoryfer/cymbals/crash_BRD_17.wav": {
+        "role": "crash",
+        "lufs": -15.9,
+        "peak_db": -0.3,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/cymbals/crash_UD_16.wav": {
+        "role": "crash",
+        "lufs": -6.4,
+        "peak_db": -0.1,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/cymbals/ride_BRD_22.wav": {
+        "role": "ride",
+        "lufs": -18.1,
+        "peak_db": -0.1,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/cymbals/ride_UD_20.wav": {
+        "role": "ride",
+        "lufs": -22.1,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/hihats/hihat_BRD_closed.wav": {
+        "role": "closed_hat",
+        "lufs": -16.8,
+        "peak_db": -0.2,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/hihats/hihat_BRD_open.wav": {
+        "role": "open_hat",
+        "lufs": -15.6,
+        "peak_db": -0.2,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/hihats/hihat_BRD_tight.wav": {
+        "role": "closed_hat",
+        "lufs": -18.4,
+        "peak_db": -1.5,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/kicks/kick_Polmuz_mod_20_buzz.wav": {
+        "role": "kick",
+        "lufs": -11.3,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/kicks/kick_Polmuz_mod_20_clean.wav": {
+        "role": "kick",
+        "lufs": -12.7,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/kicks/kick_Szpaderski_24_dampened.wav": {
+        "role": "kick",
+        "lufs": -12.7,
+        "peak_db": -0.2,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/kicks/kick_Szpaderski_24_open.wav": {
+        "role": "open_hat",
+        "lufs": -12.3,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/antlers_large_clash.wav": {
+        "role": "percussion",
+        "lufs": -13.0,
+        "peak_db": -1.7,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/big_metal_rods.wav": {
+        "role": "percussion",
+        "lufs": -13.1,
+        "peak_db": -0.4,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/bones_down.wav": {
+        "role": "percussion",
+        "lufs": -12.3,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/bones_up.wav": {
+        "role": "percussion",
+        "lufs": -13.6,
+        "peak_db": -0.3,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/canvas_head_drum_with_jingles_14.wav": {
+        "role": "percussion",
+        "lufs": -14.9,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/chain_drop.wav": {
+        "role": "percussion",
+        "lufs": -8.3,
+        "peak_db": -1.3,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/cow_teeth_drop.wav": {
+        "role": "percussion",
+        "lufs": -12.8,
+        "peak_db": 0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/frame_drum_16.wav": {
+        "role": "percussion",
+        "lufs": -10.7,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/jewelers_anvil.wav": {
+        "role": "percussion",
+        "lufs": -16.1,
+        "peak_db": -0.1,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/medieval_drum_20.wav": {
+        "role": "percussion",
+        "lufs": -13.8,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/medieval_drum_24.wav": {
+        "role": "percussion",
+        "lufs": -9.3,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/percussion/pitchfork_socket.wav": {
+        "role": "percussion",
+        "lufs": -15.1,
+        "peak_db": -0.7,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/snares/snare_10x6.wav": {
+        "role": "snare",
+        "lufs": -8.4,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/snares/snare_12x5.wav": {
+        "role": "snare",
+        "lufs": -7.2,
+        "peak_db": 0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/snares/snare_16x7.wav": {
+        "role": "snare",
+        "lufs": -9.4,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/snares/snare_Pearl_alumunum_14x8.wav": {
+        "role": "snare",
+        "lufs": -10.3,
+        "peak_db": -0.1,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/toms/tom_RMIF_22.wav": {
+        "role": "tom",
+        "lufs": -8.4,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/toms/tom_Szpaderski_14.wav": {
+        "role": "tom",
+        "lufs": -11.5,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/toms/tom_Szpaderski_15.wav": {
+        "role": "tom",
+        "lufs": -9.3,
+        "peak_db": -0.0,
+        "kick": -13.7
+      },
+      "stargate-sample-pack/karoryfer/toms/tom_Szpaderski_18.wav": {
+        "role": "tom",
+        "lufs": -8.0,
+        "peak_db": -0.0,
+        "kick": -13.7
+      }
+    }
+  },
+  "factory": {
+    "Big Rusty Drums": {
+      "Brush Snare": {
+        "role": "second_snare",
+        "lufs": -11.8,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -19.2,
+        "peak_db": -2.1,
+        "kick": -12.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -15.1,
+        "peak_db": -0.5,
+        "kick": -12.0
+      },
+      "Floor Tom": {
+        "role": "tom",
+        "lufs": -10.9,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -14.4,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -12.0,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -15.4,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -13.7,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -15.8,
+        "peak_db": -0.6,
+        "kick": -12.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -10.2,
+        "peak_db": -1.1,
+        "kick": -12.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -20.0,
+        "peak_db": -0.6,
+        "kick": -12.0
+      },
+      "Ride Bell": {
+        "role": "ride",
+        "lufs": -19.4,
+        "peak_db": -0.8,
+        "kick": -12.0
+      },
+      "Rimshot": {
+        "role": "second_snare",
+        "lufs": -11.6,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Sidestick": {
+        "role": "rim",
+        "lufs": -11.9,
+        "peak_db": -1.2,
+        "kick": -12.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -10.9,
+        "peak_db": -1.0,
+        "kick": -12.0
+      },
+      "Stack": {
+        "role": "crash",
+        "lufs": -9.8,
+        "peak_db": -1.0,
+        "kick": -12.0
+      }
+    },
+    "Boom Kit": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -13.8,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -16.5,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -8.0,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -14.3,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -10.6,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -4.9,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -4.4,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -5.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -4.9,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -14.4,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -17.8,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -12.2,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -14.8,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -13.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -10.0,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -9.8,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Dry Break": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -12.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -15.1,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -7.3,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -10.3,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -8.2,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -4.0,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -3.4,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -4.3,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -3.9,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -8.9,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -14.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -9.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -13.3,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -13.2,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -7.6,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -9.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Dust Kit": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -8.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -13.5,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -3.4,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -6.0,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -6.7,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -1.2,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -1.0,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -2.1,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -1.4,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -8.7,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -13.2,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -7.8,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -11.0,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -10.1,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -2.2,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -3.3,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Live House": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -11.7,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -13.7,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -7.0,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -10.6,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -8.3,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -3.8,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -3.9,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -3.8,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -3.6,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -10.4,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -13.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -9.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -13.4,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -12.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -8.2,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -9.2,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Punch Kit": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -8.6,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -12.3,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -4.6,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -7.2,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -6.0,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -1.9,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -2.9,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -2.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -2.1,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -8.0,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -12.5,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -7.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -11.3,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -11.8,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -3.7,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -4.8,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Steel Kit": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -7.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -13.5,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -4.0,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -6.1,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -6.6,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -2.0,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -2.9,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -3.0,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -2.3,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -10.6,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -13.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -7.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -11.4,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -11.6,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -3.2,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -4.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Studio Rock": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -11.8,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -13.0,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -6.4,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -10.5,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -7.9,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -3.3,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -3.7,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -3.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -3.2,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -8.8,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -12.7,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -9.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -13.3,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -11.8,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -5.8,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -6.6,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Tape Room": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -10.9,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -12.6,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -5.4,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -8.7,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -7.3,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -2.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -3.1,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -3.4,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -2.8,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -8.9,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -14.0,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -9.2,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -12.4,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -13.5,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -6.8,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -8.1,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Tight Kit": {
+      "Clap": {
+        "role": "clap",
+        "lufs": -11.3,
+        "peak_db": -2.5,
+        "kick": -8.0
+      },
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -15.9,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Conga": {
+        "role": "conga",
+        "lufs": -6.7,
+        "peak_db": -3.1,
+        "kick": -8.0
+      },
+      "Cowbell": {
+        "role": "cowbell",
+        "lufs": -9.1,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -8.1,
+        "peak_db": -4.4,
+        "kick": -8.0
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -3.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -3.5,
+        "peak_db": -0.4,
+        "kick": -8.0
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -3.5,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Mid Tom": {
+        "role": "tom",
+        "lufs": -3.3,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -12.1,
+        "peak_db": -5.2,
+        "kick": -8.0
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -17.9,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -9.3,
+        "peak_db": -6.0,
+        "kick": -8.0
+      },
+      "Rim": {
+        "role": "rim",
+        "lufs": -12.6,
+        "peak_db": -3.7,
+        "kick": -8.0
+      },
+      "Shaker": {
+        "role": "shaker",
+        "lufs": -14.0,
+        "peak_db": -6.9,
+        "kick": -8.0
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -5.6,
+        "peak_db": -1.9,
+        "kick": -8.0
+      },
+      "Snare B": {
+        "role": "second_snare",
+        "lufs": -6.9,
+        "peak_db": -2.5,
+        "kick": -8.0
+      }
+    },
+    "Virtuosity Drums": {
+      "Closed Hat": {
+        "role": "closed_hat",
+        "lufs": -12.5,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Crash": {
+        "role": "crash",
+        "lufs": -8.5,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Cross-stick": {
+        "role": "rim",
+        "lufs": -16.0,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Flat Ride": {
+        "role": "ride",
+        "lufs": -12.8,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "High Tom": {
+        "role": "tom",
+        "lufs": -11.9,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Kick": {
+        "role": "kick",
+        "lufs": -8.1,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Low Tom": {
+        "role": "tom",
+        "lufs": -9.6,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Open Hat": {
+        "role": "open_hat",
+        "lufs": -11.3,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Pedal Hat": {
+        "role": "pedal_hat",
+        "lufs": -12.5,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Ride": {
+        "role": "ride",
+        "lufs": -13.1,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Ride Bell": {
+        "role": "ride",
+        "lufs": -8.7,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Sizzle": {
+        "role": "crash",
+        "lufs": -8.3,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Snare": {
+        "role": "snare",
+        "lufs": -12.5,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Snare Off": {
+        "role": "second_snare",
+        "lufs": -11.2,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Stickshot": {
+        "role": "second_snare",
+        "lufs": -14.2,
+        "peak_db": -1.0,
+        "kick": -9.5
+      },
+      "Tom Rim": {
+        "role": "tom",
+        "lufs": -11.5,
+        "peak_db": -1.0,
+        "kick": -9.5
+      }
+    }
+  }
+}

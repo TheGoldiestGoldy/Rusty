@@ -7,8 +7,13 @@ use std::{fmt, fs::File, path::Path};
 
 use symphonia::{
     core::{
-        audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
-        formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+        audio::SampleBuffer,
+        codecs::DecoderOptions,
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::{MediaSource, MediaSourceStream},
+        meta::MetadataOptions,
+        probe::Hint,
     },
     default::{get_codecs, get_probe},
 };
@@ -78,6 +83,16 @@ pub fn decode_to_source(
         .unwrap_or_else(|error| Err(AudioLoadError::Decode(error.into())))
 }
 
+/// Decode audio that is compiled into the program.
+pub(crate) fn decode_embedded(
+    bytes: &'static [u8],
+    extension: &str,
+    project_sample_rate: u32,
+) -> Result<Source, AudioLoadError> {
+    let bytes = Box::new(std::io::Cursor::new(bytes));
+    decode_media(bytes, Some(extension), project_sample_rate, 0)
+}
+
 fn decode_resident(
     path: &Path,
     project_sample_rate: u32,
@@ -86,10 +101,23 @@ fn decode_resident(
     if project_sample_rate == 0 {
         return Err(AudioLoadError::InvalidSampleRate);
     }
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    let file = Box::new(File::open(path)?);
+    decode_media(file, extension, project_sample_rate, start_frame)
+}
+
+fn decode_media(
+    media: Box<dyn MediaSource>,
+    extension: Option<&str>,
+    project_sample_rate: u32,
+    start_frame: u64,
+) -> Result<Source, AudioLoadError> {
+    if project_sample_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    let mss = MediaSourceStream::new(media, Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+    if let Some(extension) = extension {
         hint.with_extension(extension);
     }
     let mut format = get_probe()

@@ -75,6 +75,38 @@ impl Biquad {
     }
 }
 
+/// K-weighted level of the loudest 100 ms of a one-shot, in LUFS. The gated
+/// 400 ms blocks of [`LoudnessMeter`] are longer than most drum hits, so they
+/// would rate a short hat far below what the ear hears.
+pub fn hit_loudness(frames: &[StereoFrame], sample_rate: u32) -> f32 {
+    let window = (sample_rate as usize / 10).max(1);
+    let mut shelf = [Biquad::high_shelf(sample_rate); 2];
+    let mut high_pass = [Biquad::rlb_high_pass(sample_rate); 2];
+    let energy: Vec<f64> = frames
+        .iter()
+        .map(|frame| {
+            [frame.left, frame.right]
+                .into_iter()
+                .enumerate()
+                .map(|(channel, sample)| {
+                    let shelved = shelf[channel].process(f64::from(sample));
+                    high_pass[channel].process(shelved).powi(2)
+                })
+                .sum()
+        })
+        .collect();
+    let mut sum = 0.0;
+    let mut loudest = 0.0_f64;
+    for (at, value) in energy.iter().enumerate() {
+        sum += value;
+        if at >= window {
+            sum -= energy[at - window];
+        }
+        loudest = loudest.max(sum);
+    }
+    (-0.691 + 10.0 * (loudest / window as f64).max(1.0e-12).log10()) as f32
+}
+
 /// Streaming integrated-loudness meter over one stereo signal.
 ///
 /// Feed the whole signal with [`Self::push`]; [`Self::integrated_lufs`]
