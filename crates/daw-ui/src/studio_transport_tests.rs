@@ -2573,3 +2573,153 @@ fn take_presence_questions_follow_the_take_fields() {
     h.studio.midi_take = None;
     assert!(!h.studio.midi_take_present());
 }
+
+fn tempo_drag_by(harness: &mut TransportHarness, up: f32, shift: bool) {
+    let pos = tempo_lcd_center(harness);
+    let modifiers = egui::Modifiers {
+        shift,
+        ..Default::default()
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    let end = pos - Vec2::new(0.0, up);
+    for events in [
+        vec![egui::Event::PointerMoved(pos), button(pos, true)],
+        vec![egui::Event::PointerMoved(end)],
+        vec![button(end, false)],
+    ] {
+        harness.time += 0.016;
+        let _ = harness.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(harness.width, 900.0),
+                )),
+                time: Some(harness.time),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| harness.studio.studio_transport(ctx),
+        );
+    }
+    // Keep the next press from counting as a double click.
+    harness.time += 1.0;
+    harness.raw(vec![]);
+}
+
+fn set_opening_bpm(harness: &mut TransportHarness, bpm: f64) {
+    harness
+        .studio
+        .project
+        .tempo_map
+        .insert(MusicalTime::ZERO, Tempo::from_bpm(bpm).unwrap())
+        .unwrap();
+    harness.studio.dirty = false;
+    harness.settle();
+}
+
+#[test]
+fn tempo_lcd_drag_steps_and_clamps_in_both_views() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        set_opening_bpm(&mut h, 120.0);
+        tempo_drag_by(&mut h, 16.0, false);
+        assert_bpm(&h, 124.0);
+        tempo_drag_by(&mut h, -16.0, false);
+        assert_bpm(&h, 120.0);
+        // Shift drag keeps 0.05 BPM steps.
+        tempo_drag_by(&mut h, 7.0, true);
+        assert_bpm(&h, 120.35);
+        set_opening_bpm(&mut h, 298.0);
+        tempo_drag_by(&mut h, 40.0, false);
+        assert_bpm(&h, 300.0);
+        set_opening_bpm(&mut h, 22.0);
+        tempo_drag_by(&mut h, -40.0, false);
+        assert_bpm(&h, 20.0);
+    }
+}
+
+/// MIDI import allows up to 999 BPM and a tempo point can be typed wider
+/// still, so the LCD must not snap such a tempo into 20-300 the wrong way.
+#[test]
+fn tempo_lcd_never_moves_an_out_of_range_tempo_against_the_gesture() {
+    for view in [View::Arrangement, View::Session] {
+        for (start, toward_range) in [(400.0, -1.0_f32), (10.0, 1.0), (333.333_333, -1.0)] {
+            let mut h = TransportHarness::new(view, 1540.0, 1.0);
+            set_opening_bpm(&mut h, start);
+            let pos = tempo_lcd_center(&h);
+            let line = egui::MouseWheelUnit::Line;
+            tempo_wheel_at(&mut h, pos, line, -toward_range, false);
+            finish_tempo_wheel(&mut h);
+            assert_bpm(&h, start);
+            assert!(!h.studio.dirty, "a clamped notch changes nothing");
+            tempo_drag_by(&mut h, -toward_range * 16.0, false);
+            assert_bpm(&h, start);
+            assert!(!h.studio.dirty, "a clamped drag changes nothing");
+            let stepped = start + f64::from(toward_range);
+            tempo_wheel_at(&mut h, pos, line, toward_range, false);
+            finish_tempo_wheel(&mut h);
+            assert!(
+                (opening_bpm(&h) - stepped).abs() < 0.05,
+                "one notch from {start} gave {}",
+                opening_bpm(&h)
+            );
+            let before = opening_bpm(&h);
+            tempo_drag_by(&mut h, toward_range * 16.0, false);
+            assert!((opening_bpm(&h) - before - 4.0 * f64::from(toward_range)).abs() < 0.05);
+        }
+    }
+}
+
+#[test]
+fn tempo_lcd_shows_one_decimal() {
+    for (bpm, text) in [
+        (20.0, "020.0"),
+        (120.1, "120.1"),
+        (120.35000001, "120.4"),
+        (300.0, "300.0"),
+        (999.0, "999.0"),
+    ] {
+        assert_eq!(tempo_lcd_text(bpm), text);
+    }
+}
+
+#[test]
+fn tempo_lcd_edits_survive_reopen_in_both_views() {
+    for view in [View::Arrangement, View::Session] {
+        let mut h = TransportHarness::new(view, 1540.0, 1.0);
+        let later = MusicalTime::from_ticks(4 * PPQ);
+        set_opening_bpm(&mut h, 120.0);
+        h.studio
+            .project
+            .tempo_map
+            .insert(later, Tempo::from_bpm(98.0).unwrap())
+            .unwrap();
+        let pos = tempo_lcd_center(&h);
+        tempo_wheel_at(&mut h, pos, egui::MouseWheelUnit::Line, 1.0, false);
+        finish_tempo_wheel(&mut h);
+        tempo_drag_by(&mut h, 7.0, true);
+        assert_bpm(&h, 121.35);
+        let bytes = daw_core::project_to_json(&h.studio.project, true).unwrap();
+        let loaded = daw_core::load_project_bytes(&bytes).unwrap().project;
+        let mut reopened = TransportHarness::new(view, 1540.0, 1.0);
+        reopened.studio.project = loaded;
+        reopened.settle();
+        assert_bpm(&reopened, 121.35);
+        assert_eq!(
+            reopened
+                .studio
+                .project
+                .tempo_map
+                .tempo_at(later)
+                .unwrap()
+                .bpm(),
+            98.0
+        );
+    }
+}
