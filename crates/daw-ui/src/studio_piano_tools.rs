@@ -862,7 +862,8 @@ impl Studio {
         if !self.midi_detail_has_keys(ctx) {
             return false;
         }
-        if self.piano_note_drag.is_some() && note_command {
+        // A waiting drag lets the command through so the edit reports why not.
+        if self.piano_note_drag.is_some() && !self.piano_lanes.preview_refused && note_command {
             return true;
         }
         if self.piano_selection_has_captured() {

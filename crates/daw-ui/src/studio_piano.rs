@@ -260,9 +260,9 @@ impl Studio {
             self.piano_lanes.edit_for_clip(clip_id)
         };
         let targets = edit.as_ref().map_or_else(Vec::new, PianoEdit::note_ids);
-        // Applying only the notes that are shown would silently drop the rest,
-        // and a frozen track would discard the whole edit.
-        if self.piano_lanes.preview_refused {
+        let waiting = self.piano_lanes.preview_refused;
+        if waiting && let Some(first) = targets.first() {
+            // Applying only the notes that are shown would silently drop the rest.
             if !targets.iter().all(|id| roll.notes.contains_key(id)) {
                 self.error = Some(
                     "select every clip in the waiting note edit and extend any trimmed one, or press esc to cancel it."
@@ -270,20 +270,25 @@ impl Studio {
                 );
                 return Err(());
             }
-            if targets.iter().any(|id| {
-                self.project.tracks.iter().any(|track| {
-                    track.frozen.is_some() && track.all_clips().any(|clip| clip.id == id.clip)
-                })
-            }) {
-                self.error =
-                    Some("unfreeze the track to apply the waiting note edit, or press esc.".into());
-                return Err(());
+            // Clips the edit leaves alone must not block or discard it.
+            roll.clips
+                .retain(|clip| targets.iter().any(|id| id.clip == clip.id));
+            if !targets.iter().any(|id| id.clip == roll.active) {
+                roll.active = first.clip;
             }
         }
         let mut changed = BTreeMap::new();
         if let Some(edit) = edit {
             let mut refused = false;
-            self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
+            let before = self.error.take();
+            let applied =
+                self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
+            // A retry that is rejected for any reason keeps waiting; cancel
+            // is always available.
+            refused |= waiting && !applied && self.error.is_some();
+            if self.error.is_none() {
+                self.error = before;
+            }
             if refused {
                 self.refuse_piano_preview(targets.iter().map(|id| id.clip));
                 return Err(());

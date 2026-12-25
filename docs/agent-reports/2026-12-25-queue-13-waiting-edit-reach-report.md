@@ -22,9 +22,12 @@ No screenshots. The bar appears only when pending note history exceeds its memor
 | Check | Result |
 | --- | --- |
 | New tests before the fix | Failed for the expected reasons |
-| `bwrap --dev-bind / / --tmpfs /dev/snd --tmpfs /run/user/$(id -u) xvfb-run -a cargo test --workspace --locked` | 3,311 passed, 0 failed |
+| `bwrap --dev-bind / / --tmpfs /dev/snd --tmpfs /run/user/$(id -u) xvfb-run -a cargo test --workspace --locked` | 3,312 passed, 0 failed |
+| Same wrapper, `cargo test -p daw-ui --locked`, after moving the tests to `studio_piano_waiting_tests.rs` | 1,870 passed, 0 failed, 38 ignored |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings`; source layout and license checks | Passed |
 | Native gestures, audio, hardware and listening | Not tested |
+
+The first independent review found that retry could still discard the edit because of an unrelated frozen clip. Retry now checks only the edited clips, and any rejected retry keeps waiting.
 
 ## 4. Known issues and limitations
 
