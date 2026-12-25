@@ -1008,6 +1008,7 @@ impl Studio {
             });
             return;
         }
+        self.begin_structural_edit();
         let id = self.next_id;
         self.next_id += 1;
         let clip = Clip {
@@ -1044,6 +1045,7 @@ impl Studio {
             self.error = None;
         }
         self.status = format!("new midi clip · bar {}", bar + 1);
+        self.finish_structural_edit();
     }
 
     pub(super) fn copy_selected_clip(&mut self) -> bool {
@@ -1169,6 +1171,7 @@ impl Studio {
             };
             clip.start = MusicalTime::from_ticks(start);
         }
+        self.begin_structural_edit();
         self.clear_arrangement_selection();
         let count = clips.len();
         for (track_id, mut clip) in clips {
@@ -1197,6 +1200,7 @@ impl Studio {
         let action = if duplicate { "duplicated" } else { "pasted" };
         self.status = format!("{action} {count} clip(s)");
         self.restart_for_edit();
+        self.finish_structural_edit();
     }
 
     pub(super) fn delete_selected_clip(&mut self) {
@@ -1315,6 +1319,7 @@ impl Studio {
         {
             return;
         }
+        self.begin_structural_edit();
         self.clear_arrangement_selection();
         for ArrangementSplit {
             track,
@@ -1335,6 +1340,7 @@ impl Studio {
         self.dirty = true;
         self.status = "split clips at the playhead".into();
         self.restart_for_edit();
+        self.finish_structural_edit();
     }
 
     pub(super) fn move_arrangement_selection(&mut self, delta: i64) {
@@ -1762,11 +1768,14 @@ impl Studio {
             lane.sort();
         }
         let clip_id = self.next_id;
-        self.next_id = clip_id.checked_add(1).ok_or("no clip ids remain")?;
+        let next_id = clip_id.checked_add(1).ok_or("no clip ids remain")?;
         let selected: Vec<u64> = clips.iter().map(|clip| clip.id).collect();
-        let Some(target) = self.project.track_mut(track) else {
+        let Some(track_index) = self.project.tracks.iter().position(|item| item.id == track) else {
             return Err("the source track was removed".into());
         };
+        self.begin_structural_edit();
+        self.next_id = next_id;
+        let target = &mut self.project.tracks[track_index];
         target.clips.retain(|clip| !selected.contains(&clip.id));
         target.clips.push(Clip {
             id: clip_id,
@@ -1787,6 +1796,7 @@ impl Studio {
         self.dirty = true;
         self.status = "consolidated the selected midi clips".into();
         self.restart_for_edit();
+        self.finish_structural_edit();
         Ok(())
     }
 
@@ -1845,15 +1855,26 @@ impl Studio {
                 if !self.arrangement_tracks_editable([track]) {
                     return;
                 }
-                let Some(target) = self
+                let is_midi = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|item| item.id == track)
+                    .and_then(|track| track.all_clips().find(|item| item.id == clip))
+                    .is_some_and(|target| matches!(target.kind, ClipKind::Midi(_)));
+                if !is_midi {
+                    return;
+                }
+                self.begin_structural_edit();
+                let target = self
                     .project
                     .track_mut(track)
-                    .and_then(|track| track.all_clips_mut().find(|item| item.id == clip))
-                else {
-                    return;
-                };
+                    .unwrap()
+                    .all_clips_mut()
+                    .find(|item| item.id == clip)
+                    .unwrap();
                 let ClipKind::Midi(midi) = &mut target.kind else {
-                    return;
+                    unreachable!();
                 };
                 stretch_midi_clip(&mut target.duration, midi, factor_num, factor_den);
                 self.selected_clip = Some(clip);
@@ -1864,6 +1885,7 @@ impl Studio {
                     "stretched midi clip to half length".into()
                 };
                 self.restart_for_edit();
+                self.finish_structural_edit();
             }
             ClipAction::Consolidate { track, clip } => {
                 if !self.arrangement_tracks_editable([track]) {

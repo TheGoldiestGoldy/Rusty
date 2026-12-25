@@ -43,6 +43,21 @@ pub(super) struct HistorySnapshot {
     pub(super) label: String,
 }
 
+struct StructuralEdit {
+    depth: usize,
+    before: ProjectSnapshot,
+    selection: EditorSelection,
+}
+
+struct PendingPianoEdit {
+    before: ProjectSnapshot,
+    after: ProjectSnapshot,
+    before_selection: EditorSelection,
+    after_selection: EditorSelection,
+    clips: BTreeMap<u64, bool>,
+    bytes: usize,
+}
+
 pub(super) struct ProjectHistory {
     pub(super) last: ProjectSnapshot,
     last_selection: EditorSelection,
@@ -50,7 +65,10 @@ pub(super) struct ProjectHistory {
     // A held fader still owns its write after passing through the start value.
     pub(super) gesture_faders: BTreeSet<(u64, AutomationTarget)>,
     pub(super) mapped_controls: BTreeSet<(u64, AutomationTarget)>,
-    pub(super) pending_piano_notes: Vec<BTreeMap<u64, bool>>,
+    pending_piano_notes: Vec<PendingPianoEdit>,
+    pending_piano_bytes: usize,
+    structural_edit: Option<StructuralEdit>,
+    pub(super) structural_blocked: bool,
     pub(super) undo: std::collections::VecDeque<HistorySnapshot>,
     pub(super) redo: Vec<HistorySnapshot>,
     pub(super) bytes: usize,
@@ -69,6 +87,9 @@ impl ProjectHistory {
             gesture_faders: BTreeSet::new(),
             mapped_controls: BTreeSet::new(),
             pending_piano_notes: Vec::new(),
+            pending_piano_bytes: 0,
+            structural_edit: None,
+            structural_blocked: false,
             pending: None,
             undo: Default::default(),
             redo: Vec::new(),
@@ -145,91 +166,183 @@ impl ProjectHistory {
         }
     }
 
-    /// Keep disjoint pending piano transactions separate; transactions that
-    /// share a clip remain one ownership group until their history boundary.
-    pub(super) fn note_piano_edit(&mut self, mut affected: BTreeMap<u64, bool>) {
-        let mut index = 0;
-        while index < self.pending_piano_notes.len() {
-            if self.pending_piano_notes[index]
-                .keys()
-                .any(|id| affected.contains_key(id))
-            {
-                for (id, duration) in self.pending_piano_notes.remove(index) {
-                    affected
-                        .entry(id)
-                        .and_modify(|previous| *previous |= duration)
-                        .or_insert(duration);
-                }
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        if !affected.is_empty() {
-            self.pending_piano_notes.push(affected);
-        }
+    #[cfg(test)]
+    pub(super) fn set_memory_limit(&mut self, limit: usize) {
+        self.memory_limit = limit;
     }
 
-    /// Finish note edits on the affected clips as one gesture while other
-    /// pending project fields remain owned by their existing gestures.
-    /// A true map value includes a clip-length change from the same gesture.
-    pub(super) fn finish_pending_note_gesture(
+    /// Reserve conservatively before changing notes. An individual oversized
+    /// operation follows the existing one-oversized-entry history policy;
+    /// further pending operations must fit until the gesture is completed.
+    pub(super) fn reserve_piano_edit(&mut self, estimated: usize) -> bool {
+        let pending = self.pending_piano_bytes.saturating_add(estimated);
+        if !self.pending_piano_notes.is_empty() && pending > self.memory_limit {
+            return false;
+        }
+        while self.bytes.saturating_add(pending) > self.memory_limit {
+            let Some(oldest) = self.undo.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.bytes);
+        }
+        true
+    }
+
+    pub(super) fn pending_piano_history(&self) -> bool {
+        !self.pending_piano_notes.is_empty()
+    }
+
+    pub(super) fn note_stroke_fits(&self, estimated: usize) -> bool {
+        self.pending_piano_notes.is_empty()
+            || self.pending_piano_bytes.saturating_add(estimated) <= self.memory_limit
+    }
+
+    /// Retain the actual boundaries of a completed piano operation while an
+    /// independent project gesture is still pending.
+    pub(super) fn note_piano_edit(
         &mut self,
-        source: &ProjectSnapshot,
-        clips: &BTreeMap<u64, bool>,
+        before: ProjectSnapshot,
+        after: ProjectSnapshot,
+        before_selection: EditorSelection,
+        after_selection: EditorSelection,
+        clips: BTreeMap<u64, bool>,
     ) {
-        let Some(pending) = &mut self.pending else {
+        if clips.is_empty() {
             return;
-        };
-        let mut projected = pending.project.clone();
-        for track in source.tracks() {
-            for source_clip in track.all_clips() {
-                let Some(&include_duration) = clips.get(&source_clip.id) else {
-                    continue;
-                };
-                let ClipKind::Midi(source_midi) = &source_clip.kind else {
-                    continue;
-                };
-                let Some(existing) = projected
-                    .tracks()
-                    .find(|candidate| candidate.id == track.id)
-                    .and_then(|candidate| {
-                        candidate.all_clips().find(|clip| clip.id == source_clip.id)
-                    })
-                else {
-                    continue;
-                };
-                let ClipKind::Midi(existing_midi) = &existing.kind else {
-                    continue;
-                };
-                if existing_midi.notes == source_midi.notes
-                    && (!include_duration || existing.duration == source_clip.duration)
-                {
-                    continue;
-                }
-                let Some(clip) = projected
-                    .track_mut(track.id)
-                    .and_then(|track| track.all_clips_mut().find(|clip| clip.id == source_clip.id))
-                else {
-                    continue;
-                };
-                let ClipKind::Midi(midi) = &mut clip.kind else {
-                    continue;
-                };
-                if midi.notes != source_midi.notes {
-                    midi.notes.clone_from(&source_midi.notes);
-                }
-                if include_duration {
-                    clip.duration = source_clip.duration;
-                }
+        }
+        let bytes = before
+            .unshared_bytes(Some(&after))
+            .saturating_add(after.unshared_bytes(Some(&before)))
+            .saturating_add(std::mem::size_of::<PendingPianoEdit>())
+            .saturating_add(clips.len() * std::mem::size_of::<(u64, bool)>());
+        self.pending_piano_bytes = self.pending_piano_bytes.saturating_add(bytes);
+        self.pending_piano_notes.push(PendingPianoEdit {
+            before,
+            after,
+            before_selection,
+            after_selection,
+            clips,
+            bytes,
+        });
+    }
+
+    fn project_piano_edit(
+        baseline: &ProjectSnapshot,
+        edit: &PendingPianoEdit,
+    ) -> Result<ProjectSnapshot, &'static str> {
+        fn clip(snapshot: &ProjectSnapshot, id: u64) -> Option<(u64, &Clip)> {
+            snapshot.tracks().find_map(|track| {
+                track
+                    .all_clips()
+                    .find(|clip| clip.id == id)
+                    .map(|clip| (track.id, clip))
+            })
+        }
+        let mut projected = baseline.clone();
+        for (&id, &duration_changed) in &edit.clips {
+            let (track, before) = clip(&edit.before, id).ok_or("missing note predecessor")?;
+            let (after_track, after) = clip(&edit.after, id).ok_or("missing note result")?;
+            let (current_track, current) = clip(&projected, id).ok_or("missing note parent")?;
+            let (
+                ClipKind::Midi(before_midi),
+                ClipKind::Midi(after_midi),
+                ClipKind::Midi(current_midi),
+            ) = (&before.kind, &after.kind, &current.kind)
+            else {
+                return Err("note owner is not MIDI");
+            };
+            if track != after_track
+                || track != current_track
+                || before_midi.notes != current_midi.notes
+                || duration_changed && before.duration != current.duration
+            {
+                return Err("note predecessor is still pending");
+            }
+            let target = projected
+                .track_mut(track)
+                .and_then(|track| track.all_clips_mut().find(|clip| clip.id == id))
+                .ok_or("missing note parent")?;
+            let ClipKind::Midi(midi) = &mut target.kind else {
+                return Err("note owner is not MIDI");
+            };
+            midi.notes.clone_from(&after_midi.notes);
+            if duration_changed {
+                target.duration = after.duration;
             }
         }
-        if projected.same_as(&pending.project) {
-            return;
+        Ok(projected)
+    }
+
+    /// Finish conflicting completed piano operations in causal order. Stage
+    /// the entire dependency closure before committing any entry.
+    fn finish_piano_edits(&mut self, clip_ids: &BTreeSet<u64>) -> Result<(), &'static str> {
+        let Some(pending) = &self.pending else {
+            return if self.pending_piano_notes.is_empty() {
+                Ok(())
+            } else {
+                Err("missing piano history baseline")
+            };
+        };
+        let mut owners = clip_ids.clone();
+        loop {
+            let old = owners.len();
+            for edit in &self.pending_piano_notes {
+                if edit.clips.keys().any(|id| owners.contains(id)) {
+                    owners.extend(edit.clips.keys().copied());
+                }
+            }
+            if owners.len() == old {
+                break;
+            }
         }
-        let before = pending.clone();
-        pending.project = projected.clone();
-        self.record_edit(before, Some(&projected));
+        let mut projected = pending.project.clone();
+        let mut staged = Vec::new();
+        for (index, edit) in self.pending_piano_notes.iter().enumerate() {
+            if !edit.clips.keys().any(|id| owners.contains(id)) {
+                continue;
+            }
+            let after = Self::project_piano_edit(&projected, edit)?;
+            let before = HistorySnapshot {
+                project: projected,
+                selection: edit.before_selection.clone(),
+                bytes: 0,
+                label: String::new(),
+            };
+            projected = after.clone();
+            staged.push((index, before, after, edit.after_selection.clone()));
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let last_selection = staged.last().unwrap().3.clone();
+        if let Some(pending) = &mut self.pending {
+            pending.project = projected;
+            pending.selection = last_selection;
+        }
+        for (index, _, _, _) in staged.iter().rev() {
+            let edit = self.pending_piano_notes.remove(*index);
+            self.pending_piano_bytes = self.pending_piano_bytes.saturating_sub(edit.bytes);
+        }
+        for (_, before, after, _) in staged {
+            self.record_edit(before, Some(&after));
+        }
+        Ok(())
+    }
+
+    fn step_notes_match_pending(&self, clip_id: u64) -> bool {
+        fn state(snapshot: &ProjectSnapshot, clip_id: u64) -> Option<(&[MidiNote], MusicalTime)> {
+            let clip = snapshot
+                .tracks()
+                .flat_map(Track::all_clips)
+                .find(|clip| clip.id == clip_id)?;
+            match &clip.kind {
+                ClipKind::Midi(midi) => Some((&midi.notes, clip.duration)),
+                _ => None,
+            }
+        }
+        self.pending
+            .as_ref()
+            .is_none_or(|pending| state(&pending.project, clip_id) == state(&self.last, clip_id))
     }
 
     /// Record a completed STEP paint independently of another held gesture.
@@ -283,6 +396,7 @@ impl ProjectHistory {
         let mut before = pending.clone();
         before.selection = selection_before;
         pending.project = projected.clone();
+        pending.selection = selection.clone();
         self.record_edit(before, Some(&projected));
         self.observe(project, selection, true);
     }
@@ -290,6 +404,8 @@ impl ProjectHistory {
     pub(super) fn commit(&mut self) {
         self.gesture_faders.clear();
         self.pending_piano_notes.clear();
+        self.pending_piano_bytes = 0;
+        self.structural_blocked = false;
         let Some(before) = self.pending.take() else {
             return;
         };
@@ -311,7 +427,9 @@ impl ProjectHistory {
     fn push_undo(&mut self, entry: HistorySnapshot) {
         self.bytes += entry.bytes;
         self.undo.push_back(entry);
-        while self.bytes > self.memory_limit && self.undo.len() > 1 {
+        while self.bytes.saturating_add(self.pending_piano_bytes) > self.memory_limit
+            && self.undo.len() > 1
+        {
             let dropped = self.undo.pop_front().expect("len > 1");
             self.bytes -= dropped.bytes;
         }
@@ -384,13 +502,20 @@ impl ProjectHistory {
         }
         crate::project_media::apply_impulse_rewrites(project, rewrites);
         ProjectSnapshot::relocate_impulses(
-            std::iter::once(&mut self.last).chain(
-                self.pending
-                    .iter_mut()
-                    .chain(&mut self.undo)
-                    .chain(&mut self.redo)
-                    .map(|entry| &mut entry.project),
-            ),
+            std::iter::once(&mut self.last)
+                .chain(
+                    self.pending
+                        .iter_mut()
+                        .chain(&mut self.undo)
+                        .chain(&mut self.redo)
+                        .map(|entry| &mut entry.project),
+                )
+                .chain(self.structural_edit.iter_mut().map(|edit| &mut edit.before))
+                .chain(
+                    self.pending_piano_notes
+                        .iter_mut()
+                        .flat_map(|edit| [&mut edit.before, &mut edit.after]),
+                ),
             rewrites,
         );
     }
@@ -496,33 +621,108 @@ impl Studio {
         self.piano_keyboard_focus = owned;
     }
 
-    /// Complete a conflicting piano preview before the STEP editor changes
-    /// note indices. Keep each completed multi-clip edit atomic in history.
-    pub(super) fn finish_conflicting_note_gestures(&mut self, clip_id: u64) {
+    /// Capture the outermost synchronous structural operation. Nested
+    /// creation helpers remain part of the caller's single undo entry.
+    pub(super) fn begin_structural_edit(&mut self) {
+        if let Some(edit) = &mut self.history.structural_edit {
+            edit.depth += 1;
+            return;
+        }
         let selection = self.editor_selection();
-        self.history.observe(&mut self.project, selection, true);
-        let previous = self.history.last.clone();
-        let prior_piano = std::mem::take(&mut self.history.pending_piano_notes);
-        let affected = self.finish_piano_gestures(clip_id);
-        self.history.sync(&mut self.project);
-        // Only the just-completed preview could have added ownership while
-        // finish_piano_gestures ran. Its whole transaction is recorded below.
-        self.history.pending_piano_notes.clear();
-        for group in prior_piano {
-            if group.contains_key(&clip_id) || affected.keys().any(|id| group.contains_key(id)) {
-                self.history.finish_pending_note_gesture(&previous, &group);
-            } else {
-                self.history.pending_piano_notes.push(group);
+        self.history
+            .observe(&mut self.project, selection.clone(), true);
+        self.history.structural_edit = Some(StructuralEdit {
+            depth: 1,
+            before: self.history.last.clone(),
+            selection,
+        });
+    }
+
+    /// Project the complete captured operation, or retain it pending if its
+    /// structural footprint cannot be represented without unrelated edits.
+    pub(super) fn finish_structural_edit(&mut self) {
+        let Some(edit) = &mut self.history.structural_edit else {
+            return;
+        };
+        if edit.depth > 1 {
+            edit.depth -= 1;
+            return;
+        }
+        let edit = self.history.structural_edit.take().expect("checked above");
+        let selection_after = self.editor_selection();
+        self.history
+            .observe(&mut self.project, selection_after.clone(), true);
+        let after = self.history.last.clone();
+        if edit.before.same_as(&after) {
+            return;
+        }
+        let projected =
+            ProjectSnapshot::structural_footprint(&edit.before, &after).and_then(|objects| {
+                use daw_core::snapshot::SnapshotObject;
+                let mut clips = BTreeSet::new();
+                for object in &objects {
+                    match *object {
+                        SnapshotObject::ArrangementClip { clip, .. } => {
+                            clips.insert(clip);
+                        }
+                        SnapshotObject::SessionClip { track, scene } => {
+                            for snapshot in [&edit.before, &after] {
+                                if let Some(clip) = snapshot
+                                    .tracks()
+                                    .find(|candidate| candidate.id == track)
+                                    .and_then(|candidate| candidate.session_slots.get(&scene))
+                                {
+                                    clips.insert(clip.id);
+                                }
+                            }
+                        }
+                        SnapshotObject::Track(_) | SnapshotObject::Scene(_) => {}
+                    }
+                }
+                self.history.finish_piano_edits(&clips)?;
+                self.history
+                    .pending
+                    .as_ref()
+                    .ok_or("missing history baseline")?
+                    .project
+                    .project_objects(&edit.before, &after, &objects)
+            });
+        match projected {
+            Ok(projected) => {
+                let Some(pending) = &mut self.history.pending else {
+                    return;
+                };
+                let mut before = pending.clone();
+                before.selection = edit.selection;
+                pending.project = projected.clone();
+                pending.selection = selection_after.clone();
+                self.history.last_selection = selection_after;
+                self.history.record_edit(before, Some(&projected));
+            }
+            Err(_) => {
+                self.history.structural_blocked = true;
             }
         }
-        if !affected.is_empty() {
-            let completed = self.history.last.clone();
-            self.history
-                .finish_pending_note_gesture(&completed, &affected);
+    }
+
+    /// Complete a conflicting piano preview before the STEP editor changes
+    /// note indices. Keep each completed multi-clip edit atomic in history.
+    pub(super) fn finish_conflicting_note_gestures(&mut self, clip_id: u64) -> bool {
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, true);
+        self.finish_piano_gestures(clip_id);
+        self.history.sync(&mut self.project);
+        if self
+            .history
+            .finish_piano_edits(&BTreeSet::from([clip_id]))
+            .is_err()
+            || !self.history.step_notes_match_pending(clip_id)
+        {
+            self.history.structural_blocked = true;
+            self.error = Some("finish the current note edit before changing steps.".into());
+            return false;
         }
-        let completed = self.history.last.clone();
-        self.history
-            .finish_pending_note_gesture(&completed, &BTreeMap::from([(clip_id, false)]));
+        true
     }
 
     /// MIDI runs before editor input. Group a burst in one frame, and keep a

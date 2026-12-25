@@ -1,10 +1,5 @@
 # Rusty changelog
 
-## 25 December 2026 · STEP edits during other gestures
-
-- Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
-- STEP edits to a clip being overdubbed are refused with a message; recording continues.
-
 ## 25 December 2026 · Tempo wheel outside 20-300 BPM
 
 - On a project whose opening tempo is above 300 or below 20 BPM, scrolling or dragging the TEMPO display no longer jumps to the limit. Turning up a 400 BPM tempo used to lower it to 300.
@@ -41,6 +36,12 @@
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
+
+## 25 December 2026 · STEP edits during other gestures
+
+- Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
+- STEP edits to a clip being overdubbed are refused with a message; recording continues.
+- If an unfinished change cannot safely be separated, Rusty asks you to finish it before editing steps. It also asks you to finish a note edit before adding more when pending note history reaches its memory limit.
 
 ## 24 December 2026 · Stretched clips keep their first beat after a rewind
 

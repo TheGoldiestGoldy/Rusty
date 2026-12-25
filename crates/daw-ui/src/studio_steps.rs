@@ -79,7 +79,7 @@ pub(super) struct StepGeometry {
 
 impl StepGeometry {
     #[cfg(test)]
-    fn cell_center(&self, row: usize, step: usize) -> Pos2 {
+    pub(super) fn cell_center(&self, row: usize, step: usize) -> Pos2 {
         Pos2::new(
             self.origin.x + (step as f32 + 0.5) * self.cell_w,
             self.origin.y + (row as f32 + 0.5) * self.row_h,
@@ -114,6 +114,7 @@ pub(super) struct StepUi {
     pub(super) paint: Option<StepPaint>,
     /// Velocity strip drag: (clip, changed anything).
     pub(super) vel_drag: Option<(u64, bool)>,
+    pub(super) vel_before: Option<(u64, ProjectSnapshot, EditorSelection)>,
     /// Pad row held for audition, as (graph node, note).
     pub(super) audition: Option<(u32, u8)>,
     pub(super) performance_cell: Option<(u64, u8, i64)>,
@@ -131,6 +132,7 @@ impl Default for StepUi {
             page_bars: 2,
             paint: None,
             vel_drag: None,
+            vel_before: None,
             audition: None,
             performance_cell: None,
             performance_draft: None,
@@ -702,8 +704,37 @@ impl Studio {
         if blocked {
             self.error =
                 Some("can't edit steps while overdubbing this clip. stop recording first.".into());
+            return true;
         }
-        blocked
+        if self.history.structural_blocked {
+            self.error = Some("finish the current edit before changing steps.".into());
+            return true;
+        }
+        false
+    }
+
+    fn step_history_has_capacity(&mut self, track_id: u64, new_notes: usize) -> bool {
+        if !self.history.pending_piano_history() {
+            return true;
+        }
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
+            return false;
+        };
+        let estimated = daw_core::snapshot::track_bytes(track)
+            .saturating_mul(2)
+            .saturating_add(new_notes.saturating_mul(std::mem::size_of::<MidiNote>()))
+            .saturating_add(512);
+        if self.history.note_stroke_fits(estimated) {
+            true
+        } else {
+            self.error = Some("finish the current edit before adding more note history.".into());
+            false
+        }
     }
 
     /// Apply one cell edit to the live project. Deleting notes shifts note
@@ -1481,7 +1512,14 @@ impl Studio {
                                 if self.step_overdub_blocks_edit(clip.id) {
                                     continue;
                                 }
-                                self.finish_conflicting_note_gestures(clip.id);
+                                if !self.finish_conflicting_note_gestures(clip.id)
+                                    || !self.step_history_has_capacity(
+                                        track_id,
+                                        geometry.rows.saturating_mul(geometry.steps),
+                                    )
+                                {
+                                    continue;
+                                }
                                 let selection_before = self.editor_selection();
                                 let pitch = pads[row].0;
                                 let start = step as i64 * step_ticks;
@@ -1506,6 +1544,16 @@ impl Studio {
                                     last_cell: (row, step), changed,
                                 });
                             } else if strip.contains(pos) {
+                                if self.step_overdub_blocks_edit(clip.id)
+                                    || !self.finish_conflicting_note_gestures(clip.id)
+                                    || !self.step_history_has_capacity(track_id, 0)
+                                {
+                                    continue;
+                                }
+                                let selection = self.editor_selection();
+                                self.history.observe(&mut self.project, selection.clone(), true);
+                                self.step_ui.vel_before =
+                                    Some((track_id, self.history.last.clone(), selection));
                                 self.step_ui.vel_drag = Some((clip.id, false));
                             }
                             Some((pos, false))
@@ -1606,9 +1654,30 @@ impl Studio {
         }
         if let Some((row, odd)) = half_fill {
             let step_ticks = self.step_ui.duration.ticks();
-            if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
-                self.step_ui.selected_row = row;
-                self.restart_for_edit();
+            let max_notes = usize::try_from(clip.duration.ticks().max(0) / step_ticks.max(1))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            if !self.step_overdub_blocks_edit(clip.id)
+                && self.finish_conflicting_note_gestures(clip.id)
+                && self.step_history_has_capacity(track_id, max_notes)
+            {
+                let selection_before = self.editor_selection();
+                self.history
+                    .observe(&mut self.project, selection_before.clone(), true);
+                let before = self.history.last.clone();
+                if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
+                    self.step_ui.selected_row = row;
+                    let selection = self.editor_selection();
+                    self.history.finish_step_note_stroke(
+                        &mut self.project,
+                        track_id,
+                        clip.id,
+                        &before,
+                        selection_before,
+                        selection,
+                    );
+                    self.restart_for_edit();
+                }
             }
         }
         if let Some(row) = mute_pad {
@@ -1655,12 +1724,23 @@ impl Studio {
             }
             paint.changed
         });
-        let velocity = self
-            .step_ui
-            .vel_drag
-            .take()
-            .is_some_and(|(_, changed)| changed);
-        if painted || velocity {
+        let velocity = self.step_ui.vel_drag.take();
+        let velocity_before = self.step_ui.vel_before.take();
+        let velocity_changed = velocity.is_some_and(|(clip, changed)| {
+            if changed && let Some((track, before, selection_before)) = velocity_before {
+                let selection = self.editor_selection();
+                self.history.finish_step_note_stroke(
+                    &mut self.project,
+                    track,
+                    clip,
+                    &before,
+                    selection_before,
+                    selection,
+                );
+            }
+            changed
+        });
+        if painted || velocity_changed {
             self.dirty = true;
             self.restart_for_edit();
         }

@@ -45,13 +45,22 @@ fn finishing_clip_notes_keeps_unrelated_edit_pending() {
     let selected = selection(1, 2, Some(0));
     history.observe(&mut project, selected.clone(), false);
     project.tracks[0].name.push_str(" editing");
+    history.observe(&mut project, selected.clone(), true);
+    let before = history.last.clone();
     let ClipKind::Midi(midi) = &mut project.tracks[0].clips[0].kind else {
         unreachable!()
     };
     midi.notes[0].velocity = 96;
     history.observe(&mut project, selected.clone(), true);
-    let current = history.last.clone();
-    history.finish_pending_note_gesture(&current, &BTreeMap::from([(2, false)]));
+    let after = history.last.clone();
+    history.note_piano_edit(
+        before,
+        after,
+        selected.clone(),
+        selected.clone(),
+        BTreeMap::from([(2, false)]),
+    );
+    history.finish_piano_edits(&BTreeSet::from([2])).unwrap();
     assert_eq!(history.undo_len(), 1);
     assert!(history.pending.is_some());
     history.observe(&mut project, selected.clone(), false);
@@ -71,6 +80,107 @@ fn finishing_clip_notes_keeps_unrelated_edit_pending() {
     };
     assert_eq!(midi.notes[0].velocity, 96);
     assert_eq!(project.tracks[0].name, "Drums editing");
+}
+
+#[test]
+fn conflicting_multi_clip_predecessor_cannot_partially_project_history() {
+    let mut project = Studio::demo_project();
+    let mut history = ProjectHistory::new(&project);
+    let selected = selection(1, 2, Some(0));
+    project.tracks[0].name.push_str(" editing");
+    history.observe(&mut project, selected.clone(), true);
+    let baseline = history.pending.as_ref().unwrap().project.clone();
+
+    let ClipKind::Midi(second) = &mut project.tracks[1].clips[0].kind else {
+        unreachable!()
+    };
+    second.notes[0].velocity = 91;
+    history.observe(&mut project, selected.clone(), true);
+    let before = history.last.clone();
+
+    let ClipKind::Midi(first) = &mut project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    first.notes[0].velocity = 88;
+    let ClipKind::Midi(second) = &mut project.tracks[1].clips[0].kind else {
+        unreachable!()
+    };
+    second.notes[0].velocity = 99;
+    history.observe(&mut project, selected.clone(), true);
+    history.note_piano_edit(
+        before,
+        history.last.clone(),
+        selected.clone(),
+        selected,
+        BTreeMap::from([(2, false), (4, false)]),
+    );
+
+    assert!(history.finish_piano_edits(&BTreeSet::from([2])).is_err());
+    assert!(history.pending.as_ref().unwrap().project.same_as(&baseline));
+    assert_eq!(history.undo_len(), 0);
+    assert_eq!(history.pending_piano_notes.len(), 1);
+    assert_eq!(
+        match &project.tracks[0].clips[0].kind {
+            ClipKind::Midi(midi) => midi.notes[0].velocity,
+            _ => unreachable!(),
+        },
+        88
+    );
+}
+
+#[test]
+fn clip_duration_predecessor_and_step_stroke_keep_pending_text_separate() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let initial = studio.project.clone();
+    let selected = studio.editor_selection();
+    studio.project.tracks[0].name.push_str(" editing");
+    studio
+        .history
+        .observe(&mut studio.project, selected.clone(), true);
+
+    studio.begin_structural_edit();
+    studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(9 * PPQ);
+    studio.finish_structural_edit();
+    assert_eq!(studio.history.undo_len(), 1);
+    assert!(studio.finish_conflicting_note_gestures(2));
+
+    let before = studio.history.last.clone();
+    let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].velocity = 91;
+    studio.history.finish_step_note_stroke(
+        &mut studio.project,
+        1,
+        2,
+        &before,
+        selected.clone(),
+        selected.clone(),
+    );
+    assert_eq!(studio.history.undo_len(), 2);
+    studio
+        .history
+        .observe(&mut studio.project, selected.clone(), false);
+    assert_eq!(studio.history.undo_len(), 3);
+
+    studio.history.undo(&mut studio.project, selected.clone());
+    assert_eq!(studio.project.tracks[0].name, initial.tracks[0].name);
+    assert_eq!(studio.project.tracks[0].clips[0].duration.ticks(), 9 * PPQ);
+    studio.history.undo(&mut studio.project, selected.clone());
+    assert_eq!(
+        match &studio.project.tracks[0].clips[0].kind {
+            ClipKind::Midi(midi) => midi.notes[0].velocity,
+            _ => unreachable!(),
+        },
+        100
+    );
+    studio.history.undo(&mut studio.project, selected.clone());
+    assert_eq!(studio.project, initial);
+    for _ in 0..3 {
+        studio.history.redo(&mut studio.project, selected.clone());
+    }
+    assert_eq!(studio.project.tracks[0].clips[0].duration.ticks(), 9 * PPQ);
+    assert!(studio.project.tracks[0].name.ends_with(" editing"));
 }
 
 #[test]

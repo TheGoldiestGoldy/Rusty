@@ -229,25 +229,10 @@ impl Studio {
         };
         let lane = self.piano_lanes.take_edit_for_clip(clip_id);
         let mut changed = BTreeMap::new();
-        for (owner, edit) in note.map(|edit| (active, edit)).into_iter().chain(lane) {
-            let owners: BTreeSet<u64> = match &edit {
-                PianoEdit::Positions(positions) => {
-                    positions.iter().map(|(id, _, _)| id.clip).collect()
-                }
-                PianoEdit::Resize(id, _) => BTreeSet::from([id.clip]),
-                PianoEdit::Velocities(values) => values.iter().map(|(id, _)| id.clip).collect(),
-                PianoEdit::Controller(_) => BTreeSet::from([owner]),
-                _ => BTreeSet::new(),
-            };
-            let durations: BTreeMap<_, _> = owners
-                .iter()
-                .filter_map(|&id| self.piano_clip(id).map(|clip| (id, clip.duration)))
-                .collect();
-            if self.apply_piano_edit(&roll, edit) {
-                for (id, duration) in durations {
-                    let duration_changed = self
-                        .piano_clip(id)
-                        .is_some_and(|clip| clip.duration != duration);
+        for (_, edit) in note.map(|edit| (active, edit)).into_iter().chain(lane) {
+            let mut affected = BTreeMap::new();
+            if self.apply_piano_edit_with_changes(&roll, edit, &mut affected) {
+                for (id, duration_changed) in affected {
                     changed
                         .entry(id)
                         .and_modify(|changed| *changed |= duration_changed)

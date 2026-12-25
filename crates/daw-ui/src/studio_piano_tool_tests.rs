@@ -130,6 +130,113 @@ fn finish_piano_gestures_commits_velocity_lane_preview_across_clips() {
 }
 
 #[test]
+fn unchanged_velocity_owner_does_not_merge_pending_piano_groups() {
+    for forced in [false, true] {
+        let mut studio = studio_with_open_clips();
+        let original = studio.project.clone();
+        let selection = studio.editor_selection();
+        let roll = open_roll(&studio);
+        assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+
+        if forced {
+            studio.piano_lanes.set_gesture(
+                4,
+                LaneGesture::Paint {
+                    last: Pos2::ZERO,
+                    preview: BTreeMap::from([(FIRST, 70), (SECOND, 80)]),
+                },
+            );
+            assert_eq!(
+                studio.finish_piano_gestures(SECOND.clip),
+                BTreeMap::from([(SECOND.clip, false)])
+            );
+        } else {
+            let roll = open_roll(&studio);
+            assert!(studio.apply_piano_edit(
+                &roll,
+                PianoEdit::Velocities(vec![(FIRST, 70), (SECOND, 80)]),
+            ));
+        }
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+        let edited = studio.project.clone();
+        studio.finish_conflicting_note_gestures(SECOND.clip);
+        assert_eq!(studio.history.undo_len(), 1);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.history.undo_len(), 2);
+
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 100);
+        assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 80);
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(studio.project, original);
+        studio.history.redo(&mut studio.project, selection.clone());
+        studio.history.redo(&mut studio.project, selection);
+        assert_eq!(studio.project, edited);
+    }
+}
+
+#[test]
+fn piano_history_limit_rejects_before_mutation_without_losing_the_pending_edit() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    studio.history.set_memory_limit(1);
+    let roll = open_roll(&studio);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    let edited = studio.project.clone();
+
+    let roll = open_roll(&studio);
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    assert!(studio.error.is_none(), "a no-op is not a capacity error");
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(SECOND, 80)])));
+    assert!(studio.error.is_some());
+    assert_eq!(studio.project, edited);
+
+    assert!(studio.finish_conflicting_note_gestures(FIRST.clip));
+    studio.history_step(false);
+    assert_eq!(studio.project, original);
+}
+
+#[test]
+fn rejected_and_unchanged_piano_edits_preserve_redo() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    let roll = open_roll(&studio);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    observe_frame(&mut studio);
+    let edited = studio.project.clone();
+    studio.history_step(false);
+    assert_eq!(studio.project, original);
+
+    let roll = open_roll(&studio);
+    assert!(!studio.apply_piano_edit(
+        &roll,
+        PianoEdit::Velocities(vec![(FIRST, 100), (SECOND, 100)]),
+    ));
+    studio.piano_lanes.set_gesture(
+        4,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(FIRST, 100), (SECOND, 100)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(SECOND.clip).is_empty());
+    studio.select_note(FIRST, false);
+    studio.select_note(SECOND, true);
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Semitones(1000)));
+    assert_eq!(studio.project, original);
+    observe_frame(&mut studio);
+    studio.history_step(true);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
 fn finish_piano_gestures_leaves_controller_preview_pending() {
     let (mut studio, clip, _ctx) = phrase_studio();
     let mut lane = ControllerLane::new(ControllerTarget::Cc(1));

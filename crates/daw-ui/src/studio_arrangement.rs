@@ -526,12 +526,16 @@ impl Studio {
             } else {
                 raw_ticks
             };
+            self.begin_structural_edit();
             self.apply_clip_trim(id, edge, tick_delta);
+            self.finish_structural_edit();
         }
         if let Some((id, delta)) = drop_move
             && self.arrangement_clip_selected(id)
         {
+            self.begin_structural_edit();
             self.move_arrangement_selection(self.arrangement_move_delta(delta));
+            self.finish_structural_edit();
         }
         if gesture_done {
             self.arrange_drag.release_clip_snap();

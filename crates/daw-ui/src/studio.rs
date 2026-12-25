@@ -2409,6 +2409,7 @@ impl Studio {
             self.error = Some("maximum 48 tracks and groups".into());
             return;
         }
+        self.begin_structural_edit();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.project
@@ -2418,6 +2419,7 @@ impl Studio {
         self.selected_clip = None;
         self.dirty = true;
         self.status = "audio track created • right-click its name to import a clip".into();
+        self.finish_structural_edit();
         self.restart_for_edit();
     }
 
@@ -2439,6 +2441,7 @@ impl Studio {
             ));
             return;
         }
+        self.begin_structural_edit();
         let track_id = self.next_id;
         self.next_id += 1;
         let mut track = Track::new(track_id, format!("MIDI {track_id}"), TrackKind::Midi);
@@ -2473,6 +2476,7 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.selected_clip = selected_clip;
         self.dirty = true;
+        self.finish_structural_edit();
         self.restart_for_edit();
     }
 

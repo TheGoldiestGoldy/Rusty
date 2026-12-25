@@ -129,18 +129,23 @@ impl Studio {
     }
 
     pub(super) fn insert_session_clip(&mut self, track_id: u64, scene: u64, clip: Clip) -> bool {
-        let inserted = self.publish_session_clip(track_id, scene, clip);
+        let inserted = self.publish_session_clip_inner(track_id, scene, clip, true);
         if inserted {
             self.restart_for_edit();
         }
         inserted
     }
 
-    pub(super) fn publish_session_clip(
+    pub(super) fn publish_session_clip(&mut self, track_id: u64, scene: u64, clip: Clip) -> bool {
+        self.publish_session_clip_inner(track_id, scene, clip, false)
+    }
+
+    fn publish_session_clip_inner(
         &mut self,
         track_id: u64,
         scene: u64,
         mut clip: Clip,
+        structural: bool,
     ) -> bool {
         if self
             .project
@@ -161,7 +166,12 @@ impl Studio {
         {
             return false;
         }
-        let Some(track) = self.project.track_mut(track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return false;
         };
         if track.session_slots.contains_key(&scene)
@@ -179,14 +189,40 @@ impl Studio {
         // a take reference would not have a lane on this Session slot.
         clip.take_id = None;
         clip.id = self.next_id;
+        if structural {
+            self.begin_structural_edit();
+        }
         self.selected_track = Some(track_id);
         self.selected_clip = Some(clip.id);
         self.next_id += 1;
-        track.session_slots.insert(scene, clip);
+        self.project
+            .track_mut(track_id)
+            .unwrap()
+            .session_slots
+            .insert(scene, clip);
         self.detail = Detail::Clip;
         self.piano_selected = None;
         self.dirty = true;
+        if structural {
+            self.finish_structural_edit();
+        }
         true
+    }
+
+    pub(super) fn append_session_scene(&mut self) {
+        let Some(layout) = self.project.session.as_ref() else {
+            return;
+        };
+        if layout.scenes.len() >= MAX_SCENES {
+            return;
+        }
+        let id = (1..=u64::MAX)
+            .find(|id| !layout.scenes.contains(id))
+            .unwrap();
+        self.begin_structural_edit();
+        self.project.session.as_mut().unwrap().scenes.push(id);
+        self.dirty = true;
+        self.finish_structural_edit();
     }
 
     pub(super) fn session_append_midi(&mut self, track: u64, scene: u64) {
@@ -1066,11 +1102,7 @@ impl Studio {
                 .help("ADD SCENE", "add a row of clip slots.")
                 .clicked()
             {
-                let id = (1..=u64::MAX)
-                    .find(|id| !layout.scenes.contains(id))
-                    .unwrap();
-                layout.scenes.push(id);
-                self.dirty = true;
+                self.append_session_scene();
             }
             if ui
                 .button(eg_legend("CANCEL QUEUED"))
