@@ -9,6 +9,7 @@ import importlib.util
 import os
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -106,6 +107,28 @@ class ExitCodeTests(unittest.TestCase):
                 with ThreadPoolExecutor(2) as pool:
                     results = list(pool.map(run_one, range(2)))
             self.assertEqual([code for code, _ in results], [0, 0], results)
+
+    def test_a_paced_program_runs_with_no_other_program(self):
+        running, seen, lock = set(), {}, threading.Lock()
+
+        def fake(program, *_):
+            name = program[0]
+            with lock:
+                running.add(name)
+                for other in running:
+                    seen.setdefault(other, set()).update(running - {other})
+            time.sleep(0.05)
+            with lock:
+                running.discard(name)
+            return 0, "test result: ok."
+
+        paced = "/target/warp_16_voice_workload-0123abcd"
+        programs = [(name, ".") for name in ("/target/a-1", paced, "/target/b-2", "/target/c-3")]
+        with mock.patch.object(test_local, "run", fake):
+            results = test_local.run_all(programs)
+        self.assertEqual(sorted(program for program, _ in results), sorted(programs))
+        self.assertEqual(seen[paced], set())
+        self.assertTrue(seen["/target/a-1"], "other programs still run side by side")
 
 
 if __name__ == "__main__":
