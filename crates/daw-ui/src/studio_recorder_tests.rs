@@ -4239,6 +4239,7 @@ fn dropping_finalizing_recording_joins_blocked_writer_before_returning() {
     )
     .unwrap();
     let mut studio = Studio::with_sample_rate(rate);
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     studio.project = Project::new("drop", Tempo::from_bpm(120.0).unwrap());
     studio.recorder = Some(ActiveRecording {
         input_stream: Some(PinnedCaptureStream::Test),
@@ -4341,6 +4342,7 @@ fn application_exit_wait_finishes_blocked_recording_finalization() {
     )
     .unwrap();
     let mut studio = Studio::with_sample_rate(rate);
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     studio.project = Project::new("exit", Tempo::from_bpm(120.0).unwrap());
     studio.project.tracks = vec![Track::new(1, "Take", TrackKind::Audio)];
     studio.next_id = 100;
@@ -6183,8 +6185,49 @@ fn install_blocked_finalizing_take(
 
 fn release_blocked_gate(gate: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
     let (lock, cvar) = &**gate;
-    *lock.lock().unwrap() = true;
+    *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
     cvar.notify_all();
+}
+
+/// What a finalizer that could not start still holds, copied out so that no
+/// assertion runs under its locks. A failure there would poison them, and
+/// dropping the studio would then hang or abort instead of failing the test.
+struct RetainedWork {
+    stop: bool,
+    stream: bool,
+    stream_teardown: bool,
+    workers_finished: bool,
+}
+
+fn retained_work(studio: &Studio) -> RetainedWork {
+    let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
+    let control = preview.control.lock().unwrap();
+    let work = control
+        .finalization
+        .as_ref()
+        .and_then(|channel| channel.recovery.as_ref())
+        .and_then(|recovery| {
+            let slot = recovery.slot.lock().unwrap();
+            slot.as_ref().map(|work| RetainedWork {
+                stop: work.stop.load(Ordering::Acquire),
+                stream: work.stream.is_some(),
+                stream_teardown: work.stream_teardown.is_some(),
+                workers_finished: work.workers_finished(),
+            })
+        });
+    drop(control);
+    work.expect("the recovery owner keeps the finalizer work")
+}
+
+/// Frees a held writer or callback when a test ends, including by a failed
+/// assertion. Dropping a studio joins that work, so declare this after the
+/// studio: it then drops first, and the test fails instead of hanging.
+struct ReleaseGateOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for ReleaseGateOnDrop {
+    fn drop(&mut self) {
+        release_blocked_gate(&self.0);
+    }
 }
 
 #[test]
@@ -6192,6 +6235,7 @@ fn home_shortcut_moves_cursor_while_take_is_draining() {
     let rate = 48_000_u32;
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "drain-home");
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     install_blocked_finalizing_take(&mut studio, &path, rate, 64, Arc::clone(&gate));
     studio.playing = false;
@@ -6223,6 +6267,7 @@ fn toolbar_return_moves_cursor_and_refreshes_while_take_is_draining() {
     let rate = 48_000_u32;
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "drain-return");
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     install_blocked_finalizing_take(&mut studio, &path, rate, 64, Arc::clone(&gate));
     studio.playing = false;
@@ -6246,6 +6291,7 @@ fn second_stop_during_blocked_drain_cancels_queued_intent_without_joining() {
     let rate = 48_000_u32;
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "drain-cancel");
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     install_blocked_finalizing_take(&mut studio, &path, rate, 64, Arc::clone(&gate));
     studio.playing = false;
@@ -6424,6 +6470,7 @@ fn stop_return_record_with_monitor_driver_and_blocked_writer_queues_not_pause() 
     studio.project.tracks[1].armed = false;
     studio.history = ProjectHistory::new(&studio.project);
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     let timing = Some(RecordingPlan {
         play_from: 0,
@@ -6631,6 +6678,7 @@ fn overflow_with_blocked_writer_finalizes_off_ui_thread_and_cancels_queued_resta
     studio.history = ProjectHistory::new(&studio.project);
     let path = next_take_path(1).unwrap();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let preview = Arc::new(CapturePreview::new());
     let clock = Arc::new(CaptureClock {
         sample_rate: rate,
@@ -7566,6 +7614,7 @@ fn recording_controls_distinguish_active_finalizing_and_queued_dispatch() {
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "control-state");
     studio.project.tracks[1].armed = false;
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     let _clock = install_blocked_active_take(&mut studio, &path, rate, 64, Arc::clone(&gate), None);
     studio.playing = false;
@@ -8367,6 +8416,7 @@ fn return_cancels_queued_playing_intent_immediately() {
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "queued-return");
     studio.project.tracks[1].armed = false;
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     let _clock = install_blocked_active_take(&mut studio, &path, rate, 64, Arc::clone(&gate), None);
     studio.playing = true;
@@ -14405,6 +14455,7 @@ fn finalizer_spawn_recovery_waits_for_producer_and_rejects_clean_publication() {
     studio.recorder.as_mut().unwrap().input_stream = Some(stream);
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_release = ReleaseGateOnDrop(Arc::clone(&release));
     let callback = {
         let entered = Arc::clone(&entered);
         let release = Arc::clone(&release);
@@ -14461,25 +14512,15 @@ fn finalizer_spawn_recovery_waits_for_producer_and_rejects_clean_publication() {
             started.elapsed()
         );
         assert!(studio.recorder_is_finalizing());
-        let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
-        let control = preview.control.lock().unwrap();
-        let recovery = control
-            .finalization
-            .as_ref()
-            .and_then(|channel| channel.recovery.as_ref())
-            .expect("recovery owner retained");
-        let slot = recovery.slot.lock().unwrap();
-        let work = slot.as_ref().expect("finalizer work retained");
+        let work = retained_work(&studio);
         assert!(
-            !work.stop.load(Ordering::Acquire),
+            !work.stop,
             "recovery stopped writers before the callback delivered the committed frame"
         );
         assert!(
-            !work.workers_finished(),
+            !work.workers_finished,
             "writers retired before the committed frame reached every lane"
         );
-        drop(slot);
-        drop(control);
         std::thread::sleep(Duration::from_millis(2));
     }
     // Permit finalizer creation while the callback is still blocked:
@@ -14632,6 +14673,7 @@ fn finalizer_spawn_failure_retains_pollable_drain_and_reports_failure() {
     let rate = 48_000_u32;
     let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "finalizer-spawn-fail");
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     let path = next_take_path(1).unwrap();
     let preview = Arc::new(CapturePreview::new());
     let clock = Arc::new(CaptureClock {
@@ -16529,6 +16571,7 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
     });
     let stop = Arc::new(AtomicBool::new(false));
     let writer_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_writer_gate = ReleaseGateOnDrop(Arc::clone(&writer_gate));
     let writer_done = Arc::new(AtomicBool::new(false));
     let writer = {
         let gate = Arc::clone(&writer_gate);
@@ -16546,6 +16589,7 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
     let entered = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
     let callback_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_callback_release = ReleaseGateOnDrop(Arc::clone(&callback_release));
     studio.recorder = Some(ActiveRecording {
         input_stream: Some(PinnedCaptureStream::TestBackendCallback(
             DelayedBackendStream {
@@ -16608,21 +16652,11 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
             started.elapsed()
         );
         assert!(!dropped.load(Ordering::Acquire));
-        let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
-        let control = preview.control.lock().unwrap();
-        let recovery = control
-            .finalization
-            .as_ref()
-            .and_then(|channel| channel.recovery.as_ref())
-            .expect("recovery owner retained");
-        let slot = recovery.slot.lock().unwrap();
-        let work = slot.as_ref().expect("finalizer work retained");
+        let work = retained_work(&studio);
         assert!(
-            !work.stop.load(Ordering::Acquire),
+            !work.stop,
             "writers stopped before delayed backend callback retired"
         );
-        drop(slot);
-        drop(control);
         std::thread::sleep(Duration::from_millis(2));
     }
     {
@@ -16652,17 +16686,9 @@ fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
         std::thread::sleep(Duration::from_millis(2));
     }
     {
-        let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
-        let control = preview.control.lock().unwrap();
-        let recovery = control
-            .finalization
-            .as_ref()
-            .and_then(|channel| channel.recovery.as_ref())
-            .expect("recovery owner retained");
-        let slot = recovery.slot.lock().unwrap();
-        let work = slot.as_ref().expect("finalizer work retained");
+        let work = retained_work(&studio);
         assert!(
-            work.stop.load(Ordering::Acquire),
+            work.stop,
             "writers were not stopped after callback retirement"
         );
     }
@@ -16788,6 +16814,7 @@ fn finalizer_and_teardown_spawn_failures_keep_writers_alive_until_callback_retir
     let stream_entered = Arc::new(AtomicBool::new(false));
     let stream_dropped = Arc::new(AtomicBool::new(false));
     let stream_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_stream_release = ReleaseGateOnDrop(Arc::clone(&stream_release));
     studio.recorder = Some(ActiveRecording {
         input_stream: Some(PinnedCaptureStream::TestBackendCallback(
             DelayedBackendStream {
@@ -16819,6 +16846,7 @@ fn finalizer_and_teardown_spawn_failures_keep_writers_alive_until_callback_retir
     });
     let callback_entered = Arc::new(AtomicBool::new(false));
     let callback_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _free_callback_release = ReleaseGateOnDrop(Arc::clone(&callback_release));
     let callback_handle = {
         let callback_entered = Arc::clone(&callback_entered);
         let callback_release = Arc::clone(&callback_release);
@@ -16882,18 +16910,10 @@ fn finalizer_and_teardown_spawn_failures_keep_writers_alive_until_callback_retir
         assert!(!stop.load(Ordering::Acquire));
         assert!(!stream_entered.load(Ordering::Acquire));
         {
-            let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
-            let control = preview.control.lock().unwrap();
-            let recovery = control
-                .finalization
-                .as_ref()
-                .and_then(|channel| channel.recovery.as_ref())
-                .expect("recovery owner retained");
-            let slot = recovery.slot.lock().unwrap();
-            let work = slot.as_ref().expect("finalizer work retained");
-            assert!(work.stream.is_some(), "live stream ownership was lost");
-            assert!(work.stream_teardown.is_none());
-            assert!(!work.stop.load(Ordering::Acquire));
+            let work = retained_work(&studio);
+            assert!(work.stream, "live stream ownership was lost");
+            assert!(!work.stream_teardown);
+            assert!(!work.stop);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
