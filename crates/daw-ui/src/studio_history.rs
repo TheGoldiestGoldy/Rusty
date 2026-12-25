@@ -465,9 +465,10 @@ impl Studio {
         // successful restores reach this point; no-op/refused paths return
         // above and no History step is added.
         let plan_inputs_changed = Self::recording_plan_inputs_differ(&before, &self.project);
-        let restored_project = std::mem::replace(&mut self.project, before);
+        let restored_project = self.maintain_project(|project| std::mem::replace(project, before));
         self.sync_os_drop_lineage();
-        let before = std::mem::replace(&mut self.project, restored_project);
+        // Bringing the restored project back is the edit.
+        let before = self.edit_project(|project| std::mem::replace(project, restored_project));
         self.forget_values_before_history_step(&before);
         self.restore_editor_selection(restored);
         self.sync_os_drop_lineage();
@@ -477,7 +478,6 @@ impl Studio {
                 .iter()
                 .any(|t| t.id == *track && t.session_slots.values().any(|c| c.id == *clip))
         });
-        self.dirty = true;
         self.status = if redo {
             "redid project edit".into()
         } else {

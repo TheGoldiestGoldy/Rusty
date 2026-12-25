@@ -138,6 +138,9 @@ use studio_clip_management::*;
 mod studio_clip_tools;
 use studio_clip_tools::*;
 
+#[path = "studio_document.rs"]
+mod studio_document;
+
 #[path = "studio_history.rs"]
 mod studio_history;
 use studio_history::*;
