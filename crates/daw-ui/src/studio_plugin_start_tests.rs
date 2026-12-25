@@ -1758,3 +1758,115 @@ fn a_history_jump_wins_over_a_knob_turned_before_it() {
         plays_at(studio, folder, 0.2);
     });
 }
+
+/// Audio blocks queue up while a busy computer holds the worker back. A state
+/// asked for then is older than the knob, so it does not hold the knob's value.
+#[test]
+fn a_knob_a_slow_worker_has_not_taken_yet_is_not_called_saved() {
+    for place in [Place::Channel, Place::Rack] {
+        with_stopped(place, |studio, folder| {
+            press_play(studio);
+            folder.release();
+            wait_for_plugin_starts(studio);
+            assert!(studio.playing, "{:?}", studio.error);
+            let pid = *folder.pids().last().unwrap() as i32;
+            // SAFETY: signals the test's own child process.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            let resume = std::thread::spawn(move || {
+                // Shorter than the bridge's 150 ms limit for one block.
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: signals the test's own child process.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            turn_knob(studio, place, &[0.9]);
+            resume.join().unwrap();
+            let held = project_level(&studio.project);
+            assert!(
+                held.is_some_and(|held| (held - 0.9).abs() < 0.01)
+                    || studio.has_unsaved_plugin_values(),
+                "{place:?}: the project holds {held:?} and calls it saved"
+            );
+            // `plays_and_saves` releases it again.
+            fs::write(folder.hold(), "").unwrap();
+            plays_and_saves(studio, folder, 0.9);
+        });
+    }
+}
+
+/// Stop or pause with the knob still held, then let go.
+fn a_knob_held_through_stop_is_kept(place: Place, stop: fn(&mut Studio)) {
+    with_stopped(place, |studio, folder| {
+        press_play(studio);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        let mut drag = |value, commit| {
+            if place == Place::Rack {
+                let (uid, param) = (42, 7);
+                let edit = RackEdit::PluginValue {
+                    uid,
+                    param,
+                    value,
+                    commit,
+                };
+                studio.apply_rack_edit(1, 10, edit).unwrap();
+            } else {
+                let ctx = egui::Context::default();
+                let control = studio.plugin_control(1, 0).expect("a card with knobs");
+                let gesture = match value {
+                    Some(level) => ParamGesture::Move(7, level),
+                    None => ParamGesture::End(7),
+                };
+                studio.apply_param_gesture(&ctx, 1, 0, &control, gesture);
+            }
+            if value == Some(0.9) {
+                stop(studio);
+                assert!(studio.driver.is_none());
+            }
+        };
+        drag(Some(0.5), false);
+        drag(Some(0.9), false);
+        drag(None, true);
+        // Export renders the project's own copy.
+        assert_level(project_level(&studio.project), 0.9, "the project");
+        assert!(studio.dirty);
+        assert_level(project_level(&saved_file(studio, folder)), 0.9, "file");
+        assert!(!studio.dirty, "{}", studio.status);
+    });
+}
+
+#[test]
+fn a_channel_knob_held_through_stop_is_kept() {
+    a_knob_held_through_stop_is_kept(Place::Channel, Studio::stop_playback);
+}
+
+#[test]
+fn a_rack_knob_held_through_stop_is_kept() {
+    a_knob_held_through_stop_is_kept(Place::Rack, Studio::stop_playback);
+}
+
+#[test]
+fn a_knob_held_through_pause_is_kept() {
+    a_knob_held_through_stop_is_kept(Place::Channel, Studio::pause_playback);
+}
+
+#[test]
+fn a_wheel_turn_that_stop_interrupts_is_one_undo_step() {
+    with_stopped(Place::Channel, |studio, folder| {
+        press_play(studio);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        note_history(studio);
+        let steps = studio.history.position();
+        let ctx = egui::Context::default();
+        let control = studio.plugin_control(1, 0).unwrap();
+        studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Wheel(7, 0.9));
+        studio.stop_playback();
+        note_history(studio);
+        studio.flush_wheel_gesture(&ctx, true);
+        note_history(studio);
+        assert_level(project_level(&studio.project), 0.9, "the project");
+        assert_eq!(studio.history.position(), steps + 1);
+    });
+}

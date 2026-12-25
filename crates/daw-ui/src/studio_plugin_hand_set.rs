@@ -21,8 +21,11 @@ pub(super) struct HandSet {
     /// Set since the last state that surely holds them, and since the last undo
     /// or preset. By id: a knob turned away and back still counts.
     unsaved: BTreeSet<u32>,
-    /// The worker started with unsaved values; capture them.
+    /// The worker started with unsaved values, or was too busy to take one in
+    /// time; capture them once it has them.
     capture_due: bool,
+    /// The knob that is being turned on Rusty's own card, until it is let go.
+    held: Option<u32>,
     /// The plug-in said its state changed, a preset in its window say, and no
     /// capture has stored that yet.
     announced: bool,
@@ -83,6 +86,11 @@ impl LivePluginRuntime {
         self.hand_set.borrow().announced
     }
 
+    /// Store the unsaved values once the plug-in has them.
+    pub(super) fn capture_later(&self) {
+        self.hand_set.borrow_mut().capture_due = true;
+    }
+
     /// Give unsaved values to this worker, which has just started.
     pub(super) fn hand_over(&self, values: &[(u32, f64)]) {
         for &(id, value) in values {
@@ -91,8 +99,9 @@ impl LivePluginRuntime {
         self.hand_set.borrow_mut().capture_due |= !values.is_empty();
     }
 
-    /// Whether the plug-in itself has every value set so far. `callback` is the
-    /// length of one audio callback; without a running stream none arrives.
+    /// Whether the plug-in itself has every value set so far. Gives it a moment
+    /// if not. `callback` is the length of one audio callback; without a running
+    /// stream none arrives.
     pub(super) fn has_taken_values(&self, callback: Option<Duration>) -> bool {
         let Some(callback) = callback else {
             return false;
@@ -101,8 +110,6 @@ impl LivePluginRuntime {
         loop {
             self.control.resend_params();
             if self.control.params_delivered() {
-                // The block they joined leaves with the next callback.
-                std::thread::sleep(callback + Duration::from_millis(3));
                 return true;
             }
             if Instant::now() >= deadline {
@@ -233,6 +240,53 @@ impl Studio {
         }
     }
 
+    /// Note which knob of a plug-in is held on its card; None lets go.
+    pub(super) fn hold_plugin_knob(&self, control: &LivePluginControl, held: Option<u32>) {
+        let worker = control.worker_id();
+        let mut runtimes = self.live_plugin_runtimes.values();
+        if let Some(runtime) = runtimes.find(|runtime| runtime.control.worker_id() == worker) {
+            runtime.hand_set.borrow_mut().held = held;
+        }
+    }
+
+    /// Before Stop or Pause: store what a held knob has done so far. After it,
+    /// the plug-in gets no values, and letting go would store nothing.
+    pub(super) fn finish_held_plugin_knobs(&mut self) {
+        let callback = self.running_callback();
+        let held = |runtime: &LivePluginRuntime| runtime.hand_set.borrow().held.is_some();
+        if callback.is_none() || !self.live_plugin_runtimes.values().any(held) {
+            return;
+        }
+        let rate = self.sample_rate;
+        let mut warnings = Vec::new();
+        for track in &mut self.project.tracks {
+            warnings.extend(capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    let Some(param) = runtime.hand_set.borrow_mut().held.take() else {
+                        return Ok(());
+                    };
+                    self.dirty = true;
+                    // A plug-in that does not answer must not hold up Stop. Its
+                    // value stays unsaved.
+                    if !runtime.has_taken_values(callback) {
+                        return Ok(());
+                    }
+                    // Both belong to one undo step.
+                    if runtime.rack_uid.is_none() {
+                        insert.last_touched = Some(param);
+                    }
+                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                },
+            ));
+        }
+        if !warnings.is_empty() {
+            self.error = Some(warnings.join("; "));
+        }
+    }
+
     /// The length of one audio callback while a stream runs.
     pub(super) fn running_callback(&self) -> Option<Duration> {
         self.driver.as_ref()?;
@@ -240,8 +294,8 @@ impl Studio {
         Some(Duration::from_secs_f64(seconds.min(0.1)))
     }
 
-    /// Once per frame: put values that a new worker started with into the
-    /// project, as letting go of a knob does.
+    /// Once per frame: put values that a new worker started with, or that a busy
+    /// one took late, into the project, as letting go of a knob does.
     pub(super) fn capture_handed_over_values(&mut self) {
         let callback = self.running_callback();
         // A publication job is valid only for the project it was made from.

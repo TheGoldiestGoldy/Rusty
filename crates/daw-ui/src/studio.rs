@@ -4503,6 +4503,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.finish_recording();
         }
+        self.finish_held_plugin_knobs();
         let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
@@ -4548,6 +4549,10 @@ impl Studio {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
+        // The outgoing project of a replacement needs nothing more.
+        if restart_monitor {
+            self.finish_held_plugin_knobs();
+        }
         let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;

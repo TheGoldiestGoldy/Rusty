@@ -516,6 +516,9 @@ pub struct LiveAudioBlock {
     /// Sample-stamped parameter changes for this block, in offset order.
     pub param_count: u8,
     pub params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
+    /// The newest value set by hand that this block or an earlier one carries
+    /// (`LiveParamChange::serial`). It stays on this side of the worker.
+    pub param_serial: u64,
 }
 
 impl LiveAudioBlock {
@@ -531,6 +534,7 @@ impl LiveAudioBlock {
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
             param_count: 0,
             params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
+            param_serial: 0,
         }
     }
 
@@ -546,6 +550,9 @@ pub struct LiveParamChange {
     pub id: u32,
     pub value: f64,
     origin: ParamChangeOrigin,
+    /// Counts the values set by hand on this insert, from 1. An observation of
+    /// the plug-in's own window has 0.
+    serial: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -657,8 +664,9 @@ struct UnsentParams {
     /// The latest value found the ring full, because no audio ran or a burst
     /// was too long. `resend_params` sends it.
     dropped: std::collections::BTreeSet<u32>,
-    /// Put into the ring since it was last seen empty.
-    queued: std::collections::BTreeSet<u32>,
+    /// Serial of the latest value put into the ring, until the worker has it.
+    queued: std::collections::BTreeMap<u32, u64>,
+    last_serial: u64,
 }
 
 #[derive(Clone)]
@@ -678,6 +686,8 @@ pub struct LivePluginControl {
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
     unsent_params: Arc<Mutex<UnsentParams>>,
+    /// Serial of the newest value the worker has processed.
+    delivered_serial: Arc<AtomicU64>,
     editor_baseline_pending: Arc<AtomicU64>,
     automation_generation: Arc<AtomicU32>,
     session_automation_used: Arc<AtomicBool>,
@@ -799,17 +809,17 @@ impl LivePluginControl {
         else {
             return false;
         };
+        let serial = unsent.last_serial + 1;
         let change = LiveParamChange {
             id,
             value,
             origin: ParamChangeOrigin::Host,
+            serial,
         };
-        if ring.slots() == PARAM_QUEUE {
-            unsent.queued.clear();
-        }
         if ring.push(change).is_ok() {
+            unsent.last_serial = serial;
             unsent.dropped.remove(&id);
-            unsent.queued.insert(id);
+            unsent.queued.insert(id, serial);
         } else {
             unsent.dropped.insert(id);
         }
@@ -832,31 +842,24 @@ impl LivePluginControl {
         }
     }
 
-    /// Whether the audio thread has taken every value set so far.
+    /// Whether the worker has processed every value set so far. A state it
+    /// saves from now on holds them.
     pub fn params_delivered(&self) -> bool {
-        self.param_queue_empty()
-            && self
-                .unsent_params
-                .lock()
-                .is_ok_and(|unsent| unsent.dropped.is_empty())
-    }
-
-    fn param_queue_empty(&self) -> bool {
-        self.param_sender
+        let delivered = self.delivered_serial.load(Ordering::Acquire);
+        self.unsent_params
             .lock()
-            .is_ok_and(|ring| ring.slots() == PARAM_QUEUE)
+            .is_ok_and(|unsent| unsent.dropped.is_empty() && unsent.last_serial <= delivered)
     }
 
-    /// Parameters set here whose value the audio thread may not have taken.
+    /// Parameters set here whose value the worker may not have processed.
     pub fn untaken_params(&self) -> std::collections::BTreeSet<u32> {
-        let empty = self.param_queue_empty();
+        let delivered = self.delivered_serial.load(Ordering::Acquire);
         let Ok(mut unsent) = self.unsent_params.lock() else {
             return Default::default();
         };
-        if empty {
-            unsent.queued.clear();
-        }
-        unsent.dropped.union(&unsent.queued).copied().collect()
+        unsent.queued.retain(|_, serial| *serial > delivered);
+        let queued = unsent.queued.keys();
+        unsent.dropped.iter().chain(queued).copied().collect()
     }
 
     /// Run `read` on the current parameter table (UI thread).
@@ -951,9 +954,6 @@ impl LivePluginControl {
             && let Ok(mut ring) = self.param_sender.lock()
             && let Ok(mut unsent) = self.unsent_params.lock()
         {
-            if ring.slots() == PARAM_QUEUE {
-                unsent.queued.clear();
-            }
             if origin == ParamChangeOrigin::Editor {
                 // The plug-in has this newer value already.
                 unsent.queued.remove(&id);
@@ -963,6 +963,7 @@ impl LivePluginControl {
                 id,
                 value: value.clamp(0.0, 1.0),
                 origin,
+                serial: 0,
             });
         }
     }
@@ -1137,6 +1138,8 @@ pub struct LivePluginEffect {
     manual_params_slot: usize,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
     pending_param_count: u8,
+    /// Newest `LiveParamChange::serial` taken from the ring.
+    param_serial: u64,
     /// Identity of the insert this bridge runs (`ClapLiveInsert::uid`), so
     /// automation commands find it in the node's rack. 0 when unset.
     key: u64,
@@ -1693,6 +1696,7 @@ impl LivePluginEffect {
                 continue;
             }
             if change.origin == ParamChangeOrigin::Host {
+                self.param_serial = change.serial;
                 self.push_param(LiveParamEvent {
                     offset: 0,
                     id: change.id,
@@ -1859,6 +1863,7 @@ impl LivePluginEffect {
                     .expect("fixed live MIDI capacity"),
                 param_count: self.pending_param_count,
                 params: self.pending_params,
+                param_serial: self.param_serial,
             };
             self.pending_midi_count = 0;
             self.pending_param_count = 0;
@@ -1998,7 +2003,11 @@ impl LivePluginWorker {
     pub fn recv(&mut self) -> Option<LiveAudioBlock> {
         self.input.pop().ok()
     }
+    /// Return a block that the plug-in has processed, with its parameters.
     pub fn send(&mut self, block: LiveAudioBlock) -> bool {
+        self.control
+            .delivered_serial
+            .fetch_max(block.param_serial, Ordering::AcqRel);
         self.output.push(block).is_ok()
     }
     /// Deliver the worker's time-aligned fallback and count it as a
@@ -2006,7 +2015,8 @@ impl LivePluginWorker {
     pub fn send_substituted(&mut self, block: LiveAudioBlock) -> bool {
         self.missed_blocks.fetch_add(1, Ordering::Relaxed);
         self.substituted_blocks.fetch_add(1, Ordering::Relaxed);
-        self.send(block)
+        // The plug-in may not have processed this block's parameters.
+        self.output.push(block).is_ok()
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -2044,6 +2054,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         automation_ids: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         param_sender: Arc::new(Mutex::new(param_tx)),
         unsent_params: Arc::default(),
+        delivered_serial: Arc::default(),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
         automation_generation: Arc::new(AtomicU32::new(0)),
         session_automation_used: Arc::default(),
@@ -2076,6 +2087,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         manual_params_slot: 2,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         pending_param_count: 0,
+        param_serial: 0,
         key: 0,
         runtime_key: 0,
         ramps: [ParamRamp::default(); MAX_PARAM_RAMPS],
@@ -2846,6 +2858,58 @@ mod live_param_tests {
             effect.process(StereoFrame::ZERO);
         }
         assert_eq!(worker.recv().unwrap().param_events()[0].value, 1.0);
+    }
+
+    #[test]
+    fn a_value_is_delivered_only_once_the_worker_has_answered_its_block() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        let mut block = || {
+            for _ in 0..LIVE_BLOCK {
+                effect.process(StereoFrame::ZERO);
+            }
+        };
+        assert!(control.params_delivered());
+        block();
+        assert!(control.set_param(4, 0.75));
+        block();
+        // The audio thread took the value, but an older block is answered first.
+        let older = worker.recv().unwrap();
+        assert!(older.param_events().is_empty());
+        assert!(worker.send(older));
+        assert!(!control.params_delivered());
+        assert!(control.untaken_params().contains(&4));
+        let newer = worker.recv().unwrap();
+        assert_eq!(newer.param_events()[0].value, 0.75);
+        assert!(!control.params_delivered());
+        assert!(worker.send(newer));
+        assert!(control.params_delivered());
+        assert!(control.untaken_params().is_empty());
+    }
+
+    #[test]
+    fn a_value_carried_over_a_full_queue_is_not_delivered_early() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        for _ in 0..LIVE_QUEUE_BLOCKS * LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        assert!(control.set_param(3, 0.4));
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        while let Some(block) = worker.recv() {
+            worker.send(block);
+        }
+        // The queue refused the block that held the value.
+        assert!(!control.params_delivered());
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        assert_eq!(block.param_events()[0].value, 0.4);
+        worker.send(block);
+        assert!(control.params_delivered());
     }
 
     #[test]

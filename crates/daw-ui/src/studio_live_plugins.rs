@@ -999,6 +999,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                     first_block = false;
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
+                    processed.param_serial = block.param_serial;
                     if output_flags & PluginTiming::SHM_FLAG != 0
                         && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
                     {

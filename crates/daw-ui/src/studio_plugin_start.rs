@@ -181,8 +181,13 @@ pub(super) fn capture_insert(
     starts.state_captured(at, &before, &insert.state, &unsaved);
     if taken {
         runtime.values_saved();
-    } else if let Some(untaken) = untaken {
+        return Ok(());
+    }
+    if let Some(untaken) = untaken {
         runtime.values_saved_except(&untaken);
+    }
+    if callback.is_some() && !unsaved.is_empty() {
+        runtime.capture_later();
     }
     Ok(())
 }

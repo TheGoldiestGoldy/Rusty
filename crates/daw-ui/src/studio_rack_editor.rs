@@ -130,6 +130,7 @@ impl Studio {
                 if value.is_some_and(|value| !control.set_param(param, value)) {
                     return Err("the plug-in could not take the parameter value");
                 }
+                self.hold_plugin_knob(&control, (!commit).then_some(param));
                 self.dirty = true;
                 self.presets.current.remove(
                     &PresetTarget::Rack {

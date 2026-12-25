@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 25 December 2026 · Plug-in knobs on a busy computer and at Stop
+
+- On a busy computer, Rusty could save an older value of a plug-in knob you had just turned and still show the project as saved. Rusty now treats the value as saved only after the plug-in has confirmed it. If that takes a moment, the value is stored as soon as the plug-in has it.
+- If you pressed Stop or Pause while still holding a plug-in knob, or right after turning it with the mouse wheel, an export could use the value from before the turn. Stop and Pause now store the knob first. Turning a knob further after Stop still reaches the project at the next Play.
+
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Undo now takes back the edit, and the knob keeps its value.
