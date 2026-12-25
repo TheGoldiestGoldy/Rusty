@@ -573,7 +573,7 @@ impl Studio {
         }
         // A new clip gets a fresh view centered on C4 and the start of the clip.
         self.piano_scroll_clip = None;
-        self.pending_piano_scroll = Some(0.0);
+        self.piano_view.pending_scroll = Some(0.0);
     }
 
     /// Ctrl+I at the playhead on the selected MIDI track. Returns the lane

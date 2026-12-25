@@ -1219,7 +1219,8 @@ pub struct Studio {
     /// keep the zoom anchored on the next frame.
     zoom_request: Option<ZoomRequest>,
     pending_arrange_scroll: Option<f32>,
-    pending_piano_scroll: Option<f32>,
+    /// Piano Roll row height and scroll positions to apply on the next frame.
+    piano_view: PianoView,
     /// Audio clip editor zoom, warp marker selection and tempo analyses.
     audio_editor: AudioEditorState,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
@@ -2130,7 +2131,7 @@ impl Studio {
             piano_zoom: PIANO_ZOOM_DEFAULT,
             zoom_request: None,
             pending_arrange_scroll: None,
-            pending_piano_scroll: None,
+            piano_view: Default::default(),
             audio_editor: Default::default(),
             detail_rect: Rect::NOTHING,
             folded_arrangement_groups: HashSet::new(),
@@ -4761,11 +4762,11 @@ impl Studio {
         }
         // Note IDs contain vector indices. A cut, paste or history step must
         // never change the owner of the handle under a held pointer.
-        if self.piano_note_drag.is_some() || self.piano_lanes.preview_refused {
+        // A released drag waiting for history room is not held: note edits and
+        // undo refuse on their own, and every other shortcut keeps working.
+        if self.piano_note_drag.is_some() && !self.piano_lanes.preview_refused {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.piano_note_drag = None;
-                self.piano_lanes.cancel_gesture();
-                self.piano_lanes.preview_refused = false;
                 ctx.stop_dragging();
                 self.status = "note edit canceled".into();
             }
@@ -5282,6 +5283,7 @@ impl Studio {
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
         self.footer(ctx);
+        self.waiting_edit_bar(ctx);
         // Side panel first, so the browser spans both the arrangement and
         // editor instead of being clipped above the detail panel.
         self.studio_browser(ctx);

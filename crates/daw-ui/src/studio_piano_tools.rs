@@ -114,6 +114,18 @@ pub(super) enum PianoToolDialog {
     },
 }
 
+impl PianoEdit {
+    /// Existing notes a pointer preview addresses; other edits are never held.
+    pub(super) fn note_ids(&self) -> Vec<PianoNoteId> {
+        match self {
+            Self::Positions(notes) => notes.iter().map(|&(id, ..)| id).collect(),
+            Self::Velocities(notes) => notes.iter().map(|&(id, _)| id).collect(),
+            Self::Resize(id, _) => vec![*id],
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum PianoEdit {
     Insert(u64, Vec<MidiNote>),
@@ -850,7 +862,8 @@ impl Studio {
         if !self.midi_detail_has_keys(ctx) {
             return false;
         }
-        if self.piano_note_drag.is_some() && note_command {
+        // A waiting drag lets the command through so the edit reports why not.
+        if self.piano_note_drag.is_some() && !self.piano_lanes.preview_refused && note_command {
             return true;
         }
         if self.piano_selection_has_captured() {

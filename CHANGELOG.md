@@ -7,6 +7,10 @@
 - Two recorded kits are built in: Big Rusty Drums and Virtuosity Drums, the same CC0 recordings as on the website, in lossless quality.
 - A kit now loads mixed. Each drum starts at the volume it would have on a miked kit, with hats, ride and small percussion well below the kick and snare, instead of every pad at 100%. The volumes come from the measured loudness of each sound, for the built-in kits and for the kits of the Octal, Phazite and Stargate packs. Double-click a pad's volume to return to its mixed level. Your own sound on a pad starts at 100% unless you had set that pad's volume. Racks in saved projects keep their volumes.
 
+## 24 December 2026 · Piano pitch zoom
+
+- The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and keeps the pitches in the middle of the view in place.
+
 ## 25 December 2026 · Jumping into a stretched clip
 
 - Jumping into a time-stretched clip during Arrangement playback, or to just before one, no longer starts it with a short silence. Rusty gets the clip ready first and keeps playing where it was for that moment, usually well under a tenth of a second. If the computer is too busy to be ready within 0.1 seconds, the jump happens anyway and a short gap can remain.
@@ -48,6 +52,12 @@
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
+
+## 25 December 2026 · A waiting note edit stays within reach
+
+- Retry and cancel for a waiting note edit show on every editor tab, and shortcuts that don't change notes or history keep working.
+- Retry needs only the clips the edit changes, and keeps waiting if one of its notes is trimmed away or its track is frozen.
+- Splitting several clips on one track is its own undo step even while another change is in progress. When an edit truly can't be separated, Rusty says so.
 
 ## 25 December 2026 · Waiting and rejected piano edits
 
