@@ -31,7 +31,8 @@ pub(super) fn velocity_from_lane_y(y: f32, top: f32, bottom: f32) -> u8 {
 pub(super) struct PianoView {
     row_height: f32,
     pub(super) pending_scroll: Option<f32>,
-    pending_vertical_scroll: Option<f32>,
+    /// Last frame's vertical scroll offset and viewport height.
+    shown: (f32, f32),
 }
 
 impl Default for PianoView {
@@ -39,14 +40,27 @@ impl Default for PianoView {
         Self {
             row_height: PIANO_ROW_H,
             pending_scroll: None,
-            pending_vertical_scroll: None,
+            shown: (0.0, 0.0),
         }
     }
 }
 
+/// The scroll offset that keeps the pitch in the middle of the note area in place.
+fn zoomed_scroll_offset(offset: f32, viewport: f32, old_row: f32, new_row: f32) -> f32 {
+    // The pinned ruler covers the top of the viewport.
+    let middle = (viewport + PIANO_RULER_H) * 0.5;
+    let rows_above = (offset + middle - PIANO_RULER_H) / old_row;
+    (PIANO_RULER_H + rows_above * new_row - middle).max(0.0)
+}
+
 // Center the first view on the selected clip's middle pitch, so expanding
 // the editor reveals neighboring chord tones instead of an arbitrary octave.
-fn piano_scroll_anchor_row(rows: &[u8], pitches: &[u8]) -> usize {
+fn initial_piano_scroll_offset(
+    rows: &[u8],
+    pitches: &[u8],
+    viewport_height: f32,
+    row_height: f32,
+) -> f32 {
     let mut sorted = pitches
         .iter()
         .copied()
@@ -54,7 +68,8 @@ fn piano_scroll_anchor_row(rows: &[u8], pitches: &[u8]) -> usize {
         .collect::<Vec<_>>();
     sorted.sort_unstable();
     let center_pitch = sorted.get(sorted.len() / 2).copied().unwrap_or(60);
-    rows.iter()
+    let center_row = rows
+        .iter()
         .position(|pitch| *pitch == center_pitch)
         .or_else(|| {
             rows.iter()
@@ -62,16 +77,7 @@ fn piano_scroll_anchor_row(rows: &[u8], pitches: &[u8]) -> usize {
                 .min_by_key(|(_, pitch)| pitch.abs_diff(center_pitch))
                 .map(|(index, _)| index)
         })
-        .unwrap_or(0)
-}
-
-fn initial_piano_scroll_offset(
-    rows: &[u8],
-    pitches: &[u8],
-    viewport_height: f32,
-    row_height: f32,
-) -> f32 {
-    let center_row = piano_scroll_anchor_row(rows, pitches);
+        .unwrap_or(0);
     (PIANO_RULER_H + (center_row as f32 + 0.5) * row_height - viewport_height * 0.5).max(0.0)
 }
 
@@ -1119,7 +1125,6 @@ impl Studio {
             .filter(|&note| !self.fold || scale.contains_midi_note(note))
             .collect::<Vec<_>>();
         let row_height = self.piano_view.row_height;
-        let row_height_delta = row_height - original_row_height;
         let hidden = roll
             .notes
             .values()
@@ -1191,9 +1196,17 @@ impl Studio {
             Some(x) => scroll_area.horizontal_scroll_offset(x),
             None => scroll_area,
         };
-        let scroll_area = match self.piano_view.pending_vertical_scroll.take() {
-            Some(y) => scroll_area.vertical_scroll_offset(y),
-            None => scroll_area,
+        // Set before the grid is laid out, while the offset still fits the old row height.
+        let scroll_area = if row_height == original_row_height {
+            scroll_area
+        } else {
+            let (offset, viewport) = self.piano_view.shown;
+            scroll_area.vertical_scroll_offset(zoomed_scroll_offset(
+                offset,
+                viewport,
+                original_row_height,
+                row_height,
+            ))
         };
         let scroll_output = scroll_area.show(ui, |ui| {
                 let (rect, canvas_response) = ui.allocate_exact_size(
@@ -1725,19 +1738,10 @@ impl Studio {
                         }
                     }
             });
-        if row_height_delta.abs() > f32::EPSILON {
-            let pitches = roll
-                .notes
-                .values()
-                .map(|note| note.pitch)
-                .collect::<Vec<_>>();
-            let anchor_row = piano_scroll_anchor_row(&rows, &pitches);
-            self.piano_view.pending_vertical_scroll = Some(
-                (scroll_output.state.offset.y + (anchor_row as f32 + 0.5) * row_height_delta)
-                    .max(0.0),
-            );
-            ui.ctx().request_repaint();
-        }
+        self.piano_view.shown = (
+            scroll_output.state.offset.y,
+            scroll_output.inner_rect.height(),
+        );
         if let Some((id, tick, pos)) = timing_slot {
             ui.painter().text(
                 pos,

@@ -2,7 +2,7 @@
 
 ## 24 December 2026 · Piano pitch zoom
 
-- The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and holds the current pitch area in place.
+- The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and keeps the pitches in the middle of the view in place.
 
 ## 25 December 2026 · Jumping into a stretched clip
 

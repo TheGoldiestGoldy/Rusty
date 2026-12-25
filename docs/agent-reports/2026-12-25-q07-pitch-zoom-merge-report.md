@@ -10,7 +10,8 @@
 | --- | --- | --- | --- |
 | Merge | `studio.rs`, `CHANGELOG.md` | Resolved the conflicts with main | Done |
 | State | `studio_piano.rs`, `studio.rs` | Grouped row height and scroll requests in `PianoView`, keeping `Studio` within its field limit | Working |
-| Test | `studio_piano_tool_tests.rs` | The drag test now records the frame in history and also checks undo and redo | Working |
+| Fix | `studio_piano.rs` | Review found zoom moved the viewed pitches away after scrolling; zoom now keeps the middle of the view in place | Working |
+| Test | `studio_piano_zoom_tests.rs` | The drag test now records the frame in history and also checks undo and redo | Working |
 
 ## 2. Current state and real screenshots
 
@@ -20,8 +21,8 @@ No screenshot. The controls were exercised by interface tests only.
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Pitch zoom tests | `python3 scripts/test-local.py -p daw-ui -- pitch_row` | 2 passed |
-| Full local gates | format, clippy, layout, licences, script tests, all tests, `rt_no_alloc` | Run on the final commit; result recorded on the pull request |
+| Interface tests | `python3 scripts/test-local.py -p daw-ui` | 1867 passed |
+| Full local gates | format, clippy, layout, licences | Passed; all other tests run by the pull request checks |
 | App launch/UI | not run | Not tested |
 | Audio output | not applicable | Not tested |
 
