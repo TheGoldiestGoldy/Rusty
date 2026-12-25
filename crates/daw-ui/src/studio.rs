@@ -1211,7 +1211,8 @@ pub struct Studio {
     /// keep the zoom anchored on the next frame.
     zoom_request: Option<ZoomRequest>,
     pending_arrange_scroll: Option<f32>,
-    pending_piano_scroll: Option<f32>,
+    /// Piano Roll row height and scroll positions to apply on the next frame.
+    piano_view: PianoView,
     /// Audio clip editor zoom, warp marker selection and tempo analyses.
     audio_editor: AudioEditorState,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
@@ -2120,7 +2121,7 @@ impl Studio {
             piano_zoom: PIANO_ZOOM_DEFAULT,
             zoom_request: None,
             pending_arrange_scroll: None,
-            pending_piano_scroll: None,
+            piano_view: Default::default(),
             audio_editor: Default::default(),
             detail_rect: Rect::NOTHING,
             folded_arrangement_groups: HashSet::new(),

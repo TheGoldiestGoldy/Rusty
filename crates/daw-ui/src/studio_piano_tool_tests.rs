@@ -1880,6 +1880,10 @@ fn folded_phrase_studio() -> (Studio, u64, egui::Context) {
     (studio, clip_id, ctx)
 }
 
+#[cfg(test)]
+#[path = "studio_piano_zoom_tests.rs"]
+mod pitch_zoom;
+
 #[test]
 fn real_band_drag_then_note_keys_work_without_refocusing() {
     let (mut studio, clip_id, ctx) = phrase_studio();
@@ -2098,7 +2102,7 @@ fn ruler_uses_active_clip_boundary_and_shared_grid() {
         studio.piano_insertion, None,
         "invalid click must not reuse a stale line"
     );
-    studio.pending_piano_scroll = Some(120.0);
+    studio.piano_view.pending_scroll = Some(120.0);
     prime_editor(&mut studio, &ctx);
     click_at(&mut studio, &ctx, at(720));
     assert_eq!(studio.piano_insertion, Some(720 + PPQ));

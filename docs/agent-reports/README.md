@@ -2,6 +2,9 @@
 
 Each report applies to its own source snapshot. Local QA artifacts are described but not distributed. See [current status](../PROJECT_STATUS.md), [verification](../VERIFICATION.md) and [screenshots](../SCREENSHOTS.md).
 
+- [2026-12-25-q07-pitch-zoom-merge-report](2026-12-25-q07-pitch-zoom-merge-report.md)
+- [2026-12-24-piano-zoom-test-assertions](2026-12-24-piano-zoom-test-assertions.md)
+- [2026-12-24-piano-pitch-zoom](2026-12-24-piano-pitch-zoom.md)
 - [2026-11-23-sf16-multitimbral-engine](2026-11-23-sf16-multitimbral-engine.md)
 - [2026-11-22-pulse-input-connection-limit](2026-11-22-pulse-input-connection-limit.md)
 - [2026-11-22-mic-workflow](2026-11-22-mic-workflow.md)

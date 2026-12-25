@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Piano pitch zoom
+
+- The Piano Roll has **PITCH +** and **PITCH -** controls for taller or shorter pitch rows. Pitch zoom is view-only: it keeps note data and time zoom unchanged and keeps the pitches in the middle of the view in place.
+
 ## 25 December 2026 · Jumping into a stretched clip
 
 - Jumping into a time-stretched clip during Arrangement playback, or to just before one, no longer starts it with a short silence. Rusty gets the clip ready first and keeps playing where it was for that moment, usually well under a tenth of a second. If the computer is too busy to be ready within 0.1 seconds, the jump happens anyway and a short gap can remain.
