@@ -268,6 +268,8 @@ impl PianoLaneState {
 
     pub(super) fn cancel_gesture(&mut self) {
         self.gesture = None;
+        // Every discard passes here; do not keep a replaced project's notes.
+        self.refused_notes = Vec::new();
     }
 
     pub(super) fn gesture_affects_clip(&self, target: u64) -> bool {

@@ -274,6 +274,7 @@ impl Studio {
             self.piano_lanes.take_edit_for_clip(clip_id);
         }
         self.piano_lanes.preview_refused = false;
+        self.piano_lanes.refused_notes = Vec::new();
         Ok(changed)
     }
 

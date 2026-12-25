@@ -383,7 +383,7 @@ fn releasing_a_drag_on_a_second_open_clip_applies_it() {
         let mut other = studio.project.tracks[0].clone();
         other.id = 90;
         other.clips[0].id = 91;
-        other.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(55, 240, 480)]));
+        other.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(62, 1440, 480)]));
         studio.project.tracks.push(other);
         studio.arrangement_selection = vec![clip, 91];
         studio.history = ProjectHistory::new(&studio.project);
@@ -391,11 +391,11 @@ fn releasing_a_drag_on_a_second_open_clip_applies_it() {
         let id = PianoNoteId { clip: 91, index: 0 };
         let before = studio.piano_note(id).unwrap();
 
-        // The second clip's only note is the lowest one painted.
-        let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))
-            .into_iter()
-            .max_by(|a, b| a.center().y.total_cmp(&b.center().y))
-            .unwrap();
+        // Left to right: the first clip's 240 and 960, then this note.
+        let mut rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+        rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(rects.len() >= 3, "both clips are painted: {rects:?}");
+        let rect = rects[2];
         let start = if resize {
             rect.right_center() - Vec2::new(1.0, 0.0)
         } else {
