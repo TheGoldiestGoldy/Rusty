@@ -37,7 +37,7 @@ LONG_FILES = {
     "crates/daw-engine/tests/rt_no_alloc.rs": 6300,
     "crates/daw-plugin-host/src/clap_stream.rs": 2700,
     "crates/daw-plugin-host/src/vst3_stream.rs": 2800,
-    "crates/daw-ui/src/studio.rs": 7000,
+    "crates/daw-ui/src/studio.rs": 5800,
     "crates/daw-ui/src/studio_factory.rs": 5000,
     "crates/daw-ui/src/studio_library_dnd.rs": 4600,
     "crates/daw-ui/src/studio_library_dnd_tests.rs": 17000,

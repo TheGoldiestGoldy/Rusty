@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One build of the audio graph. `Studio::compiled_export_routing` runs the
-// steps in this order: `begin_graph`, `build_buses`, the MIDI and audio
-// tracks, `build_input_taps`, `build_sends`, `finish_graph`. The order in
+// steps in this order: `begin_graph`, `build_buses`, `build_tracks`,
+// `build_input_taps`, `build_sends`, `finish_graph`. The order in
 // which nodes and routes are added decides the order of the graph, so a step
 // must not move. `studio_graph_build_tests.rs` checks it.
 
@@ -27,22 +27,22 @@ pub(super) struct GraphBuild {
     /// Post-fader endpoints for each channel. Audio tracks may have two
     /// source nodes (clip/session lane and input monitor) or one shared
     /// plug-in bus; both cases feed returns without duplicating sound.
-    pub(super) send_nodes: HashMap<u64, Vec<u32>>,
+    send_nodes: HashMap<u64, Vec<u32>>,
     /// Mixed audio racks run on the shared bus. Keep separate source nodes
     /// for pre-FX input taps, but route sidechain keys via the rack.
-    pub(super) shared_effect_nodes: HashMap<u64, Vec<u32>>,
-    pub(super) rack_key_routes: Vec<RackKeyRoute>,
+    shared_effect_nodes: HashMap<u64, Vec<u32>>,
+    rack_key_routes: Vec<RackKeyRoute>,
     /// External inserts live on a different node than built-in effects on
     /// some audio tracks; their keys need their own target list.
-    pub(super) plugin_key_nodes: HashMap<u64, Vec<u32>>,
+    plugin_key_nodes: HashMap<u64, Vec<u32>>,
     /// Nodes carrying each track's effect rack: sidechain sources and targets.
-    pub(super) key_nodes: HashMap<u64, Vec<u32>>,
-    pub(super) routes: Vec<(u32, u32)>,
-    pub(super) builder: GraphBuilder,
-    pub(super) trace_readers: Vec<(u64, SessionTraceReader)>,
-    pub(super) clock: Option<Arc<daw_engine::session::SessionClock>>,
+    key_nodes: HashMap<u64, Vec<u32>>,
+    routes: Vec<(u32, u32)>,
+    builder: GraphBuilder,
+    trace_readers: Vec<(u64, SessionTraceReader)>,
+    clock: Option<Arc<daw_engine::session::SessionClock>>,
     /// Running workers an unchanged insert may take over.
-    pub(super) previous_runtimes: HashMap<u64, LivePluginRuntime>,
+    previous_runtimes: HashMap<u64, LivePluginRuntime>,
     // Offline nodes for a track share a graph-private parameter bank.
     // They must never publish into the live UI/audio handles.
     offline_multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
@@ -50,12 +50,19 @@ pub(super) struct GraphBuild {
     offline_drum_handles: HashMap<InstrumentKey, DrumRackHandle>,
     offline_native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     offline_lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
-    pub(super) spatial_budget: SpatialBuildBudget,
+    spatial_budget: SpatialBuildBudget,
     opening_meter: TimeSignature,
-    pub(super) rack_tempo: daw_engine::beat_effects::RackTempo,
+    rack_tempo: daw_engine::beat_effects::RackTempo,
     plugin_mode: PluginGraphMode,
     adopt: bool,
     session: bool,
+}
+
+/// The media the tracks play, prepared before the graph is started. A voice is
+/// taken out when its track is built.
+pub(super) struct TrackMedia {
+    pub(super) live: PreparedLiveMedia,
+    pub(super) resident_pcm: HashMap<PathBuf, Arc<[StereoFrame]>>,
 }
 
 impl Studio {
@@ -279,9 +286,93 @@ impl Studio {
         Ok(())
     }
 
+    /// The MIDI and audio tracks, in project order.
+    pub(super) fn build_tracks(
+        &mut self,
+        build: &mut GraphBuild,
+        media: &mut TrackMedia,
+    ) -> Result<(), String> {
+        for lane in 0..self.project.tracks.len() {
+            let track = &self.project.tracks[lane];
+            let destination = self
+                .project
+                .group_of(track)
+                .and_then(|parent| Self::group_node(parent.id).ok())
+                .unwrap_or(MASTER_ID);
+            if !build.session
+                && let Some(frozen) = &track.frozen
+            {
+                self.build_frozen_track(build, media, track, frozen, destination)?;
+                continue;
+            }
+            match track.kind {
+                TrackKind::Midi => self.build_midi_track(build, lane, destination)?,
+                TrackKind::Audio => self.build_audio_track(build, media, lane, destination)?,
+                TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A frozen track plays its render instead of its clips and devices.
+    fn build_frozen_track(
+        &self,
+        build: &mut GraphBuild,
+        media: &mut TrackMedia,
+        track: &Track,
+        frozen: &daw_core::FrozenRender,
+        destination: u32,
+    ) -> Result<(), String> {
+        let stream_live = build.plugin_mode == PluginGraphMode::Realtime;
+        let stream_offline = build.plugin_mode == PluginGraphMode::Offline && !build.session;
+        let TrackMedia {
+            live: live_media,
+            resident_pcm,
+        } = media;
+        let path = self.frozen_media_path(frozen);
+        let Some(prepared) = self.media.get(&path) else {
+            // A missing frozen render keeps its reference and is silent.
+            return Ok(());
+        };
+        let node_id = match track.kind {
+            TrackKind::Audio => Self::track_audio_node(track.id)?,
+            TrackKind::Midi => Self::track_midi_node(track.id)?,
+            _ => return Err(format!("unsupported frozen channel '{}'", track.name)),
+        };
+        let placement = Self::frozen_placement(prepared.frames());
+        let source = match prepared.asset.as_ref() {
+            AudioAsset::Resident(asset) => {
+                daw_engine::LaneClipSource::Resident(placement.resident(Arc::clone(&asset.frames)))
+            }
+            AudioAsset::Streamed(_) if stream_live => {
+                let voice = live_media
+                    .arrangement
+                    .remove(&track.id)
+                    .ok_or("missing prepared frozen arrangement voice")?;
+                daw_engine::LaneClipSource::Streamed(Box::new(voice))
+            }
+            AudioAsset::Streamed(asset) if stream_offline => {
+                let source = daw_engine::OfflineLaneClip::new(placement, asset, path.clone())
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                daw_engine::LaneClipSource::Offline(Box::new(source))
+            }
+            AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
+                placement.resident(Arc::clone(&resident_pcm[&path])),
+            ),
+        };
+        let mut spec = NodeSpec::audio(node_id, Source::prepared_clip_lane(vec![source]));
+        spec.gain = self.project.source_gain(track);
+        spec.pan = track.pan;
+        build.builder.add_node(spec);
+        build.key_nodes.insert(track.id, vec![node_id]);
+        build.send_nodes.insert(track.id, vec![node_id]);
+        build.routes.push((node_id, destination));
+        Ok(())
+    }
+
     /// A MIDI track: the live monitor node and, with a clock, a node that
     /// plays its Session clips. `lane` is the track's place in the project.
-    pub(super) fn build_midi_track(
+    fn build_midi_track(
         &mut self,
         build: &mut GraphBuild,
         lane: usize,
@@ -758,6 +849,538 @@ impl Studio {
             build.send_nodes.entry(track.id).or_default().push(id);
             build.routes.push((id, destination));
         }
+        Ok(())
+    }
+
+    /// An audio track: its insert bus when it needs one, its input monitor and
+    /// one node that plays its clips. `lane` is the track's place in the project.
+    fn build_audio_track(
+        &mut self,
+        build: &mut GraphBuild,
+        media: &mut TrackMedia,
+        lane: usize,
+        destination: u32,
+    ) -> Result<(), String> {
+        let plugin_mode = build.plugin_mode;
+        let enable_live = plugin_mode == PluginGraphMode::Realtime;
+        let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
+        let adopt = build.adopt;
+        let session = build.session;
+        let stream_live = enable_live;
+        let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
+        let TrackMedia {
+            live: live_media,
+            resident_pcm,
+        } = media;
+        let track = &self.project.tracks[lane];
+        // The shared audio-insert bus owns the channel fader.
+        // Both clips and input monitoring feed the same inserts.
+        let expanded_rack = rack_uses_expanded_graph(track);
+        let serial_effects =
+            (!track.racks.is_empty() && !expanded_rack).then(|| flatten_native_rack_chain(track));
+        let mixed_rack = track.has_interleaved_effects() || expanded_rack;
+        let source_effects = if mixed_rack {
+            &[][..]
+        } else {
+            serial_effects.as_deref().unwrap_or(&track.effects)
+        };
+        let mut audio_destination = destination;
+        let mut post_fader_bus = None;
+        if Self::audio_uses_insert_bus(track) {
+            let node_id = Self::live_audio_bus_node(track.id)?;
+            let mut bus = NodeSpec::returns(node_id);
+            bus.gain = self.project.source_gain(track);
+            bus.pan = track.pan;
+            bus.session_fader_audible = self.project.track_audible(track);
+            if mixed_rack && !expanded_rack {
+                bus.effects = effect_rack(
+                    &mut self.effect_params,
+                    enable_live,
+                    track.id,
+                    &track.effects,
+                    self.sample_rate,
+                    build.rack_tempo,
+                    &mut build.spatial_budget,
+                )?;
+                build.shared_effect_nodes.insert(track.id, vec![node_id]);
+            }
+            for (index, insert) in track
+                .live_inserts
+                .iter()
+                .enumerate()
+                .filter(|_| enable_plugins)
+            {
+                if !insert.enabled || self.plugin_manager.blocked_reason(&insert.bundle).is_some() {
+                    continue;
+                }
+                let prepared = if plugin_mode == PluginGraphMode::Offline {
+                    Self::prepare_offline_insert(
+                        insert,
+                        track.id,
+                        index,
+                        node_id,
+                        false,
+                        self.sample_rate,
+                    )
+                } else {
+                    Self::prepare_live_insert(
+                        &mut self.plugin_starts,
+                        &mut build.previous_runtimes,
+                        insert,
+                        track.id,
+                        index,
+                        node_id,
+                        false,
+                        self.sample_rate,
+                        adopt,
+                    )
+                };
+                match prepared {
+                    Ok((mut effect, _, runtime)) => {
+                        bus.latency_samples += effect.declared_latency_samples();
+                        Self::register_live_insert(
+                            &mut self.live_plugin_runtimes,
+                            &mut self.live_plugin_controls,
+                            track.id,
+                            index,
+                            runtime,
+                            true,
+                        );
+                        if insert.sidechain.is_some()
+                            && let Some(slot) = plugin_key_slot(track, index)
+                        {
+                            effect.set_sidechain_slot(slot);
+                        }
+                        bus.effects.add_live(effect);
+                    }
+                    Err(err) => {
+                        if plugin_mode == PluginGraphMode::Offline {
+                            return Err(format!(
+                                "offline export could not load plug-in on '{}': {err}",
+                                track.name
+                            ));
+                        }
+                        eprintln!("Rusty skipped unavailable audio plug-in: {err}");
+                        self.plugin_manager
+                            .record_activation_failure(&insert.bundle, &err);
+                        self.live_plugin_errors
+                            .insert((track.id, insert.uid), err.message);
+                    }
+                }
+            }
+            if serial_effects.is_none()
+                && let Some(chain) = &track.device_chain
+            {
+                bus.effects.reorder_effects(&chain.effects);
+            }
+            build.builder.add_node(bus);
+            build.routes.push((node_id, destination));
+            audio_destination = if expanded_rack {
+                compile_native_rack_bus(
+                    &mut build.builder,
+                    track,
+                    &mut self.effect_params,
+                    self.sample_rate,
+                    build.rack_tempo,
+                    enable_live,
+                    node_id,
+                    &mut build.spatial_budget,
+                    &mut RackPluginBuild {
+                        mode: plugin_mode,
+                        rate: self.sample_rate,
+                        adopt,
+                        primary: true,
+                        keys: &mut build.rack_key_routes,
+                        warm: &mut self.plugin_starts,
+                        planned: &mut self.planned_live_adoptions,
+                        previous: &mut build.previous_runtimes,
+                        runtimes: &mut self.live_plugin_runtimes,
+                        controls: &mut self.live_plugin_controls,
+                        manager: &mut self.plugin_manager,
+                        error: &mut self.error,
+                    },
+                )?
+            } else {
+                node_id
+            };
+            post_fader_bus = Some(node_id);
+            build.send_nodes.insert(track.id, vec![node_id]);
+            build
+                .plugin_key_nodes
+                .entry(track.id)
+                .or_default()
+                .push(node_id);
+        }
+        // Input monitoring: always present, gated by MON. The
+        // node runs the track's own effects, fader, pan and group,
+        // so a live input is heard exactly like the clips.
+        let monitor_id = Self::monitor_node(track.id)?;
+        let mut node = if track.input_tap.is_some() {
+            NodeSpec::returns(monitor_id)
+        } else if plugin_mode == PluginGraphMode::Offline {
+            NodeSpec::audio(monitor_id, Source::Silence)
+        } else {
+            let monitor = Arc::clone(
+                self.track_monitors
+                    .entry(track.id)
+                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+            );
+            #[cfg(feature = "native-pipewire")]
+            let source =
+                if plugin_mode != PluginGraphMode::Offline && self.backend == Backend::PipeWire {
+                    Source::PipeWireInput {
+                        capture: Arc::clone(&self.pipewire.capture),
+                        channels: pipewire_track_channels(&self.pipewire, track),
+                        cursor: self.pipewire.capture.monitor().next_index(),
+                        fallback_cursor: monitor.clocked_cursor(self.buffer_frames),
+                        fallback: monitor,
+                    }
+                } else {
+                    Source::LiveInput {
+                        cursor: monitor.clocked_cursor(self.buffer_frames),
+                        monitor,
+                    }
+                };
+            #[cfg(not(feature = "native-pipewire"))]
+            let source = Source::LiveInput {
+                cursor: monitor.clocked_cursor(self.buffer_frames),
+                monitor,
+            };
+            NodeSpec::audio(monitor_id, source)
+        };
+        node.gain = self.monitor_gain(track);
+        if post_fader_bus.is_none() {
+            node.pan = track.pan;
+        }
+        node.effects = effect_rack(
+            &mut self.effect_params,
+            enable_live,
+            track.id,
+            source_effects,
+            self.sample_rate,
+            build.rack_tempo,
+            &mut build.spatial_budget,
+        )?;
+        if serial_effects.is_none()
+            && let Some(chain) = &track.device_chain
+        {
+            node.effects.reorder_effects(&chain.effects);
+        }
+        build.builder.add_node(node);
+        build
+            .key_nodes
+            .entry(track.id)
+            .or_default()
+            .push(monitor_id);
+        if post_fader_bus.is_none() {
+            build
+                .send_nodes
+                .entry(track.id)
+                .or_default()
+                .push(monitor_id);
+        }
+        build.routes.push((monitor_id, audio_destination));
+        if !session {
+            // Arrangement: one node per track plays all its clips, so
+            // the track's effects run once and clips add no nodes.
+            let mut lane = Vec::new();
+            for clip in track
+                .clips
+                .iter()
+                .filter(|clip| clip.session_capture.is_none())
+            {
+                let ClipKind::Audio(audio) = &clip.kind else {
+                    continue;
+                };
+                let Some(prepared) = self.media.get(&audio.source) else {
+                    // Missing media stays referenced and silent.
+                    continue;
+                };
+                let placement = self.arrangement_audio_placement(clip, audio)?;
+                if let Some(voice) = beats_lane_clip(
+                    &self.project,
+                    self.sample_rate,
+                    clip,
+                    audio,
+                    prepared,
+                    placement,
+                    plugin_mode,
+                    &mut self.error,
+                )? {
+                    lane.push(daw_engine::LaneClipSource::Beats(Box::new(voice)));
+                    continue;
+                }
+                // A stretch clip renders through the warp voice, read
+                // from resident PCM or the streamed media cache. A
+                // realtime failure plays it unwarped; an export fails.
+                let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
+                    (asset, Some(warp)) => {
+                        let params = warp_params(
+                            clip.id,
+                            warp,
+                            self.project
+                                .tempo_map
+                                .tempo_at(clip.start)
+                                .map_or(120.0, |tempo| tempo.bpm()),
+                        );
+                        let mode = if plugin_mode == PluginGraphMode::Offline {
+                            daw_engine::WarpMode::Offline
+                        } else {
+                            daw_engine::WarpMode::Realtime
+                        };
+                        let voice = if stream_live && matches!(asset, AudioAsset::Streamed(_)) {
+                            live_media.warped.remove(&clip.id).unwrap_or_else(|| {
+                                Err("missing prepared streamed warp voice".into())
+                            })
+                        } else {
+                            compile_warp_map(
+                                warp,
+                                clip,
+                                placement,
+                                prepared.frames(),
+                                &self.project,
+                                self.sample_rate,
+                            )
+                            .and_then(|map| {
+                                let frames = match asset {
+                                    AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
+                                    AudioAsset::Streamed(asset)
+                                        if stream_live || stream_offline =>
+                                    {
+                                        return new_streamed_warped_voice(
+                                            &audio.source,
+                                            placement,
+                                            asset,
+                                            self.sample_rate,
+                                            params,
+                                            mode,
+                                            self.playhead_frame,
+                                            map,
+                                        );
+                                    }
+                                    AudioAsset::Streamed(_) => {
+                                        Arc::clone(&resident_pcm[&audio.source])
+                                    }
+                                };
+                                match map {
+                                    Some(map) => daw_engine::WarpedLaneClip::new_mapped(
+                                        placement,
+                                        frames,
+                                        self.sample_rate,
+                                        params,
+                                        mode,
+                                        self.playhead_frame,
+                                        map,
+                                    ),
+                                    None => daw_engine::WarpedLaneClip::new(
+                                        placement,
+                                        frames,
+                                        self.sample_rate,
+                                        params,
+                                        mode,
+                                        self.playhead_frame,
+                                    ),
+                                }
+                                .map_err(|error| error.to_string())
+                            })
+                        };
+                        match (voice, plugin_mode) {
+                            (Ok(voice), _) => Some(voice),
+                            // An export must not silently render a clip
+                            // that was asked to be warped as unwarped audio.
+                            (Err(error), PluginGraphMode::Offline) => {
+                                return Err(format!(
+                                    "{}: warp voice could not be created: {error}",
+                                    audio.source.display()
+                                ));
+                            }
+                            // Realtime plays unwarped; the failure is
+                            // surfaced by the caller's status message.
+                            (Err(error), _) => {
+                                self.error = Some(format!(
+                                    "{}: warp unavailable: {error}",
+                                    audio.source.display()
+                                ));
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let clip = match warped {
+                    Some(voice) => daw_engine::LaneClipSource::Warped(Box::new(voice)),
+                    None => match prepared.asset.as_ref() {
+                        AudioAsset::Resident(asset) => daw_engine::LaneClipSource::Resident(
+                            placement.resident(Arc::clone(&asset.frames)),
+                        ),
+                        AudioAsset::Streamed(_) if stream_live => {
+                            let voice = live_media
+                                .arrangement
+                                .remove(&clip.id)
+                                .ok_or("missing prepared arrangement voice")?;
+                            daw_engine::LaneClipSource::Streamed(Box::new(voice))
+                        }
+                        AudioAsset::Streamed(asset) if stream_offline => {
+                            let source = daw_engine::OfflineLaneClip::new(
+                                placement,
+                                asset,
+                                audio.source.clone(),
+                            )
+                            .map_err(|error| format!("{}: {error}", audio.source.display()))?;
+                            daw_engine::LaneClipSource::Offline(Box::new(source))
+                        }
+                        AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
+                            placement.resident(Arc::clone(&resident_pcm[&audio.source])),
+                        ),
+                    },
+                };
+                lane.push(clip);
+            }
+            let id = Self::track_audio_node(track.id)?;
+            let mut spec = NodeSpec::audio(id, Source::prepared_clip_lane(lane));
+            if let Some(clock) = &build.clock {
+                let clips = self.performance_clips(track);
+                if !clips.is_empty() {
+                    let voices = clips
+                        .iter()
+                        .map(|clip| {
+                            self.performance_audio_voice(
+                                track,
+                                clip,
+                                live_media,
+                                resident_pcm,
+                                stream_live,
+                                stream_offline,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let replay = self.performance_replay_cues(&clips);
+                    spec.session = Some(
+                        daw_engine::session::SessionLane::new(Arc::clone(clock), 0, voices, None)
+                            .with_performance_replay(replay),
+                    );
+                    spec.session_fader_audible = self.project.track_audible(track);
+                }
+            }
+            if post_fader_bus.is_none() {
+                spec.gain = self.project.source_gain(track);
+                spec.pan = track.pan;
+            }
+            spec.effects = effect_rack(
+                &mut self.effect_params,
+                enable_live,
+                track.id,
+                source_effects,
+                self.sample_rate,
+                build.rack_tempo,
+                &mut build.spatial_budget,
+            )?;
+            if serial_effects.is_none()
+                && let Some(chain) = &track.device_chain
+            {
+                spec.effects.reorder_effects(&chain.effects);
+            }
+            build.builder.add_node(spec);
+            build.key_nodes.entry(track.id).or_default().push(id);
+            if post_fader_bus.is_none() {
+                build.send_nodes.entry(track.id).or_default().push(id);
+            }
+            build.routes.push((id, audio_destination));
+            return Ok(());
+        }
+        // Session: one lane node plays every slot clip of the
+        // track, so the track's effects run once.
+        let Some(clock) = &build.clock else {
+            return Ok(());
+        };
+        if track.session_slots.is_empty() {
+            return Ok(());
+        }
+        let mut voices = Vec::with_capacity(track.session_slots.len());
+        for (&scene, clip) in &track.session_slots {
+            let ClipKind::Audio(audio) = &clip.kind else {
+                continue;
+            };
+            let Some(prepared) = self.media.get(&audio.source) else {
+                // Missing media stays referenced and silent.
+                continue;
+            };
+            let placement = self.session_audio_placement(clip, audio);
+            let loop_frames = placement
+                .end_frame
+                .saturating_sub(placement.start_frame)
+                .max(1);
+            let voice = match prepared.asset.as_ref() {
+                AudioAsset::Streamed(_) if stream_live => live_media
+                    .session
+                    .remove(&clip.id)
+                    .ok_or("missing prepared session voice")?,
+                asset => {
+                    daw_engine::session::SessionVoice::new(clip).with_audio(Source::LoopedSamples {
+                        frames: match asset {
+                            AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
+                            AudioAsset::Streamed(_) => Arc::clone(&resident_pcm[&audio.source]),
+                        },
+                        start_frame: placement.start_frame,
+                        loop_frames,
+                        source_offset_frames: placement.source_offset_frames,
+                        gain: placement.gain,
+                        fade_in_frames: placement.fade_in_frames,
+                        fade_out_frames: placement.fade_out_frames,
+                        play: placement.play,
+                    })
+                }
+            };
+            let (launch, row, scene) = self.session_launch_of(clip, scene);
+            voices.push(
+                voice
+                    .with_launch(launch, row, scene)
+                    .with_envelopes(self.session_clip_envelopes(track, clip)),
+            );
+        }
+        let id = Self::track_audio_node(track.id)?;
+        let mut spec = NodeSpec::audio(id, Source::Silence);
+        spec.session_fader_audible = self.project.track_audible(track);
+        if post_fader_bus.is_none() {
+            spec.gain = self.project.source_gain(track);
+            spec.pan = track.pan;
+        }
+        let mut session_lane = Self::session_lane(
+            &mut self.session_meters,
+            self.session_active
+                .get(&track.id)
+                .map(|&clip| (clip, self.playhead_frame)),
+            clock,
+            lane,
+            voices,
+            self.project.follow_seed(),
+        );
+        if enable_live {
+            build
+                .trace_readers
+                .push((track.id, session_lane.enable_performance_trace()));
+        }
+        spec.session = Some(session_lane);
+        spec.effects = effect_rack(
+            &mut self.effect_params,
+            enable_live,
+            track.id,
+            source_effects,
+            self.sample_rate,
+            build.rack_tempo,
+            &mut build.spatial_budget,
+        )?;
+        if serial_effects.is_none()
+            && let Some(chain) = &track.device_chain
+        {
+            spec.effects.reorder_effects(&chain.effects);
+        }
+        build.builder.add_node(spec);
+        build.key_nodes.entry(track.id).or_default().push(id);
+        if post_fader_bus.is_none() {
+            build.send_nodes.entry(track.id).or_default().push(id);
+        }
+        build.routes.push((id, audio_destination));
         Ok(())
     }
 
