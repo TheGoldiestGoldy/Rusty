@@ -3613,7 +3613,8 @@ impl Studio {
 
     fn audio_drop_after_import(&mut self, path: &Path) {
         if self.media.contains_key(path) {
-            self.import_tempo_notice = Some(path.to_path_buf());
+            self.audio_editor
+                .set_import_tempo_notice(Some(path.to_path_buf()));
             self.poll_import_tempo();
         }
     }

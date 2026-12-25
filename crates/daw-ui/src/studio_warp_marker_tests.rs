@@ -312,7 +312,7 @@ fn editor_pointer_edits_markers_at_a_zoomed_scrolled_view_with_snap_on_and_off()
         ticks(&studio, clip),
         [(0, 0), (64_000, 1_920), (128_000, 3_840), (256_000, 7_680)]
     );
-    assert_eq!(studio.warp_marker_selected, Some((clip, 128_000)));
+    assert_eq!(studio.audio_editor.selected_marker(), Some((clip, 128_000)));
     // A second double-click on a marker adds nothing.
     assert!(!studio.warp_pointer(
         clip,
@@ -341,11 +341,11 @@ fn editor_pointer_edits_markers_at_a_zoomed_scrolled_view_with_snap_on_and_off()
         );
         assert_eq!(ticks(&studio, clip)[1], (64_000, 1_920));
     }
-    let drag = studio.warp_marker_drag.unwrap();
+    let drag = studio.audio_editor.marker_drag().unwrap();
     assert_eq!((drag.source_frame, drag.tick), (64_000, 2_880));
     let saved = studio.warp_saved_map(clip).unwrap();
     assert_eq!(
-        studio.warp_preview_map(clip, &saved).anchors[1].tick,
+        studio.audio_editor.preview_map(clip, &saved).anchors[1].tick,
         2_880,
         "the editor draws the marker where it would land"
     );
@@ -357,7 +357,7 @@ fn editor_pointer_edits_markers_at_a_zoomed_scrolled_view_with_snap_on_and_off()
         "one step for the whole drag"
     );
     assert_eq!(ticks(&studio, clip)[1], (64_000, 2_880));
-    assert_eq!(studio.warp_marker_drag, None);
+    assert_eq!(studio.audio_editor.marker_drag(), None);
 
     // Snap off: the marker lands under the pointer, off the grid.
     studio.snap = false;
@@ -373,7 +373,7 @@ fn editor_pointer_edits_markers_at_a_zoomed_scrolled_view_with_snap_on_and_off()
     // A drag across the neighbour clamps one tick inside it.
     studio.warp_pointer(clip, geometry, WarpPointer::DragStart(free_x));
     studio.warp_pointer(clip, geometry, WarpPointer::DragMove(x_of_beat(6.0)));
-    assert_eq!(studio.warp_marker_drag.unwrap().tick, 3_839);
+    assert_eq!(studio.audio_editor.marker_drag().unwrap().tick, 3_839);
     // Escape cancels: nothing changes and there is no step.
     let before = studio.history.revision();
     assert!(!studio.warp_pointer(clip, geometry, WarpPointer::DragCancel));
@@ -502,7 +502,8 @@ fn detected_beats_are_proposals_until_applied_and_stale_results_are_dropped() {
     let revision = studio.history.revision();
 
     let estimate = studio
-        .tempo_analyses
+        .audio_editor
+        .tempo_analyses_mut()
         .wait(&asset, RATE)
         .expect("a clean 90 BPM loop has a tempo");
     assert!(
@@ -530,7 +531,8 @@ fn detected_beats_are_proposals_until_applied_and_stale_results_are_dropped() {
 
     // Import and the editor ask the same cache, so they agree.
     let again = studio
-        .tempo_analyses
+        .audio_editor
+        .tempo_analyses_mut()
         .request(&asset, RATE)
         .unwrap()
         .unwrap();

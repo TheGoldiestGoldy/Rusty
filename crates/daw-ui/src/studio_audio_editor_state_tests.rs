@@ -11,26 +11,29 @@ fn a_new_project_resets_marker_selection_and_drag_and_keeps_the_rest() {
         },
         48_000,
     );
-    studio.warp_marker_selected = Some((2, 100));
-    studio.warp_marker_drag = Some(WarpMarkerDrag {
+    let editor = &mut studio.audio_editor;
+    editor.start_marker_drag(Some(WarpMarkerDrag {
         clip: 2,
         source_frame: 100,
         tick: 480,
-    });
-    studio.audio_zoom = 4.0;
-    studio.pending_audio_scroll = Some(120.0);
-    studio.import_tempo_notice = Some(PathBuf::from("loop.wav"));
-    studio.tempo_analyses.done.insert(analysed, None);
+    }));
+    assert!(editor.apply_zoom(4.0, 120.0));
+    editor.set_import_tempo_notice(Some(PathBuf::from("loop.wav")));
+    editor.tempo_analyses.done.insert(analysed, None);
     let project = studio.project.clone();
 
     studio.install_project_at(None, project, HashMap::new(), vec![]);
 
+    let editor = &mut studio.audio_editor;
     // Resets: a clip in the new project may reuse the old clip's ID.
-    assert_eq!(studio.warp_marker_selected, None);
-    assert_eq!(studio.warp_marker_drag, None);
+    assert_eq!(editor.selected_marker(), None);
+    assert_eq!(editor.marker_drag(), None);
     // Stays: view settings, and analyses keyed by audio content.
-    assert_eq!(studio.audio_zoom, 4.0);
-    assert_eq!(studio.pending_audio_scroll, Some(120.0));
-    assert_eq!(studio.import_tempo_notice, Some(PathBuf::from("loop.wav")));
-    assert!(studio.tempo_analyses.done.contains_key(&analysed));
+    assert_eq!(editor.zoom(), 4.0);
+    assert_eq!(editor.take_pending_scroll(), Some(120.0));
+    assert_eq!(
+        editor.import_tempo_notice(),
+        Some(PathBuf::from("loop.wav"))
+    );
+    assert!(editor.tempo_analyses.done.contains_key(&analysed));
 }
