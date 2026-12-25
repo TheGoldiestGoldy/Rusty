@@ -1,6 +1,537 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #[test]
+fn finish_piano_gestures_commits_move_and_resize_previews() {
+    use egui::{Event, Modifiers, PointerButton};
+    for resize in [false, true] {
+        let (mut studio, clip, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        prime_editor(&mut studio, &ctx);
+        let before = studio.project.clone();
+        let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+        let start = if resize {
+            rect.right_center() - Vec2::new(1.0, 0.0)
+        } else {
+            rect.center()
+        };
+        let end = start + Vec2::new(10.0, 0.0);
+        let button = |pressed| Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(start),
+            button(true),
+            Event::PointerMoved(end),
+        ] {
+            let _ = editor_frame(&mut studio, &ctx, vec![event]);
+        }
+        assert_eq!(studio.project, before);
+        assert!(
+            studio
+                .finish_piano_gestures(clip + 1000)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(studio.piano_note_drag.is_some());
+        assert_eq!(
+            studio.finish_piano_gestures(clip).unwrap(),
+            BTreeMap::from([(clip, false)])
+        );
+        assert!(studio.piano_note_drag.is_none());
+        let note = studio.piano_note(PianoNoteId { clip, index: 0 }).unwrap();
+        if resize {
+            assert_eq!(note.duration.ticks(), 500);
+        } else {
+            assert_eq!(note.start.ticks(), 260);
+        }
+        let after = studio.project.clone();
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![Event::PointerMoved(end + Vec2::new(10.0, 0.0))],
+        );
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            studio.project, after,
+            "the old pointer capture cannot commit twice"
+        );
+        verify_one_undo(&mut studio, &before);
+    }
+}
+
+#[test]
+fn finish_piano_gestures_reports_clip_growth() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (mut studio, clip, ctx) = phrase_studio();
+    studio.piano_snap = false;
+    studio.piano_zoom = 480.0;
+    let target = &mut studio.project.tracks[0].clips[0];
+    target.duration = MusicalTime::from_ticks(362);
+    target.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, 242, 480)]));
+    prime_editor(&mut studio, &ctx);
+    let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+    let start = rect.right_center() - Vec2::new(1.0, 0.0);
+    for event in [
+        Event::PointerMoved(start),
+        Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+        Event::PointerMoved(start + Vec2::new(10.0, 0.0)),
+    ] {
+        let _ = editor_frame(&mut studio, &ctx, vec![event]);
+    }
+    assert_eq!(
+        studio.finish_piano_gestures(clip).unwrap(),
+        BTreeMap::from([(clip, true)])
+    );
+    assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(), 382);
+    assert_eq!(
+        studio
+            .piano_note(PianoNoteId { clip, index: 0 })
+            .unwrap()
+            .duration
+            .ticks(),
+        140
+    );
+}
+
+#[test]
+fn finish_piano_gestures_commits_velocity_lane_preview_across_clips() {
+    let mut studio = studio_with_open_clips();
+    let before = studio.project.clone();
+    studio.piano_lanes.set_gesture(
+        4,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(FIRST, 33), (SECOND, 77)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(6).unwrap().is_empty());
+    assert!(studio.piano_lanes.gesture().is_some());
+    assert_eq!(
+        studio.finish_piano_gestures(2).unwrap(),
+        BTreeMap::from([(2, false), (4, false)])
+    );
+    assert!(studio.piano_lanes.gesture().is_none());
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 33);
+    assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 77);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn unchanged_velocity_owner_does_not_merge_pending_piano_groups() {
+    for forced in [false, true] {
+        let mut studio = studio_with_open_clips();
+        let original = studio.project.clone();
+        let selection = studio.editor_selection();
+        let roll = open_roll(&studio);
+        assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+
+        if forced {
+            studio.piano_lanes.set_gesture(
+                4,
+                LaneGesture::Paint {
+                    last: Pos2::ZERO,
+                    preview: BTreeMap::from([(FIRST, 70), (SECOND, 80)]),
+                },
+            );
+            assert_eq!(
+                studio.finish_piano_gestures(SECOND.clip).unwrap(),
+                BTreeMap::from([(SECOND.clip, false)])
+            );
+        } else {
+            let roll = open_roll(&studio);
+            assert!(studio.apply_piano_edit(
+                &roll,
+                PianoEdit::Velocities(vec![(FIRST, 70), (SECOND, 80)]),
+            ));
+        }
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+        let edited = studio.project.clone();
+        studio.finish_conflicting_note_gestures(SECOND.clip);
+        assert_eq!(studio.history.undo_len(), 1);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.history.undo_len(), 2);
+
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 100);
+        assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 80);
+        studio.history.undo(&mut studio.project, selection.clone());
+        assert_eq!(studio.project, original);
+        studio.history.redo(&mut studio.project, selection.clone());
+        studio.history.redo(&mut studio.project, selection);
+        assert_eq!(studio.project, edited);
+    }
+}
+
+#[test]
+fn piano_history_limit_rejects_before_mutation_without_losing_the_pending_edit() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    studio.history.set_memory_limit(1);
+    let roll = open_roll(&studio);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    let edited = studio.project.clone();
+
+    let roll = open_roll(&studio);
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    assert!(studio.error.is_none(), "a no-op is not a capacity error");
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(SECOND, 80)])));
+    assert!(studio.error.is_some());
+    assert_eq!(studio.project, edited);
+
+    assert!(studio.finish_conflicting_note_gestures(FIRST.clip));
+    studio.history_step(false);
+    assert_eq!(studio.project, original);
+}
+
+#[test]
+fn capacity_refusal_preserves_piano_previews_until_history_has_room() {
+    use egui::{Event, Modifiers, PointerButton};
+    for velocity in [false, true] {
+        let (mut studio, clip, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        prime_editor(&mut studio, &ctx);
+
+        let selection = studio.editor_selection();
+        studio.project.tracks[0].name.push_str(" redo");
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        studio.history.undo(&mut studio.project, selection);
+        let redo_len = studio.history.redo.len();
+        assert!(redo_len > 0);
+
+        studio.history.set_memory_limit(1);
+        let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+        let id = PianoNoteId { clip, index: 0 };
+        assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+        let before = studio.project.clone();
+        let before_start = studio.piano_note(id).unwrap().start;
+
+        if velocity {
+            studio.piano_lanes.set_gesture(
+                clip,
+                LaneGesture::Paint {
+                    last: Pos2::ZERO,
+                    preview: BTreeMap::from([(id, 50)]),
+                },
+            );
+        } else {
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = rect.center();
+            for event in [
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(start + Vec2::new(10.0, 0.0)),
+            ] {
+                let _ = editor_frame(&mut studio, &ctx, vec![event]);
+            }
+        }
+        let lane_before = studio.piano_lanes.gesture().cloned();
+        assert_eq!(studio.finish_piano_gestures(clip), Err(()));
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.redo.len(), redo_len);
+        if velocity {
+            assert_eq!(studio.piano_lanes.gesture().cloned(), lane_before);
+        } else {
+            assert!(studio.piano_note_drag.is_some());
+        }
+
+        studio.history.set_memory_limit(usize::MAX);
+        assert_eq!(
+            studio.finish_piano_gestures(clip),
+            Ok(BTreeMap::from([(clip, false)]))
+        );
+        if velocity {
+            assert_eq!(studio.piano_note(id).unwrap().velocity, 50);
+        } else {
+            assert_ne!(studio.piano_note(id).unwrap().start, before_start);
+        }
+    }
+}
+
+#[test]
+fn released_piano_previews_can_be_retried_or_canceled_after_history_refusal() {
+    use egui::{Event, Modifiers, PointerButton};
+    for mode in ["move", "resize", "velocity"] {
+        for retry in [false, true] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            prime_editor(&mut studio, &ctx);
+            let id = PianoNoteId { clip, index: 0 };
+            studio.history.set_memory_limit(1);
+            let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+            assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+            let before = studio.project.clone();
+            let original_note = studio.piano_note(id).unwrap();
+
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = if mode == "resize" {
+                rect.right_center() - Vec2::new(1.0, 0.0)
+            } else {
+                rect.center()
+            };
+            let end = if mode == "velocity" {
+                start - Vec2::new(0.0, 40.0)
+            } else {
+                start + Vec2::new(10.0, 0.0)
+            };
+            let modifiers = if mode == "velocity" {
+                Modifiers::ALT
+            } else {
+                Modifiers::NONE
+            };
+            for events in [
+                vec![Event::PointerMoved(start)],
+                vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                vec![Event::PointerMoved(end)],
+                vec![Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            ] {
+                let _ = editor_frame_with_modifiers(&mut studio, &ctx, events, modifiers);
+            }
+            assert_eq!(studio.project, before, "{mode}");
+            assert!(studio.piano_lanes.preview_refused, "{mode}");
+            // Undo must not move the notes the retained preview addresses.
+            studio.history_step(false);
+            assert_eq!(studio.project, before, "{mode}: undo while waiting");
+            let output = editor_frame(&mut studio, &ctx, vec![]);
+            if retry {
+                let retry_pos = text_shape_center(&output, "retry").unwrap();
+                click_at(&mut studio, &ctx, retry_pos);
+                assert_eq!(studio.project, before, "{mode}: retry while full");
+                assert!(studio.piano_lanes.preview_refused);
+                // Finishing the pending gesture frees the history room.
+                let selection = studio.editor_selection();
+                studio
+                    .history
+                    .observe(&mut studio.project, selection, false);
+                let output = editor_frame(&mut studio, &ctx, vec![]);
+                click_at(
+                    &mut studio,
+                    &ctx,
+                    text_shape_center(&output, "retry").unwrap(),
+                );
+                assert!(!studio.piano_lanes.preview_refused);
+                let note = studio.piano_note(id).unwrap();
+                match mode {
+                    "move" => assert_ne!(note.start, original_note.start),
+                    "resize" => assert_ne!(note.duration, original_note.duration),
+                    _ => assert_ne!(note.velocity, original_note.velocity),
+                }
+            } else {
+                click_at(
+                    &mut studio,
+                    &ctx,
+                    text_shape_center(&output, "cancel").unwrap(),
+                );
+                assert!(!studio.piano_lanes.preview_refused);
+                assert_eq!(studio.project, before);
+                assert!(studio.piano_note_drag.is_none());
+                assert!(studio.piano_lanes.gesture().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn releasing_a_drag_on_a_second_open_clip_applies_it() {
+    for resize in [false, true] {
+        let (mut studio, clip, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        let mut other = studio.project.tracks[0].clone();
+        other.id = 90;
+        other.clips[0].id = 91;
+        other.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(62, 1440, 480)]));
+        studio.project.tracks.push(other);
+        // Both clips open only when the active clip is the last one selected.
+        studio.arrangement_selection = vec![91, clip];
+        studio.history = ProjectHistory::new(&studio.project);
+        prime_editor(&mut studio, &ctx);
+        let id = PianoNoteId { clip: 91, index: 0 };
+        let before = studio.piano_note(id).unwrap();
+
+        // Left to right: the first clip's 240 and 960, then this note.
+        let mut rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+        rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(rects.len() >= 3, "both clips are painted: {rects:?}");
+        let rect = rects[2];
+        let start = if resize {
+            rect.right_center() - Vec2::new(1.0, 0.0)
+        } else {
+            rect.center()
+        };
+        drag_band(&mut studio, &ctx, start, start + Vec2::new(40.0, 0.0));
+        let after = studio.piano_note(id).unwrap();
+        if resize {
+            assert_ne!(after.duration, before.duration);
+        } else {
+            assert_ne!(after.start, before.start);
+        }
+    }
+}
+
+#[test]
+fn a_drop_the_editor_rejects_is_not_kept_waiting() {
+    let (mut studio, clip, ctx) = phrase_studio();
+    studio.piano_snap = false;
+    studio.piano_zoom = 480.0;
+    prime_editor(&mut studio, &ctx);
+    let before = studio.project.clone();
+    let rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+    // Drop the second note exactly onto the first.
+    drag_band(&mut studio, &ctx, rects[1].center(), rects[0].center());
+    assert_eq!(studio.project, before, "clip {clip}");
+    assert!(!studio.piano_lanes.preview_refused);
+    assert!(studio.piano_note_drag.is_none());
+}
+
+#[test]
+fn a_waiting_preview_is_discarded_when_its_notes_change() {
+    let (mut studio, clip, _ctx) = phrase_studio();
+    studio.history.set_memory_limit(1);
+    let id = PianoNoteId { clip, index: 0 };
+    let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(id, 96)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(clip).is_err());
+
+    let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes.remove(0);
+    let changed = studio.project.clone();
+    studio.history.set_memory_limit(usize::MAX);
+    assert_eq!(studio.finish_piano_gestures(clip), Ok(BTreeMap::new()));
+    assert_eq!(studio.project, changed);
+    assert!(!studio.piano_lanes.preview_refused);
+    assert!(studio.piano_lanes.gesture().is_none());
+}
+
+#[test]
+fn rejected_and_unchanged_piano_edits_preserve_redo() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    let roll = open_roll(&studio);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    observe_frame(&mut studio);
+    let edited = studio.project.clone();
+    studio.history_step(false);
+    assert_eq!(studio.project, original);
+
+    let roll = open_roll(&studio);
+    assert!(!studio.apply_piano_edit(
+        &roll,
+        PianoEdit::Velocities(vec![(FIRST, 100), (SECOND, 100)]),
+    ));
+    studio.piano_lanes.set_gesture(
+        4,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(FIRST, 100), (SECOND, 100)]),
+        },
+    );
+    assert!(
+        studio
+            .finish_piano_gestures(SECOND.clip)
+            .unwrap()
+            .is_empty()
+    );
+    studio.select_note(FIRST, false);
+    studio.select_note(SECOND, true);
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Semitones(1000)));
+    assert_eq!(studio.project, original);
+    observe_frame(&mut studio);
+    studio.history_step(true);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
+fn finish_piano_gestures_leaves_controller_preview_pending() {
+    let (mut studio, clip, _ctx) = phrase_studio();
+    let mut lane = ControllerLane::new(ControllerTarget::Cc(1));
+    lane.set_point(120, 0.5, false);
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Controller {
+            lane: lane.clone(),
+            mode: CcGesture::Paint { last: (120, 0.5) },
+        },
+    );
+    let before = studio.project.clone();
+    assert!(studio.finish_piano_gestures(clip).unwrap().is_empty());
+    assert_eq!(studio.project, before);
+    assert!(
+        matches!(studio.piano_lanes.gesture(), Some((_, LaneGesture::Controller { lane: pending, .. })) if *pending == lane)
+    );
+}
+
+#[test]
+fn finish_piano_gestures_commits_active_grid_velocity_preview() {
+    let (mut studio, clip, _ctx) = phrase_studio();
+    let id = PianoNoteId { clip, index: 0 };
+    let before = studio.project.clone();
+    studio
+        .piano_lanes
+        .begin_note_stems(clip, id, 100.0, vec![(id, 100)]);
+    studio.piano_lanes.drag_note_stems(60.0);
+    assert_eq!(
+        studio.finish_piano_gestures(clip).unwrap(),
+        BTreeMap::from([(clip, false)])
+    );
+    assert_eq!(studio.piano_note(id).unwrap().velocity, 120);
+    assert!(studio.piano_lanes.gesture().is_none());
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
 fn precision_dense_preview_checks_each_owner_once() {
     let mut studio = studio_with_open_clips();
     for track in studio.project.tracks.iter_mut().take(2) {
@@ -22,6 +553,141 @@ fn precision_dense_preview_checks_each_owner_once() {
     checks.sort_unstable();
     assert_eq!(checks.len(), 2);
     assert_eq!(checks, [(2, 10001), (4, 10001)]);
+}
+
+#[test]
+fn step_boundary_does_not_commit_unrelated_pending_piano_edit() {
+    let mut studio = studio_with_open_clips();
+    let original = studio.project.clone();
+    let selection = studio.editor_selection();
+    studio.project.tracks[0].name.push_str(" editing");
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    for id in [FIRST, SECOND] {
+        let roll = open_roll(&studio);
+        assert!(
+            studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70 + id.clip as u8)]),)
+        );
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+    }
+    let edited = studio.project.clone();
+    studio.finish_conflicting_note_gestures(SECOND.clip);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 100);
+    assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 74);
+    assert_eq!(studio.project.tracks[0].name, original.tracks[0].name);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
+fn pending_multi_clip_piano_edit_keeps_growth_in_one_history_entry() {
+    let mut studio = studio_with_open_clips();
+    for track in studio.project.tracks.iter_mut().take(2) {
+        track.clips[0].duration = MusicalTime::from_ticks(240);
+        track.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, 109, 120)]));
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    studio.select_note(FIRST, false);
+    studio.select_note(SECOND, true);
+    let original = studio.project.clone();
+    studio.project.tracks[0].name.push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let roll = open_roll(&studio);
+    let positions = studio.piano_positions(&roll, 30, |pitch| pitch);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Positions(positions)));
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let edited = studio.project.clone();
+    assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(), 259);
+    assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(), 259);
+    studio.finish_conflicting_note_gestures(2);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(), 259);
+    assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(), 259);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
+fn conflicting_piano_drag_does_not_commit_earlier_valid_preview() {
+    use egui::{Event, Modifiers, PointerButton};
+    for resize in [false, true] {
+        for finish_by_switch in [false, true] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            let target = &mut studio.project.tracks[0].clips[0];
+            target.duration = MusicalTime::from_ticks(362);
+            target.kind = ClipKind::Midi(MidiClip::new(vec![
+                test_note(60, 242, 120),
+                test_note(65, 380, 30),
+            ]));
+            studio.history = ProjectHistory::new(&studio.project);
+            prime_editor(&mut studio, &ctx);
+            let before = studio.project.clone();
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = if resize {
+                rect.right_center() - Vec2::new(1.0, 0.0)
+            } else {
+                rect.center()
+            };
+            for event in [
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(start + Vec2::new(5.0, 0.0)),
+                Event::PointerMoved(start + Vec2::new(15.0, 0.0)),
+            ] {
+                let _ = editor_frame(&mut studio, &ctx, vec![event]);
+            }
+            if finish_by_switch {
+                assert!(studio.finish_piano_gestures(clip).unwrap().is_empty());
+            } else {
+                let _ = editor_frame(
+                    &mut studio,
+                    &ctx,
+                    vec![Event::PointerButton {
+                        pos: start + Vec2::new(15.0, 0.0),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(
+                studio.project, before,
+                "resize={resize}, switch={finish_by_switch}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1032,6 +1698,15 @@ fn editor_frame(
             _ => None,
         })
         .unwrap_or_default();
+    editor_frame_with_modifiers(studio, ctx, events, modifiers)
+}
+
+fn editor_frame_with_modifiers(
+    studio: &mut Studio,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
     ctx.run(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 750.0))),

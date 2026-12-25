@@ -8,6 +8,97 @@
 use crate::{ClipKind, Project, Track};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
+/// A structural object identified independently of its position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotObject {
+    Track(u64),
+    ArrangementClip { track: u64, clip: u64 },
+    SessionClip { track: u64, scene: u64 },
+    Scene(u64),
+}
+
+impl ProjectSnapshot {
+    /// Derive a complete structural footprint for one atomic mutation.
+    ///
+    /// Changes outside the representable objects, including their ordering or
+    /// dependent metadata, are rejected instead of being silently omitted.
+    pub fn structural_footprint(
+        before: &Self,
+        after: &Self,
+    ) -> Result<Vec<SnapshotObject>, &'static str> {
+        let mut objects = Vec::new();
+        for track in &after.tracks {
+            if !before.tracks.iter().any(|old| old.id == track.id) {
+                objects.push(SnapshotObject::Track(track.id));
+            }
+        }
+        let old_scenes = before
+            .meta
+            .session
+            .as_ref()
+            .map(|session| session.scenes.as_slice())
+            .unwrap_or(&[]);
+        let new_scenes = after
+            .meta
+            .session
+            .as_ref()
+            .map(|session| session.scenes.as_slice())
+            .unwrap_or(&[]);
+        for scene in old_scenes {
+            if !new_scenes.contains(scene) {
+                objects.push(SnapshotObject::Scene(*scene));
+            }
+        }
+        for scene in new_scenes {
+            if !old_scenes.contains(scene) {
+                objects.push(SnapshotObject::Scene(*scene));
+            }
+        }
+        for old in &before.tracks {
+            let Some(new) = after.tracks.iter().find(|track| track.id == old.id) else {
+                continue;
+            };
+            for clip in &old.clips {
+                if new.clips.iter().find(|other| other.id == clip.id) != Some(clip) {
+                    objects.push(SnapshotObject::ArrangementClip {
+                        track: old.id,
+                        clip: clip.id,
+                    });
+                }
+            }
+            for clip in &new.clips {
+                if !old.clips.iter().any(|other| other.id == clip.id) {
+                    objects.push(SnapshotObject::ArrangementClip {
+                        track: old.id,
+                        clip: clip.id,
+                    });
+                }
+            }
+            for (scene, clip) in &old.session_slots {
+                if new.session_slots.get(scene) != Some(clip) {
+                    objects.push(SnapshotObject::SessionClip {
+                        track: old.id,
+                        scene: *scene,
+                    });
+                }
+            }
+            for scene in new.session_slots.keys() {
+                if !old.session_slots.contains_key(scene) {
+                    objects.push(SnapshotObject::SessionClip {
+                        track: old.id,
+                        scene: *scene,
+                    });
+                }
+            }
+        }
+        let projected = before.project_objects(before, after, &objects)?;
+        if !projected.same_as(after) {
+            return Err("structural footprint does not cover atomic edit");
+        }
+        Ok(objects)
+    }
+}
+
 /// The whole project, with tracks shared between snapshots.
 #[derive(Clone, Debug)]
 pub struct ProjectSnapshot {
@@ -17,6 +108,237 @@ pub struct ProjectSnapshot {
 }
 
 impl ProjectSnapshot {
+    /// Project object changes from snapshots bracketing one atomic mutation.
+    /// Conflicts and unrepresentable dependent metadata are rejected atomically.
+    pub fn project_objects(
+        &self,
+        before: &Self,
+        after: &Self,
+        objects: &[SnapshotObject],
+    ) -> Result<Self, &'static str> {
+        use std::collections::HashSet;
+        let mut selected = HashSet::new();
+        if objects.iter().any(|o| !selected.insert(*o)) {
+            return Err("duplicate projected object");
+        }
+        let get = |s: &Self, id| s.tracks.iter().find(|t| t.id == id).cloned();
+        let launch = |s: &Self, id| s.meta.session.as_ref().and_then(|v| v.launch(id)).cloned();
+        let mut result = self.clone();
+        for object in objects {
+            if let SnapshotObject::Track(id) = *object {
+                if get(before, id).is_some() || get(&result, id).is_some() {
+                    return Err("track baseline differs");
+                }
+                let added = get(after, id).ok_or("missing created track")?;
+                if added.clips.iter().any(|clip| {
+                    !matches!(
+                        (added.kind, &clip.kind),
+                        (crate::TrackKind::Midi, ClipKind::Midi(_))
+                            | (crate::TrackKind::Audio, ClipKind::Audio(_))
+                    )
+                }) {
+                    return Err("invalid seed clip kind");
+                }
+                for clip in added.session_slots.values() {
+                    if launch(before, clip.id) != launch(after, clip.id)
+                        || launch(before, clip.id) != launch(&result, clip.id)
+                    {
+                        return Err("dependent launch settings differ");
+                    }
+                }
+                let pos = after.tracks.iter().position(|t| t.id == id).unwrap();
+                let insert = after.tracks[pos + 1..]
+                    .iter()
+                    .find_map(|t| result.tracks.iter().position(|r| r.id == t.id))
+                    .unwrap_or(result.tracks.len());
+                result.tracks.insert(insert, added);
+            }
+        }
+        for object in objects {
+            if let SnapshotObject::Scene(id) = *object {
+                let old = before
+                    .meta
+                    .session
+                    .as_ref()
+                    .ok_or("missing Session baseline")?;
+                let new = after
+                    .meta
+                    .session
+                    .as_ref()
+                    .ok_or("missing Session result")?;
+                let current = result
+                    .meta
+                    .session
+                    .as_ref()
+                    .ok_or("missing Session parent")?;
+                if old.scenes.contains(&id) != current.scenes.contains(&id)
+                    || old.scene_setting(id) != current.scene_setting(id)
+                    || old.scene_setting(id) != new.scene_setting(id)
+                {
+                    return Err("scene baseline or settings differ");
+                }
+                let old_pos = old.scenes.iter().position(|s| *s == id);
+                let new_pos = new.scenes.iter().position(|s| *s == id);
+                if new_pos.is_none() && old.scene_setting(id).is_some() {
+                    return Err("scene removal has dependent settings");
+                }
+                let session = Arc::make_mut(&mut result.meta).session.as_mut().unwrap();
+                match (old_pos, new_pos) {
+                    (None, Some(pos)) => {
+                        let insert = new.scenes[pos + 1..]
+                            .iter()
+                            .find_map(|s| session.scenes.iter().position(|v| v == s))
+                            .unwrap_or(session.scenes.len());
+                        session.scenes.insert(insert, id);
+                    }
+                    (Some(_), None) => session.scenes.retain(|s| *s != id),
+                    (Some(a), Some(b)) if a == b && old.scenes == new.scenes => {}
+                    _ => return Err("scene reorder or missing scene"),
+                }
+            }
+        }
+        for object in objects {
+            match *object {
+                SnapshotObject::ArrangementClip { track: id, clip } => {
+                    let old_track = get(before, id);
+                    let new_track = get(after, id).ok_or("missing result track")?;
+                    let current = get(&result, id).ok_or("missing parent track")?;
+                    let old = old_track
+                        .as_ref()
+                        .and_then(|t| t.clips.iter().find(|c| c.id == clip));
+                    let new = new_track.clips.iter().find(|c| c.id == clip);
+                    let have = current.clips.iter().find(|c| c.id == clip);
+                    if old_track.is_none() && selected.contains(&SnapshotObject::Track(id)) {
+                        if new.is_none() || have != new {
+                            return Err("seed clip differs");
+                        }
+                        continue;
+                    }
+                    let baseline = old_track.as_ref().ok_or("missing baseline track")?;
+                    if baseline.kind != current.kind
+                        || baseline.kind != new_track.kind
+                        || old != have
+                    {
+                        return Err("clip baseline differs");
+                    }
+                    if old.is_some()
+                        && new.is_some()
+                        && baseline.clips.iter().position(|c| c.id == clip)
+                            != new_track.clips.iter().position(|c| c.id == clip)
+                    {
+                        return Err("clip reorder is not representable");
+                    }
+                    if old != new
+                        && (before.meta.session_mixes != after.meta.session_mixes
+                            || result
+                                .meta
+                                .session_mixes
+                                .iter()
+                                .any(|mix| mix.clips.contains(&clip)))
+                    {
+                        return Err("clip has dependent session mix");
+                    }
+                    if new.is_some_and(|value| {
+                        !matches!(
+                            (current.kind, &value.kind),
+                            (crate::TrackKind::Midi, ClipKind::Midi(_))
+                                | (crate::TrackKind::Audio, ClipKind::Audio(_))
+                        )
+                    }) {
+                        return Err("invalid arrangement clip kind");
+                    }
+                    let target = result.track_mut(id).unwrap();
+                    match (old, new) {
+                        (Some(_), Some(value)) => {
+                            *target.clips.iter_mut().find(|c| c.id == clip).unwrap() =
+                                value.clone();
+                        }
+                        (Some(_), None) => target.clips.retain(|c| c.id != clip),
+                        (None, Some(value)) => {
+                            let pos = new_track.clips.iter().position(|c| c.id == clip).unwrap();
+                            let insert = new_track.clips[pos + 1..]
+                                .iter()
+                                .find_map(|c| target.clips.iter().position(|v| v.id == c.id))
+                                .unwrap_or(target.clips.len());
+                            target.clips.insert(insert, value.clone());
+                        }
+                        _ => return Err("missing clip transition"),
+                    }
+                }
+                SnapshotObject::SessionClip { track: id, scene } => {
+                    let old_track = get(before, id);
+                    let new_track = get(after, id).ok_or("missing result track")?;
+                    let current = get(&result, id).ok_or("missing parent track")?;
+                    let old = old_track.as_ref().and_then(|t| t.session_slots.get(&scene));
+                    let new = new_track.session_slots.get(&scene);
+                    let have = current.session_slots.get(&scene);
+                    if old_track.is_none() && selected.contains(&SnapshotObject::Track(id)) {
+                        if new.is_none() || have != new {
+                            return Err("seed slot differs");
+                        }
+                        continue;
+                    }
+                    let baseline = old_track.as_ref().ok_or("missing baseline track")?;
+                    if baseline.kind != current.kind
+                        || baseline.kind != new_track.kind
+                        || old != have
+                    {
+                        return Err("slot baseline differs");
+                    }
+                    if old.is_none() && new.is_none() {
+                        return Err("missing slot transition");
+                    }
+                    for clip in old.into_iter().chain(new) {
+                        if launch(before, clip.id) != launch(after, clip.id)
+                            || launch(before, clip.id) != launch(&result, clip.id)
+                            || (new.is_none() && launch(&result, clip.id).is_some())
+                        {
+                            return Err("dependent launch settings differ");
+                        }
+                    }
+                    let target = result.track_mut(id).unwrap();
+                    if let Some(value) = new {
+                        target.session_slots.insert(scene, value.clone());
+                    } else {
+                        target.session_slots.remove(&scene);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(session) = &result.meta.session {
+            let scenes: HashSet<_> = session.scenes.iter().copied().collect();
+            if scenes.len() != session.scenes.len() || scenes.is_empty() {
+                return Err("invalid projected scenes");
+            }
+        }
+        let mut ids = HashSet::new();
+        for track in &result.tracks {
+            if !ids.insert(track.id)
+                || !track.all_clips().all(|c| ids.insert(c.id))
+                || !track.take_ids().all(|id| ids.insert(id))
+            {
+                return Err("projected object ID collision");
+            }
+            for (scene, clip) in &track.session_slots {
+                if !result
+                    .meta
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.scenes.contains(scene))
+                    || !matches!(
+                        (track.kind, &clip.kind),
+                        (crate::TrackKind::Midi, ClipKind::Midi(_))
+                            | (crate::TrackKind::Audio, ClipKind::Audio(_))
+                    )
+                {
+                    return Err("invalid Session slot");
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// A first snapshot: copies the whole project once.
     pub fn new(project: &Project) -> Self {
         let mut meta = project.clone();
@@ -738,6 +1060,223 @@ pub fn track_bytes(track: &Track) -> usize {
 mod tests {
     use super::*;
     use crate::{Tempo, TrackKind};
+
+    fn midi_clip(id: u64) -> crate::Clip {
+        crate::Clip {
+            id,
+            start: crate::MusicalTime::ZERO,
+            duration: crate::MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(crate::MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn structural_footprint_covers_all_created_objects() {
+        let mut baseline = project();
+        baseline.session = Some(crate::session::Session::default());
+        let before = ProjectSnapshot::new(&baseline);
+        let mut edited = baseline;
+        edited.session.as_mut().unwrap().scenes.push(9);
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.tracks[1].session_slots.insert(9, midi_clip(21));
+        let mut track = Track::new(30, "Seed", TrackKind::Midi);
+        track.clips.push(midi_clip(31));
+        edited.tracks.push(track);
+        let after = ProjectSnapshot::new(&edited);
+        let footprint = ProjectSnapshot::structural_footprint(&before, &after).unwrap();
+        assert!(footprint.contains(&SnapshotObject::Track(30)));
+        assert!(footprint.contains(&SnapshotObject::Scene(9)));
+        assert!(footprint.contains(&SnapshotObject::ArrangementClip { track: 1, clip: 20 }));
+        assert!(footprint.contains(&SnapshotObject::SessionClip { track: 2, scene: 9 }));
+        assert!(
+            before
+                .project_objects(&before, &after, &footprint)
+                .unwrap()
+                .same_as(&after)
+        );
+    }
+
+    #[test]
+    fn structural_footprint_rejects_uncovered_changes() {
+        let mut baseline = project();
+        baseline.session = Some(crate::session::Session::default());
+        let before = ProjectSnapshot::new(&baseline);
+        let check = |edited: &Project| {
+            assert!(
+                ProjectSnapshot::structural_footprint(&before, &ProjectSnapshot::new(edited))
+                    .is_err()
+            );
+        };
+
+        let mut edited = baseline.clone();
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.name = "Uncovered project edit".into();
+        check(&edited);
+
+        edited = baseline.clone();
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.tracks[1].name = "Uncovered track edit".into();
+        check(&edited);
+
+        edited = baseline.clone();
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.session.as_mut().unwrap().follow_seed = Some(42);
+        check(&edited);
+
+        edited = baseline.clone();
+        edited.tracks.remove(0);
+        check(&edited);
+
+        edited = baseline.clone();
+        edited.tracks.swap(0, 1);
+        check(&edited);
+
+        edited = baseline;
+        edited.session.as_mut().unwrap().scenes.swap(0, 1);
+        check(&edited);
+    }
+
+    #[test]
+    fn project_created_clips_preserves_unrelated_changes() {
+        let mut baseline = project();
+        baseline.session = Some(crate::session::Session::default());
+        let before = ProjectSnapshot::new(&baseline);
+        let mut edited = baseline.clone();
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.tracks[1].session_slots.insert(2, midi_clip(21));
+        let after = ProjectSnapshot::new(&edited);
+        baseline.tracks[2].name = "Pending name".into();
+        baseline.tempo_map = Project::new("other", Tempo::from_bpm(98.0).unwrap()).tempo_map;
+        let target = ProjectSnapshot::new(&baseline);
+        let projected = target
+            .project_objects(
+                &before,
+                &after,
+                &[
+                    SnapshotObject::ArrangementClip { track: 1, clip: 20 },
+                    SnapshotObject::SessionClip { track: 2, scene: 2 },
+                ],
+            )
+            .unwrap()
+            .to_project();
+        assert_eq!(projected.tracks[0].clips, edited.tracks[0].clips);
+        assert_eq!(
+            projected.tracks[1].session_slots,
+            edited.tracks[1].session_slots
+        );
+        assert_eq!(projected.tracks[2].name, "Pending name");
+        assert_eq!(projected.tempo_map, baseline.tempo_map);
+    }
+
+    #[test]
+    fn project_new_scene_and_seed_track_in_any_order() {
+        let mut baseline = project();
+        baseline.session = Some(crate::session::Session::default());
+        let before = ProjectSnapshot::new(&baseline);
+        let mut edited = baseline.clone();
+        edited.session.as_mut().unwrap().scenes.push(9);
+        let mut track = Track::new(30, "Seed", TrackKind::Midi);
+        track.clips.push(midi_clip(31));
+        track.session_slots.insert(9, midi_clip(32));
+        edited.tracks.push(track);
+        let after = ProjectSnapshot::new(&edited);
+        let result = before
+            .project_objects(
+                &before,
+                &after,
+                &[
+                    SnapshotObject::SessionClip {
+                        track: 30,
+                        scene: 9,
+                    },
+                    SnapshotObject::ArrangementClip {
+                        track: 30,
+                        clip: 31,
+                    },
+                    SnapshotObject::Scene(9),
+                    SnapshotObject::Track(30),
+                ],
+            )
+            .unwrap();
+        assert_eq!(result.to_project(), edited);
+    }
+
+    #[test]
+    fn projection_rejects_wrong_kind_and_missing_scene() {
+        let mut baseline = project();
+        baseline.session = Some(crate::session::Session::default());
+        let before = ProjectSnapshot::new(&baseline);
+        let mut edited = baseline.clone();
+        edited.tracks[0].kind = TrackKind::Group;
+        edited.tracks[0].session_slots.insert(9, midi_clip(20));
+        let after = ProjectSnapshot::new(&edited);
+        assert!(
+            before
+                .project_objects(
+                    &before,
+                    &after,
+                    &[SnapshotObject::SessionClip { track: 1, scene: 9 },]
+                )
+                .is_err()
+        );
+        edited.tracks[0].kind = TrackKind::Midi;
+        let after = ProjectSnapshot::new(&edited);
+        assert!(
+            before
+                .project_objects(
+                    &before,
+                    &after,
+                    &[SnapshotObject::SessionClip { track: 1, scene: 9 },]
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn projection_rejects_conflict_and_collisions_atomically() {
+        let baseline = project();
+        let before = ProjectSnapshot::new(&baseline);
+        let mut edited = baseline.clone();
+        edited.tracks[0].clips.push(midi_clip(20));
+        edited.tracks[1].clips.push(midi_clip(21));
+        let after = ProjectSnapshot::new(&edited);
+        let mut pending = baseline.clone();
+        pending.tracks[1].clips.push(midi_clip(21));
+        pending.tracks[1].clips[0].duration = crate::MusicalTime::from_ticks(480);
+        let target = ProjectSnapshot::new(&pending);
+        assert!(
+            target
+                .project_objects(
+                    &before,
+                    &after,
+                    &[
+                        SnapshotObject::ArrangementClip { track: 1, clip: 20 },
+                        SnapshotObject::ArrangementClip { track: 2, clip: 21 },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(target.to_project(), pending);
+        pending.tracks[1].clips.clear();
+        pending.tracks[2].clips.push(midi_clip(20));
+        let target = ProjectSnapshot::new(&pending);
+        assert!(
+            target
+                .project_objects(
+                    &before,
+                    &after,
+                    &[SnapshotObject::ArrangementClip { track: 1, clip: 20 },]
+                )
+                .is_err()
+        );
+        assert_eq!(target.to_project(), pending);
+    }
 
     fn project() -> Project {
         let mut project = Project::new("Snap", Tempo::default());

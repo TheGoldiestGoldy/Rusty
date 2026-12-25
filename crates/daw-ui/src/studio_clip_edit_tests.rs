@@ -15,6 +15,108 @@ fn note(start: i64, duration: i64) -> MidiNote {
 }
 
 #[test]
+fn new_arrangement_clip_keeps_pending_text_separate() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.view = View::Arrangement;
+    let track = studio.project.tracks[0].id;
+    studio.project.track_mut(track).unwrap().clips.clear();
+    studio.selected_clip = None;
+    studio.arrangement_selection.clear();
+    studio.history = ProjectHistory::new(&studio.project);
+    let original_name = studio.project.track_mut(track).unwrap().name.clone();
+    studio
+        .project
+        .track_mut(track)
+        .unwrap()
+        .name
+        .push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+
+    studio.create_empty_midi_clip_at(track, 0.0);
+    let clip_id = studio.selected_clip.unwrap();
+    let created_selection = studio.editor_selection();
+    assert!(studio.history.pending.is_some());
+    assert_eq!(studio.history.undo_len(), 1);
+    studio.create_empty_midi_clip_at(track, 0.0);
+    assert_eq!(studio.history.undo_len(), 1, "conflict creates no entry");
+
+    studio
+        .history
+        .observe(&mut studio.project, created_selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history_step(false);
+    assert_eq!(studio.project.track_mut(track).unwrap().name, original_name);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().clips[0].id,
+        clip_id
+    );
+    studio.history_step(false);
+    assert!(studio.project.track_mut(track).unwrap().clips.is_empty());
+    assert_eq!(studio.editor_selection(), selection);
+    studio.history_step(true);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().clips[0].id,
+        clip_id
+    );
+    assert_eq!(studio.editor_selection(), created_selection);
+    studio.history_step(true);
+    assert_eq!(
+        studio.project.track_mut(track).unwrap().name,
+        format!("{original_name} editing")
+    );
+}
+
+#[test]
+fn multi_clip_duplicate_is_one_edit_while_text_is_pending() {
+    let mut studio = midi_trim_studio(0);
+    studio.project.tracks.truncate(1);
+    let mut other = studio.project.tracks[0].clone();
+    other.id = 3;
+    other.clips[0].id = 4;
+    other.session_slots.clear();
+    studio.project.tracks.push(other);
+    studio.next_id = 5;
+    studio.select_arrangement_clip(1, 2, false, false);
+    studio.select_arrangement_clip(3, 4, true, false);
+    let initial_selection = studio.editor_selection();
+    studio.history = ProjectHistory::new(&studio.project);
+    let original_name = studio.project.tracks[0].name.clone();
+    studio.project.tracks[0].name.push_str(" editing");
+    studio
+        .history
+        .observe(&mut studio.project, initial_selection.clone(), true);
+
+    studio.duplicate_selected_clip();
+    let duplicated_selection = studio.editor_selection();
+    assert_eq!(duplicated_selection.clips, vec![5, 6]);
+    assert_eq!(studio.history.undo_len(), 1);
+    assert!(studio.history.pending.is_some());
+    studio
+        .history
+        .observe(&mut studio.project, duplicated_selection.clone(), false);
+    studio.history_step(false);
+    assert_eq!(studio.project.tracks[0].name, original_name);
+    assert_eq!(studio.project.tracks[0].clips.len(), 2);
+    assert_eq!(studio.project.tracks[1].clips.len(), 2);
+    studio.history_step(false);
+    assert_eq!(studio.project.tracks[0].clips.len(), 1);
+    assert_eq!(studio.project.tracks[1].clips.len(), 1);
+    assert_eq!(studio.editor_selection(), initial_selection);
+    studio.history_step(true);
+    assert_eq!(studio.project.tracks[0].clips.len(), 2);
+    assert_eq!(studio.project.tracks[1].clips.len(), 2);
+    assert_eq!(studio.editor_selection(), duplicated_selection);
+    studio.history_step(true);
+    assert_eq!(
+        studio.project.tracks[0].name,
+        format!("{original_name} editing")
+    );
+}
+
+#[test]
 fn frozen_arrangement_selection_rejects_delete_cut_and_paste_atomically() {
     let mut studio = midi_trim_studio(0);
     studio.project.tracks.truncate(1);

@@ -53,7 +53,6 @@ pub(super) struct PianoNoteId {
     pub(super) index: usize,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct PianoNoteDrag {
     pub(super) id: PianoNoteId,
     pub(super) resize: bool,
@@ -62,6 +61,7 @@ pub(super) struct PianoNoteDrag {
     pub(super) press: Pos2,
     /// Division, SNAP and scale frozen when the drag was accepted.
     pub(super) snap: EditGestureSnap<EditDivision>,
+    preview: Option<PianoEdit>,
 }
 
 /// The chosen note area on the roll's shared time axis. It is kept next to
@@ -203,6 +203,102 @@ fn notes_in_band<Id: Copy + Ord>(rects: &[(Id, Rect)], band: Rect) -> BTreeSet<I
 }
 
 impl Studio {
+    /// Finish note and velocity previews affecting this clip before another editor changes notes.
+    /// Returned clip IDs map to whether the gesture changed their duration.
+    pub(super) fn finish_piano_gestures(
+        &mut self,
+        clip_id: u64,
+    ) -> Result<BTreeMap<u64, bool>, ()> {
+        // The preview names notes by index, so it is void once they change.
+        if self.piano_lanes.preview_refused
+            && self.piano_lanes.refused_notes.iter().any(|(id, notes)| {
+                !matches!(
+                    self.piano_clip(*id).map(|clip| &clip.kind),
+                    Some(ClipKind::Midi(midi)) if midi.notes == *notes
+                )
+            })
+        {
+            self.piano_note_drag = None;
+            self.piano_lanes.cancel_gesture();
+            self.piano_lanes.preview_refused = false;
+            self.error = Some("the notes changed, so the waiting note edit was discarded.".into());
+            return Ok(BTreeMap::new());
+        }
+        let note_matches = self.piano_note_drag.as_ref().is_some_and(|drag| {
+            drag.id.clip == clip_id
+                || !drag.resize && self.piano_selection.iter().any(|id| id.clip == clip_id)
+        });
+        let lane_matches = self.piano_lanes.gesture_affects_clip(clip_id);
+        if !note_matches && !lane_matches {
+            return Ok(BTreeMap::new());
+        }
+        // Two independent previews cannot be applied atomically.
+        if note_matches && lane_matches {
+            self.refuse_piano_preview([clip_id]);
+            return Err(());
+        }
+        let active = self
+            .selected_clip_pair()
+            .map(|(_, clip)| clip.id)
+            .unwrap_or(clip_id);
+        let Some(clip) = self.piano_clip(active).cloned() else {
+            self.refuse_piano_preview([clip_id]);
+            return Err(());
+        };
+        let mut roll = self.piano_roll(&clip);
+        // The selection may have moved on since the preview was made.
+        if !roll.clip_ids().contains(&clip_id)
+            && let Some(owner) = self.piano_clip(clip_id).cloned()
+        {
+            roll = self.piano_roll(&owner);
+        }
+        let edit = if note_matches {
+            self.piano_note_drag
+                .as_ref()
+                .and_then(|drag| drag.preview.clone())
+        } else {
+            self.piano_lanes.edit_for_clip(clip_id)
+        };
+        let mut changed = BTreeMap::new();
+        if let Some(edit) = edit {
+            let mut refused = false;
+            self.apply_piano_edit_with_changes(&roll, edit, &mut changed, &mut refused);
+            if refused {
+                self.refuse_piano_preview(roll.clip_ids());
+                return Err(());
+            }
+        }
+        if note_matches {
+            self.piano_note_drag = None;
+        } else {
+            self.piano_lanes.take_edit_for_clip(clip_id);
+        }
+        self.piano_lanes.preview_refused = false;
+        self.piano_lanes.refused_notes = Vec::new();
+        Ok(changed)
+    }
+
+    /// Keep a preview the history budget refused until retry or cancel.
+    fn refuse_piano_preview(&mut self, clips: impl IntoIterator<Item = u64>) {
+        if !self.piano_lanes.preview_refused {
+            self.piano_lanes.refused_notes = clips
+                .into_iter()
+                .filter_map(|id| match &self.piano_clip(id)?.kind {
+                    ClipKind::Midi(midi) => Some((id, midi.notes.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.piano_lanes.preview_refused = true;
+        }
+    }
+
+    /// The clip that owns the held note drag, which need not be the active one.
+    fn piano_preview_owner(&self, active: u64) -> u64 {
+        self.piano_note_drag
+            .as_ref()
+            .map_or(active, |drag| drag.id.clip)
+    }
+
     fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
         let division = self.piano_quantize.division;
         let Some(reference) =
@@ -362,6 +458,9 @@ impl Studio {
     pub(super) fn sync_piano_selection(&mut self, roll: &PianoRoll) {
         let clips = roll.clip_ids();
         if self.piano_selection_clips != clips {
+            if self.piano_lanes.preview_refused {
+                return;
+            }
             self.piano_selection_clips = clips;
             self.piano_selected = None;
             self.piano_note_drag = None;
@@ -693,6 +792,30 @@ impl Studio {
     }
 
     pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        if self.piano_lanes.preview_refused {
+            let mut retry = false;
+            let mut cancel = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            ui.horizontal(|ui| {
+                ui.label("note edit not applied yet.");
+                retry = ui
+                    .button("retry")
+                    .help("RETRY", "try to apply the waiting note edit again.")
+                    .clicked();
+                cancel |= ui
+                    .button("cancel")
+                    .help("CANCEL", "discard the waiting note edit.")
+                    .clicked();
+            });
+            if cancel {
+                self.piano_note_drag = None;
+                self.piano_lanes.cancel_gesture();
+                self.piano_lanes.preview_refused = false;
+                ui.ctx().stop_dragging();
+                self.status = "note edit canceled".into();
+            } else if retry {
+                let _ = self.finish_piano_gestures(self.piano_preview_owner(clip.id));
+            }
+        }
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
         let mut scale = self.piano_scale(clip);
@@ -700,6 +823,7 @@ impl Studio {
         let mut mode = scale.mode;
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
+        let mut finish_gesture = false;
         let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
         let playhead = self.piano_playhead(&roll, clip);
         let mut groove = BTreeMap::new();
@@ -1149,7 +1273,7 @@ impl Studio {
                          let start = note.start.ticks();
                          let end = note_end(note).min(range.offset.saturating_add(range.length));
                          let Some(bounds) = rect_of(note.pitch, start, end) else { continue };
-                         let captured = self.piano_note_drag.is_some_and(|drag| drag.id == id)
+                         let captured = self.piano_note_drag.as_ref().is_some_and(|drag| drag.id == id)
                              || self.piano_lanes.drags_note_stems(id);
                          let hit_rect = bounds.intersect(grid_visible);
                          if !hit_rect.is_positive() && !captured { continue; }
@@ -1163,7 +1287,7 @@ impl Studio {
                              let stopped = response.drag_stopped_by(primary);
                              let pointer = response.interact_pointer_pos()
                                  .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-                             if response.drag_started_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
+                             if response.drag_started_by(primary) && !self.piano_lanes.preview_refused && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
                                  if !self.piano_selection.contains(&id) { self.select_note(id, false); }
                                  self.piano_selected = Some(id);
                                  let press = pos - response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1176,27 +1300,35 @@ impl Studio {
                                          stored_length: note.duration.ticks(), visible_length: end.saturating_sub(start),
                                          snap: EditGestureSnap {
                                          grid: division, enabled: self.piano_snap, px_per_quarter: px_beat,
-                                         scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W } });
+                                         scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W },
+                                         preview: None });
                                  }
                              }
-                             if let Some(pos) = pointer && (response.dragged() || stopped) {
-                                 if let Some(drag) = self.piano_note_drag.filter(|drag| drag.id == id) {
-                                     let delta = pos - drag.press;
-                                     let frozen = drag.snap;
+                             if let Some(pos) = pointer && (response.dragged() || stopped) && !self.piano_lanes.preview_refused {
+                                 if let Some((resize, press, frozen, stored_length, visible_length)) = self.piano_note_drag.as_ref()
+                                     .filter(|drag| drag.id == id)
+                                     .map(|drag| (drag.resize, drag.press, drag.snap, drag.stored_length, drag.visible_length)) {
+                                     let delta = pos - press;
                                      let raw = frozen.raw_ticks(delta.x.abs());
                                      let drag_quantum = frozen.grid.ticks();
                                      let ticks = if frozen.enabled { snap_piano_tick(raw, drag_quantum) } else { raw }
                                          * if delta.x < 0.0 { -1 } else { 1 };
-                                     if drag.resize {
-                                         if ticks != 0 {
-                                             let length = drag.visible_length.saturating_add(ticks)
+                                     if resize {
+                                         if ticks == 0 {
+                                             self.piano_note_drag.as_mut().unwrap().preview = None;
+                                         } else {
+                                             let length = visible_length.saturating_add(ticks)
                                                  .max(if frozen.enabled { drag_quantum } else { 1 });
-                                             if length != drag.stored_length || length > drag.visible_length {
+                                             if length != stored_length || length > visible_length {
                                                  let local = start.saturating_sub(range.offset);
                                                  if !self.piano_growth_conflict(id.clip, local.saturating_add(length)) {
                                                      resizing = Some((id, length));
+                                                     self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Resize(id, length));
+                                                 } else {
+                                                     self.piano_note_drag.as_mut().unwrap().preview = None;
                                                  }
-                                                 if stopped { action = Some(PianoEdit::Resize(id, length)); }
+                                             } else {
+                                                 self.piano_note_drag.as_mut().unwrap().preview = None;
                                              }
                                          }
                                      } else {
@@ -1210,15 +1342,18 @@ impl Studio {
                                              self.piano_growth_conflict(clip, end));
                                          if !conflict {
                                              moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                                             self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Positions(positions));
+                                         } else {
+                                             self.piano_note_drag.as_mut().unwrap().preview = None;
                                          }
-                                         if stopped { action = Some(PianoEdit::Positions(positions)); }
                                      }
-                                     if stopped { self.piano_note_drag = None; }
+                                     if stopped {
+                                         finish_gesture = true;
+                                     }
                                  } else if self.piano_lanes.drags_note_stems(id) {
                                     preview_velocity = self.piano_lanes.drag_note_stems(pos.y);
                                      if stopped {
-                                         action = Some(PianoEdit::Velocities(preview_velocity.iter().map(|(&id, &value)| (id, value)).collect()));
-                                         self.piano_lanes.cancel_gesture();
+                                         finish_gesture = true;
                                      }
                                  }
                              }
@@ -1237,6 +1372,15 @@ impl Studio {
                              }
                          }
                          widgets.push((id, note, bounds, range.color, end, hovered));
+                     }
+                 }
+                 if let Some(drag) = &self.piano_note_drag {
+                     match &drag.preview {
+                         Some(PianoEdit::Positions(positions)) => {
+                             moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                         }
+                         Some(PianoEdit::Resize(id, length)) => resizing = Some((*id, *length)),
+                         _ => {}
                      }
                  }
                  if let Some((id, tick, _)) = &mut timing_slot
@@ -1520,7 +1664,24 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         let origin_x = scroll_output.inner_rect.left() - scroll_output.state.offset.x + PIANO_KEY_W;
-        if let Some(edit) = self.piano_lane_area(
+        if self.piano_lanes.preview_refused {
+            let gesture = self.piano_lanes.gesture().cloned();
+            ui.add_enabled_ui(false, |ui| {
+                self.piano_lane_area(
+                    ui,
+                    clip,
+                    &roll,
+                    playhead,
+                    origin_x,
+                    px_beat,
+                    scroll_output.inner_rect,
+                    &mut finish_gesture,
+                );
+            });
+            if let Some((owner, gesture)) = gesture {
+                self.piano_lanes.set_gesture(owner, gesture);
+            }
+        } else if let Some(edit) = self.piano_lane_area(
             ui,
             clip,
             &roll,
@@ -1528,8 +1689,17 @@ impl Studio {
             origin_x,
             px_beat,
             scroll_output.inner_rect,
+            &mut finish_gesture,
         ) {
             action = Some(edit);
+        }
+        if finish_gesture
+            && let Ok(changed) = self.finish_piano_gestures(self.piano_preview_owner(clip.id))
+            && !changed.is_empty()
+        {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
         }
         if let Some(action) = action
             && self.apply_piano_edit(&roll, action)

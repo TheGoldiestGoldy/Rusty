@@ -445,6 +445,7 @@ impl Studio {
         else {
             return false;
         };
+        self.begin_structural_edit();
         let id = self.next_id;
         self.next_id += 1;
         let clip = Clip {
@@ -478,6 +479,7 @@ impl Studio {
         );
         self.status = format!("new midi clip · bar {}", bar + 1);
         self.reveal_created_midi_clip(id);
+        self.finish_structural_edit();
         true
     }
 

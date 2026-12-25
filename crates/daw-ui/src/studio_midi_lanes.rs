@@ -229,6 +229,9 @@ pub(super) struct PianoLaneState {
     draw: bool,
     /// Keyed by the clip that owns the gesture.
     gesture: Option<(u64, LaneGesture)>,
+    pub(super) preview_refused: bool,
+    /// Notes the refused preview addresses, as they were when it was refused.
+    pub(super) refused_notes: Vec<(u64, Vec<MidiNote>)>,
     cc_custom: u8,
     vel_set: u8,
     vel_random: (u8, u8),
@@ -242,6 +245,8 @@ impl Default for PianoLaneState {
             height: LANE_HEIGHT_DEFAULT,
             draw: false,
             gesture: None,
+            preview_refused: false,
+            refused_notes: Vec::new(),
             cc_custom: 74,
             vel_set: 100,
             vel_random: (60, 120),
@@ -258,10 +263,60 @@ impl PianoLaneState {
     /// A new project drops the gesture only; the lane settings stay.
     pub(super) fn reset_for_project(&mut self) {
         self.cancel_gesture();
+        self.preview_refused = false;
     }
 
     pub(super) fn cancel_gesture(&mut self) {
         self.gesture = None;
+        // Every discard passes here; do not keep a replaced project's notes.
+        self.refused_notes = Vec::new();
+    }
+
+    pub(super) fn gesture_affects_clip(&self, target: u64) -> bool {
+        self.gesture
+            .as_ref()
+            .is_some_and(|(owner, gesture)| match gesture {
+                LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                    *owner == target || preview.iter().any(|(id, _)| id.clip == target)
+                }
+                LaneGesture::Paint { preview, .. } => {
+                    *owner == target || preview.keys().any(|id| id.clip == target)
+                }
+                LaneGesture::Controller { .. } => false,
+            })
+    }
+
+    pub(super) fn edit_for_clip(&self, target: u64) -> Option<PianoEdit> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (_, gesture) = self.gesture.as_ref()?;
+        match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                Some(PianoEdit::Velocities(preview.clone()))
+            }
+            LaneGesture::Paint { preview, .. } => Some(PianoEdit::Velocities(
+                preview.iter().map(|(&id, &value)| (id, value)).collect(),
+            )),
+            LaneGesture::Controller { .. } => None,
+        }
+    }
+
+    pub(super) fn take_edit_for_clip(&mut self, target: u64) -> Option<(u64, PianoEdit)> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (clip, gesture) = self.gesture.take()?;
+        let edit = match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                PianoEdit::Velocities(preview)
+            }
+            LaneGesture::Paint { preview, .. } => {
+                PianoEdit::Velocities(preview.into_iter().collect())
+            }
+            LaneGesture::Controller { lane, .. } => PianoEdit::Controller(lane),
+        };
+        Some((clip, edit))
     }
 
     /// Velocities the gesture on this clip is previewing.
@@ -312,12 +367,10 @@ impl PianoLaneState {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub(super) fn gesture(&self) -> Option<&(u64, LaneGesture)> {
         self.gesture.as_ref()
     }
 
-    #[cfg(test)]
     pub(super) fn set_gesture(&mut self, clip_id: u64, gesture: LaneGesture) {
         self.gesture = Some((clip_id, gesture));
     }
@@ -406,6 +459,7 @@ impl Studio {
         origin_x: f32,
         px_beat: f32,
         view: Rect,
+        finish_velocity: &mut bool,
     ) -> Option<PianoEdit> {
         let ClipKind::Midi(midi) = &clip.kind else {
             return None;
@@ -713,13 +767,8 @@ impl Studio {
                         LaneGesture::Controller { .. } => {}
                     }
                 }
-                if response.drag_stopped()
-                    && let Some((id, gesture)) = self.piano_lanes.gesture.take()
-                    && id == clip.id
-                    && let Some(values) = gesture.velocity_preview()
-                    && !values.is_empty()
-                {
-                    edit = Some(PianoEdit::Velocities(values.into_iter().collect()));
+                if response.drag_stopped() && self.piano_lanes.gesture_affects_clip(clip.id) {
+                    *finish_velocity = true;
                 }
                 if response.clicked()
                     && let Some(pos) = response.interact_pointer_pos()

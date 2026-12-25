@@ -42,6 +42,12 @@
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
 
+## 25 December 2026 · STEP edits during other gestures
+
+- Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.
+- STEP edits to a clip being overdubbed are refused with a message; recording continues.
+- If an unfinished change cannot safely be separated, Rusty asks you to finish it before editing steps. It also asks you to finish a note edit before adding more when pending note history reaches its memory limit. A released piano drag that cannot be recorded yet stays on screen with retry and cancel.
+
 ## 24 December 2026 · Stretched clips keep their first beat after a rewind
 
 - Rewinding to before a time-stretched clip that has already played no longer risks a short silence at the clip's start. Rusty now gets the clip ready as the playhead approaches. Jumping straight into a stretched clip, or to just before it, can still give a short gap.

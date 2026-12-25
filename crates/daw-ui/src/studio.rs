@@ -2409,6 +2409,7 @@ impl Studio {
             self.error = Some("maximum 48 tracks and groups".into());
             return;
         }
+        self.begin_structural_edit();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.project
@@ -2418,6 +2419,7 @@ impl Studio {
         self.selected_clip = None;
         self.dirty = true;
         self.status = "audio track created • right-click its name to import a clip".into();
+        self.finish_structural_edit();
         self.restart_for_edit();
     }
 
@@ -2439,6 +2441,7 @@ impl Studio {
             ));
             return;
         }
+        self.begin_structural_edit();
         let track_id = self.next_id;
         self.next_id += 1;
         let mut track = Track::new(track_id, format!("MIDI {track_id}"), TrackKind::Midi);
@@ -2473,6 +2476,7 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.selected_clip = selected_clip;
         self.dirty = true;
+        self.finish_structural_edit();
         self.restart_for_edit();
     }
 
@@ -4247,6 +4251,7 @@ impl Studio {
         // Release can arrive in the replacement project, where a new clip
         // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
+        self.piano_lanes.preview_refused = false;
         self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
@@ -4486,6 +4491,15 @@ impl Studio {
 
     fn select_detail_tab(&mut self, tab: Detail, remember_view: bool) {
         let was_shown = self.displayed_detail();
+        if tab == Detail::DrumSequencer
+            && was_shown == Detail::Clip
+            && let DrumEntry::Ready { clip, .. } = self.drum_entry()
+        {
+            if self.finish_piano_gestures(clip).is_err() {
+                return;
+            }
+            self.finish_conflicting_note_gestures(clip);
+        }
         self.detail = tab;
         if matches!(tab, Detail::Clip | Detail::DrumSequencer)
             && let DrumEntry::Ready { clip, .. } = self.drum_entry()
@@ -4736,9 +4750,11 @@ impl Studio {
         }
         // Note IDs contain vector indices. A cut, paste or history step must
         // never change the owner of the handle under a held pointer.
-        if self.piano_note_drag.is_some() {
+        if self.piano_note_drag.is_some() || self.piano_lanes.preview_refused {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.piano_note_drag = None;
+                self.piano_lanes.cancel_gesture();
+                self.piano_lanes.preview_refused = false;
                 ctx.stop_dragging();
                 self.status = "note edit canceled".into();
             }
@@ -5381,6 +5397,10 @@ impl Studio {
         if escaped && self.piano_note_drag.take().is_some() {
             self.status = "note edit canceled".into();
         }
+        if escaped && self.piano_lanes.preview_refused {
+            self.piano_lanes.cancel_gesture();
+            self.piano_lanes.preview_refused = false;
+        }
         if escaped && self.arrange_drag.clip_drag_started() {
             self.arrange_drag.cancel_clip();
             // End egui's own drag too, or the held button re-creates the preview.
@@ -5392,9 +5412,11 @@ impl Studio {
             // its own stop handler; never leave its frozen snap behind.
             ctx.data_mut(clear_tempo_drag_freeze);
             self.arrange_drag.cancel_clip();
-            self.piano_lanes.cancel_gesture();
+            if !self.piano_lanes.preview_refused {
+                self.piano_lanes.cancel_gesture();
+                self.piano_note_drag = None;
+            }
             self.piano_rubber = None;
-            self.piano_note_drag = None;
         }
         // A waiting sample must land after the final drag value, before
         // save completion checks the document revision.
