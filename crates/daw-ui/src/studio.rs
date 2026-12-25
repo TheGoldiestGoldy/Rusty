@@ -178,6 +178,10 @@ mod backup_tests;
 #[path = "studio_first_song_tests.rs"]
 mod first_song_tests;
 
+#[cfg(test)]
+#[path = "studio_recovery_tests.rs"]
+mod recovery_tests;
+
 #[path = "studio_audio_health.rs"]
 mod studio_audio_health;
 use studio_audio_health::*;
