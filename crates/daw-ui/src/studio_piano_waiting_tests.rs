@@ -303,6 +303,18 @@ fn retry_is_not_blocked_by_a_frozen_clip_it_does_not_change() {
 }
 
 #[test]
+fn retry_is_not_blocked_by_a_selected_note_in_an_unrelated_recording() {
+    let mut studio = studio_with_open_clips();
+    refuse_velocity(&mut studio, FIRST, 33);
+    make_session_capture(&mut studio, SECOND.clip);
+    studio.piano_selection = BTreeSet::from([SECOND]);
+    let result = studio.finish_piano_gestures(FIRST.clip);
+    assert!(result.is_ok(), "{:?}", studio.error);
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 33);
+    assert_eq!(studio.piano_selection, BTreeSet::from([SECOND]));
+}
+
+#[test]
 fn retry_keeps_waiting_while_the_edited_track_is_frozen() {
     let (mut studio, clip, _ctx) = phrase_studio();
     let id = PianoNoteId { clip, index: 0 };

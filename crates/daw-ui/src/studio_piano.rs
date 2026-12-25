@@ -514,7 +514,9 @@ impl Studio {
     }
 
     pub(super) fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
-        self.piano_selection_has_captured()
+        // A retry writes only the clips in its roll; whatever has been selected
+        // since, such as a recording, is not part of it.
+        (!self.piano_lanes.preview_refused && self.piano_selection_has_captured())
             || self
                 .piano_clip(roll.active)
                 .is_some_and(|clip| clip.session_capture.is_some())
