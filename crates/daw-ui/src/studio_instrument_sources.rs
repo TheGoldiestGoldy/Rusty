@@ -420,3 +420,7 @@ impl InstrumentSources<'_> {
 #[cfg(test)]
 #[path = "studio_instrument_source_isolation_tests.rs"]
 mod instrument_source_isolation_tests;
+
+#[cfg(test)]
+#[path = "studio_instrument_handles_tests.rs"]
+mod instrument_handles_tests;
