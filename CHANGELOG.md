@@ -42,6 +42,11 @@
 
 - With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
 
+## 25 December 2026 · Waiting and rejected piano edits
+
+- Dragging a note so its clip would grow over a trimmed note says why nothing moved.
+- Retrying a waiting note edit works while another clip is open, and waits until every clip it changes is selected again.
+
 ## 25 December 2026 · STEP edits during other gestures
 
 - Starting a STEP edit finishes a conflicting piano-note gesture first, so each edit can be undone separately. Unrelated edits remain pending.

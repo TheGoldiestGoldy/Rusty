@@ -3,6 +3,9 @@
 
 use super::*;
 
+pub(super) const TRIMMED_NOTE_ERROR: &str =
+    "edit would reveal a trimmed note. extend the clip first.";
+
 pub(super) const PIANO_GRIDS: [PianoGrid; 4] = [
     PianoGrid::Quarter,
     PianoGrid::Eighth,
@@ -525,8 +528,7 @@ impl Studio {
                 end = end.max(span.end.saturating_sub(roll.clip_offset(id)));
             }
             if precision_edit && self.piano_growth_conflict(id, end) {
-                self.error =
-                    Some("edit would reveal a trimmed note. extend the clip first.".into());
+                self.error = Some(TRIMMED_NOTE_ERROR.into());
                 return false;
             }
             durations.insert(id, end);

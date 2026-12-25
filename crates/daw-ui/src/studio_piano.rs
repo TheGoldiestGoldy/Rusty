@@ -252,6 +252,20 @@ impl Studio {
         {
             roll = self.piano_roll(&owner);
         }
+        // Applying to only some of its clips would silently drop the rest.
+        if self.piano_lanes.preview_refused {
+            let open = roll.clip_ids();
+            if !self
+                .piano_lanes
+                .refused_notes
+                .iter()
+                .all(|(id, _)| open.contains(id))
+            {
+                self.error =
+                    Some("select the same clips again to apply the waiting note edit.".into());
+                return Err(());
+            }
+        }
         let edit = if note_matches {
             self.piano_note_drag
                 .as_ref()
@@ -292,11 +306,14 @@ impl Studio {
         }
     }
 
-    /// The clip that owns the held note drag, which need not be the active one.
+    /// The clip that owns the held or waiting preview, which need not be the
+    /// active one.
     fn piano_preview_owner(&self, active: u64) -> u64 {
         self.piano_note_drag
             .as_ref()
-            .map_or(active, |drag| drag.id.clip)
+            .map(|drag| drag.id.clip)
+            .or_else(|| self.piano_lanes.gesture().map(|&(owner, _)| owner))
+            .unwrap_or(active)
     }
 
     fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
@@ -1326,6 +1343,9 @@ impl Studio {
                                                      self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Resize(id, length));
                                                  } else {
                                                      self.piano_note_drag.as_mut().unwrap().preview = None;
+                                                     if stopped {
+                                                         self.error = Some(TRIMMED_NOTE_ERROR.into());
+                                                     }
                                                  }
                                              } else {
                                                  self.piano_note_drag.as_mut().unwrap().preview = None;
@@ -1345,6 +1365,9 @@ impl Studio {
                                              self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Positions(positions));
                                          } else {
                                              self.piano_note_drag.as_mut().unwrap().preview = None;
+                                             if stopped {
+                                                 self.error = Some(TRIMMED_NOTE_ERROR.into());
+                                             }
                                          }
                                      }
                                      if stopped {
