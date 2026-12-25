@@ -333,6 +333,9 @@ use studio_audio_editor_state::AudioEditorState;
 mod studio_warp_markers;
 use studio_warp_markers::*;
 
+#[path = "studio_plugin_catalog.rs"]
+mod studio_plugin_catalog;
+
 #[path = "studio_plugin_discovery.rs"]
 mod studio_plugin_discovery;
 use studio_plugin_discovery::*;
