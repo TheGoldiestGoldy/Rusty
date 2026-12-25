@@ -385,7 +385,8 @@ fn releasing_a_drag_on_a_second_open_clip_applies_it() {
         other.clips[0].id = 91;
         other.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(62, 1440, 480)]));
         studio.project.tracks.push(other);
-        studio.arrangement_selection = vec![clip, 91];
+        // Both clips open only when the active clip is the last one selected.
+        studio.arrangement_selection = vec![91, clip];
         studio.history = ProjectHistory::new(&studio.project);
         prime_editor(&mut studio, &ctx);
         let id = PianoNoteId { clip: 91, index: 0 };
