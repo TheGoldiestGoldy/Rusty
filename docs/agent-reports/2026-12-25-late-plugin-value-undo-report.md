@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-12-25 / undo and a late plug-in value
 
 > **Status:** Implemented and tested with the test plug-in. Not tried in the running app.
-> **Workspace:** `/home/johnny/Projects/Rusty-wt/knob-flake`, branch `claude/flaky-knob-undo`
+> **Workspace:** the `knob-flake` worktree of this repository, branch `claude/flaky-knob-undo`
 > **Agent and date:** Claude writer, 25 December 2026
 
 ## 1. What I implemented

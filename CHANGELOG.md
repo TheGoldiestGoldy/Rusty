@@ -35,7 +35,7 @@
 
 ## 25 December 2026 · Undo after turning a plug-in knob while stopped
 
-- With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Undo now takes back the edit, and the knob keeps its value.
+- With playback stopped, turning a plug-in knob and then pressing Undo could take back an older value of that plug-in instead of your last edit, and lose the knob turn. It depended on how busy the computer was. Rusty now skips the extra plug-in state capture when playback is stopped, unless the plug-in has announced a state change. This fixes the tested late-value Undo case; other delayed-value cases remain under investigation.
 
 ## 24 December 2026 · Stretched clips keep their first beat after a rewind
 
