@@ -14,7 +14,6 @@ use daw_engine::{
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
@@ -388,6 +387,19 @@ fn timeline_attached_rack_processing_and_live_meter_replacement_are_allocation_f
     assert!(checksum.is_finite() && checksum != 0.0);
 }
 
+/// CPU time this thread has used. A cost limit measured by the wall clock also
+/// counts the time other programs held the processor.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid `timespec` for the call to fill in.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(status, 0);
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 #[test]
 fn timeline_ramp_processing_cost_stays_within_realtime_budget() {
     let timeline =
@@ -403,7 +415,7 @@ fn timeline_ramp_processing_cost_stays_within_realtime_budget() {
     for sample in &mut samples {
         let mut rack = EffectRack::prepare_with_tempo(&effects, RATE, opening_tempo());
         rack.set_modulation_timeline(Arc::clone(&timeline));
-        let start = Instant::now();
+        let start = thread_cpu_time();
         let mut checksum = 0.0_f32;
         for frame in 0..48_000usize {
             if frame % 128 == 0 {
@@ -416,7 +428,7 @@ fn timeline_ramp_processing_cost_stays_within_realtime_budget() {
             checksum += output.left + output.right;
         }
         black_box(checksum);
-        *sample = start.elapsed().as_nanos() as f64 / 48_000.0;
+        *sample = (thread_cpu_time() - start).as_nanos() as f64 / 48_000.0;
     }
     samples.sort_by(f64::total_cmp);
     let median = samples[2];
