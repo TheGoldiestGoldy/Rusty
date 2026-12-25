@@ -76,7 +76,10 @@ fn a_render_that_ends_without_an_answer_fails_and_is_cleared() {
         "plug-in render failed; original clips untouched"
     );
     studio.plugin_render_start();
-    assert_ne!(studio.status, "a plugin render is already running");
+    assert_eq!(
+        studio.error.as_deref(),
+        Some("select a native linux clap, vst2 or vst3 plugin first")
+    );
 }
 
 #[test]
