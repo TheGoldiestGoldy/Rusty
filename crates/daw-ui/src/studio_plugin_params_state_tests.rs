@@ -46,11 +46,11 @@ fn a_new_project_forgets_which_parameter_moved_last() {
 #[test]
 fn a_new_project_keeps_the_automated_filter_and_the_load_attempts() {
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.param_automated_only = true;
-    studio.plugin_autoload = true;
-    studio.plugin_autoload_tried.insert((1, 0));
+    studio.plugin_params.automated_only = true;
+    studio.plugin_params.autoload = true;
+    studio.plugin_params.autoload_tried.insert((1, 0));
     assert!(studio.install_project_at(None, two_inserts(), HashMap::new(), Vec::new()));
-    assert!(studio.param_automated_only);
-    assert!(studio.plugin_autoload);
-    assert!(studio.plugin_autoload_tried.contains(&(1, 0)));
+    assert!(studio.plugin_params.automated_only);
+    assert!(studio.plugin_params.autoload);
+    assert!(studio.plugin_params.autoload_tried.contains(&(1, 0)));
 }

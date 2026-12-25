@@ -367,7 +367,7 @@ fn plugin_card_lists_and_filters_parameters_headless() {
         );
         studio.selected_track = Some(track);
         let uid = studio.param_search_uid(track, 0).unwrap();
-        studio.param_search.insert(
+        studio.plugin_params.search.insert(
             (track, uid),
             ParamSearch {
                 text: "foll".into(),
