@@ -7,13 +7,13 @@ use super::*;
 /// One recursive checksum search. The cancel flag stops a long scan promptly.
 /// The searched file is identified by path, never by list position, so a Skip
 /// or Locate on another row cannot redirect the finished search.
-pub(super) struct MediaSearchJob {
-    pub(super) missing: PathBuf,
-    pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(super) rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
+struct MediaSearchJob {
+    missing: PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
 }
 
-pub(super) enum MissingAction {
+enum MissingAction {
     Search(PathBuf),
     CancelSearch,
     Locate(PathBuf),
@@ -21,16 +21,47 @@ pub(super) enum MissingAction {
     Relink(PathBuf, PathBuf),
 }
 
-impl Studio {
-    pub(super) fn missing_media_window(&mut self, ctx: &egui::Context) {
-        self.poll_media_search(ctx);
-        if !self.show_missing_media || self.missing_media.is_empty() {
-            return;
-        }
-        let mut open = true;
+/// The files the open project could not load, and the search for them.
+#[derive(Default)]
+pub(super) struct MissingMediaState {
+    /// Files that failed to decode on open. Their references stay untouched
+    /// until the user relinks a checksum-verified candidate or skips them.
+    files: Vec<crate::project_media::MissingMedia>,
+    open: bool,
+    /// A recursive search for one missing file, on a worker thread.
+    search_job: Option<MediaSearchJob>,
+    /// Verified candidates offered after a search (missing path, candidate).
+    results: Vec<(PathBuf, PathBuf)>,
+}
+
+impl MissingMediaState {
+    /// Take the list of a newly installed project. The outgoing search and its
+    /// matches are dropped, so an old result cannot reach the new project.
+    pub(super) fn load(&mut self, files: Vec<crate::project_media::MissingMedia>) {
+        self.files = files;
+        self.open = !self.files.is_empty();
+        self.search_job = None;
+        self.results.clear();
+    }
+
+    pub(super) fn files(&self) -> &[crate::project_media::MissingMedia] {
+        &self.files
+    }
+
+    /// Whether the window was asked for and not yet closed.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn find(&self, missing: &Path) -> Option<&crate::project_media::MissingMedia> {
+        self.files.iter().find(|entry| entry.path == missing)
+    }
+
+    /// Draw the window and report what the user asked for.
+    fn window(&self, ctx: &egui::Context, open: &mut bool) -> Option<MissingAction> {
         let mut action = None;
         eg_window("missing media")
-            .open(&mut open)
+            .open(open)
             .collapsible(false)
             .resizable(true)
             .default_width(640.0)
@@ -45,7 +76,7 @@ impl Studio {
                 );
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for missing in &self.missing_media {
+                    for missing in &self.files {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(missing.path.display().to_string())
@@ -95,7 +126,7 @@ impl Studio {
                         ui.add_space(2.0);
                     }
                 });
-                if let Some(job) = &self.media_search_job {
+                if let Some(job) = &self.search_job {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(
@@ -114,14 +145,14 @@ impl Studio {
                         }
                     });
                 }
-                if !self.media_search_results.is_empty() {
+                if !self.results.is_empty() {
                     ui.separator();
                     ui.label(
                         egui::RichText::new("matches")
                             .font(eg_mono(10.0))
                             .color(EG_EMBER),
                     );
-                    let results = self.media_search_results.clone();
+                    let results = self.results.clone();
                     for (missing, path) in results {
                         if ui.button(path.display().to_string()).clicked() {
                             action = Some(MissingAction::Relink(missing, path));
@@ -129,7 +160,7 @@ impl Studio {
                     }
                 }
                 if self
-                    .missing_media
+                    .files
                     .iter()
                     .all(|missing| missing.expected.is_none())
                 {
@@ -143,10 +174,121 @@ impl Studio {
                     );
                 }
             });
+        action
+    }
+
+    /// Search `root` for `expected` on a worker thread, replacing any search.
+    /// Returns why the worker could not start.
+    fn start_search(
+        &mut self,
+        missing: PathBuf,
+        expected: crate::project_media::MediaAsset,
+        root: PathBuf,
+    ) -> Option<String> {
+        self.cancel_search();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("rusty-media-search".into())
+            .spawn(move || {
+                let result = crate::project_media::find_matches(&root, &expected, || {
+                    worker_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                });
+                let _ = tx.send(result);
+            });
+        self.search_job = Some(MediaSearchJob {
+            missing,
+            cancel,
+            rx,
+        });
+        started
+            .err()
+            .map(|error| format!("start media search: {error}"))
+    }
+
+    /// Collect a finished search. A single verified match is returned as
+    /// (missing path, candidate) for the caller to relink.
+    fn poll_search(
+        &mut self,
+        ctx: &egui::Context,
+        status: &mut String,
+        error: &mut Option<String>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let job = self.search_job.as_ref()?;
+        match job.rx.try_recv() {
+            Ok(Ok(matches)) => {
+                let missing = job.missing.clone();
+                self.search_job = None;
+                if self.find(&missing).is_none() {
+                    *status = "the missing list changed. search discarded.".into();
+                    return None;
+                }
+                match matches.as_slice() {
+                    [] => {
+                        *error = Some("no verified match in that folder.".into());
+                    }
+                    [path] => return Some((missing, path.clone())),
+                    _ => {
+                        self.results = matches
+                            .into_iter()
+                            .map(|path| (missing.clone(), path))
+                            .collect();
+                        *status = "several matches. choose one.".into();
+                    }
+                }
+            }
+            Ok(Err(failed)) => {
+                self.search_job = None;
+                *error = Some(failed);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.search_job = None;
+                *error = Some("the media search stopped unexpectedly.".into());
+            }
+        }
+        None
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(job) = self.search_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.cancel_search();
+    }
+
+    /// Take one file off the list. Offered matches are cleared, and the window
+    /// closes with the last file.
+    fn remove(&mut self, missing: &Path) -> Option<crate::project_media::MissingMedia> {
+        let index = self.files.iter().position(|entry| entry.path == missing)?;
+        let removed = self.files.remove(index);
+        self.results.clear();
+        if self.files.is_empty() {
+            self.close();
+        }
+        Some(removed)
+    }
+}
+
+impl Studio {
+    pub(super) fn missing_media_window(&mut self, ctx: &egui::Context) {
+        self.poll_media_search(ctx);
+        if !self.missing_media.is_open() || self.missing_media.files().is_empty() {
+            return;
+        }
+        let mut open = true;
+        let action = self.missing_media.window(ctx, &mut open);
         match action {
             Some(MissingAction::Search(missing)) => self.search_missing_media(missing),
             Some(MissingAction::CancelSearch) => {
-                self.cancel_media_search();
+                self.missing_media.cancel_search();
                 self.status = "media search cancelled".into();
             }
             Some(MissingAction::Locate(missing)) => {
@@ -159,8 +301,7 @@ impl Studio {
             None => {}
         }
         if !open {
-            self.show_missing_media = false;
-            self.cancel_media_search();
+            self.missing_media.close();
         }
     }
 
@@ -178,8 +319,7 @@ impl Studio {
     ) -> Option<crate::project_media::MediaAsset> {
         let expected = self
             .missing_media
-            .iter()
-            .find(|entry| entry.path == missing)
+            .find(missing)
             .and_then(|entry| entry.expected.clone());
         if expected.is_none() {
             self.error = Some("no checksum recorded. skip and reimport this file.".into());
@@ -191,104 +331,36 @@ impl Studio {
         let Some(expected) = self.missing_media_checksum(&missing) else {
             return;
         };
-        self.cancel_media_search();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_cancel = std::sync::Arc::clone(&cancel);
-        let searched = root.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("rusty-media-search".into())
-            .spawn(move || {
-                let result = crate::project_media::find_matches(&searched, &expected, || {
-                    worker_cancel.load(std::sync::atomic::Ordering::Relaxed)
-                });
-                let _ = tx.send(result);
-            })
-            .map_err(|error| {
-                self.error = Some(format!("start media search: {error}"));
-            })
-            .ok();
-        self.media_search_job = Some(MediaSearchJob {
-            missing,
-            cancel,
-            rx,
-        });
-        self.status = format!("searching {}…", root.display());
+        let searching = format!("searching {}…", root.display());
+        if let Some(error) = self.missing_media.start_search(missing, expected, root) {
+            self.error = Some(error);
+        }
+        self.status = searching;
     }
 
     fn poll_media_search(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.media_search_job else {
-            return;
-        };
-        match job.rx.try_recv() {
-            Ok(Ok(matches)) => {
-                let missing = job.missing.clone();
-                self.media_search_job = None;
-                if !self.missing_media.iter().any(|entry| entry.path == missing) {
-                    self.status = "the missing list changed. search discarded.".into();
-                    return;
-                }
-                match matches.as_slice() {
-                    [] => {
-                        self.error = Some("no verified match in that folder.".into());
-                    }
-                    [path] => self.relink_missing_media(&missing, path.clone()),
-                    _ => {
-                        self.media_search_results = matches
-                            .into_iter()
-                            .map(|path| (missing.clone(), path))
-                            .collect();
-                        self.status = "several matches. choose one.".into();
-                    }
-                }
-            }
-            Ok(Err(error)) => {
-                self.media_search_job = None;
-                self.error = Some(error);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.media_search_job = None;
-                self.error = Some("the media search stopped unexpectedly.".into());
-            }
-        }
-    }
-
-    fn cancel_media_search(&mut self) {
-        if let Some(job) = self.media_search_job.take() {
-            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let found = self
+            .missing_media
+            .poll_search(ctx, &mut self.status, &mut self.error);
+        if let Some((missing, path)) = found {
+            self.relink_missing_media(&missing, path);
         }
     }
 
     fn skip_missing_media(&mut self, missing: &Path) {
-        let Some(index) = self
-            .missing_media
-            .iter()
-            .position(|entry| entry.path == missing)
-        else {
+        let Some(missing) = self.missing_media.remove(missing) else {
             return;
         };
-        let missing = self.missing_media.remove(index);
-        self.media_search_results.clear();
         self.status = format!("skipped {}", missing.path.display());
-        if self.missing_media.is_empty() {
-            self.show_missing_media = false;
-            self.cancel_media_search();
+        if self.missing_media.files().is_empty() {
             self.error = None;
         }
     }
 
     pub(super) fn relink_missing_media(&mut self, missing: &Path, candidate: PathBuf) {
-        let Some(index) = self
-            .missing_media
-            .iter()
-            .position(|entry| entry.path == missing)
-        else {
+        let Some(missing) = self.missing_media.find(missing).cloned() else {
             return;
         };
-        let missing = self.missing_media[index].clone();
         let Some(expected) = missing.expected.as_ref() else {
             self.error = Some("no checksum recorded. skip and reimport this file.".into());
             return;
@@ -328,14 +400,11 @@ impl Studio {
             self.error = Some("the project no longer references this file.".into());
             return;
         }
-        self.missing_media.remove(index);
-        self.media_search_results.clear();
+        self.missing_media.remove(&missing.path);
         self.dirty = true;
         self.fx_rebuild_pending = true;
         self.status = format!("relinked {}", candidate.display());
-        if self.missing_media.is_empty() {
-            self.show_missing_media = false;
-            self.cancel_media_search();
+        if self.missing_media.files().is_empty() {
             self.error = None;
         }
     }
@@ -431,22 +500,23 @@ mod missing_media_tests {
         // A finished search waiting to be polled, and matches from before it.
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(vec![candidate.clone()])).unwrap();
-        studio.media_search_job = Some(MediaSearchJob {
+        studio.missing_media.search_job = Some(MediaSearchJob {
             missing: source.clone(),
             cancel: Default::default(),
             rx,
         });
-        studio.media_search_results = vec![(source.clone(), candidate.clone())];
+        studio.missing_media.results = vec![(source.clone(), candidate.clone())];
 
         assert!(studio.install_project_at(None, project, HashMap::new(), vec![missing]));
-        assert!(studio.media_search_results.is_empty());
+        assert!(studio.missing_media.results.is_empty());
         studio.poll_media_search(&egui::Context::default());
 
         assert!(matches!(
             &studio.project.tracks[0].clips[0].kind,
             ClipKind::Audio(audio) if audio.source == source
         ));
-        assert_eq!(studio.missing_media.len(), 1);
+        assert_eq!(studio.missing_media.files().len(), 1);
+        assert!(studio.missing_media.search_job.is_none());
         assert!(!studio.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }

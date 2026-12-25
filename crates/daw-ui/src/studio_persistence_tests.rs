@@ -238,7 +238,7 @@ fn collect_all_and_save_copies_media_and_matches_export_after_reopen() {
     let mut reopened = Studio::with_sample_rate(48_000);
     reopened.load_project_path(project_file.clone());
     assert!(reopened.error.is_none(), "{:?}", reopened.error);
-    assert!(reopened.missing_media.is_empty());
+    assert!(reopened.missing_media.files().is_empty());
     let after = dir.join("after.wav");
     let graph = reopened.compiled_graph_with_live(false).unwrap();
     render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000).unwrap();
@@ -349,8 +349,8 @@ fn missing_external_media_relinks_by_hash_or_skips_silently() {
     std::fs::rename(&source, &renamed).unwrap();
     let mut reopened = Studio::with_sample_rate(48_000);
     reopened.load_project_path(project_file.clone());
-    assert_eq!(reopened.missing_media.len(), 1);
-    assert!(reopened.missing_media[0].expected.is_some());
+    assert_eq!(reopened.missing_media.files().len(), 1);
+    assert!(reopened.missing_media.files()[0].expected.is_some());
 
     // Skip keeps the reference and renders silence instead of failing.
     let skipped = dir.join("skipped.wav");
@@ -375,7 +375,7 @@ fn missing_external_media_relinks_by_hash_or_skips_silently() {
 
     reopened.relink_missing_media(&source, renamed.clone());
     assert!(reopened.error.is_none(), "{:?}", reopened.error);
-    assert!(reopened.missing_media.is_empty());
+    assert!(reopened.missing_media.files().is_empty());
     assert!(matches!(
         &reopened.project.tracks[0].clips[0].kind,
         ClipKind::Audio(audio) if audio.source == renamed

@@ -828,7 +828,7 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
         || studio.new_project_prompt.is_some()
         || studio.show_sessions
         || studio.recover_list.is_some()
-        || studio.show_missing_media
+        || studio.missing_media.is_open()
         || studio.track_rename.is_some()
         || studio.marker_rename.is_some()
     {

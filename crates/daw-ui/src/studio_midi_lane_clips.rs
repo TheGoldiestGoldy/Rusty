@@ -587,7 +587,7 @@ impl Studio {
             || self.template_ui.is_some()
             || self.show_sessions
             || self.recover_list.is_some()
-            || self.show_missing_media
+            || self.missing_media.is_open()
             || self.track_rename.is_some()
             || self.marker_rename.is_some()
             || self.computer_key_remap.is_some()

@@ -3693,7 +3693,7 @@ fn single_track_queued_second_take_keeps_both_dry_takes_through_reopen() {
     let mut reopened = Studio::with_sample_rate(rate);
     assert!(reopened.load_project_path(saved), "{:?}", reopened.error);
     assert!(reopened.error.is_none(), "{:?}", reopened.error);
-    assert!(reopened.missing_media.is_empty());
+    assert!(reopened.missing_media.files().is_empty());
     assert_exported_takes(&mut reopened, &both, "after reopen");
 
     // Nothing after publication rewrote either recording.
