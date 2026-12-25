@@ -14,11 +14,13 @@ A first version primed twice, once for the seam and once for the main ring. On a
 
 **Review of 3eb61d8.** Two findings, both reproduced by a failing test first. (1) The waiting seek took the prepared loop entry, so a loop wrap during the wait gave 320 silent frames. When a wrap falls inside the wait, looped clips now keep that entry, and the limit moves once to 100 ms after the wrap. (2) Takes and Session launches do not use the command queue, so they saw the old position and a take was rejected. The seek now happens before either is admitted, and before the Session trace stop, which had the same problem. The test stopped at the take, so the launch and trace-stop checks were not seen failing.
 
+**Recheck of d5b241b.** A loop that wrapped exactly at the end of a callback was missed, because the next callback already stood at the loop start. Two aligned tests failed first, with 1,152 silent frames for a seek already waiting and 1,280 for one arriving in that callback. A wrap that has not been rendered yet now counts as a coming wrap.
+
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Engine | `crates/daw-engine/src/engine.rs`, `graph.rs` | Held seek | Working in tests |
 | Voice | `graph/warped_clip.rs`, new `graph/warped_clip/seek.rs` | Seek seam, continuation, hand-back to the loop | Working in tests |
-| Tests | `tests/rt_no_alloc/warp_seek.rs`, `seek.rs` | Six tests | Passing |
+| Tests | `tests/rt_no_alloc/warp_seek.rs`, `seek.rs` | Eight tests | Passing |
 | Docs | `CHANGELOG.md`, `docs/KNOWN_LIMITATIONS.md` | Updated | Done |
 
 ## 2. Current state and real screenshots
@@ -38,7 +40,7 @@ A temporary probe (release build, real-time pacing, 128-frame blocks, four seeks
 | --- | --- | --- |
 | Rust format, source layout | `cargo fmt --all`, `scripts/check-source-layout.py` | Passed |
 | Engine unit tests | `cargo test -p daw-engine --release --locked --lib` | 647 passed, 0 failed, 11 ignored |
-| Callback allocation | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 97 passed, 0 failed, 1 ignored |
+| Callback allocation | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 0 failed, 1 ignored |
 | Transport and sequencer | the same with `loop_seam`, `sequencer`, `transport_boundaries`, `midi_fx_lifecycle`, `block_ramps` | 38 passed, 0 failed |
 | Clippy | `cargo clippy -p daw-engine --all-targets --locked -- -D warnings` | Passed |
 | Test conditions | Run with `rusty-cargo`, not `test-local.py` | Sound devices were not hidden from these tests |
@@ -60,7 +62,7 @@ P1: run the `daw-ui` tests; `studio_streaming_tests.rs` and `studio_recorder_tes
 
 ## 6. Git state and deliverables
 
-Branch `claude/stretch-seek-gap`; the draft PR shows the commit and files. No artifacts. The storage guard passed before and after each build, last at 66.91 GB of 70 GB, in the shared target. The diff was read for private details.
+Branch `claude/stretch-seek-gap`; the draft PR shows the commit and files. No artifacts. The storage guard passed before and after each build, last at 66.94 GB of 70 GB, in the shared target. The diff was read for private details.
 
 ## 7. Next-agent handoff
 

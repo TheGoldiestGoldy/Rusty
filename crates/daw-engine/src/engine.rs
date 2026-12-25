@@ -1693,13 +1693,17 @@ impl RenderEngine {
             && self.fading.is_none()
             && self.engine_frame < held.deadline;
         // The old position keeps playing, so its loop may wrap during the wait.
-        let to_wrap = self
-            .loop_range
-            .and_then(|(_, end)| end.checked_sub(self.project_frame))
-            .filter(|&left| {
-                let callback = frames.max(self.largest_callback as u64);
-                left > 0 && left <= held.deadline.saturating_sub(self.engine_frame) + callback
-            });
+        // A wrap at the end of the last callback has not been rendered yet, and
+        // the clips still need their loop entry for it.
+        let callback = frames.max(self.largest_callback as u64);
+        let wait = held.deadline.saturating_sub(self.engine_frame) + callback;
+        let to_wrap = if self.wrap_pending {
+            Some(0)
+        } else {
+            self.loop_range
+                .and_then(|(_, end)| end.checked_sub(self.project_frame))
+                .filter(|&left| left > 0 && left <= wait)
+        };
         if !may_wait
             || self
                 .graph

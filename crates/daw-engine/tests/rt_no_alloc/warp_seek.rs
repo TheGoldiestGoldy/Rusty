@@ -144,6 +144,25 @@ fn a_waiting_seek_is_bounded_and_keeps_command_order() {
 /// loop wraps while the seek waits, and both have to be seamless.
 #[test]
 fn a_loop_wrap_while_a_seek_waits_leaves_no_gap() {
+    seek_near_a_loop_wrap(32_000, 39_040);
+}
+
+/// The same with the loop end exactly on a callback boundary. The next callback
+/// then starts at the loop start, before the clip has jumped there.
+#[test]
+fn a_loop_wrap_on_a_callback_boundary_leaves_no_gap() {
+    seek_near_a_loop_wrap(39_872 - 61 * 128, 39_872);
+}
+
+/// The seek arrives only after such a wrap.
+#[test]
+fn a_seek_arriving_right_after_an_aligned_loop_wrap_leaves_no_gap() {
+    seek_near_a_loop_wrap(39_872 - 61 * 128, 10_000);
+}
+
+/// Plays a 10,000 to 40,000 loop from `from` and seeks to 20,000 when a
+/// callback has ended at `seek_at`.
+fn seek_near_a_loop_wrap(from: u64, seek_at: u64) {
     let voice = voice(0);
     let underruns = voice.underrun_counter();
     let (mut controller, mut engine) = engine_with(vec![voice]);
@@ -160,10 +179,14 @@ fn a_loop_wrap_while_a_seek_waits_leaves_no_gap() {
             enabled: true,
         })
         .unwrap();
-    controller.seek_arrangement(32_000, 1).unwrap();
+    controller.seek_arrangement(from, 1).unwrap();
     play(&mut engine, 500);
     controller.immediate(EngineCommand::Play).unwrap();
-    while play(&mut engine, 10) < 39_000 {}
+    let mut blocks = 0;
+    while play(&mut engine, 10) != seek_at {
+        blocks += 1;
+        assert!(blocks < 100, "never reached {seek_at}");
+    }
     let before = underruns.load(Ordering::Relaxed);
 
     controller.seek_arrangement(20_000, 2).unwrap();
