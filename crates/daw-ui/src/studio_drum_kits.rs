@@ -4,7 +4,7 @@
 
 use super::*;
 use daw_core::content::{ContentLibrary, KitDef};
-use daw_engine::drum_mix::{kit_gains, mix_kit};
+use daw_engine::drum_mix::{mix_kit, mixed_gain};
 use daw_engine::drum_synth::{FactoryKit, factory_kit_summary, factory_kits, factory_voice_is_hat};
 
 /// One line of the kit menu.
@@ -87,9 +87,10 @@ pub(super) fn default_drum_rack() -> DrumRackState {
 }
 
 /// The volume a pad's reset returns to: its place in the kit's mix, or unity
-/// for a sound that belongs to no kit.
-pub(super) fn pad_reset_gain(pads: &[DrumPad], slot: usize) -> f32 {
-    kit_gains(pads).get(slot).copied().flatten().unwrap_or(1.0)
+/// for a sound that belongs to no kit. Layers keep the place of the sound
+/// they were added to.
+pub(super) fn pad_reset_gain(pad: &DrumPad) -> f32 {
+    pad.sample.as_ref().and_then(mixed_gain).unwrap_or(1.0)
 }
 
 /// Put another sound on a pad, or none. A pad that still has its place in the
@@ -100,11 +101,10 @@ pub(super) fn replace_pad_sound(
     slot: usize,
     sample: Option<SampleRef>,
 ) {
-    let before = editable_bank(rack, bank);
     let Some(pad) = rack.pad_mut(bank, slot) else {
         return;
     };
-    let still_mixed = pad.gain == pad_reset_gain(&before, slot);
+    let still_mixed = pad.gain == pad_reset_gain(pad);
     pad.sample = sample;
     pad.layers = None;
     pad.region = None;
@@ -112,10 +112,7 @@ pub(super) fn replace_pad_sound(
     pad.fade_out_ms = 0;
     pad.reversed = false;
     if still_mixed {
-        let gain = pad_reset_gain(&editable_bank(rack, bank), slot);
-        if let Some(pad) = rack.pad_mut(bank, slot) {
-            pad.gain = gain;
-        }
+        pad.gain = pad_reset_gain(pad);
     }
     if bank == DrumBank::A {
         rack.kit = None;

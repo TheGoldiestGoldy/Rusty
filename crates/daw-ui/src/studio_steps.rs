@@ -1188,8 +1188,9 @@ impl Studio {
             eg_heading(ui, "STEP SEQUENCER", eg_display(13.0), EG_PHOSPHOR);
             ui.add_enabled_ui(!editing, |ui| {
                 let pads = editable_bank(&rack, bank);
-                kit_choice = drum_kit_picker(ui, ("step-kit", track_id), &rack, bank, &pads,
-                    self.factory.library.as_deref());
+                let free = !self.audio_take_active();
+                kit_choice = ui.add_enabled_ui(free, |ui| drum_kit_picker(ui, ("step-kit", track_id),
+                    &rack, bank, &pads, self.factory.library.as_deref())).inner;
                 bank_picked = drum_bank_picker(ui, ("step-bank", track_id), &mut bank);
                 count_picked = self.step_ui.lanes.picker(ui);
             });
@@ -1343,7 +1344,7 @@ impl Studio {
                             Vec2::splat(row_h),
                         )),
                 );
-                let reset = || pad_reset_gain(&bank_pads, slot);
+                let reset = || pad_reset_gain(&bank_pads[slot]);
                 step_pad_gain_knob(&mut knob_ui, name, &mut gain, reset, row_h - 6.0);
                 if gain != initial_gain {
                     pad_gain_change = Some((slot, gain));

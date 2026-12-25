@@ -3291,7 +3291,7 @@ impl Studio {
         sfz: &str,
         name: &str,
     ) {
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -3354,7 +3354,7 @@ impl Studio {
         {
             return false;
         }
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return false;
         }

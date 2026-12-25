@@ -1113,7 +1113,7 @@ impl Studio {
     /// Put a native device on `target` (a MIDI track), or on a new MIDI
     /// track when `target` is `None`, then show it in the DEVICE tab.
     pub(super) fn load_native_device(&mut self, target: Option<u64>, bank: &str) {
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -1227,10 +1227,7 @@ impl Studio {
         slot: usize,
         choice: PadOutputChoice,
     ) {
-        if self.audio_take_present()
-            || self.midi_take_present()
-            || self.session_performance.is_some()
-        {
+        if self.audio_take_active() {
             self.status = "finish the take before changing pad routing".into();
             return;
         }
@@ -1452,8 +1449,9 @@ impl Studio {
                     .font(eg_mono(9.0)).color(EG_ASH));
                 ui.add_space(14.0);
                 ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(EG_ASH));
-                kit_choice = drum_kit_picker(ui, ("drum-kit", track_id), &rack, bank, &pads,
-                    self.factory.library.as_deref());
+                let free = !self.audio_take_active();
+                kit_choice = ui.add_enabled_ui(free, |ui| drum_kit_picker(ui, ("drum-kit", track_id),
+                    &rack, bank, &pads, self.factory.library.as_deref())).inner;
                 // Owner addendum: the live output scope belongs to the rack
                 // header, never to the STEP grid.
                 ui.add_space(10.0);
@@ -1743,7 +1741,7 @@ impl Studio {
                             0.0..=2.0, 0.0, |v| if v <= 0.0 { "FULL".into() } else { format!("{:.0} ms", v * 1000.0) },
                             "how long the pad rings. full plays the whole sample.");
                         knob_changed |= chassis_knob(ui, ("pad-gain", selected), "GAIN", &mut edited.gain,
-                            0.0..=2.0, pad_reset_gain(&pads, selected),
+                            0.0..=2.0, pad_reset_gain(&pads[selected]),
                             |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
                             "level of this pad. a kit sets it to fit the mix, and double-click returns to that. velocity scales it further.");
                         knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
@@ -1907,6 +1905,11 @@ impl Studio {
                     slot.muted = !slot.muted;
                 }
             });
+        }
+        // The rack would take the new volume at once but keep the old sound.
+        if new_sample.is_some() && self.audio_take_active() {
+            self.status = "finish the take before changing pad samples".into();
+            new_sample = None;
         }
         let selected_sample_replaced = new_sample
             .as_ref()

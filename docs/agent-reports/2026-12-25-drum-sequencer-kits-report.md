@@ -20,6 +20,12 @@ Owner request, 25 December: a kit menu in the drum sequencer next to the bank me
 
 `hit_loudness` is the K-weighted level of a hit's loudest 100 ms. Each role has a target against the kick: snare -3 dB, toms and second snares -5, clap -6, crash and conga -8, rim -10, percussion -11, open hat -12, ride and cowbell -13, closed hat -14, pedal hat and shaker -17. The kick sits at -8 LUFS. If the kick or snare would peak above -1 dBFS, the whole kit gets quieter and keeps its balance. The targets are an engineering judgment, not a published standard.
 
+Each measured sound also stores the kick level of its kit. Kits that share a sound share that level, so one replaced drum moves no other drum's reference.
+
+### While recording
+
+An audio, MIDI or Session-to-Arrangement take refuses kits, instruments and pad sounds on every path: both kit menus (greyed out), library drops, hot-swap, the device loaders and the rack's own clear and drop. Before, a kit from the library could change the project while the running rack kept the old one.
+
 At equal pad gain the closed hat of the built-in kits was only 9 to 12 dB below the kick, and the snare 0 to 6 dB below it, so the balance differed from kit to kit.
 
 ### Recorded kits
@@ -35,7 +41,7 @@ The compiled app ran in a private Xvfb display without sound devices, on a copy 
 | Check | Observed result |
 | --- | --- |
 | `cargo fmt --all -- --check`; workspace Clippy with `-D warnings` | Passed |
-| `python3 scripts/test-local.py` | 3,311 passed, 2 failed: both tests pointed at the old bottom row. After the fix, the `step_` and `drum` tests pass. |
+| `python3 scripts/test-local.py` | 3,332 passed, 0 failed, after merging main and the review fixes |
 | `rt_no_alloc` in release | Passed |
 | Script tests, source layout, licence compliance, notices | Passed |
 | Volume balance | A test renders every built-in voice and compares its measured level with the target |

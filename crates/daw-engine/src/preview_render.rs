@@ -487,22 +487,14 @@ fn content_candidates_inner(
         }
         for kit in &pack.manifest.kits {
             let role = parse_role(&kit.preview_role).unwrap_or(PreviewRole::Kit);
-            let sounds = kit
-                .pads
-                .iter()
-                .map(|pad| daw_core::DrumPad {
-                    sample: Some(daw_core::SampleRef::Content {
-                        pack: pack.manifest.id.clone(),
-                        path: pad.path.clone(),
-                    }),
-                    ..daw_core::DrumPad::empty(pad.note)
-                })
-                .collect::<Vec<_>>();
             let pads = kit
                 .pads
                 .iter()
-                .zip(crate::drum_mix::kit_gains(&sounds))
-                .filter_map(|(pad, gain)| {
+                .filter_map(|pad| {
+                    let gain = crate::drum_mix::mixed_gain(&daw_core::SampleRef::Content {
+                        pack: pack.manifest.id.clone(),
+                        path: pad.path.clone(),
+                    });
                     Some(PreviewPad {
                         note: pad.note,
                         role: pad.role.clone(),

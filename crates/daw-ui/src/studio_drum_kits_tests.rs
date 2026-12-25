@@ -106,13 +106,10 @@ fn a_kit_loads_mixed_and_a_pad_reset_returns_to_that_volume() {
         closed_hat < kick && closed_hat < snare,
         "{kick} {snare} {closed_hat}"
     );
-    assert_eq!(pad_reset_gain(&pads, 6), closed_hat);
-
-    let mut own = pads;
-    own[6].sample = Some(SampleRef::File {
-        path: "own.wav".into(),
-    });
-    assert_eq!(pad_reset_gain(&own, 6), 1.0);
+    let mut hat = pads[6].clone();
+    assert_eq!(pad_reset_gain(&hat), closed_hat);
+    hat.sample = own_sample();
+    assert_eq!(pad_reset_gain(&hat), 1.0);
 }
 
 #[test]
@@ -135,36 +132,9 @@ fn a_kit_on_bank_b_leaves_bank_a_and_pad_outputs_alone() {
     assert_eq!(name(&after, None), kit.name);
 
     // A pack's kit is named by its sounds, and only while they all belong to it.
-    let pads = [(36, "k.wav"), (42, "h.wav")].map(|(note, path)| daw_core::content::KitPadDef {
-        note,
-        path: path.into(),
-        role: String::new(),
-        choke: None,
-    });
-    let pack_kit = KitDef {
-        name: "Room".into(),
-        pads: pads.to_vec(),
-        mapping: String::new(),
-        preview_role: String::new(),
-    };
-    let library = ContentLibrary {
-        root: PathBuf::new(),
-        packs: vec![daw_core::content::InstalledPack {
-            dir: PathBuf::new(),
-            manifest: daw_core::content::PackManifest {
-                id: "pack".into(),
-                kits: vec![pack_kit.clone()],
-                ..Default::default()
-            },
-            assets: Vec::new(),
-        }],
-        errors: Vec::new(),
-    };
-    studio.load_drum_kit(
-        track,
-        DrumBank::B,
-        &KitChoice::Pack("pack".into(), pack_kit),
-    );
+    let kit = pack_kit([(36, "k.wav"), (42, "h.wav")]);
+    let library = library(&kit);
+    studio.load_drum_kit(track, DrumBank::B, &KitChoice::Pack("pack".into(), kit));
     let mut loaded = rack(&studio, track);
     assert_eq!(name(&loaded, Some(&library)), "Room");
     replace_pad_sound(&mut loaded, DrumBank::B, 0, own_sample());
@@ -199,29 +169,198 @@ fn a_kit_change_is_one_undo_step() {
     assert_eq!(rack(&studio, track), before);
 }
 
+fn pack_kit(paths: [(u8, &str); 2]) -> KitDef {
+    KitDef {
+        name: "Room".into(),
+        pads: paths
+            .map(|(note, path)| daw_core::content::KitPadDef {
+                note,
+                path: path.into(),
+                role: String::new(),
+                choke: None,
+            })
+            .to_vec(),
+        mapping: String::new(),
+        preview_role: String::new(),
+    }
+}
+
+fn library(kit: &KitDef) -> ContentLibrary {
+    ContentLibrary {
+        root: PathBuf::new(),
+        packs: vec![daw_core::content::InstalledPack {
+            dir: PathBuf::new(),
+            manifest: daw_core::content::PackManifest {
+                id: "pack".into(),
+                kits: vec![kit.clone()],
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        }],
+        errors: Vec::new(),
+    }
+}
+
+fn audio_take(track_id: u64) -> ActiveRecording {
+    ActiveRecording {
+        input_stream: None,
+        #[cfg(feature = "native-pipewire")]
+        native: None,
+        tap: None,
+        timing: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        worker: None,
+        dropped: Arc::new(AtomicU64::new(0)),
+        path: PathBuf::new(),
+        track_id,
+        start_frame: 0,
+        arm_frame: 0,
+        armed_ns: 0,
+        clock: Arc::new(CaptureClock::default()),
+        output_delay_frames: 0,
+        calibration: None,
+        preview: Arc::new(CapturePreview::new()),
+        alignment: RecordingAlignment::default(),
+        progress_frames: 0,
+        progress_at: Instant::now(),
+        passes: None,
+    }
+}
+
+/// Every way to put another kit or sound on a rack, in every kind of take.
+/// None may change the project: the rack could not follow until the take ends.
 #[test]
-fn a_kit_waits_for_every_kind_of_take() {
-    let (mut studio, _, track) = sequencer();
-    let before = rack(&studio, track);
-    studio.session_performance = Some(SessionPerformanceCapture {
-        ticket: 0,
-        telemetry: Arc::default(),
-        graph_swaps: 0,
-        awaiting_fresh_graph: false,
-        interrupted_end: None,
-        tracks: Vec::new(),
-        mix: None,
-        ending: false,
-        return_to_arrangement: false,
-        failure: None,
+fn kits_and_pad_sounds_wait_for_every_kind_of_take() {
+    let (mut studio, ctx, track) = sequencer();
+    let kit = pack_kit([(36, "k.wav"), (42, "h.wav")]);
+    studio.factory.library = Some(Arc::new(library(&kit)));
+    let dropped = LibraryItem::FactoryKit("pack".into(), 0);
+    let menu = KitChoice::Factory(&factory_kits()[1]);
+    let before = serde_json::to_value(&studio.project).unwrap();
+    for take in ["audio", "midi", "session"] {
+        match take {
+            "audio" => studio.recorder = Some(audio_take(track)),
+            "midi" => {
+                studio.midi_take = Some(MidiTake::new(
+                    track,
+                    0,
+                    48_000,
+                    daw_core::TempoMap::default(),
+                ));
+            }
+            _ => {
+                studio.session_performance = Some(SessionPerformanceCapture {
+                    ticket: 0,
+                    telemetry: Arc::default(),
+                    graph_swaps: 0,
+                    awaiting_fresh_graph: false,
+                    interrupted_end: None,
+                    tracks: Vec::new(),
+                    mix: None,
+                    ending: false,
+                    return_to_arrangement: false,
+                    failure: None,
+                });
+            }
+        }
+        studio.soundfont_rebuild_pending = false;
+        let mut refused = |way: &str, act: &mut dyn FnMut(&mut Studio)| {
+            studio.status.clear();
+            act(&mut studio);
+            assert!(
+                studio.status.contains("finish the take"),
+                "{take} {way}: {}",
+                studio.status
+            );
+            let after = serde_json::to_value(&studio.project).unwrap();
+            assert_eq!(after, before, "{take} {way}");
+            assert!(!studio.soundfont_rebuild_pending, "{take} {way}");
+        };
+        refused("menu", &mut |s| s.load_drum_kit(track, DrumBank::A, &menu));
+        refused("drop", &mut |s| {
+            s.apply_library_drop(Some(track), dropped.clone());
+        });
+        refused("loader", &mut |s| {
+            assert!(!s.load_factory_kit(Some(track), "pack", &kit));
+        });
+        refused("device", &mut |s| {
+            s.load_native_device(Some(track), DRUM_RACK_BANK);
+        });
+        // The rack's own CLEAR key.
+        refused("clear", &mut |s| {
+            s.select_detail_tab(Detail::Channel, false);
+            s.detail_height = 800.0;
+            draw(&ctx, s, vec![]);
+            let output = draw(&ctx, s, vec![]);
+            let clear = text_centers(&output, "CLEAR")[0];
+            click(&ctx, s, clear);
+        });
+        studio.recorder = None;
+        studio.midi_take = None;
+        studio.session_performance = None;
+    }
+    studio.apply_library_drop(Some(track), dropped);
+    assert_eq!(rack(&studio, track).kit.as_deref(), Some("Room"));
+}
+
+/// Replacing the drum that limits a pack kit's level must not make its other
+/// pads look as if the user had set them.
+#[test]
+fn pack_pads_and_layered_pads_keep_their_place_when_a_neighbour_changes() {
+    let levels: daw_engine::drum_mix::DrumLevels =
+        serde_json::from_str(include_str!("../../daw-engine/src/drum_levels.json")).unwrap();
+    let pack = &levels.content["phazite-sounds"];
+    let mut quiet: Vec<_> = pack
+        .iter()
+        .filter(|(_, level)| level.kick < -13.0)
+        .collect();
+    quiet.sort_by_key(|(path, _)| path.as_str());
+    let find = |role| {
+        let (path, _) = quiet.iter().find(|(_, level)| level.role == role).unwrap();
+        path.as_str()
+    };
+    use daw_engine::drum_mix::DrumRole;
+    let kit = pack_kit([(36, find(DrumRole::Kick)), (38, find(DrumRole::Snare))]);
+    let mut rack = drum_rack_from_content_kit("phazite-sounds", &kit);
+    let snare = rack.pads[2].gain;
+    assert!(snare < 0.9, "{snare}");
+    replace_pad_sound(&mut rack, DrumBank::A, 0, own_sample());
+    assert_eq!(pad_reset_gain(&rack.pads[2]), snare);
+    replace_pad_sound(&mut rack, DrumBank::A, 2, own_sample());
+    assert_eq!(rack.pads[2].gain, 1.0);
+
+    let mut rack = default_drum_rack();
+    let hat = rack.pads[6].gain;
+    let mut layers = daw_core::drum_rack::DrumLayers::default();
+    layers.slots[0] = Some(daw_core::drum_rack::DrumLayer {
+        sample: rack.pads[6].sample.clone().unwrap(),
+        gain: 1.0,
+        tune_st: 0.0,
+        start_frame: 0,
+        min_velocity: 1,
+        max_velocity: 127,
     });
-    let kit = KitChoice::Factory(&factory_kits()[1]);
-    studio.load_drum_kit(track, DrumBank::A, &kit);
+    rack.pads[6].layers = Some(Box::new(layers));
+    assert_eq!(pad_reset_gain(&rack.pads[6]), hat);
+    replace_pad_sound(&mut rack, DrumBank::A, 6, own_sample());
+    assert_eq!(rack.pads[6].gain, 1.0);
+}
+
+#[test]
+fn undoing_a_new_pad_sound_brings_back_its_volume() {
+    let (mut studio, _, track) = sequencer();
+    let selection = EditorSelection::default;
+    studio.history = ProjectHistory::new(&studio.project);
+    let before = rack(&studio, track);
+    studio.edit_drum_rack(track, true, |rack| {
+        replace_pad_sound(rack, DrumBank::A, 6, own_sample());
+    });
+    studio
+        .history
+        .observe(&mut studio.project, selection(), false);
+    assert_ne!(rack(&studio, track), before);
+    studio.history.undo(&mut studio.project, selection());
     assert_eq!(rack(&studio, track), before);
-    assert_eq!(studio.status, "finish the take before changing kits");
-    studio.session_performance = None;
-    studio.load_drum_kit(track, DrumBank::A, &kit);
-    assert_eq!(rack(&studio, track).kit.as_deref(), Some("Punch Kit"));
 }
 
 #[test]

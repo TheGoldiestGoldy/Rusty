@@ -6,10 +6,10 @@
 //!
 //! Levels of packs that are not installed here are kept as they were.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use daw_core::content::{ContentLibrary, content_root};
-use daw_engine::drum_mix::{DrumLevels, DrumRole, HitLevel};
+use daw_engine::drum_mix::{DrumLevels, DrumRole, HitLevel, kick_lufs};
 use daw_engine::graph::{Source, StereoFrame};
 use daw_engine::loudness::hit_loudness;
 
@@ -17,15 +17,33 @@ const RATE: u32 = 48_000;
 
 type Table = BTreeMap<String, BTreeMap<String, HitLevel>>;
 
+fn tenth(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
 fn level(role: &str, frames: &[StereoFrame]) -> HitLevel {
     let peak = frames.iter().fold(1.0e-6_f32, |peak, f| {
         peak.max(f.left.abs()).max(f.right.abs())
     });
-    let tenth = |value: f32| (value * 10.0).round() / 10.0;
     HitLevel {
         role: DrumRole::named(role),
         lufs: tenth(hit_loudness(frames, RATE)),
         peak_db: tenth(20.0 * peak.log10()),
+        kick: 0.0,
+    }
+}
+
+/// Give the sounds of each kit one kick level. Kits that share a sound share
+/// the level of the quietest, so every kit keeps its balance.
+fn set_kicks(levels: &mut BTreeMap<String, HitLevel>, mut kits: Vec<BTreeSet<String>>) {
+    while let Some(mut group) = kits.pop() {
+        while let Some(next) = kits.iter().position(|kit| !kit.is_disjoint(&group)) {
+            group.extend(kits.swap_remove(next));
+        }
+        let kick = tenth(kick_lufs(group.iter().map(|sound| levels[sound])));
+        for sound in &group {
+            levels.get_mut(sound).expect("a measured sound").kick = kick;
+        }
     }
 }
 
@@ -52,6 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or_default()
                 .insert((*voice).into(), level(voice, &frames));
         }
+        let levels = factory.get_mut(kit.name).ok_or("empty kit")?;
+        let sounds = levels.keys().cloned().collect();
+        set_kicks(levels, vec![sounds]);
     }
     let root = content_root().ok_or("no content folder")?;
     for pack in ContentLibrary::load(&root).packs {
@@ -65,6 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .entry(pack.manifest.id.clone())
                 .or_default()
                 .insert(pad.path.clone(), level(&pad.role, &frames));
+        }
+        if let Some(levels) = content.get_mut(&pack.manifest.id) {
+            let kits = pack.manifest.kits.iter();
+            let sounds = kits.map(|kit| kit.pads.iter().map(|pad| pad.path.clone()).collect());
+            set_kicks(levels, sounds.collect());
         }
     }
     let table = BTreeMap::from([("content", content), ("factory", factory)]);

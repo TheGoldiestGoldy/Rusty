@@ -2070,7 +2070,7 @@ impl Studio {
                         "select a chain inside the instrument rack to change its device".into();
                     return true;
                 }
-                if self.recorder.is_some() || self.midi_take.is_some() {
+                if self.audio_take_active() {
                     self.status = "finish the take before swapping instruments".into();
                     return true;
                 }
@@ -2388,7 +2388,7 @@ impl Studio {
         intent_seq: u64,
         intent_view: Option<View>,
     ) -> PadSwapOutcome {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing pad samples".into();
             return PadSwapOutcome::Rejected;
         }
@@ -2588,7 +2588,7 @@ impl Studio {
     }
 
     fn finish_pad_swap(&mut self, pending: PadLoadPending, decoded: NativeSample) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "pad unchanged: finish the take before changing pad samples".into();
             self.prune_native_sample_cache();
             return;
@@ -4263,7 +4263,7 @@ impl Studio {
         if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing devices".into();
             return;
         }

@@ -74,7 +74,7 @@ impl Studio {
     /// Put `kind` with factory preset `preset` on the selected MIDI track, or
     /// on a new MIDI track when none is selected.
     pub(super) fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
-        if self.audio_take_present() || self.midi_take_present() {
+        if self.audio_take_active() {
             self.status = "finish the take before changing instruments".into();
             return;
         }

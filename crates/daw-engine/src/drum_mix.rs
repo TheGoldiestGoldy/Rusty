@@ -6,7 +6,7 @@
 //! gain a hi-hat is far too loud next to the kick, and two kits differ by more
 //! than 10 dB. `drum_levels.json` holds the measured loudness and peak of each
 //! known sample (`cargo run -p daw-engine --example measure_drum_levels`), and
-//! [`kit_gains`] turns those into one gain per pad.
+//! [`mixed_gain`] turns those into a pad's gain.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -94,6 +94,9 @@ pub struct HitLevel {
     /// [`crate::loudness::hit_loudness`].
     pub lufs: f32,
     pub peak_db: f32,
+    /// How loud the kick of this sound's kit is, in LUFS ([`kick_lufs`]). It
+    /// belongs to the sound, so replacing one drum moves no other.
+    pub kick: f32,
 }
 
 /// Levels by kit and voice (`factory`) or by pack and path (`content`).
@@ -118,53 +121,26 @@ pub fn sample_level(sample: &SampleRef) -> Option<HitLevel> {
 
 /// How loud a kit's kick can be. The kick and snare carry the beat, so a kit
 /// whose kick or snare would clip gets quieter as a whole and keeps its balance.
-fn kick_lufs(kit: impl Iterator<Item = HitLevel>) -> f32 {
+pub fn kick_lufs(kit: impl Iterator<Item = HitLevel>) -> f32 {
     kit.filter(|level| matches!(level.role, DrumRole::Kick | DrumRole::Snare))
         .map(|level| PEAK_CEILING_DB - level.peak_db + level.lufs - level.role.below_kick_db())
         .fold(KICK_LUFS, f32::min)
 }
 
-/// The mixed gain of each pad in a bank. A pad whose sample was never
-/// measured gets `None` and should keep the gain it has.
-///
-/// A factory voice is always mixed as part of its own kit, so replacing one
-/// drum of a kit does not change where the others belong.
-pub fn kit_gains(pads: &[DrumPad]) -> Vec<Option<f32>> {
-    let sounds: Vec<_> = pads
-        .iter()
-        .map(|pad| {
-            let sample = pad.sample.as_ref().filter(|_| pad.layers.is_none())?;
-            Some((sample, sample_level(sample)?))
-        })
-        .collect();
-    let content_kick = kick_lufs(
-        sounds
-            .iter()
-            .flatten()
-            .filter(|(sample, _)| matches!(sample, SampleRef::Content { .. }))
-            .map(|(_, level)| *level),
-    );
-    sounds
-        .into_iter()
-        .map(|sound| {
-            let (sample, level) = sound?;
-            let kick = match sample {
-                SampleRef::Factory { kit, .. } => kick_lufs(LEVELS.factory[kit].values().copied()),
-                _ => content_kick,
-            };
-            let wanted = kick + level.role.below_kick_db() - level.lufs;
-            let gain = 10.0_f32.powf(wanted.min(PEAK_CEILING_DB - level.peak_db) / 20.0);
-            // Whole percents: what the pad's volume readout shows.
-            Some((gain.min(MAX_GAIN) * 100.0).round() / 100.0)
-        })
-        .collect()
+/// The gain that puts `sample` in its place in the mix, or `None` for a sound
+/// that was never measured.
+pub fn mixed_gain(sample: &SampleRef) -> Option<f32> {
+    let level = sample_level(sample)?;
+    let wanted = level.kick + level.role.below_kick_db() - level.lufs;
+    let gain = 10.0_f32.powf(wanted.min(PEAK_CEILING_DB - level.peak_db) / 20.0);
+    // Whole percents: what the pad's volume readout shows.
+    Some((gain.min(MAX_GAIN) * 100.0).round() / 100.0)
 }
 
 /// Set every measured pad of a freshly loaded kit to its mixed volume.
 pub fn mix_kit(pads: &mut [DrumPad]) {
-    let gains = kit_gains(pads);
-    for (pad, gain) in pads.iter_mut().zip(gains) {
-        if let Some(gain) = gain {
+    for pad in pads {
+        if let Some(gain) = pad.sample.as_ref().and_then(mixed_gain) {
             pad.gain = gain;
         }
     }
