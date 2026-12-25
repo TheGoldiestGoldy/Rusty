@@ -1710,7 +1710,8 @@ pub(super) fn library_effect_drop_on(
 }
 
 /// A track row, Session slot or mixer strip that can take a desktop file, or
-/// empty space (`track: None`), which makes a new track.
+/// empty space (`track: None`), which makes a new track. The master strip
+/// names the selected track.
 #[derive(Clone, Copy)]
 pub(super) struct FileDropZone {
     pub(super) rect: Rect,
