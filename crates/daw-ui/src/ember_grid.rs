@@ -1180,14 +1180,90 @@ pub(super) fn eg_wheel_nudge_by(
     if !response.hovered() {
         return value;
     }
-    let fine = ui.input(|input| input.modifiers.shift);
-    let wheel = ui.input(|input| input.raw_scroll_delta);
-    let notches = (wheel.y + wheel.x) / EG_WHEEL_NOTCH;
-    ui.ctx().input_mut(|input| {
-        input.smooth_scroll_delta = Vec2::ZERO;
-        input.raw_scroll_delta = Vec2::ZERO;
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let consumed = egui::Id::new("eg-wheel-consumed-pass");
+    if ctx.data(|data| data.get_temp::<u64>(consumed)) == Some(pass) {
+        return value;
+    }
+    let options = ctx.options(|options| options.input_options);
+    let (edit, zoom, saw_wheel) = ui.input(|input| {
+        let mut edit = None;
+        let mut total = Vec2::ZERO;
+        let mut zoom = Vec2::ZERO;
+        let mut saw_wheel = false;
+        let mut saw_zoom = false;
+        // Egui's raw delta also includes Ctrl/Cmd zoom events. Use each
+        // event's modifiers, rather than the modifiers at the end of the
+        // frame, so ordinary Shift wheel and zoom can coexist in one frame.
+        for event in &input.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } = event
+            else {
+                continue;
+            };
+            saw_wheel = true;
+            let mut delta = *delta
+                * match unit {
+                    egui::MouseWheelUnit::Point => 1.0,
+                    egui::MouseWheelUnit::Line => options.line_scroll_speed,
+                    egui::MouseWheelUnit::Page => input.viewport_rect().height(),
+                };
+            // Match egui's unit/axis conversion for both kinds of event.
+            let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+            let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+            if horizontal && !vertical {
+                delta = Vec2::new(delta.x + delta.y, 0.0);
+            } else if vertical && !horizontal {
+                delta = Vec2::new(0.0, delta.x + delta.y);
+            }
+            total += delta;
+            if modifiers.matches_any(options.zoom_modifier) {
+                saw_zoom = true;
+                zoom += delta;
+            } else {
+                *edit.get_or_insert(0.0) += (delta.x + delta.y) / EG_WHEEL_NOTCH
+                    * if modifiers.shift { fine_step } else { step };
+            }
+        }
+        if input.raw_scroll_delta != total {
+            // An earlier widget may have consumed some/all of the raw input
+            // without removing its events. Never resurrect their delta. For
+            // ordinary wheel preserve the old remaining-raw behavior. After
+            // a mixed/zoom change, attribution is ambiguous: leave it alone.
+            // Compare vectors, not their sums: mixed Shift and Ctrl can have
+            // opposite magnitudes on different axes without being consumed.
+            if saw_zoom {
+                return (None, input.raw_scroll_delta, saw_wheel);
+            }
+            let raw = input.raw_scroll_delta;
+            let remaining = (raw.x + raw.y) / EG_WHEEL_NOTCH
+                * if input.modifiers.shift {
+                    fine_step
+                } else {
+                    step
+                };
+            return (Some(remaining), Vec2::ZERO, saw_wheel);
+        }
+        (edit, zoom, saw_wheel)
     });
-    value + notches * if fine { fine_step } else { step }
+    if saw_wheel && edit.is_none() {
+        return value; // Zoom belongs to the canvas, not the hovered control.
+    }
+    if saw_wheel {
+        // Preserve the reserved raw portion, but let at most one hovered
+        // control own the ordinary wheel events in this pass, even if they
+        // cancel the zoom's raw sum. Existing smooth panel scroll is consumed.
+        ctx.data_mut(|data| data.insert_temp(consumed, pass));
+    }
+    ctx.input_mut(|input| {
+        input.smooth_scroll_delta = Vec2::ZERO;
+        input.raw_scroll_delta = zoom;
+    });
+    value + edit.unwrap_or(0.0)
 }
 
 /// `eg_param_knob` for a whole-number parameter such as a MIDI value or a

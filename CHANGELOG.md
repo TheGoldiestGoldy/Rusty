@@ -105,6 +105,10 @@
 
 - Switching an existing Flanger in or out of Through Zero now retains the compensation history of competing audio routes instead of briefly dropping unaffected tracks at 48 or 96 kHz.
 
+## 24 December 2026 · Keep zoom separate from control wheels
+
+- Ctrl/Cmd wheel zoom no longer changes a hovered knob or fader. Ordinary scrolling and Shift fine adjustments still turn only the intended control, even when zoom and control wheel events arrive together.
+
 ## 23 December 2026 · Drop where you release, swap from the device
 
 - Files dragged from the desktop land on what is under the pointer: a drum pad, a sampler, an audio track, a mixer strip, an empty Session slot, or the Library for folders. The target is outlined while the file hovers. Empty space makes a new audio track, and several files fill Session slots from the pointer down.
