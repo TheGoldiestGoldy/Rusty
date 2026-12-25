@@ -6,6 +6,7 @@ Fails when
 - Rust source is pasted in with `include!` instead of declared as a module,
 - a file grows past its limit, or
 - interface code starts a program and waits for it on the interface thread,
+- `Studio` gains a field, or interface code gains a `self.dirty = true`,
 - an `unsafe` block, impl, trait or extern block has no `SAFETY` comment in the few lines above it.
 
 Files that were already too long have their own limit below. Never raise one:
@@ -54,6 +55,10 @@ MAY_WAIT = {
     "crates/daw-ui/src/studio_plugin_discovery.rs": 1,
     "crates/daw-ui/src/studio_plugin_render.rs": 1,
 }
+# `Studio` is being split by state ownership. These are upper limits that only
+# go down: lower them after a batch of moves, never raise them.
+STUDIO_FIELDS = 266
+STUDIO_DIRTY = 163
 # An `unsafe` block, impl, trait or extern block needs a `// SAFETY:` comment on its line or within
 # this many lines above it. Each file with undocumented ones has an exact count
 # here. Document one and lower its count; never raise a count.
@@ -73,6 +78,11 @@ WAITS = re.compile(r"\.(?:output|status|wait_with_output)\(\)|\bcommand_output_w
 TESTS = re.compile(r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub\S* )?mod \w+ \{.*?^\}", re.M | re.S)
 
 
+STUDIO = re.compile(r"\bstruct Studio \{\n(.*?)^\}", re.M | re.S)
+FIELD = re.compile(r"^    (?:pub(?:\([^)]*\))? )?(?:r#)?\w+:(?!:)", re.M)
+DIRTY = re.compile(r"\bself\.dirty = true\b")
+
+
 def is_test(name):
     return "/tests/" in name or name.endswith(("_tests.rs", "/tests.rs"))
 
@@ -88,6 +98,23 @@ def undocumented_unsafe(text):
         if not any(SAFETY.search(row) for row in near):
             lines.append(line + 1)
     return lines
+
+
+def studio_fields(root):
+    """How many fields `struct Studio` declares, read from formatted code."""
+    path = root / "crates/daw-ui/src/studio.rs"
+    code = mask(path.read_text()) if path.is_file() else ""
+    body = STUDIO.search(code)
+    return len(FIELD.findall(body[1])) if body else None
+
+
+def studio_dirty(root):
+    """How many production lines in the interface set `self.dirty = true`."""
+    count = 0
+    for path in root.glob("crates/daw-ui/src/**/*.rs"):
+        if not is_test(path.relative_to(root).as_posix()):
+            count += len(DIRTY.findall(TESTS.sub("", mask(path.read_text()))))
+    return count
 
 
 def problems(root):
@@ -128,6 +155,15 @@ def problems(root):
     for name in LONG_FILES:
         if not (root / name).is_file():
             found.append(f"{name}: is gone. Delete its limit from scripts/check-source-layout.py.")
+    fields = studio_fields(root)
+    # Small trees in the script tests have no interface crate at all.
+    if fields is None and (root / "crates/daw-ui/Cargo.toml").is_file():
+        found.append("crates/daw-ui/src/studio.rs: cannot find `struct Studio`. If it moved, point `studio_fields` in scripts/check-source-layout.py at it.")
+    elif fields is not None and fields > STUDIO_FIELDS:
+        found.append(f"crates/daw-ui/src/studio.rs: `Studio` has {fields} fields, the limit is {STUDIO_FIELDS}. Put new state in a type with private fields in its own module, inside a struct `Studio` already owns.")
+    marks = studio_dirty(root)
+    if marks > STUDIO_DIRTY:
+        found.append(f"crates/daw-ui/src: {marks} `self.dirty = true` lines, the limit is {STUDIO_DIRTY}. Make the project change through an existing method that already marks the song unsaved.")
     return found
 
 
