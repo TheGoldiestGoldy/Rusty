@@ -37,14 +37,14 @@ LONG_FILES = {
     "crates/daw-engine/tests/rt_no_alloc.rs": 6300,
     "crates/daw-plugin-host/src/clap_stream.rs": 2700,
     "crates/daw-plugin-host/src/vst3_stream.rs": 2800,
-    "crates/daw-ui/src/studio.rs": 7400,
+    "crates/daw-ui/src/studio.rs": 7000,
     "crates/daw-ui/src/studio_factory.rs": 5000,
     "crates/daw-ui/src/studio_library_dnd.rs": 4600,
     "crates/daw-ui/src/studio_library_dnd_tests.rs": 17000,
     "crates/daw-ui/src/studio_midi_input.rs": 6900,
     "crates/daw-ui/src/studio_recorder_tests.rs": 19600,
     "crates/daw-ui/src/studio_recording.rs": 9400,
-    "crates/daw-ui/src/studio_views.rs": 4700,
+    "crates/daw-ui/src/studio_views.rs": 4300,
 }
 # How many waiting calls a file may have. These run on their own thread or
 # stop after a short limit. Never raise a number for a call that doesn't.

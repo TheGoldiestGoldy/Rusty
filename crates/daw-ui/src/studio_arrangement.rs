@@ -12,7 +12,9 @@ pub(super) struct ArrangementActions {
     pub(super) clip_click: Option<(u64, u64, bool)>,
     pub(super) drag_selection: Option<(u64, u64, bool)>,
     pub(super) clicked_empty_lane: bool,
+    /// Double-click on empty MIDI lane space: (track, x in the lane).
     pub(super) midi_clip_request: Option<(u64, f32)>,
+    /// Deliberate empty-lane drag: (track, snapped start, snapped end).
     pub(super) midi_clip_span_request: Option<(u64, i64, i64)>,
     pub(super) selected_track: Option<u64>,
     pub(super) changed_tracks: Vec<u64>,
@@ -233,43 +235,7 @@ impl Studio {
                 marker_ui.context_target = None;
             }
         }
-        if marker_ui.list_open {
-            let mut open = marker_ui.list_open;
-            let jumped = marker_list_window(ui.ctx(), &self.project, marker_ui.selected, &mut open);
-            marker_ui.list_open = open;
-            if let Some(id) = jumped {
-                let tick = self
-                    .project
-                    .markers
-                    .iter()
-                    .find(|marker| marker.id == id)
-                    .map(|marker| marker.at.ticks());
-                if let Some(tick) = tick {
-                    marker_ui.focus_marker(id);
-                    marker_ui.drag = None;
-                    marker_ui.pending_jump = None;
-                    self.jump_to_marker_tick(tick);
-                    if !self.audio_take_active()
-                        && let Some(name) = self
-                            .project
-                            .markers
-                            .iter()
-                            .find(|marker| marker.id == id)
-                            .map(|marker| marker_display_name(marker).to_string())
-                    {
-                        let readout = marker_readout(
-                            tick,
-                            self.project.time_signature,
-                            &self.project.meter_changes,
-                            &self.project.tempo_map,
-                            self.sample_rate,
-                        );
-                        self.status = format!("marker {name} · {readout}");
-                    }
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
+        self.marker_list(ui.ctx(), &mut marker_ui);
         marker_ui.last_lane = marker_ui.show.then_some(marker_lane_rect).flatten();
         if !marker_ui.show {
             marker_ui.focused = None;
