@@ -271,6 +271,127 @@ pub(super) fn project_mapped_control(
     }
 }
 
+/// MIDI learn, the mappings window and the app-level mappings. Project
+/// mappings stay in the project. A new project keeps all of this.
+pub(super) struct MidiMapState {
+    /// The MIDI mappings window (Ctrl+M).
+    panel: bool,
+    /// A target waiting for the next hardware control.
+    learn: Option<MidiLearnArm>,
+    /// A captured control that collides with an existing mapping; waits for
+    /// an explicit replace / add alongside / cancel choice.
+    conflict: Option<MidiLearnConflict>,
+    /// Description of the most recently captured control, shown in the
+    /// mappings panel as confirmation of source and destination.
+    confirmed: Option<String>,
+    /// Pickup/button state per mapping ((global, index)).
+    states: HashMap<(bool, usize), MidiMappingState>,
+    /// App-level transport mappings, shared by every project.
+    global: Vec<MidiMapping>,
+}
+
+impl MidiMapState {
+    pub(super) fn load(dir: Option<&Path>) -> Self {
+        Self {
+            panel: false,
+            learn: None,
+            conflict: None,
+            confirmed: None,
+            states: HashMap::new(),
+            global: load_global_midi_mappings(dir),
+        }
+    }
+
+    /// Arm a target for MIDI learn. Arming again replaces any previous wait or
+    /// unresolved conflict, and clears the last-learned confirmation.
+    pub(super) fn arm(&mut self, arm: MidiLearnArm) {
+        self.conflict = None;
+        self.confirmed = None;
+        self.learn = Some(arm);
+    }
+
+    /// Arm without clearing an unresolved conflict or the confirmation, as the
+    /// rack control's learn request does.
+    pub(super) fn arm_keeping_conflict(&mut self, arm: MidiLearnArm) {
+        self.learn = Some(arm);
+    }
+
+    pub(super) fn armed(&self) -> Option<&MidiLearnArm> {
+        self.learn.as_ref()
+    }
+
+    /// Stop waiting for a control. An unresolved conflict stays.
+    pub(super) fn disarm(&mut self) {
+        self.learn = None;
+    }
+
+    pub(super) fn conflict(&self) -> Option<&MidiLearnConflict> {
+        self.conflict.as_ref()
+    }
+
+    pub(super) fn confirmed(&self) -> Option<&str> {
+        self.confirmed.as_deref()
+    }
+
+    pub(super) fn panel_open(&self) -> bool {
+        self.panel
+    }
+
+    pub(super) fn toggle_panel(&mut self) {
+        self.panel = !self.panel;
+    }
+
+    /// True while the panel is open or a learn waits for input or a choice.
+    pub(super) fn active(&self) -> bool {
+        self.panel || self.learn.is_some() || self.conflict.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn global(&self) -> &[MidiMapping] {
+        &self.global
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_global(&mut self) {
+        self.global.clear();
+    }
+
+    pub(super) fn learn_shortcut(&mut self, ctx: &egui::Context) {
+        let toggle =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::M));
+        if toggle {
+            self.toggle_panel();
+        }
+    }
+
+    /// Mappings in both scopes that currently listen to the captured source.
+    /// `edit_row` is the project row being changed, which never conflicts.
+    fn source_matches(
+        &self,
+        project: &[MidiMapping],
+        port: &str,
+        channel: u8,
+        control: MidiControl,
+        edit_row: Option<usize>,
+    ) -> Vec<(bool, MidiMapping)> {
+        let mut existing = Vec::new();
+        for (index, mapping) in project.iter().enumerate() {
+            if Some(index) == edit_row {
+                continue;
+            }
+            if mapping.matches(port, channel, control) {
+                existing.push((false, mapping.clone()));
+            }
+        }
+        for mapping in &self.global {
+            if mapping.matches(port, channel, control) {
+                existing.push((true, mapping.clone()));
+            }
+        }
+        existing
+    }
+}
+
 pub(super) enum MidiMappingAction {
     Param(AutomationTarget, f32),
     Transport(TransportAction),
@@ -324,7 +445,7 @@ impl Studio {
     }
 
     fn save_global_midi_mappings(&mut self) {
-        let Ok(text) = serde_json::to_string_pretty(&self.midi_global_mappings) else {
+        let Ok(text) = serde_json::to_string_pretty(&self.midi_map.global) else {
             return;
         };
         if let Err(error) = write_pref(
@@ -868,12 +989,12 @@ impl Studio {
         };
         // A learn arm claims the next control before mappings run, so the
         // learned control cannot also trigger its old destination.
-        if let Some(arm) = self.midi_learn.take() {
+        if let Some(arm) = self.midi_map.learn.take() {
             self.midi_learn_capture(arm, port, control, channel);
             return;
         }
         let project = self.project.midi_mappings.clone();
-        let globals = self.midi_global_mappings.clone();
+        let globals = self.midi_map.global.clone();
         let mut actions = Vec::new();
         for (global, mappings) in [(false, &project), (true, &globals)] {
             for (index, mapping) in mappings.iter().enumerate() {
@@ -918,11 +1039,7 @@ impl Studio {
         raw: u8,
     ) -> Option<MidiMappingAction> {
         let key = (global, index);
-        let mut state = self
-            .midi_mapping_states
-            .get(&key)
-            .copied()
-            .unwrap_or_default();
+        let mut state = self.midi_map.states.get(&key).copied().unwrap_or_default();
         let outcome = match mapping.target {
             MidiTarget::Transport(action) => mapping
                 .pressed(raw, &mut state)
@@ -934,7 +1051,7 @@ impl Studio {
                     .map(|value| MidiMappingAction::Param(target, value))
             }
         };
-        self.midi_mapping_states.insert(key, state);
+        self.midi_map.states.insert(key, state);
         outcome
     }
 
@@ -1022,31 +1139,6 @@ impl Studio {
         }
     }
 
-    /// Mappings that currently listen to the captured source, in both scopes.
-    fn midi_source_matches(
-        &self,
-        port: &str,
-        channel: u8,
-        control: MidiControl,
-        edit_row: Option<usize>,
-    ) -> Vec<(bool, MidiMapping)> {
-        let mut existing = Vec::new();
-        for (index, mapping) in self.project.midi_mappings.iter().enumerate() {
-            if Some(index) == edit_row {
-                continue;
-            }
-            if mapping.matches(port, channel, control) {
-                existing.push((false, mapping.clone()));
-            }
-        }
-        for mapping in &self.midi_global_mappings {
-            if mapping.matches(port, channel, control) {
-                existing.push((true, mapping.clone()));
-            }
-        }
-        existing
-    }
-
     fn midi_learn_capture(
         &mut self,
         arm: MidiLearnArm,
@@ -1067,10 +1159,16 @@ impl Studio {
         };
         // A captured control that already drives a mapping must not silently
         // remap or double-trigger the user's existing choice.
-        let existing = self.midi_source_matches(&port, channel, control, edit_row);
+        let existing = self.midi_map.source_matches(
+            &self.project.midi_mappings,
+            &port,
+            channel,
+            control,
+            edit_row,
+        );
         if !existing.is_empty() {
             let source = format!("{port} · CH {} · {}", channel + 1, control.label());
-            self.midi_learn_conflict = Some(MidiLearnConflict {
+            self.midi_map.conflict = Some(MidiLearnConflict {
                 arm,
                 port,
                 channel,
@@ -1095,7 +1193,7 @@ impl Studio {
         edit_row: Option<usize>,
     ) {
         if arm.global {
-            self.midi_global_mappings.push(MidiMapping {
+            self.midi_map.global.push(MidiMapping {
                 port: port.clone(),
                 channel: Some(channel),
                 control,
@@ -1129,18 +1227,18 @@ impl Studio {
                         target: arm.target,
                     });
                     self.dirty = true;
-                    self.midi_mapping_states.clear();
+                    self.midi_map.states.clear();
                 }
             }
         }
         if !keep_existing {
-            self.midi_mapping_states.clear();
+            self.midi_map.states.clear();
         }
         let target = match arm.target {
             MidiTarget::Transport(action) => action.label(),
             MidiTarget::Param(param) => param.label().to_owned(),
         };
-        self.midi_learn_confirmed = Some(format!(
+        self.midi_map.confirmed = Some(format!(
             "{} · CH {} · {} → {}",
             port,
             channel + 1,
@@ -1155,7 +1253,7 @@ impl Studio {
     /// against the current mapping lists, so deleting, adding or reordering
     /// rows while the conflict is shown can never remove an unrelated row.
     pub(super) fn midi_resolve_conflict(&mut self, choice: MidiConflictChoice) {
-        let Some(conflict) = self.midi_learn_conflict.take() else {
+        let Some(conflict) = self.midi_map.conflict.take() else {
             return;
         };
         if choice == MidiConflictChoice::Cancel {
@@ -1180,7 +1278,8 @@ impl Studio {
                 .map(|(index, _)| index)
                 .collect();
             let mut global_rows: Vec<usize> = self
-                .midi_global_mappings
+                .midi_map
+                .global
                 .iter()
                 .enumerate()
                 .filter(|(_, mapping)| {
@@ -1198,8 +1297,8 @@ impl Studio {
                 }
             }
             for index in global_rows.iter().rev() {
-                if *index < self.midi_global_mappings.len() {
-                    self.midi_global_mappings.remove(*index);
+                if *index < self.midi_map.global.len() {
+                    self.midi_map.global.remove(*index);
                 }
             }
             if !global_rows.is_empty() {
@@ -1222,15 +1321,15 @@ impl Studio {
     /// state; global rows live in the app settings file.
     fn midi_unlearn_all(&mut self, global: bool) {
         if global {
-            if !self.midi_global_mappings.is_empty() {
-                self.midi_global_mappings.clear();
+            if !self.midi_map.global.is_empty() {
+                self.midi_map.global.clear();
                 self.save_global_midi_mappings();
             }
         } else if !self.project.midi_mappings.is_empty() {
             self.project.midi_mappings.clear();
             self.dirty = true;
         }
-        self.midi_mapping_states.clear();
+        self.midi_map.states.clear();
         self.status = if global {
             "unlearned every global mapping".into()
         } else {
@@ -1238,18 +1337,10 @@ impl Studio {
         };
     }
 
-    /// Arm a target for MIDI learn. Arming again replaces any previous wait or
-    /// unresolved conflict, and clears the last-learned confirmation.
-    pub(super) fn midi_arm_target(&mut self, arm: MidiLearnArm) {
-        self.midi_learn_conflict = None;
-        self.midi_learn_confirmed = None;
-        self.midi_learn = Some(arm);
-    }
-
     /// The MIDI mappings window. Targets use the automation space, so a
     /// learned control drives the same normalized parameter as a lane.
     pub(super) fn midi_mappings_window(&mut self, ctx: &egui::Context) {
-        if !self.midi_mappings_panel {
+        if !self.midi_map.panel {
             return;
         }
         let mut open = true;
@@ -1269,7 +1360,7 @@ impl Studio {
         let mut edit_takeover: Option<(usize, MidiTakeover)> = None;
         let mut retarget: Option<(usize, AutomationTarget)> = None;
         let selected = self.selected_track;
-        let conflict_info = self.midi_learn_conflict.as_ref().map(|conflict| {
+        let conflict_info = self.midi_map.conflict.as_ref().map(|conflict| {
             let source = format!(
                 "{} · CH {} · {}",
                 conflict.port,
@@ -1315,12 +1406,13 @@ impl Studio {
             })
             .collect();
         let global_rows: Vec<(usize, String)> = self
-            .midi_global_mappings
+            .midi_map
+            .global
             .iter()
             .enumerate()
             .map(|(index, mapping)| (index, mapping.describe()))
             .collect();
-        let armed_label = self.midi_learn.as_ref().map(|arm| match arm.target {
+        let armed_label = self.midi_map.learn.as_ref().map(|arm| match arm.target {
             MidiTarget::Transport(action) => action.label(),
             MidiTarget::Param(target) => target.label().to_owned(),
         });
@@ -1345,7 +1437,7 @@ impl Studio {
                         }
                     });
                     ui.separator();
-                } else if let Some(confirmed) = &self.midi_learn_confirmed {
+                } else if let Some(confirmed) = &self.midi_map.confirmed {
                     ui.label(egui::RichText::new(format!("learned · {confirmed}")).font(eg_mono(9.5)).color(EG_EMBER));
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -1462,7 +1554,7 @@ impl Studio {
                         }
                     });
                 }
-                if let Some(arm) = self.midi_learn.clone()
+                if let Some(arm) = self.midi_map.learn.clone()
                     && let MidiTarget::Param(_) = arm.target
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -1473,7 +1565,7 @@ impl Studio {
                             AutomationTarget::MasterVolume,
                         ] {
                             if ui.small_button(target.label()).clicked() {
-                                self.midi_arm_target(MidiLearnArm {
+                                self.midi_map.arm(MidiLearnArm {
                                     target: MidiTarget::Param(target),
                                     edit: arm.edit.clone(),
                                     global: arm.global,
@@ -1483,7 +1575,7 @@ impl Studio {
                         if let Some(target) = selected.and_then(|id| self.midi_first_device_target(id))
                             && ui.small_button(target.label()).help("DEVICE", "first device parameter of the selected track.").clicked()
                         {
-                            self.midi_arm_target(MidiLearnArm {
+                            self.midi_map.arm(MidiLearnArm {
                                 target: MidiTarget::Param(target),
                                 edit: arm.edit.clone(),
                                 global: arm.global,
@@ -1492,13 +1584,13 @@ impl Studio {
                     });
                 }
             });
-        self.midi_mappings_panel = open;
+        self.midi_map.panel = open;
         if let Some(choice) = resolve_conflict {
             self.midi_resolve_conflict(choice);
         }
         if cancel_arm {
-            self.midi_learn = None;
-            self.midi_learn_conflict = None;
+            self.midi_map.learn = None;
+            self.midi_map.conflict = None;
             self.status = "midi learn canceled; mappings unchanged".into();
         }
         if unlearn_project {
@@ -1508,7 +1600,7 @@ impl Studio {
             self.midi_unlearn_all(true);
         }
         if arm_mixer {
-            self.midi_arm_target(MidiLearnArm {
+            self.midi_map.arm(MidiLearnArm {
                 target: MidiTarget::Param(AutomationTarget::Volume),
                 edit: None,
                 global: false,
@@ -1518,7 +1610,7 @@ impl Studio {
         }
         if arm_device {
             if let Some(target) = selected.and_then(|id| self.midi_first_device_target(id)) {
-                self.midi_arm_target(MidiLearnArm {
+                self.midi_map.arm(MidiLearnArm {
                     target: MidiTarget::Param(target),
                     edit: None,
                     global: false,
@@ -1529,7 +1621,7 @@ impl Studio {
             }
         }
         if let Some(action) = arm_transport {
-            self.midi_arm_target(MidiLearnArm {
+            self.midi_map.arm(MidiLearnArm {
                 target: MidiTarget::Transport(action),
                 edit: None,
                 global: false,
@@ -1537,7 +1629,7 @@ impl Studio {
             self.status = format!("move a control to map {}", action.label());
         }
         if let Some(action) = arm_global_action {
-            self.midi_arm_target(MidiLearnArm {
+            self.midi_map.arm(MidiLearnArm {
                 target: MidiTarget::Transport(action),
                 edit: None,
                 global: true,
@@ -1550,7 +1642,7 @@ impl Studio {
         if let Some(index) = learn_row
             && let Some(mapping) = self.project.midi_mappings.get(index).cloned()
         {
-            self.midi_arm_target(MidiLearnArm {
+            self.midi_map.arm(MidiLearnArm {
                 target: mapping.target,
                 edit: Some(MidiEditRow::capture(&self.project.midi_mappings, index)),
                 global: false,
@@ -1562,7 +1654,7 @@ impl Studio {
         {
             mapping.mode = mode;
             self.dirty = true;
-            self.midi_mapping_states.clear();
+            self.midi_map.states.clear();
         }
         if let Some((index, takeover)) = edit_takeover
             && let Some(mapping) = self.project.midi_mappings.get_mut(index)
@@ -1579,12 +1671,12 @@ impl Studio {
         if let Some(index) = remove_row {
             self.project.midi_mappings.remove(index);
             self.dirty = true;
-            self.midi_mapping_states.clear();
+            self.midi_map.states.clear();
         }
         if let Some(index) = remove_global {
-            self.midi_global_mappings.remove(index);
+            self.midi_map.global.remove(index);
             self.save_global_midi_mappings();
-            self.midi_mapping_states.clear();
+            self.midi_map.states.clear();
         }
     }
 
@@ -1656,20 +1748,12 @@ impl Studio {
             daw_core::midi_map::generic_controller_template(&port, &device_params, &mixer);
         self.project.midi_mappings.extend(template);
         self.dirty = true;
-        self.midi_mapping_states.clear();
+        self.midi_map.states.clear();
         self.status = if port.is_empty() {
             "generic controller mapped to any port; enable a remote input for live use".into()
         } else {
             format!("generic controller mapped on {port}")
         };
-    }
-
-    pub(super) fn midi_learn_shortcut(&mut self, ctx: &egui::Context) {
-        let toggle =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::M));
-        if toggle {
-            self.midi_mappings_panel = !self.midi_mappings_panel;
-        }
     }
 }
 
