@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   check:
@@ -52,6 +53,25 @@ jobs:
         run: python3 scripts/check-license-compliance.py
       - name: Source layout
         run: python3 scripts/check-source-layout.py
+      - name: Source limits only go down
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Read live, so that a rerun sees a label added after the first run.
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --jq '.[].name')
+          if grep -qx limits-approved <<<"$labels"; then
+            echo "The owner approved a limit change."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          # The base copy judges, once it has one.
+          checker="$RUNNER_TEMP/check-limits.py"
+          git show "$BASE:scripts/check-limits.py" > "$checker" 2>/dev/null || cp scripts/check-limits.py "$checker"
+          python3 "$checker" "$BASE"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Strict Clippy
