@@ -8,7 +8,9 @@ A stand-in xvfb-run plays that part here, so this needs no X server.
 import importlib.util
 import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -30,7 +32,7 @@ class ExitCodeTests(unittest.TestCase):
             with mock.patch.object(test_local, "QUIET", []), mock.patch.object(test_local, "ENV", env):
                 return test_local.run((str(Path(folder, "program")), folder), "one two", "three")
 
-    # `shift` drops the -d that run() passes.
+    # `shift` drops the display-option flag that run() passes.
     WORKS = 'shift; "$@"'
     CLEANUP_FAILS = 'shift; "$@"; echo "kill: No such process" >&2; exit 1'
 
@@ -57,12 +59,53 @@ class ExitCodeTests(unittest.TestCase):
         for wrapper in ("exit 3", "exit 0"):
             self.assertNotEqual(self.run_program("exit 0", wrapper)[0], 0, wrapper)
 
+    def test_debian_style_wrapper_uses_supported_auto_server_option(self):
+        wrapper = ('if [ "$1" = --help ]; then echo "  -a, --auto-servernum"; exit 0; fi; '
+                   '[ "$1" = -a ] || exit 6; echo "flag $1"; shift; "$@"')
+        code, output = self.run_program('echo "test result: ok."', wrapper)
+        self.assertEqual(code, 0, output)
+        self.assertIn("flag -a\n", output)
+
     def test_the_x_server_reserves_its_own_display(self):
         # With -a, programs that start together all get the same display, and
         # the first to finish stops the server that the others still use.
-        code, output = self.run_program('echo "test result: ok."', 'echo "flag $1"; shift; "$@"')
+        wrapper = ('if [ "$1" = --help ]; then echo "  -d, --displayfd"; exit 0; fi; '
+                   'echo "flag $1"; shift; "$@"')
+        code, output = self.run_program('echo "test result: ok."', wrapper)
         self.assertEqual(code, 0, output)
         self.assertIn("flag -d\n", output)
+
+    def test_auto_server_fallback_serializes_parallel_programs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            wrapper = path / "xvfb-run"
+            wrapper.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = --help ]; then echo "  -a, --auto-servernum"; exit 0; fi\n'
+                '[ "$1" = -a ] || exit 6\n'
+                'mkdir "$TEST_GUARD" || exit 7\n'
+                "trap 'rmdir \"$TEST_GUARD\"' EXIT\n"
+                'shift; sleep 0.1; "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            program = path / "program"
+            program.write_text('#!/bin/sh\necho "test result: ok."\n')
+            program.chmod(0o755)
+            env = {
+                **test_local.ENV,
+                "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}",
+                "TEST_GUARD": str(path / "guard"),
+            }
+            start = threading.Barrier(2)
+
+            def run_one(_):
+                start.wait(timeout=5)
+                return test_local.run((str(program), folder))
+
+            with mock.patch.object(test_local, "QUIET", []), mock.patch.object(test_local, "ENV", env):
+                with ThreadPoolExecutor(2) as pool:
+                    results = list(pool.map(run_one, range(2)))
+            self.assertEqual([code for code, _ in results], [0, 0], results)
 
 
 if __name__ == "__main__":
