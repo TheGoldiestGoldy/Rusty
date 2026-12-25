@@ -117,7 +117,7 @@ fn skip_hidden_row(ui: &mut egui::Ui) -> bool {
 
 impl Studio {
     pub(super) fn refresh_library(&mut self) {
-        self.boot_plugin_catalog = None;
+        self.plugin_catalog.cancel_boot_scan();
         self.rescan_library();
         self.refresh_trusted_plugin_folders();
         self.install_plugin_scan(scan_plugin_roots(&plugin_scan_roots(
@@ -607,7 +607,7 @@ impl Studio {
                                     .font(eg_ui(11.0)).color(EG_ASH));
                             }
                             if self.visible_plugin_paths().next().is_none() {
-                                if self.plugin_paths.is_empty() {
+                                if self.plugin_catalog.paths().is_empty() {
                                     eg_empty_state(ui, EgGlyph::Plug, "no clap, vst3 or lv2 plug-ins found. install some, then rescan.", None);
                                 } else {
                                     eg_empty_state(ui, EgGlyph::Plug, "every found plug-in is hidden. show them in plug-ins > manager.", None);

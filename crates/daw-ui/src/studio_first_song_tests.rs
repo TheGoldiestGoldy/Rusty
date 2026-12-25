@@ -169,7 +169,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     studio.piano_note_owned = true;
     studio.meters.set_track(1, EgMeter::default());
     let (_render_tx, render_rx) = std::sync::mpsc::channel();
-    studio.plugin_job = Some(render_rx);
+    studio.plugin_catalog.render_started(render_rx);
     studio.new_project_request(NewProjectTarget::Blank);
     assert_eq!(
         studio.new_project_prompt,
@@ -201,7 +201,7 @@ fn new_project_discard_resets_identity_selection_and_history() {
     assert!(!studio.piano_note_owned);
     assert!(studio.meters.has_no_tracks());
     assert!(
-        studio.plugin_job.is_none(),
+        !studio.plugin_catalog.rendering(),
         "old render cannot target the new project"
     );
     assert!(!studio.dirty);
@@ -812,7 +812,7 @@ fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
         .set_root(private_state_root("prompt-templates"));
     let template = studio.save_as_template("First song").unwrap();
     let (_sender, receiver) = std::sync::mpsc::channel();
-    studio.plugin_job = Some(receiver);
+    studio.plugin_catalog.render_started(receiver);
     studio.project.tracks[0].name = "Edited".into();
     studio.dirty = true;
     let target = NewProjectTarget::Template(template);
@@ -827,7 +827,7 @@ fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
     assert_eq!(studio.project.tracks[0].name, "Keys");
     assert!(studio.dirty && studio.project_path.is_none());
     assert!(studio.recovery.has_template_instance());
-    assert!(studio.plugin_job.is_none());
+    assert!(!studio.plugin_catalog.rendering());
     studio.discard_template_instance();
 }
 
@@ -1001,7 +1001,7 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
     let mut studio = empty_studio("deferred-plugin-catalog");
     let ctx = eg_test_context();
     let (sender, receiver) = std::sync::mpsc::channel();
-    studio.boot_plugin_catalog = Some(BootCatalogJob {
+    studio.plugin_catalog.wait_for_boot_scan(BootCatalogJob {
         started: Instant::now(),
         receiver,
     });
@@ -1011,8 +1011,8 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
         receiver: bank_receiver,
     });
     studio.poll_boot_catalogs(&ctx);
-    assert!(studio.plugin_paths.is_empty());
-    assert!(studio.boot_plugin_catalog.is_some());
+    assert!(studio.plugin_catalog.paths().is_empty());
+    assert!(studio.plugin_catalog.booting());
     let mut project = Studio::empty_project();
     let mut track = Track::new(1, "Keys from saved project", TrackKind::Midi);
     track.instrument = Some(daw_core::BuiltinInstrument::new("fixture.sf2", "Piano"));
@@ -1030,8 +1030,8 @@ fn deferred_catalogs_are_adopted_after_the_editor_opens() {
         .send(vec![PathBuf::from("fixture.sf2")])
         .unwrap();
     studio.poll_boot_catalogs(&ctx);
-    assert_eq!(studio.plugin_paths, vec![path]);
-    assert!(studio.boot_plugin_catalog.is_none());
+    assert_eq!(studio.plugin_catalog.paths(), vec![path]);
+    assert!(!studio.plugin_catalog.booting());
     assert!(studio.soundfont_ready);
     assert_eq!(studio.soundfont_banks, vec![PathBuf::from("fixture.sf2")]);
     assert!(studio.boot_soundfont_catalog.is_none());

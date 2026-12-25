@@ -573,7 +573,7 @@ impl Studio {
         self.settings.plugin_folders.push(folder);
         self.save_plugin_folders();
         self.refresh_library();
-        self.status = format!("{} plug-ins found", self.plugin_paths.len());
+        self.status = format!("{} plug-ins found", self.plugin_catalog.paths().len());
     }
 
     fn remove_plugin_folder(&mut self, folder: &Path) {
@@ -977,7 +977,8 @@ impl Studio {
             .map(|(format, count)| format!("{count} {format}"))
             .collect::<Vec<_>>();
         let hidden = self
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .len()
             .saturating_sub(self.visible_plugin_paths().count());
         let (scan, add) = ui.horizontal(|ui| {
@@ -985,7 +986,7 @@ impl Studio {
                 .help("SCAN NOW", "look again in every folder below for clap, vst3, vst2 and lv2 plug-ins.");
             if scan.clicked() {
                 self.refresh_library();
-                self.status = format!("{} plug-ins found", self.plugin_paths.len());
+                self.status = format!("{} plug-ins found", self.plugin_catalog.paths().len());
             }
             let add = eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
                 .help("ADD FOLDER", "add a folder of your own to the plug-in scan. rusty looks in it for every format.");

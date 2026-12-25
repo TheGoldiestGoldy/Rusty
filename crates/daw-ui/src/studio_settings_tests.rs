@@ -211,12 +211,18 @@ fn user_plugin_folder_is_added_persisted_and_scanned() {
     studio.add_plugin_folder(folder.clone());
     assert!(
         studio
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .contains(&folder.join("Vendor/Mine.clap")),
         "{:?}",
-        studio.plugin_paths
+        studio.plugin_catalog.paths()
     );
-    assert!(studio.plugin_paths.contains(&folder.join("Other.vst3")));
+    assert!(
+        studio
+            .plugin_catalog
+            .paths()
+            .contains(&folder.join("Other.vst3"))
+    );
     let roots = plugin_scan_roots(&studio.settings.plugin_folders);
     assert!(roots.iter().any(|root| root.user && root.path == folder));
     assert!(roots.iter().any(|root| !root.user), "built-in folders stay");
@@ -227,14 +233,20 @@ fn user_plugin_folder_is_added_persisted_and_scanned() {
     fresh.sample_roots.clear();
     fresh.settings = reloaded;
     fresh.refresh_library();
-    assert!(fresh.plugin_paths.contains(&folder.join("Other.vst3")));
+    assert!(
+        fresh
+            .plugin_catalog
+            .paths()
+            .contains(&folder.join("Other.vst3"))
+    );
     // Adding it twice keeps one entry; removing stops scanning it.
     fresh.add_plugin_folder(folder.clone());
     assert_eq!(fresh.settings.plugin_folders.len(), 1);
     fresh.remove_plugin_folder(&folder);
     assert!(
         !fresh
-            .plugin_paths
+            .plugin_catalog
+            .paths()
             .iter()
             .any(|path| path.starts_with(&folder))
     );

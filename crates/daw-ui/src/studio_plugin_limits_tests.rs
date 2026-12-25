@@ -125,13 +125,16 @@ fn every_worker_start(root: &Path) {
     let starts = root.join("starts");
     let start_all = |studio: &mut Studio| {
         let _ = fs::remove_file(&starts);
-        studio.plugin_selected = Some(bundle.clone());
+        studio.plugin_catalog.select(bundle.clone());
         studio.inspect_plugin_bundle();
-        let (_, inspection) = studio.plugin_scan_job.take().expect("inspection started");
+        let (_, inspection) = studio
+            .plugin_catalog
+            .take_scan()
+            .expect("inspection started");
         assert!(inspection.recv().unwrap().is_err());
-        studio.selected_class_id = Some("org.test".into());
+        studio.plugin_catalog.choose_class("org.test".into());
         studio.plugin_render_start();
-        let render = studio.plugin_job.take();
+        let render = studio.plugin_catalog.take_render();
         let render = render.unwrap_or_else(|| panic!("render not started: {:?}", studio.error));
         assert!(render.recv().unwrap().is_err());
         assert!(prepare_live_plugin(&insert, 48_000, false, true).is_err());
@@ -185,13 +188,13 @@ fn every_worker_start(root: &Path) {
 }
 
 fn inspect(studio: &mut Studio, bundle: &Path) {
-    studio.plugin_selected = Some(bundle.to_owned());
+    studio.plugin_catalog.select(bundle.to_owned());
     studio.inspect_plugin_bundle();
 }
 
 fn finish_inspection(studio: &mut Studio) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    while studio.plugin_scan_job.is_some() {
+    while studio.plugin_catalog.scanning() {
         assert!(Instant::now() < deadline, "the inspection never ended");
         studio.poll_plugin_scan();
         std::thread::sleep(Duration::from_millis(5));
