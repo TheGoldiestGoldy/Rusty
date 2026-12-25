@@ -456,6 +456,108 @@ fn a_waiting_preview_is_discarded_when_its_notes_change() {
 }
 
 #[test]
+fn releasing_a_drag_over_a_trimmed_note_says_why_nothing_moved() {
+    for resize in [false, true] {
+        let (mut studio, _, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        let clip = &mut studio.project.tracks[0].clips[0];
+        clip.duration = MusicalTime::from_ticks(1500);
+        clip.kind = ClipKind::Midi(MidiClip::new(vec![
+            test_note(64, 960, 480),
+            test_note(60, 1600, 240),
+        ]));
+        studio.history = ProjectHistory::new(&studio.project);
+        prime_editor(&mut studio, &ctx);
+        let before = studio.project.clone();
+        let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+        let start = if resize {
+            rect.right_center() - Vec2::new(1.0, 0.0)
+        } else {
+            rect.center()
+        };
+        drag_band(&mut studio, &ctx, start, start + Vec2::new(240.0, 0.0));
+        assert_eq!(studio.project, before, "resize={resize}");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("trimmed note")),
+            "resize={resize}: {:?}",
+            studio.error
+        );
+    }
+}
+
+/// A velocity preview across both open clips, refused by the history budget.
+fn refused_velocity_across_clips() -> Studio {
+    let mut studio = studio_with_open_clips();
+    studio.history.set_memory_limit(1);
+    let roll = open_roll(&studio);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(FIRST, 70)])));
+    studio.piano_lanes.set_gesture(
+        4,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(FIRST, 33), (SECOND, 77)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(4).is_err());
+    studio.history.set_memory_limit(usize::MAX);
+    studio
+}
+
+#[test]
+fn retry_waits_until_every_clip_in_the_preview_is_open_again() {
+    let mut studio = refused_velocity_across_clips();
+    let waiting = studio.project.clone();
+    studio.arrangement_selection = vec![4];
+    assert!(studio.finish_piano_gestures(4).is_err());
+    assert_eq!(studio.project, waiting);
+    assert!(studio.piano_lanes.preview_refused);
+
+    studio.arrangement_selection = vec![2, 4];
+    assert!(studio.finish_piano_gestures(4).is_ok());
+    assert_eq!(studio.piano_note(FIRST).unwrap().velocity, 33);
+    assert_eq!(studio.piano_note(SECOND).unwrap().velocity, 77);
+}
+
+#[test]
+fn retry_applies_a_waiting_velocity_edit_while_another_clip_is_open() {
+    let (mut studio, clip, ctx) = phrase_studio();
+    let mut other = studio.project.tracks[0].clone();
+    other.id = 90;
+    other.clips[0].id = 91;
+    studio.project.tracks.push(other);
+    studio.history = ProjectHistory::new(&studio.project);
+    studio.history.set_memory_limit(1);
+    let id = PianoNoteId { clip, index: 0 };
+    let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+    studio.piano_lanes.set_gesture(
+        clip,
+        LaneGesture::Paint {
+            last: Pos2::ZERO,
+            preview: BTreeMap::from([(id, 96)]),
+        },
+    );
+    assert!(studio.finish_piano_gestures(clip).is_err());
+    studio.history.set_memory_limit(usize::MAX);
+    studio.selected_clip = Some(91);
+    studio.arrangement_selection = vec![91];
+
+    prime_editor(&mut studio, &ctx);
+    let output = editor_frame(&mut studio, &ctx, vec![]);
+    click_at(
+        &mut studio,
+        &ctx,
+        text_shape_center(&output, "retry").unwrap(),
+    );
+    assert_eq!(studio.piano_note(id).unwrap().velocity, 96);
+    assert!(!studio.piano_lanes.preview_refused);
+}
+
+#[test]
 fn rejected_and_unchanged_piano_edits_preserve_redo() {
     let mut studio = studio_with_open_clips();
     let original = studio.project.clone();
