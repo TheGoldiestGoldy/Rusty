@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 25 December 2026 · Input monitoring on a different device buffer
+
+- When the audio device used a larger block than your buffer setting, a monitored input could drop out over and over. A smaller block could leave it later than needed. Rusty now sizes the monitor from the block the device really uses.
+
 ## 25 December 2026 · A plug-in render that stops without answering
 
 - If an offline plug-in render ended without reporting a result, Rusty kept waiting for it and refused every further render. Rusty now says that the render failed, leaves your clips as they were and lets you render again.

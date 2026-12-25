@@ -2087,6 +2087,16 @@ impl AudioGraph {
 
     /// Give every live bridge enough padding for the device's callbacks.
     pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        for node in &mut self.nodes {
+            match &mut node.source {
+                Source::LiveInput { cursor, .. } => cursor.cover_callback(largest),
+                #[cfg(feature = "native-pipewire")]
+                Source::PipeWireInput {
+                    fallback_cursor, ..
+                } => fallback_cursor.cover_callback(largest),
+                _ => {}
+            }
+        }
         for &index in &self.live_nodes {
             self.nodes[index]
                 .effects
