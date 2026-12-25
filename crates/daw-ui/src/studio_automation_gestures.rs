@@ -68,8 +68,8 @@ impl Studio {
         self.automation_armed
             && self.playing
             && self.playback_view == View::Arrangement
-            && self.recorder.is_none()
-            && self.midi_take.is_none()
+            && !self.audio_take_present()
+            && !self.midi_take_present()
     }
 
     /// Ticks per 10 ms at the tempo in force at `at_tick`: the thinning gap.

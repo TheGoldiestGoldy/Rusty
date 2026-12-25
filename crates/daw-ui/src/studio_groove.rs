@@ -100,7 +100,7 @@ impl Studio {
         }
         if self.playback_view == View::Arrangement {
             self.refresh_arrangement_schedule();
-        } else if self.recorder.is_none() && self.midi_take.is_none() {
+        } else if !self.audio_take_present() && !self.midi_take_present() {
             self.restart_for_edit();
         }
     }

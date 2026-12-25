@@ -1431,7 +1431,7 @@ impl Studio {
     pub(super) fn settings_media(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "media", None);
         ui.add_space(4.0);
-        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let recording = self.audio_take_present() || self.midi_take_present();
         let active = self.media_loader.streaming_enabled();
         // Long files stream automatically; only an explicit older
         // preference or a troubleshooting override can change that. Neither

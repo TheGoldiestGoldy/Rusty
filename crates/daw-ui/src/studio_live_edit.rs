@@ -290,8 +290,8 @@ impl Studio {
         // The old graph keeps playing while new plug-ins start.
         if self.playing
             && self.playback_view == View::Arrangement
-            && self.recorder.is_none()
-            && self.midi_take.is_none()
+            && !self.audio_take_present()
+            && !self.midi_take_present()
             && self.external_clock.pending.is_none()
             && self.driver.is_some()
             && !self.plugins_ready(StartRequest::Rebuild)
@@ -310,8 +310,8 @@ impl Studio {
         // drop queued launches while the other lanes keep their phase.
         if !self.playing
             || self.playback_view != View::Arrangement
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return false;
         }
@@ -550,7 +550,9 @@ impl Studio {
         preserve_status: Option<String>,
         handover_origin: Option<RestartOrigin>,
     ) -> PublicationSpawnOutcome {
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        if self.audio_take_present()
+            || self.midi_take_present()
+            || self.session_performance.is_some()
         {
             return PublicationSpawnOutcome::Failed;
         }
@@ -910,7 +912,9 @@ impl Studio {
             self.schedule_deferred_publication_refresh();
             return true;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        if self.audio_take_present()
+            || self.midi_take_present()
+            || self.session_performance.is_some()
         {
             // Defensive ownership revalidation: never park a stream or start a
             // restart while a take owns the transport, even if a synthetic test
@@ -993,8 +997,8 @@ impl Studio {
         if self.publication_failure.is_some()
             || !self.playing
             || self.current_audio_driver().is_none()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return;
         }
@@ -1047,8 +1051,8 @@ impl Studio {
     ) -> bool {
         if self.publication_failure.is_some()
             || self.playing
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
             || self.pending_queued_resume.is_some()
         {
@@ -1077,8 +1081,8 @@ impl Studio {
             || self.publication_rebuild_job.is_some()
             || self.pending_driver_handover.is_some()
             || self.external_clock.pending.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
             || self.pending_queued_resume.is_some()
         {
@@ -1129,8 +1133,8 @@ impl Studio {
             || self.publication_rebuild_job.is_some()
             || self.pending_driver_handover.is_some()
             || self.external_clock.pending.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
             || self.pending_queued_resume.is_some()
             || !self.playing
@@ -1176,8 +1180,8 @@ impl Studio {
 
     fn reconcile_canceled_queued_publication(&mut self) {
         if self.pending_queued_resume.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
         {
             return;
@@ -1216,8 +1220,8 @@ impl Studio {
 
     pub(super) fn schedule_queued_media_preparation(&mut self) -> bool {
         if self.publication_failure.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
         {
             return false;
@@ -1286,8 +1290,8 @@ impl Studio {
     ) -> bool {
         if self.publication_failure.is_some()
             || !self.playing
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
         {
             return false;
@@ -1325,8 +1329,8 @@ impl Studio {
         match purpose {
             PublicationRebuildPurpose::LiveRefresh => {
                 if self.pending_queued_resume.is_some()
-                    && self.recorder.is_none()
-                    && self.midi_take.is_none()
+                    && !self.audio_take_present()
+                    && !self.midi_take_present()
                     && self.session_performance.is_none()
                 {
                     let _ = self.schedule_queued_media_preparation();
@@ -1364,8 +1368,8 @@ impl Studio {
                 );
             }
             PublicationRebuildPurpose::MonitorRefresh => {
-                if self.recorder.is_some()
-                    || self.midi_take.is_some()
+                if self.audio_take_present()
+                    || self.midi_take_present()
                     || self.session_performance.is_some()
                 {
                     self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
@@ -1467,8 +1471,8 @@ impl Studio {
                     // Wait until the external clock ticket settles; the worker
                     // must prepare against the map that will actually apply.
                 } else if self.pending_queued_resume.is_some()
-                    && self.recorder.is_none()
-                    && self.midi_take.is_none()
+                    && !self.audio_take_present()
+                    && !self.midi_take_present()
                     && self.session_performance.is_none()
                 {
                     let scheduled = self.schedule_queued_media_preparation();
@@ -1576,8 +1580,8 @@ impl Studio {
         }
         if result.is_ok()
             && self.pending_queued_resume.is_some()
-            && self.recorder.is_none()
-            && self.midi_take.is_none()
+            && !self.audio_take_present()
+            && !self.midi_take_present()
             && self.session_performance.is_none()
             && !matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)
         {
@@ -1613,8 +1617,8 @@ impl Studio {
                 "queued recording canceled: the recording plan changed.",
             ));
         }
-        let active_take = self.recorder.is_some()
-            || self.midi_take.is_some()
+        let active_take = self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some();
         let media_valid = !active_take
             && self.project == job.expected_project
@@ -1787,8 +1791,8 @@ impl Studio {
             // even when that obsolete result was an error or disconnection.
             if self.publication_rebuild_job.is_none()
                 && self.pending_queued_resume.is_some()
-                && self.recorder.is_none()
-                && self.midi_take.is_none()
+                && !self.audio_take_present()
+                && !self.midi_take_present()
                 && self.session_performance.is_none()
             {
                 if !self.queued_recording_plan_valid() {
@@ -1938,8 +1942,8 @@ impl Studio {
                 PublicationRebuildPurpose::MonitorRefresh => {
                     if !self.playing
                         && self.session_performance.is_none()
-                        && self.recorder.is_none()
-                        && self.midi_take.is_none()
+                        && !self.audio_take_present()
+                        && !self.midi_take_present()
                         && self.view == job.expected_view
                         && self.playhead_frame == job.expected_playhead
                     {
@@ -1960,8 +1964,8 @@ impl Studio {
         self.restore_publication_presentation(preserve_error, warning, preserve_status);
         if self.publication_rebuild_needed && self.external_clock.pending.is_none() {
             if self.pending_queued_resume.is_some()
-                && self.recorder.is_none()
-                && self.midi_take.is_none()
+                && !self.audio_take_present()
+                && !self.midi_take_present()
                 && self.session_performance.is_none()
             {
                 scheduled |= self.schedule_queued_media_preparation();

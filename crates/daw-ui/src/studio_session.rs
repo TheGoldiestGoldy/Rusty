@@ -61,7 +61,7 @@ impl Studio {
             self.status = "finishing arrangement recording".into();
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish the current take before returning to arrangement".into());
             return;
         }
@@ -86,7 +86,7 @@ impl Studio {
             return;
         }
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.session_record_target.is_some() {
+        if self.audio_take_present() || self.session_record_target.is_some() {
             self.error = Some("finish the take before switching views.".into());
             return;
         }
@@ -329,7 +329,7 @@ impl Studio {
         if setting.tempo.is_none() && setting.time_signature.is_none() {
             return false;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before a scene tempo change".into();
             return false;
         }
@@ -615,7 +615,7 @@ impl Studio {
             self.submit_session_launch(launch);
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.error = Some("finish recording before switching playback to session".into());
             return;
         }
@@ -719,7 +719,7 @@ impl Studio {
     /// Dropping an audio or MIDI file on a Session slot targets that slot.
     /// Device drops continue to target the track, as on the header.
     fn apply_session_library_drop(&mut self, track_id: u64, scene: Option<u64>, item: LibraryItem) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -1015,7 +1015,7 @@ impl Studio {
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
-        let input_editable = self.recorder.is_none();
+        let input_editable = !self.audio_take_present();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;

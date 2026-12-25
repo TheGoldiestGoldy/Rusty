@@ -1167,7 +1167,7 @@ impl Studio {
     /// Put a native device on `target` (a MIDI track), or on a new MIDI
     /// track when `target` is `None`, then show it in the DEVICE tab.
     pub(super) fn load_native_device(&mut self, target: Option<u64>, bank: &str) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before changing devices".into();
             return;
         }
@@ -1281,7 +1281,9 @@ impl Studio {
         slot: usize,
         choice: PadOutputChoice,
     ) {
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        if self.audio_take_present()
+            || self.midi_take_present()
+            || self.session_performance.is_some()
         {
             self.status = "finish the take before changing pad routing".into();
             return;

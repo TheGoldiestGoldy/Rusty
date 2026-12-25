@@ -191,14 +191,14 @@ impl Studio {
             self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "select a track first, or drag the effect onto one".into();
-        } else if self.recorder.is_none() && self.midi_take.is_none() {
+        } else if !self.audio_take_present() && !self.midi_take_present() {
             self.status = "this track already has eight effects".into();
         }
     }
 
     fn can_add_midi_effect(&self) -> bool {
-        self.recorder.is_none()
-            && self.midi_take.is_none()
+        !self.audio_take_present()
+            && !self.midi_take_present()
             && self
                 .selected_track
                 .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
@@ -221,7 +221,7 @@ impl Studio {
             self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "select a midi track first, or drag the effect onto one".into();
-        } else if self.recorder.is_none() && self.midi_take.is_none() {
+        } else if !self.audio_take_present() && !self.midi_take_present() {
             self.status = "this midi track already has seven midi effects".into();
         }
     }
@@ -269,7 +269,7 @@ impl Studio {
     /// Recording input of the armed or selected Audio track and the MIDI
     /// input device. Also shown in Settings > DEVICES.
     pub(super) fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
-        let recording_active = self.recorder.is_some();
+        let recording_active = self.audio_take_present();
         eg_group_row(ui, "audio recording", None);
 
         let audio_tracks = self

@@ -372,7 +372,7 @@ impl Studio {
     }
 
     pub(super) fn remove_track_confirmed(&mut self, id: u64) {
-        if self.recorder.is_some() {
+        if self.audio_take_present() {
             self.error = Some("finish the current wav take before deleting tracks; otherwise its destination could disappear.".into());
             return;
         }
@@ -681,12 +681,12 @@ impl Studio {
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
-        let input_editable = self.recorder.is_none();
+        let input_editable = !self.audio_take_present();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut output_pick = None;
         let output_pairs = self.hardware_output_device().map_or(0, |(_, pairs)| pairs);
         let output_editable =
-            input_editable && self.midi_take.is_none() && self.settings.calibration_job.is_none();
+            input_editable && !self.midi_take_present() && self.settings.calibration_job.is_none();
         // One send knob per return on every channel that can send.
         let returns: Vec<(u64, String)> = self
             .project
@@ -1082,7 +1082,7 @@ impl Studio {
             self.toggle_input_monitor(id);
         }
         if let Some(id) = arm_click {
-            if self.recorder.is_some() || self.midi_take.is_some() {
+            if self.audio_take_present() || self.midi_take_present() {
                 self.status = "stop to change input".into();
             } else {
                 self.toggle_arm(id);

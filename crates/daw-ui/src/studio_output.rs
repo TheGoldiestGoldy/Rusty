@@ -226,7 +226,7 @@ impl Studio {
             return;
         }
         self.output_warm_attempted = true;
-        if self.driver.is_some() || self.parked_driver.is_some() || self.recorder.is_some() {
+        if self.driver.is_some() || self.parked_driver.is_some() || self.audio_take_present() {
             return;
         }
         if self.follows_stream_rate() {

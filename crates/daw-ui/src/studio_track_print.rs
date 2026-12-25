@@ -231,8 +231,8 @@ impl Studio {
     pub(super) fn print_track(&mut self, id: u64, purpose: TrackPrint) -> Result<(), String> {
         if self.track_print_job.is_some()
             || self.export_job.is_some()
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return Err("finish recording or the current render first".into());
         }
@@ -525,8 +525,8 @@ impl Studio {
         if self.project_path.as_ref() != Some(&job.project_path)
             || self.sample_rate != job.rate
             || self.project != job.original
-            || self.recorder.is_some()
-            || self.midi_take.is_some()
+            || self.audio_take_present()
+            || self.midi_take_present()
         {
             return Err(
                 "the project changed while the track was rendering. render it again.".into(),
@@ -648,7 +648,7 @@ impl Studio {
     }
 
     pub(super) fn change_frozen_track(&mut self, id: u64, flatten: bool) -> Result<(), String> {
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.audio_take_present() || self.midi_take_present() {
             return Err("finish recording before changing a frozen track".into());
         }
         let Some(frozen) = self

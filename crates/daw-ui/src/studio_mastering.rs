@@ -177,8 +177,8 @@ impl Studio {
     }
 
     fn mastering_capture_active(&self) -> bool {
-        self.recorder.is_some()
-            || self.midi_take.is_some()
+        self.audio_take_present()
+            || self.midi_take_present()
             || self.session_performance.is_some()
             || self.session_record_target.is_some()
             || self.waiting_for_record_start()
