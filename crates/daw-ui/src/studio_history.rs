@@ -274,7 +274,7 @@ impl ProjectHistory {
     }
 
     /// Finish conflicting completed piano operations in causal order. Stage
-    /// the entire dependency closure before committing any entry.
+    /// all chronological prerequisites before committing any entry.
     fn finish_piano_edits(&mut self, clip_ids: &BTreeSet<u64>) -> Result<(), &'static str> {
         let Some(pending) = &self.pending else {
             return if self.pending_piano_notes.is_empty() {
@@ -284,23 +284,17 @@ impl ProjectHistory {
             };
         };
         let mut owners = clip_ids.clone();
-        loop {
-            let old = owners.len();
-            for edit in &self.pending_piano_notes {
-                if edit.clips.keys().any(|id| owners.contains(id)) {
-                    owners.extend(edit.clips.keys().copied());
-                }
-            }
-            if owners.len() == old {
-                break;
+        let mut selected = Vec::new();
+        for (index, edit) in self.pending_piano_notes.iter().enumerate().rev() {
+            if edit.clips.keys().any(|id| owners.contains(id)) {
+                owners.extend(edit.clips.keys().copied());
+                selected.push(index);
             }
         }
         let mut projected = pending.project.clone();
         let mut staged = Vec::new();
-        for (index, edit) in self.pending_piano_notes.iter().enumerate() {
-            if !edit.clips.keys().any(|id| owners.contains(id)) {
-                continue;
-            }
+        for index in selected.into_iter().rev() {
+            let edit = &self.pending_piano_notes[index];
             let after = Self::project_piano_edit(&projected, edit)?;
             let before = HistorySnapshot {
                 project: projected,
@@ -710,7 +704,9 @@ impl Studio {
     pub(super) fn finish_conflicting_note_gestures(&mut self, clip_id: u64) -> bool {
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, true);
-        self.finish_piano_gestures(clip_id);
+        if self.finish_piano_gestures(clip_id).is_err() {
+            return false;
+        }
         self.history.sync(&mut self.project);
         if self
             .history

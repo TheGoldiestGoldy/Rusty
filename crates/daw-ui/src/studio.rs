@@ -4251,6 +4251,7 @@ impl Studio {
         // Release can arrive in the replacement project, where a new clip
         // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
+        self.piano_lanes.preview_refused = false;
         self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
@@ -4494,6 +4495,9 @@ impl Studio {
             && was_shown == Detail::Clip
             && let DrumEntry::Ready { clip, .. } = self.drum_entry()
         {
+            if self.finish_piano_gestures(clip).is_err() {
+                return;
+            }
             self.finish_conflicting_note_gestures(clip);
         }
         self.detail = tab;
@@ -5391,6 +5395,10 @@ impl Studio {
         if escaped && self.piano_note_drag.take().is_some() {
             self.status = "note edit canceled".into();
         }
+        if escaped && self.piano_lanes.preview_refused {
+            self.piano_lanes.cancel_gesture();
+            self.piano_lanes.preview_refused = false;
+        }
         if escaped && self.arrange_drag.clip_drag_started() {
             self.arrange_drag.cancel_clip();
             // End egui's own drag too, or the held button re-creates the preview.
@@ -5402,9 +5410,11 @@ impl Studio {
             // its own stop handler; never leave its frozen snap behind.
             ctx.data_mut(clear_tempo_drag_freeze);
             self.arrange_drag.cancel_clip();
-            self.piano_lanes.cancel_gesture();
+            if !self.piano_lanes.preview_refused {
+                self.piano_lanes.cancel_gesture();
+                self.piano_note_drag = None;
+            }
             self.piano_rubber = None;
-            self.piano_note_drag = None;
         }
         // A waiting sample must land after the final drag value, before
         // save completion checks the document revision.

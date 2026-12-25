@@ -111,6 +111,7 @@ pub(super) enum PianoToolDialog {
     },
 }
 
+#[derive(Clone)]
 pub(super) enum PianoEdit {
     Insert(u64, Vec<MidiNote>),
     /// Paste: new notes per owning clip in one undo step.
@@ -224,7 +225,7 @@ impl Studio {
     /// Gather the complete edit before writing anything. An error on one
     /// owner leaves every owner alone; a successful edit restarts once.
     pub(super) fn apply_piano_edit(&mut self, roll: &PianoRoll, edit: PianoEdit) -> bool {
-        self.apply_piano_edit_with_changes(roll, edit, &mut BTreeMap::new())
+        self.apply_piano_edit_with_changes(roll, edit, &mut BTreeMap::new(), &mut false)
     }
 
     /// Reports only clips whose notes or duration actually changed.
@@ -233,7 +234,9 @@ impl Studio {
         roll: &PianoRoll,
         edit: PianoEdit,
         affected: &mut BTreeMap<u64, bool>,
+        refused: &mut bool,
     ) -> bool {
+        *refused = true;
         affected.clear();
         if self.view == View::Arrangement
             && self.project.tracks.iter().any(|track| {
@@ -536,6 +539,7 @@ impl Studio {
             })
         });
         if !effective {
+            *refused = false;
             return false;
         }
         let track_bytes = self
@@ -621,6 +625,7 @@ impl Studio {
             self.dirty = true;
             self.restart_for_edit();
         }
+        *refused = false;
         changed
     }
 

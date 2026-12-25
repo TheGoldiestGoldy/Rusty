@@ -229,6 +229,7 @@ pub(super) struct PianoLaneState {
     draw: bool,
     /// Keyed by the clip that owns the gesture.
     gesture: Option<(u64, LaneGesture)>,
+    pub(super) preview_refused: bool,
     cc_custom: u8,
     vel_set: u8,
     vel_random: (u8, u8),
@@ -242,6 +243,7 @@ impl Default for PianoLaneState {
             height: LANE_HEIGHT_DEFAULT,
             draw: false,
             gesture: None,
+            preview_refused: false,
             cc_custom: 74,
             vel_set: 100,
             vel_random: (60, 120),
@@ -258,6 +260,7 @@ impl PianoLaneState {
     /// A new project drops the gesture only; the lane settings stay.
     pub(super) fn reset_for_project(&mut self) {
         self.cancel_gesture();
+        self.preview_refused = false;
     }
 
     pub(super) fn cancel_gesture(&mut self) {
@@ -276,6 +279,22 @@ impl PianoLaneState {
                 }
                 LaneGesture::Controller { .. } => false,
             })
+    }
+
+    pub(super) fn edit_for_clip(&self, target: u64) -> Option<PianoEdit> {
+        if !self.gesture_affects_clip(target) {
+            return None;
+        }
+        let (_, gesture) = self.gesture.as_ref()?;
+        match gesture {
+            LaneGesture::Stems { preview, .. } | LaneGesture::Ramp { preview, .. } => {
+                Some(PianoEdit::Velocities(preview.clone()))
+            }
+            LaneGesture::Paint { preview, .. } => Some(PianoEdit::Velocities(
+                preview.iter().map(|(&id, &value)| (id, value)).collect(),
+            )),
+            LaneGesture::Controller { .. } => None,
+        }
     }
 
     pub(super) fn take_edit_for_clip(&mut self, target: u64) -> Option<(u64, PianoEdit)> {
@@ -343,12 +362,10 @@ impl PianoLaneState {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub(super) fn gesture(&self) -> Option<&(u64, LaneGesture)> {
         self.gesture.as_ref()
     }
 
-    #[cfg(test)]
     pub(super) fn set_gesture(&mut self, clip_id: u64, gesture: LaneGesture) {
         self.gesture = Some((clip_id, gesture));
     }

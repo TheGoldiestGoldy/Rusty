@@ -30,10 +30,15 @@ fn finish_piano_gestures_commits_move_and_resize_previews() {
             let _ = editor_frame(&mut studio, &ctx, vec![event]);
         }
         assert_eq!(studio.project, before);
-        assert!(studio.finish_piano_gestures(clip + 1000).is_empty());
+        assert!(
+            studio
+                .finish_piano_gestures(clip + 1000)
+                .unwrap()
+                .is_empty()
+        );
         assert!(studio.piano_note_drag.is_some());
         assert_eq!(
-            studio.finish_piano_gestures(clip),
+            studio.finish_piano_gestures(clip).unwrap(),
             BTreeMap::from([(clip, false)])
         );
         assert!(studio.piano_note_drag.is_none());
@@ -92,7 +97,7 @@ fn finish_piano_gestures_reports_clip_growth() {
         let _ = editor_frame(&mut studio, &ctx, vec![event]);
     }
     assert_eq!(
-        studio.finish_piano_gestures(clip),
+        studio.finish_piano_gestures(clip).unwrap(),
         BTreeMap::from([(clip, true)])
     );
     assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(), 382);
@@ -117,10 +122,10 @@ fn finish_piano_gestures_commits_velocity_lane_preview_across_clips() {
             preview: BTreeMap::from([(FIRST, 33), (SECOND, 77)]),
         },
     );
-    assert!(studio.finish_piano_gestures(6).is_empty());
+    assert!(studio.finish_piano_gestures(6).unwrap().is_empty());
     assert!(studio.piano_lanes.gesture().is_some());
     assert_eq!(
-        studio.finish_piano_gestures(2),
+        studio.finish_piano_gestures(2).unwrap(),
         BTreeMap::from([(2, false), (4, false)])
     );
     assert!(studio.piano_lanes.gesture().is_none());
@@ -150,7 +155,7 @@ fn unchanged_velocity_owner_does_not_merge_pending_piano_groups() {
                 },
             );
             assert_eq!(
-                studio.finish_piano_gestures(SECOND.clip),
+                studio.finish_piano_gestures(SECOND.clip).unwrap(),
                 BTreeMap::from([(SECOND.clip, false)])
             );
         } else {
@@ -204,6 +209,78 @@ fn piano_history_limit_rejects_before_mutation_without_losing_the_pending_edit()
 }
 
 #[test]
+fn capacity_refusal_preserves_piano_previews_until_history_has_room() {
+    use egui::{Event, Modifiers, PointerButton};
+    for velocity in [false, true] {
+        let (mut studio, clip, ctx) = phrase_studio();
+        studio.piano_snap = false;
+        studio.piano_zoom = 480.0;
+        prime_editor(&mut studio, &ctx);
+
+        let selection = studio.editor_selection();
+        studio.project.tracks[0].name.push_str(" redo");
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        studio.history.undo(&mut studio.project, selection);
+        let redo_len = studio.history.redo.len();
+        assert!(redo_len > 0);
+
+        studio.history.set_memory_limit(1);
+        let roll = studio.piano_roll(studio.piano_clip(clip).unwrap());
+        let id = PianoNoteId { clip, index: 0 };
+        assert!(studio.apply_piano_edit(&roll, PianoEdit::Velocities(vec![(id, 70)])));
+        let before = studio.project.clone();
+        let before_start = studio.piano_note(id).unwrap().start;
+
+        if velocity {
+            studio.piano_lanes.set_gesture(
+                clip,
+                LaneGesture::Paint {
+                    last: Pos2::ZERO,
+                    preview: BTreeMap::from([(id, 50)]),
+                },
+            );
+        } else {
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = rect.center();
+            for event in [
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(start + Vec2::new(10.0, 0.0)),
+            ] {
+                let _ = editor_frame(&mut studio, &ctx, vec![event]);
+            }
+        }
+        let lane_before = studio.piano_lanes.gesture().cloned();
+        assert_eq!(studio.finish_piano_gestures(clip), Err(()));
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.redo.len(), redo_len);
+        if velocity {
+            assert_eq!(studio.piano_lanes.gesture().cloned(), lane_before);
+        } else {
+            assert!(studio.piano_note_drag.is_some());
+        }
+
+        studio.history.set_memory_limit(usize::MAX);
+        assert_eq!(
+            studio.finish_piano_gestures(clip),
+            Ok(BTreeMap::from([(clip, false)]))
+        );
+        if velocity {
+            assert_eq!(studio.piano_note(id).unwrap().velocity, 50);
+        } else {
+            assert_ne!(studio.piano_note(id).unwrap().start, before_start);
+        }
+    }
+}
+
+#[test]
 fn rejected_and_unchanged_piano_edits_preserve_redo() {
     let mut studio = studio_with_open_clips();
     let original = studio.project.clone();
@@ -226,7 +303,12 @@ fn rejected_and_unchanged_piano_edits_preserve_redo() {
             preview: BTreeMap::from([(FIRST, 100), (SECOND, 100)]),
         },
     );
-    assert!(studio.finish_piano_gestures(SECOND.clip).is_empty());
+    assert!(
+        studio
+            .finish_piano_gestures(SECOND.clip)
+            .unwrap()
+            .is_empty()
+    );
     studio.select_note(FIRST, false);
     studio.select_note(SECOND, true);
     assert!(!studio.apply_piano_edit(&roll, PianoEdit::Semitones(1000)));
@@ -249,7 +331,7 @@ fn finish_piano_gestures_leaves_controller_preview_pending() {
         },
     );
     let before = studio.project.clone();
-    assert!(studio.finish_piano_gestures(clip).is_empty());
+    assert!(studio.finish_piano_gestures(clip).unwrap().is_empty());
     assert_eq!(studio.project, before);
     assert!(
         matches!(studio.piano_lanes.gesture(), Some((_, LaneGesture::Controller { lane: pending, .. })) if *pending == lane)
@@ -266,7 +348,7 @@ fn finish_piano_gestures_commits_active_grid_velocity_preview() {
         .begin_note_stems(clip, id, 100.0, vec![(id, 100)]);
     studio.piano_lanes.drag_note_stems(60.0);
     assert_eq!(
-        studio.finish_piano_gestures(clip),
+        studio.finish_piano_gestures(clip).unwrap(),
         BTreeMap::from([(clip, false)])
     );
     assert_eq!(studio.piano_note(id).unwrap().velocity, 120);
@@ -412,7 +494,7 @@ fn conflicting_piano_drag_does_not_commit_earlier_valid_preview() {
                 let _ = editor_frame(&mut studio, &ctx, vec![event]);
             }
             if finish_by_switch {
-                assert!(studio.finish_piano_gestures(clip).is_empty());
+                assert!(studio.finish_piano_gestures(clip).unwrap().is_empty());
             } else {
                 let _ = editor_frame(
                     &mut studio,

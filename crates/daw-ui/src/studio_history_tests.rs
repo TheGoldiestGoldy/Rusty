@@ -129,6 +129,104 @@ fn conflicting_multi_clip_predecessor_cannot_partially_project_history() {
 }
 
 #[test]
+fn later_other_clip_edit_remains_pending_until_its_step() {
+    let mut project = Studio::demo_project();
+    let initial = project.clone();
+    let mut history = ProjectHistory::new(&project);
+    let selected = selection(1, 2, Some(0));
+    project.tracks[0].name.push_str(" editing");
+    history.observe(&mut project, selected.clone(), true);
+
+    let before = history.last.clone();
+    for track in &mut project.tracks[..2] {
+        let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+            unreachable!()
+        };
+        midi.notes[0].velocity = 88;
+    }
+    history.observe(&mut project, selected.clone(), true);
+    history.note_piano_edit(
+        before,
+        history.last.clone(),
+        selected.clone(),
+        selected.clone(),
+        BTreeMap::from([(2, false), (4, false)]),
+    );
+
+    let before = history.last.clone();
+    let ClipKind::Midi(midi) = &mut project.tracks[1].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].velocity = 99;
+    history.observe(&mut project, selected.clone(), true);
+    history.note_piano_edit(
+        before,
+        history.last.clone(),
+        selected.clone(),
+        selected.clone(),
+        BTreeMap::from([(4, false)]),
+    );
+
+    history.finish_piano_edits(&BTreeSet::from([2])).unwrap();
+    assert_eq!(history.undo_len(), 1);
+    assert_eq!(history.pending_piano_notes.len(), 1);
+    let before = history.last.clone();
+    let ClipKind::Midi(midi) = &mut project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].velocity = 77;
+    history.finish_step_note_stroke(
+        &mut project,
+        1,
+        2,
+        &before,
+        selected.clone(),
+        selected.clone(),
+    );
+    assert_eq!(history.undo_len(), 2);
+
+    history.finish_piano_edits(&BTreeSet::from([4])).unwrap();
+    assert_eq!(history.undo_len(), 3);
+    assert!(history.pending_piano_notes.is_empty());
+    let before = history.last.clone();
+    let ClipKind::Midi(midi) = &mut project.tracks[1].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].velocity = 66;
+    history.finish_step_note_stroke(
+        &mut project,
+        3,
+        4,
+        &before,
+        selected.clone(),
+        selected.clone(),
+    );
+    assert_eq!(history.undo_len(), 4);
+    history.observe(&mut project, selected.clone(), false);
+    assert_eq!(history.undo_len(), 5);
+    let final_project = project.clone();
+
+    let velocities = |project: &Project| {
+        std::array::from_fn::<_, 2, _>(|index| {
+            let ClipKind::Midi(midi) = &project.tracks[index].clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes[0].velocity
+        })
+    };
+    for expected in [[77, 66], [77, 99], [77, 88], [88, 88], velocities(&initial)] {
+        history.undo(&mut project, selected.clone());
+        assert_eq!(velocities(&project), expected);
+        assert_eq!(project.tracks[0].name, initial.tracks[0].name);
+    }
+    assert_eq!(project, initial);
+    for _ in 0..5 {
+        history.redo(&mut project, selected.clone());
+    }
+    assert_eq!(project, final_project);
+}
+
+#[test]
 fn clip_duration_predecessor_and_step_stroke_keep_pending_text_separate() {
     let mut studio = Studio::with_sample_rate(48_000);
     let initial = studio.project.clone();

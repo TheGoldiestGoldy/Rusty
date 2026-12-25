@@ -21,19 +21,20 @@ The compiled development app opened a disposable copy of the legacy drum fixture
 | Check | Result |
 | --- | --- |
 | Xvfb/bubblewrap `rusty-cargo +1.97.0 test -p daw-ui --locked step_sequencer_tests:: -- --test-threads=1` | 40 passed, 0 failed |
-| Same command, `piano_tool_tests::` | 76 passed, 0 failed |
-| Same command, `history_tests::` | 12 passed, 0 failed |
+| Same command, `piano_tool_tests::` | 77 passed, 0 failed |
+| Same command, `history_tests::` | 13 passed, 0 failed |
+| Same command, `midi_lane_tests::` | 14 passed, 0 failed |
 | Same command, `session_recording_tests::`, `midi_lane_clip_tests::`, `clip_edit_tests::` | 20, 16 and 28 passed respectively |
 | `rusty-cargo +1.97.0 test -p daw-core --locked snapshot::tests:: -- --test-threads=1` | 10 passed |
-| `rusty-cargo +1.97.0 fmt --all -- --check`; scoped strict daw-ui Clippy; source layout and license checks | Passed on the broader candidate |
-| Native build | Passed on the earlier candidate; not repeated for the broader changes |
+| `rusty-cargo +1.97.0 fmt --all`; scoped strict daw-ui Clippy; source layout and license checks | Passed on the repaired candidate |
+| Native build | Passed before the final preview-state relocation; not repeated after it |
 | Native audio, hardware and listening | Not tested |
 
-An earlier scoped test run failed two fixture assertions; both were repaired before the passing runs. ALSA emitted missing-device diagnostics inside the isolated environment.
+Earlier scoped runs exposed fixture and source-layout failures; they were repaired before the passing runs. ALSA emitted missing-device diagnostics inside the isolated environment.
 
 ## 4. Known issues and limitations
 
-Independent review of `3300e8711a05032ee290033a4fc7542973324c3e` requested changes for multi-clip atomicity and stale drag previews. A recheck of `5b825e3f855084f26bb6e390462d408f71fa0f46` found unrelated pending piano edits grouped together. Review of `1ca8ab296984b17fee2c650502f4bf3134c361fc` found no-op ownership, missing creation baselines and same-field duration risks. Johnny authorized the broader History design now under review. Unsupported or conflicting predecessor states are retained and STEP is refused until the pending edit finishes. Exact-commit review and hosted CI remain open. The native screenshot predates these changes; native gestures, physical acceptance and installation remain unverified.
+Independent review of `3300e8711a05032ee290033a4fc7542973324c3e` requested changes for multi-clip atomicity and stale drag previews. A recheck of `5b825e3f855084f26bb6e390462d408f71fa0f46` found unrelated pending piano edits grouped together. Review of `1ca8ab296984b17fee2c650502f4bf3134c361fc` found no-op ownership, missing creation baselines and same-field duration risks. Johnny authorized the broader History design. Independent review of `4ea967a8d8f68645bbb4d23eb709a6c4c1ade350` then found that capacity refusal could discard a preview and that a later unrelated edit could be pulled into a prerequisite closure. Repairs require a fresh exact-commit review and hosted CI. Unsupported or conflicting predecessor states are retained and STEP is refused until the pending edit finishes. The earlier native screenshot predates these changes; the latest native attempt reached a recovery dialog instead of verifying gestures. Physical acceptance and installation remain unverified.
 
 ## 5. What remains: next priorities
 
