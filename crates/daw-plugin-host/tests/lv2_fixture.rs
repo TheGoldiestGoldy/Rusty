@@ -17,6 +17,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const BLOCK: usize = LIVE_BLOCK;
 const READY_BYTES: usize = LIVE_WORKER_READY_BYTES;
@@ -843,8 +844,11 @@ fn worker_response_completes_on_the_next_run() {
         reply.left[0], 0.0,
         "work must not be visible in its first block"
     );
-    let mut completed = false;
-    for _ in 0..50 {
+    // The plug-in's work runs on its own thread, which needs processor time.
+    // Send blocks at the pace of real audio until the response arrives:
+    // blocks sent back to back can all pass before that thread wakes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
         let reply = send(
             &mut worker,
             0,
@@ -854,11 +858,15 @@ fn worker_response_completes_on_the_next_run() {
             transport(120.0, 0.0, 0, false),
         );
         if (reply.left[0] - 0.5).abs() < 1e-6 {
-            completed = true;
             break;
         }
+        assert_eq!(reply.left[0], 0.0, "unexpected output before the response");
+        assert!(
+            Instant::now() < deadline,
+            "worker response never reached work_response"
+        );
+        std::thread::sleep(Duration::from_secs_f64(BLOCK as f64 / 48_000.0));
     }
-    assert!(completed, "worker response never reached work_response");
 }
 
 /// Start a worker from saved state bytes, exactly as the application does for
@@ -1026,6 +1034,39 @@ fn offline_effect_render_is_deterministic_and_matches_the_dsp() {
         assert!((rendered[index] - expected).abs() < 1e-6, "sample {index}");
     }
     assert!(rendered[source.len()..].iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn offline_render_applies_a_worker_response_on_the_next_block() {
+    let dir = bundle().root.join("render-worker");
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+    for _ in 0..BLOCK * 2 {
+        writer.write_sample(0.0_f32).unwrap();
+        writer.write_sample(0.0_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+    let out = dir.join("out.wav");
+    let result = run_render("render-lv2-effect", &input, &out, WORKER_URI);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // An export has no deadline, so the plug-in's work is always finished
+    // before the next block and two exports are the same.
+    let rendered = read_wav(&out);
+    let changed = rendered.iter().position(|sample| *sample == 0.5);
+    assert_eq!(changed, Some(BLOCK * 2), "response landed in another block");
+    assert!(rendered[..BLOCK * 2].iter().all(|sample| *sample == 0.0));
+    assert!(rendered[BLOCK * 2..].iter().all(|sample| *sample == 0.5));
 }
 
 #[test]
