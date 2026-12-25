@@ -1255,6 +1255,8 @@ impl Studio {
                                                  if !self.piano_growth_conflict(id.clip, local.saturating_add(length)) {
                                                      resizing = Some((id, length));
                                                      self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Resize(id, length));
+                                                 } else {
+                                                     self.piano_note_drag.as_mut().unwrap().preview = None;
                                                  }
                                              } else {
                                                  self.piano_note_drag.as_mut().unwrap().preview = None;
@@ -1272,6 +1274,8 @@ impl Studio {
                                          if !conflict {
                                              moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
                                              self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Positions(positions));
+                                         } else {
+                                             self.piano_note_drag.as_mut().unwrap().preview = None;
                                          }
                                      }
                                      if stopped {

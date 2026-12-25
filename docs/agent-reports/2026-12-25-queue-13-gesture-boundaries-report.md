@@ -30,7 +30,7 @@ An earlier scoped test run failed two fixture assertions; both were repaired bef
 
 ## 4. Known issues and limitations
 
-Independent exact-head review and hosted CI are not yet complete. The native gesture and physical acceptance remain open. No installation was performed.
+ Independent review of `3300e8711a05032ee290033a4fc7542973324c3e` requested changes: preserve multi-clip piano edits and clip growth together, and discard stale previews at a conflicting drag position. Repairs add transient pending piano ownership and clear the stale preview. On the repaired tree the STEP, piano tool and history filters passed 38, 72 and 10 tests respectively; scoped strict Clippy, source layout and license checks passed. Independent recheck and hosted CI remain open. The native screenshot predates these repairs; native gestures, physical acceptance and installation remain unverified.
 
 ## 5. What remains: next priorities
 

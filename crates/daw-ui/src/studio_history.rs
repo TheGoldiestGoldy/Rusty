@@ -50,6 +50,7 @@ pub(super) struct ProjectHistory {
     // A held fader still owns its write after passing through the start value.
     pub(super) gesture_faders: BTreeSet<(u64, AutomationTarget)>,
     pub(super) mapped_controls: BTreeSet<(u64, AutomationTarget)>,
+    pub(super) pending_piano_notes: BTreeMap<u64, bool>,
     pub(super) undo: std::collections::VecDeque<HistorySnapshot>,
     pub(super) redo: Vec<HistorySnapshot>,
     pub(super) bytes: usize,
@@ -67,6 +68,7 @@ impl ProjectHistory {
             last_selection: EditorSelection::default(),
             gesture_faders: BTreeSet::new(),
             mapped_controls: BTreeSet::new(),
+            pending_piano_notes: BTreeMap::new(),
             pending: None,
             undo: Default::default(),
             redo: Vec::new(),
@@ -262,6 +264,7 @@ impl ProjectHistory {
 
     pub(super) fn commit(&mut self) {
         self.gesture_faders.clear();
+        self.pending_piano_notes.clear();
         let Some(before) = self.pending.take() else {
             return;
         };
@@ -474,14 +477,25 @@ impl Studio {
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, true);
         let previous = self.history.last.clone();
+        let prior_piano = self.history.pending_piano_notes.clone();
         let affected = self.finish_piano_gestures(clip_id);
         self.history.sync(&mut self.project);
-        if !affected.is_empty() {
+        if prior_piano.contains_key(&clip_id)
+            || affected.keys().any(|id| prior_piano.contains_key(id))
+        {
             self.history
-                .finish_pending_note_gesture(&previous, &affected);
+                .finish_pending_note_gesture(&previous, &prior_piano);
+            for id in prior_piano.keys() {
+                self.history.pending_piano_notes.remove(id);
+            }
+        }
+        if !affected.is_empty() {
             let completed = self.history.last.clone();
             self.history
                 .finish_pending_note_gesture(&completed, &affected);
+            for id in affected.keys() {
+                self.history.pending_piano_notes.remove(id);
+            }
         }
         let completed = self.history.last.clone();
         self.history

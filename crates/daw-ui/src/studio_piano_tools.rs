@@ -511,6 +511,13 @@ impl Studio {
             }
             durations.insert(id, end);
         }
+        let affected: BTreeMap<_, _> = durations
+            .iter()
+            .filter_map(|(&id, &end)| {
+                self.piano_clip(id)
+                    .map(|clip| (id, clip.duration.ticks() != end))
+            })
+            .collect();
         let mut changed = false;
         let mut selection = BTreeSet::new();
         for clip in self
@@ -529,6 +536,13 @@ impl Studio {
             }
         }
         if changed {
+            for (id, duration_changed) in affected {
+                self.history
+                    .pending_piano_notes
+                    .entry(id)
+                    .and_modify(|previous| *previous |= duration_changed)
+                    .or_insert(duration_changed);
+            }
             self.piano_note_owned = true;
             if update_selection {
                 self.piano_selected = selection.first().copied();

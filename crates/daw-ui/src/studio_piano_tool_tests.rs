@@ -192,6 +192,105 @@ fn precision_dense_preview_checks_each_owner_once() {
 }
 
 #[test]
+fn pending_multi_clip_piano_edit_keeps_growth_in_one_history_entry() {
+    let mut studio = studio_with_open_clips();
+    for track in studio.project.tracks.iter_mut().take(2) {
+        track.clips[0].duration = MusicalTime::from_ticks(240);
+        track.clips[0].kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, 109, 120)]));
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    studio.select_note(FIRST, false);
+    studio.select_note(SECOND, true);
+    let original = studio.project.clone();
+    studio.project.tracks[0].name.push_str(" editing");
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let roll = open_roll(&studio);
+    let positions = studio.piano_positions(&roll, 30, |pitch| pitch);
+    assert!(studio.apply_piano_edit(&roll, PianoEdit::Positions(positions)));
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let edited = studio.project.clone();
+    assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(), 259);
+    assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(), 259);
+    studio.finish_conflicting_note_gestures(2);
+    assert_eq!(studio.history.undo_len(), 1);
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(), 259);
+    assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(), 259);
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection.clone());
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, edited);
+}
+
+#[test]
+fn conflicting_piano_drag_does_not_commit_earlier_valid_preview() {
+    use egui::{Event, Modifiers, PointerButton};
+    for resize in [false, true] {
+        for finish_by_switch in [false, true] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            let target = &mut studio.project.tracks[0].clips[0];
+            target.duration = MusicalTime::from_ticks(362);
+            target.kind = ClipKind::Midi(MidiClip::new(vec![
+                test_note(60, 242, 120),
+                test_note(65, 380, 30),
+            ]));
+            studio.history = ProjectHistory::new(&studio.project);
+            prime_editor(&mut studio, &ctx);
+            let before = studio.project.clone();
+            let rect = note_rects(&editor_frame(&mut studio, &ctx, vec![]))[0];
+            let start = if resize {
+                rect.right_center() - Vec2::new(1.0, 0.0)
+            } else {
+                rect.center()
+            };
+            for event in [
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(start + Vec2::new(5.0, 0.0)),
+                Event::PointerMoved(start + Vec2::new(15.0, 0.0)),
+            ] {
+                let _ = editor_frame(&mut studio, &ctx, vec![event]);
+            }
+            if finish_by_switch {
+                assert!(studio.finish_piano_gestures(clip).is_empty());
+            } else {
+                let _ = editor_frame(
+                    &mut studio,
+                    &ctx,
+                    vec![Event::PointerButton {
+                        pos: start + Vec2::new(15.0, 0.0),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(
+                studio.project, before,
+                "resize={resize}, switch={finish_by_switch}"
+            );
+        }
+    }
+}
+
+#[test]
 fn precision_growth_rejects_revealing_hidden_onsets() {
     for resize in [true, false] {
         let mut studio = studio_with_open_clips();
