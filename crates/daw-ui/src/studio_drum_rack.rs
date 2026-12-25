@@ -295,6 +295,7 @@ fn edit_pad_layers(
     bank: DrumBank,
     slot: usize,
     pad: &DrumPad,
+    locked: bool,
 ) -> Option<Option<Box<DrumLayers>>> {
     let id = ui.make_persistent_id(("drum-layers", track, bank as usize, slot));
     let mut result = None;
@@ -386,6 +387,11 @@ fn edit_pad_layers(
             });
         }
         ui.horizontal(|ui| {
+            // The rack could not follow until the take ends. Keep the draft.
+            if locked {
+                ui.disable();
+                ui.weak("finish the take to apply");
+            }
             if ui.button("apply layers").clicked() {
                 result = Some(Some(Box::new(draft.clone())));
             }
@@ -1317,19 +1323,13 @@ impl Studio {
         if self.native_device_of(track_id).is_some() {
             self.drum_ui.clear_pad_drop_geometry();
             // PNO-1, EPN-1, SYN-1 or FM-1 (studio_native_devices.rs).
-            egui::ScrollArea::both()
-                .id_salt(("builtin_device_scroll", track_id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.draw_native_device(ui));
+            self.draw_native_device(ui);
             return;
         }
         if self.native_kind(track_id) != Some(NativeKind::DrumRack) {
             self.drum_ui.clear_pad_drop_geometry();
         }
-        egui::ScrollArea::both()
-            .id_salt(("native_device_scroll", track_id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.native_kind(track_id) {
+        ui.push_id(("native_device", track_id), |ui| match self.native_kind(track_id) {
                 Some(NativeKind::DrumRack) => self.draw_drum_rack_device(ui, track_id),
                 Some(NativeKind::Sampler) => self.draw_sampler_device(ui, track_id),
                 Some(NativeKind::Lnf1) => self.draw_lnf1_device(ui),
@@ -1355,6 +1355,99 @@ impl Studio {
                     });
                 }
             });
+    }
+
+    /// The selected pad's sample, output and layers.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pad_side(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        bank: DrumBank,
+        selected: usize,
+        pads: &[DrumPad],
+        show_sample: bool,
+        output_track: Option<u64>,
+    ) {
+        let pad = &pads[selected];
+        if show_sample && pad.audible_sample().is_some() {
+            let sample = pad
+                .sample
+                .as_ref()
+                .filter(|_| pad.layers.is_none())
+                .and_then(|reference| self.native_samples.ready(reference));
+            if let Some(edited) = draw_pad_sample_editor(
+                ui,
+                ("pad-sample", track_id, bank as usize, selected, &pad.sample),
+                sample,
+                self.sample_rate,
+                pad,
+            ) {
+                self.set_drum_pad_sample_edits(track_id, bank, selected, &edited);
+            }
+        }
+        let current = output_track;
+        let mut output = None;
+        let destinations = self.project.tracks.iter().filter(|track| {
+            track.id != track_id && matches!(track.kind, TrackKind::Group | TrackKind::Return)
+        });
+        let name = current
+            .and_then(|id| destinations.clone().find(|track| track.id == id))
+            .map_or_else(
+                || {
+                    if current.is_some() {
+                        "rack output (strip missing)"
+                    } else {
+                        "rack output"
+                    }
+                },
+                |track| track.name.as_str(),
+            );
+        egui::ComboBox::from_id_salt(("drum-output", track_id, bank as usize, selected))
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current.is_none(), "rack output")
+                    .clicked()
+                {
+                    output = Some(PadOutputChoice::Default);
+                }
+                for track in destinations {
+                    if ui
+                        .selectable_label(current == Some(track.id), &track.name)
+                        .clicked()
+                    {
+                        output = Some(PadOutputChoice::Track(track.id));
+                    }
+                }
+                ui.separator();
+                if ui.button("new mixer track").clicked() {
+                    output = Some(PadOutputChoice::NewTrack);
+                }
+            })
+            .response
+            .help(
+                "PAD OUTPUT",
+                "send this pad to its own mixer strip, before the rack track's inserts and fader.",
+            );
+        if let Some(choice) = output {
+            self.set_drum_pad_output(track_id, bank, selected, choice);
+        }
+        let locked = self.audio_take_active();
+        if let Some(layers) = edit_pad_layers(ui, track_id, bank, selected, pad, locked) {
+            self.native_samples.retry_failed();
+            for layer in layers
+                .iter()
+                .flat_map(|layers| layers.slots.iter().flatten())
+            {
+                self.native_samples.request(&layer.sample);
+            }
+            self.edit_drum_rack(track_id, true, |rack| {
+                if let Some(pad) = rack.pad_mut(bank, selected) {
+                    pad.layers = layers;
+                }
+            });
+        }
     }
 
     pub(super) fn draw_drum_rack_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
@@ -1943,88 +2036,22 @@ impl Studio {
                 replace_pad_sound(rack, bank, pad, sample);
             });
         }
-        let under = &mut *ui;
-        let ui = side.as_mut().unwrap_or(under);
-        let pad = &pads[selected];
-        if !selected_sample_replaced && pad.audible_sample().is_some() {
-            let sample = pad
-                .sample
-                .as_ref()
-                .filter(|_| pad.layers.is_none())
-                .and_then(|reference| self.native_samples.ready(reference));
-            if let Some(edited) = draw_pad_sample_editor(
+        let show_sample = !selected_sample_replaced;
+        let output_track = rack.output_track(bank, selected);
+        let mut draw_side = |ui: &mut egui::Ui| {
+            self.draw_pad_side(
                 ui,
-                ("pad-sample", track_id, bank as usize, selected, &pad.sample),
-                sample,
-                self.sample_rate,
-                pad,
-            ) {
-                self.set_drum_pad_sample_edits(track_id, bank, selected, &edited);
-            }
-        }
-        let current = rack.output_track(bank, selected);
-        let mut output = None;
-        let destinations = self.project.tracks.iter().filter(|track| {
-            track.id != track_id && matches!(track.kind, TrackKind::Group | TrackKind::Return)
-        });
-        let name = current
-            .and_then(|id| destinations.clone().find(|track| track.id == id))
-            .map_or_else(
-                || {
-                    if current.is_some() {
-                        "rack output (strip missing)"
-                    } else {
-                        "rack output"
-                    }
-                },
-                |track| track.name.as_str(),
+                track_id,
+                bank,
+                selected,
+                &pads,
+                show_sample,
+                output_track,
             );
-        egui::ComboBox::from_id_salt(("drum-output", track_id, bank as usize, selected))
-            .selected_text(name)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current.is_none(), "rack output")
-                    .clicked()
-                {
-                    output = Some(PadOutputChoice::Default);
-                }
-                for track in destinations {
-                    if ui
-                        .selectable_label(current == Some(track.id), &track.name)
-                        .clicked()
-                    {
-                        output = Some(PadOutputChoice::Track(track.id));
-                    }
-                }
-                ui.separator();
-                if ui.button("new mixer track").clicked() {
-                    output = Some(PadOutputChoice::NewTrack);
-                }
-            })
-            .response
-            .help(
-                "PAD OUTPUT",
-                "send this pad to its own mixer strip, before the rack track's inserts and fader.",
-            );
-        if let Some(choice) = output {
-            self.set_drum_pad_output(track_id, bank, selected, choice);
-        }
-        let layers = edit_pad_layers(ui, track_id, bank, selected, &pads[selected]);
-        if layers.is_some() && self.audio_take_active() {
-            self.status = "finish the take before changing pad samples".into();
-        } else if let Some(layers) = layers {
-            self.native_samples.retry_failed();
-            for layer in layers
-                .iter()
-                .flat_map(|layers| layers.slots.iter().flatten())
-            {
-                self.native_samples.request(&layer.sample);
-            }
-            self.edit_drum_rack(track_id, true, |rack| {
-                if let Some(pad) = rack.pad_mut(bank, selected) {
-                    pad.layers = layers;
-                }
-            });
+        };
+        match side.as_mut() {
+            Some(side) => device_scroll(side, "pad-side", draw_side),
+            None => draw_side(ui),
         }
         if let Some(choice) = kit_choice {
             self.load_drum_kit(track_id, bank, &choice);

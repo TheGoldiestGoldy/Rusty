@@ -686,9 +686,6 @@ impl Studio {
                 preset_infos.insert(index, info);
             }
         }
-        if let Some(reason) = lock {
-            ui.label(egui::RichText::new(reason).color(EG_AMBER));
-        }
         if let Some(chain) = self.effect_chain_mut(id) {
             let height = strip.unwrap_or(DEVICE_HEIGHT);
             let mut draw_cards = |ui: &mut egui::Ui| {

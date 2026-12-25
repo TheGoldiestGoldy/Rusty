@@ -680,7 +680,7 @@ pub(super) fn draw_beat_fx(
         BuiltinEffectKind::Chorus => {
             let chorus = &mut effect.beat.chorus;
             let defaults_chorus = &d.chorus;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 changed |= eg_choice_knob(
                     ui,
                     key("chorus-sync"),
@@ -733,6 +733,9 @@ pub(super) fn draw_beat_fx(
                     percent,
                     "phase offset between left and right.",
                 );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-feedback"),

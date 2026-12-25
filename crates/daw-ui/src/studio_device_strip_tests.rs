@@ -148,24 +148,151 @@ fn all_devices() -> Vec<Device> {
     devices
 }
 
+/// Labels of the pages that some devices have.
+const PAGES: [&str; 19] = [
+    "time",
+    "key",
+    "low",
+    "low out",
+    "mid",
+    "mid out",
+    "high",
+    "high out",
+    "2 motion",
+    "2 clock",
+    "shape",
+    "hall",
+    "timing",
+    "expression",
+    "velocities",
+    "options",
+    "2 env",
+    "4 fx",
+    "5 room",
+];
+
+impl Strip {
+    /// How far the contents of any box reach past it in the next frame.
+    fn overflow(&mut self) -> Vec<Vec2> {
+        let id = egui::Id::new("device-overflow");
+        self.ctx.data_mut(|data| data.remove::<Vec<Vec2>>(id));
+        self.frame(vec![]);
+        self.ctx
+            .data(|data| data.get_temp::<Vec<Vec2>>(id))
+            .unwrap_or_default()
+    }
+}
+
 #[test]
 fn every_device_shows_its_whole_face_in_its_box() {
     let mut cut = Vec::new();
     for (name, kind, add) in all_devices() {
         let mut strip = Strip::new(kind, 420.0, add);
-        strip.frame(vec![]);
+        let mut pages = vec!["first page"];
         let shapes = strip.frame(vec![]);
-        let boxes = boxes(&shapes);
-        assert!(!boxes.is_empty(), "{name} has no box");
-        for (text, rect, clip) in texts(&shapes) {
-            let inside = boxes.iter().any(|frame| frame.contains(rect.center()));
-            // Half a unit of slack for the zoom.
-            if inside && !clip.expand(1.0).contains_rect(rect) {
-                cut.push(format!("{name}: {text:?} at {rect:?} in {clip:?}"));
+        assert!(!boxes(&shapes).is_empty(), "{name} has no box");
+        let shown = texts(&shapes);
+        pages.extend(
+            PAGES
+                .iter()
+                .filter(|page| shown.iter().any(|(text, ..)| text == *page)),
+        );
+        for page in pages {
+            if page != "first page" {
+                let shown = texts(&strip.frame(vec![]));
+                // A knob can have a page's name and leave with its own page.
+                let Some((_, rect, _)) = shown.iter().find(|(text, ..)| text == page) else {
+                    continue;
+                };
+                strip.click(rect.center());
+                strip.frame(vec![]);
+            }
+            for past in strip.overflow() {
+                cut.push(format!("{name}, {page}: {past:?} past its box"));
+            }
+            for (text, rect, clip) in texts(&strip.frame(vec![])) {
+                let in_strip = strip.studio.detail_rect.contains(clip.center());
+                // Slack for the zoom.
+                if in_strip && !clip.expand(1.0).contains_rect(rect) {
+                    cut.push(format!("{name}, {page}: {text:?} at {rect:?} in {clip:?}"));
+                }
             }
         }
     }
     assert!(cut.is_empty(), "cut off:\n{}", cut.join("\n"));
+}
+
+/// Layers are longer than the box, so the pad's column must scroll to them.
+#[test]
+fn pad_layers_scroll_into_reach() {
+    let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {
+        track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
+    });
+    let shapes = strip.frame(vec![]);
+    let layers = center(&shapes, "layers");
+    strip.click(layers);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -200.0),
+        modifiers: egui::Modifiers::NONE,
+    };
+    for _ in 0..8 {
+        strip.frame(vec![Event::PointerMoved(layers), wheel.clone()]);
+    }
+    let shapes = strip.frame(vec![]);
+    let texts = texts(&shapes);
+    let (_, rect, clip) = texts
+        .iter()
+        .find(|(text, ..)| text == "apply layers")
+        .expect("the layer keys are drawn");
+    assert!(clip.contains_rect(*rect), "{rect:?} in {clip:?}");
+    strip.click(rect.center());
+    let track = &strip.studio.project.tracks[0];
+    let rack = track
+        .instrument
+        .as_ref()
+        .unwrap()
+        .drum_rack
+        .as_ref()
+        .unwrap();
+    assert!(rack.pads[0].layers.is_some());
+}
+
+/// The fallback is what sounds while a plug-in is off, so a take must not
+/// disable it, and it has a box of its own.
+#[test]
+fn a_bypassed_plugin_instrument_leaves_its_fallback_playable_in_a_take() {
+    let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {
+        track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
+        let mut plugin = super::plugin_param_tests::fixture_insert("synth.clap".into());
+        plugin.enabled = false;
+        track.live_inserts.push(plugin);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument: Some(0),
+            instrument_rack: None,
+            effects: Vec::new(),
+        });
+    });
+    strip.studio.project.ensure_insert_uids();
+    let uid = strip.studio.project.tracks[0].live_inserts[0].uid;
+    let chain = strip.studio.project.tracks[0]
+        .device_chain
+        .as_mut()
+        .unwrap();
+    chain.instrument = Some(uid);
+    assert!(
+        strip.studio.project.tracks[0]
+            .live_instrument_index()
+            .is_some()
+    );
+    strip.studio.midi_take = Some(MidiTake::new(7, 0, 48_000, daw_core::TempoMap::default()));
+    strip.frame(vec![]);
+    let shapes = strip.frame(vec![]);
+    assert_eq!(boxes(&shapes).len(), 2, "plug-in and fallback");
+    assert_ne!(strip.studio.drum_ui.selected_pad, 2);
+    let snare = center(&shapes, "SNARE");
+    strip.click(snare);
+    assert_eq!(strip.studio.drum_ui.selected_pad, 2);
 }
 
 #[test]

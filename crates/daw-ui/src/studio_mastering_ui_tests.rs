@@ -254,6 +254,8 @@ fn clean_finish_cards_share_a_frame_and_keep_names_through_reorder_and_bypass() 
     assert_eq!(names, 3);
     assert_eq!(cards.len(), 3, "{cards:?}");
     for rect in &cards {
+        let width = effect_box_width(BuiltinEffectKind::Compressor);
+        assert!((rect.width() - width).abs() <= 1.0, "{cards:?}");
         assert!((rect.height() - DEVICE_HEIGHT).abs() <= 1.0, "{cards:?}");
     }
     assert_eq!(studio.project, before);

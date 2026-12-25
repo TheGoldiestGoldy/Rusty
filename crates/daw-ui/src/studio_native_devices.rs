@@ -50,6 +50,16 @@ pub(super) struct NativePanelState {
     pub(super) focus: Option<usize>,
 }
 
+/// Display and controls side by side, or stacked where they don't fit, as in
+/// the devices window.
+pub(super) fn native_columns(ui: &egui::Ui) -> egui::Layout {
+    if ui.available_width() >= 880.0 {
+        egui::Layout::left_to_right(egui::Align::TOP)
+    } else {
+        egui::Layout::top_down(egui::Align::Min)
+    }
+}
+
 /// The display and pages; the knobs and keys sit to their right.
 const NATIVE_LEFT_WIDTH: f32 = 420.0;
 
@@ -330,9 +340,9 @@ impl Studio {
                 });
                 ui.add_space(6.0);
                 let gap = ui.spacing().item_spacing.y;
-                ui.horizontal_top(|ui| {
+                ui.with_layout(native_columns(ui), |ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(NATIVE_LEFT_WIDTH);
+                        ui.set_width(NATIVE_LEFT_WIDTH.min(ui.available_width()));
                         ui.spacing_mut().item_spacing.y = gap;
                         let lcd_response = draw_native_lcd(
                             ui,

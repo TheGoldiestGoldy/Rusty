@@ -29,10 +29,11 @@ The compiled app ran in a private Xvfb display without sound devices at 1900 x 1
 | Check | Observed result |
 | --- | --- |
 | `cargo fmt --all -- --check`; workspace Clippy with `-D warnings` | Passed |
-| `python3 scripts/test-local.py` | 3,336 passed, 1 failed: the new preset test compared the wrong track. After the fix, its file and the strip tests pass. |
+| `python3 scripts/test-local.py` | 3,339 passed, 0 failed |
 | `rt_no_alloc` in release | Passed |
 | Script tests, source layout, licence compliance | Passed |
-| Whole faces | A test draws every built-in effect, MIDI effect and instrument and fails when any text is cut off |
+| Whole faces | A test draws every built-in effect, MIDI effect and instrument, opens each of their pages, and fails when contents reach past a box or a text is cut off. It found the chorus hiding four knobs. |
+| Pad layers, fallback instrument | Tests scroll to the layer keys and use them, and play a bypassed plug-in's fallback during a take |
 | Equal boxes | A test at four panel heights checks one height, one proportion and no empty space below |
 | Pointer | A test clicks, drops a device in a gap and scrolls at more than 1.9 times the size |
 | Frame cost | Six effects took 5.7, 5.2 and 5.0 ms at heights 420, 600 and 860 in a debug build. The zoom adds no measurable cost. |
@@ -42,6 +43,8 @@ Tests that pinned the old layout were changed: card size, the automation button'
 
 ## 4. Known issues and limitations
 
+- Opened drum pad layers are longer than the box, so that column scrolls.
+- A plug-in instrument's fallback has its own box when it plays. Otherwise a key on the plug-in's box shows it.
 - Multiband has eight pages of controls instead of showing them together.
 - The sampler scrolls inside its box when a zone or slice is selected, because its knobs need another row. A plug-in's or rack's long parameter list scrolls too.
 - A knob still takes the wheel for itself, also when the wheel moves sideways. This is older behaviour.
@@ -52,6 +55,7 @@ Tests that pinned the old layout were changed: card size, the automation button'
 ## 5. What remains: next priorities
 
 - P1: the owner tries the strip and says which devices should be wider or narrower. The widths are in `instrument_box_width` and `effect_box_width`.
+- P2: refuse undo during a Session take.
 - P2: a face for BITCRUSHER, UTILITY and CHORUS, which have only knobs and keys.
 
 ## 6. Git state and deliverables

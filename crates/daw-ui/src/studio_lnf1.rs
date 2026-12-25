@@ -108,9 +108,9 @@ impl Studio {
                     });
                 });
                 ui.add_space(6.0);
-                ui.horizontal_top(|ui| {
+                ui.with_layout(native_columns(ui), |ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(LNF_DISPLAY_WIDTH);
+                        ui.set_width(LNF_DISPLAY_WIDTH.min(ui.available_width()));
                         ui.horizontal(|ui| {
                             let mut acoustic = !electric;
                             if ui

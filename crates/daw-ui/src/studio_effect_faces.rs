@@ -12,6 +12,7 @@ pub(super) const RECIPE_BOX_WIDTH: f32 = 480.0;
 pub(super) fn effect_box_width(kind: BuiltinEffectKind) -> f32 {
     match kind {
         BuiltinEffectKind::Eq8 => 520.0,
+        BuiltinEffectKind::Chorus => 340.0,
         BuiltinEffectKind::Multiband => 470.0,
         BuiltinEffectKind::Filter => 420.0,
         BuiltinEffectKind::Utility => 372.0,

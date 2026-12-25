@@ -101,12 +101,17 @@ impl ChannelStrip {
     }
 }
 
+fn fallback_open_id(track: u64) -> egui::Id {
+    egui::Id::new(("channel_native_fallback", track))
+}
+
 /// A face is as wide as it needs to be to show its controls side by side.
 fn instrument_box_width(bank: &str) -> f32 {
     match bank {
         DRUM_RACK_BANK => 1096.0,
         SAMPLER_BANK => 1072.0,
-        MULTISAMPLER_BANK => 540.0,
+        // Its header holds the preset and automation keys.
+        MULTISAMPLER_BANK => 790.0,
         _ if daw_core::native_device(bank).is_some()
             || daw_engine::NativeKind::from_bank(bank).is_some() =>
         {
@@ -211,6 +216,13 @@ impl Studio {
 
     /// Keys for the strip, in the tab row so the boxes get the whole panel.
     pub(super) fn channel_strip_tools(&mut self, ui: &mut egui::Ui) {
+        let has_effects = self
+            .chain_owner()
+            .and_then(|owner| self.effect_chain(owner))
+            .is_some_and(|effects| !effects.is_empty());
+        if has_effects && let Some(reason) = self.insert_lock_reason() {
+            ui.label(egui::RichText::new(reason).color(EG_AMBER));
+        }
         let Some(track_id) = self.selected_track.filter(|_| !self.master_selected()) else {
             return;
         };
@@ -436,6 +448,14 @@ impl Studio {
                             }
                             if show_card {
                                 ui.scroll_to_rect(rect, jump.then_some(egui::Align::Min));
+                            }
+                            if let ChannelCard::PluginInstrument(index) = card
+                                && (self.fallback_plays(track_id, index)
+                                    || ui
+                                        .data(|data| data.get_temp(fallback_open_id(track_id)))
+                                        .unwrap_or(false))
+                            {
+                                self.native_fallback_box(ui, track_id, height, has_instrument);
                             }
                         }
                         let gap = channel_gap(ui, height, true);
@@ -715,7 +735,7 @@ impl Studio {
             ChannelCard::MidiEffect(index) => self.draw_midi_fx_box(ui, track_id, index),
             ChannelCard::Instrument => self.channel_instrument_card(ui, track_id, has_instrument),
             ChannelCard::Plugin(index) | ChannelCard::PluginInstrument(index) => {
-                self.channel_plugin_card(ui, track_id, index, has_instrument);
+                self.channel_plugin_card(ui, track_id, index);
             }
             ChannelCard::InstrumentRack(uid) => self.draw_native_rack_card(ui, track_id, uid),
             ChannelCard::Rack(_) => {
@@ -727,16 +747,9 @@ impl Studio {
         }
     }
 
-    /// The track's own instrument, which plays while a plug-in can't.
-    fn native_fallback(
-        &mut self,
-        ui: &mut egui::Ui,
-        track_id: u64,
-        index: usize,
-        has_instrument: bool,
-    ) {
-        let native_active = self
-            .project
+    /// Whether the track's own instrument plays because the plug-in can't.
+    fn fallback_plays(&self, track_id: u64, index: usize) -> bool {
+        self.project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
@@ -747,18 +760,35 @@ impl Studio {
                     || self
                         .live_plugin_errors
                         .contains_key(&(track_id, insert.uid))
+            })
+    }
+
+    /// The box of that instrument, after the plug-in's own.
+    fn native_fallback_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        height: f32,
+        has_instrument: bool,
+    ) {
+        let width = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map_or(0.0, |track| ChannelCard::Instrument.width(track));
+        signal_arrow(ui, height, "/");
+        let size = Vec2::new(width, height);
+        device_box(ui, "fallback", size, false, |ui| {
+            device_header(ui, false, |ui| {
+                ui.label(device_title("fallback"));
+                ui.add_space(6.0);
+                self.instrument_tools(ui, track_id);
             });
-        let mut draw = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| self.instrument_tools(ui, track_id));
-            self.channel_instrument_card(ui, track_id, has_instrument);
-        };
-        if native_active {
-            draw(ui);
-        } else {
-            egui::CollapsingHeader::new("native fallback instrument")
-                .id_salt(("channel_native_fallback", track_id))
-                .show(ui, draw);
-        }
+            device_scroll(ui, "controls", |ui| {
+                self.channel_instrument_card(ui, track_id, has_instrument);
+            });
+        });
     }
 
     fn channel_input_card(&mut self, ui: &mut egui::Ui, track_id: u64) {
@@ -825,10 +855,7 @@ impl Studio {
             self.native_device_panel(ui);
         } else if has_instrument {
             // SoundFont preset.
-            egui::ScrollArea::both()
-                .id_salt(("channel_soundfont", track_id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.instrument_device_editor(ui));
+            self.instrument_device_editor(ui);
         } else {
             // The fallback voice is a plain sine, so the card draws one: a
             // static picture of what plays, not an animation.
@@ -870,13 +897,7 @@ impl Studio {
         }
     }
 
-    fn channel_plugin_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        track_id: u64,
-        index: usize,
-        has_instrument: bool,
-    ) {
+    fn channel_plugin_card(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize) {
         let Some(saved) = self
             .project
             .tracks
@@ -978,6 +999,20 @@ impl Studio {
                 action = Some("remove");
             }
         });
+        if midi && !self.fallback_plays(track_id, index) {
+            let id = fallback_open_id(track_id);
+            let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+            if ui
+                .toggle_value(&mut open, "native fallback instrument")
+                .help(
+                    "FALLBACK",
+                    "show the track's own instrument, which plays when this plug-in can't.",
+                )
+                .changed()
+            {
+                ui.data_mut(|data| data.insert_temp(id, open));
+            }
+        }
         device_scroll(ui, "controls", |ui| {
             if !editing {
                 ui.disable();
@@ -1024,9 +1059,6 @@ impl Studio {
                     Studio::draw_plugin_key_row(ui, &key_choices, track_id, index, &mut sidechain);
             }
             self.plugin_param_section(ui, track_id, index, saved.enabled);
-            if midi {
-                self.native_fallback(ui, track_id, index, has_instrument);
-            }
         });
         if key_changed {
             self.edit_project(|project| {

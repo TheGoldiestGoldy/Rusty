@@ -170,6 +170,8 @@ pub(super) fn device_box<R>(
     contents.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.0)));
     contents.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
     let result = draw(&mut contents);
+    #[cfg(test)]
+    note_overflow(ui, contents.min_rect().max - inner.max);
     (rect, result)
 }
 
@@ -212,7 +214,7 @@ pub(super) fn device_scroll<R>(
     let room = ui.available_size().max(Vec2::ZERO);
     // Sideways wheel input belongs to the strip unless this face overflows.
     ui.style_mut().always_scroll_the_only_direction = false;
-    egui::ScrollArea::both()
+    let output = egui::ScrollArea::both()
         .id_salt(id)
         .max_width(room.x)
         .max_height(room.y)
@@ -225,8 +227,19 @@ pub(super) fn device_scroll<R>(
             // error, and would then take every sideways wheel turn.
             ui.set_max_width(room.x - 1.0);
             draw(ui)
-        })
-        .inner
+        });
+    #[cfg(test)]
+    note_overflow(ui, output.content_size - output.inner_rect.size());
+    output.inner
+}
+
+/// How far contents reached past their box or its scroll area, for tests.
+#[cfg(test)]
+fn note_overflow(ui: &egui::Ui, past: Vec2) {
+    if past.x > 1.0 || past.y > 1.0 {
+        let id = egui::Id::new("device-overflow");
+        ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<Vec2>>(id).push(past));
+    }
 }
 
 #[cfg(test)]

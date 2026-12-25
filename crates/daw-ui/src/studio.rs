@@ -5034,7 +5034,7 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
-        self.midi_fx_editor.begin_frame();
+        self.midi_fx_editor.begin_frame(&self.project);
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
             self.warm_output_once();

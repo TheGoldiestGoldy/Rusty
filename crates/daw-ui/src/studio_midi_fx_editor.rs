@@ -27,7 +27,11 @@ impl MidiFxEditor {
         *self = Self::default();
     }
 
-    pub(super) fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self, project: &Project) {
+        self.faces.retain(|uid, _| {
+            let mut effects = project.tracks.iter().flat_map(|track| &track.midi_effects);
+            effects.any(|effect| effect.uid == *uid)
+        });
         for face in self.faces.values_mut() {
             face.preview_visible = false;
         }
