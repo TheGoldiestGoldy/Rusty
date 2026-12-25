@@ -4,6 +4,11 @@
 
 - Some LV2 plug-ins do slow work, such as loading a file, in the background. When you rendered a clip through one, the result could arrive at a different place each time, or too late to be heard. Rusty now waits for that work before it renders the next block.
 
+## 25 December 2026 · Plug-in knobs on a busy computer and at Stop
+
+- On a busy computer, Rusty could save an older value of a plug-in knob you had just turned and still show the project as saved. Rusty now treats the value as saved only after the plug-in has confirmed it. If that takes a moment, the value is stored as soon as the plug-in has it.
+- If you pressed Stop or Pause while still holding a plug-in knob, or right after turning it with the mouse wheel, an export could use the value from before the turn. Stop and Pause now store the knob first. The exceptions are Stop during a recording, and a plug-in that a Session clip has automated: the value then stays marked as unsaved until the next Play. Turning a knob further after Stop still reaches the project at the next Play.
+
 ## 25 December 2026 · Audio files dropped on the MASTER strip
 
 - An audio file dropped from your file manager on the mixer's MASTER strip now goes to the selected audio track, not to a new track. If the selected track cannot hold audio, you still get a new track.

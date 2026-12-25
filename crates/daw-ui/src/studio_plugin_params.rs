@@ -442,9 +442,10 @@ impl Studio {
         let Some(index) = self.insert_index(pending.track_id, pending.uid) else {
             return;
         };
-        if self.plugin_control(pending.track_id, index).is_none() {
+        let Some(control) = self.plugin_control(pending.track_id, index) else {
             return;
-        }
+        };
+        self.hold_plugin_knob(&control, None);
         self.record_plugin_touch(
             pending.track_id,
             index,
@@ -513,6 +514,8 @@ impl Studio {
                 return;
             }
         };
+        let ends = matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_));
+        self.hold_plugin_knob(control, (!ends).then_some(id));
         if matches!(gesture, ParamGesture::Wheel(..)) {
             // The project's last-touched mark and state blob move together
             // when the burst ends, so the burst is one undo step.
@@ -529,7 +532,7 @@ impl Studio {
         // An explicit move in Rusty's own plug-in card is a confirmed user
         // gesture (worker feedback never is): record it for automation.
         self.automation_param_move(track_id, index, id, value);
-        if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
+        if ends {
             // One gesture, one undo step: the moved value lands in the state
             // blob once, when the hand lets go.
             self.wait_for_param_echo(control);
