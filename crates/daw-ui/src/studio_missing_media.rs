@@ -35,12 +35,12 @@ pub(super) struct MissingMediaState {
 }
 
 impl MissingMediaState {
-    /// Take the list of a newly installed project. The outgoing search and its
-    /// matches are dropped, so an old result cannot reach the new project.
+    /// Take the list of a newly installed project. Cancel the outgoing search
+    /// and discard its matches so it cannot reach the new project.
     pub(super) fn load(&mut self, files: Vec<crate::project_media::MissingMedia>) {
         self.files = files;
         self.open = !self.files.is_empty();
-        self.search_job = None;
+        self.cancel_search();
         self.results.clear();
     }
 
