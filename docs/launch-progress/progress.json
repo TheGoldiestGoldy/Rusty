@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "26 DEC 2026 02:51  /  LISBON",
-  "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
+  "asof": "26 DEC 2026 04:38  /  LISBON",
+  "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: exact current sweep and repaired-patch boundaries verified; physical listening open. Q18: generated/raw previews and offline matrix advanced; 48 patch failures, runtime limits and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -461,15 +461,20 @@
             [
               21,
               25
+            ],
+            [
+              37,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open.",
+          "evidence": "24 Dec 13:20 UTC: #280 merged at 510aaa6 after Rust checks and DevSkim passed on ae21b639. The bounded 10,240-region ceiling admits the 8,448-region keyswitched instrument; regressions verify exact edge/rejection, token and retained-path budgets and cancellation, while other independent limits stay intact. Earlier local e7b0e6b evidence: 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, exact merged-build catalogue sweep, matched installation and physical listening remain open. 26 Dec 04:23 UTC: local exact 985c697 checkout qualification confirms the prior repair: 371/379 playable, all 290 scoped candidate identities passed, same eight explicit exceptions. 336 valid key/velocity boundary cases non-silent within the established resource limit. This is local engineering verification of merged #280, not physical owner listening or new acquisition.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/280",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719606",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600"
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51496719600",
+            "https://github.com/TheGoldiestGoldy/Rusty/commit/985c697d8074850efa168e0efc0cacf3807d4b58"
           ]
         },
         {
@@ -484,14 +489,20 @@
             [
               5,
               25
+            ],
+            [
+              37,
+              20
             ]
           ],
           "unscored": false,
-          "evidence": "Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open. 25 Dec: #315 merged and exact Rust checks passed; ordinary fallback decoder matched two PCM samples and cleaned temporary files at 44.1/48/96-to-48 kHz. Full D-RI6 real catalogue/pack/installed preview matrix remains open. +5 provisional; published score unchanged.",
+          "evidence": "Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open. 25 Dec: #315 merged and exact Rust checks passed; ordinary fallback decoder matched two PCM samples and cleaned temporary files at 44.1/48/96-to-48 kHz. Full D-RI6 real catalogue/pack/installed preview matrix remains open. 26 Dec 04:38 UTC: local exact-source 985c697 matrix completed (242/290 pass; 45 diagnostic peak overshoots, three first-draw silent cases). Fresh-instance block comparison control matched all 90 comparisons exactly; individual random-layer silent draws remain unqualified. Four accepted-only preview entries passed generation/check; paired 1c2f1ed app/worker digital tests on isolated CC0 fixtures verified generated and raw fallback, direct playback and active preview stop. Existing normal installation content unchanged. Full D-RI6 runtime limits, gain policy, missing-file-with-manifest, transport isolation and physical owner listening remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/241",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/315",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693818797"
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51693818797",
+            "https://github.com/TheGoldiestGoldy/Rusty/commit/985c697d8074850efa168e0efc0cacf3807d4b58",
+            "https://github.com/TheGoldiestGoldy/Rusty/commit/1c2f1ed0b79fee8d253c99d2e436cd02148a008f"
           ]
         },
         {
@@ -1729,6 +1740,11 @@
       "26 DEC 02:51 · PIANO EDIT",
       "#64c7b9",
       "2026-12-26T02:51:49+00:00"
+    ],
+    [
+      "26 DEC 04:38 · RECORDING CONTENT",
+      "#72b7ce",
+      "2026-12-26T04:38:00+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1768,10 +1784,12 @@
     "#b7c16f",
     "#a29dd7",
     "#b695e2",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    36
+    36,
+    37
   ],
-  "rendered_at": "2026-12-26T02:53:08.271417+00:00"
+  "rendered_at": "2026-12-26T04:47:00.088268+00:00"
 }
