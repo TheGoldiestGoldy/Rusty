@@ -784,3 +784,29 @@ fn a_length_chord_stays_with_a_roll_that_cannot_edit() {
     assert_eq!(studio.error, None);
     assert!(!studio.status.contains("moved clip"), "{}", studio.status);
 }
+
+#[test]
+fn a_box_selection_follows_a_trimmed_note_that_grows() {
+    let (mut studio, clip, ctx) = gesture_studio(&[(64, 480, 3840)]);
+    studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(960);
+    studio.history = ProjectHistory::new(&studio.project);
+    prime_editor(&mut studio, &ctx);
+    select(&mut studio, clip, &[0]);
+    studio.piano_span = Some(PianoSpan {
+        start: 480,
+        end: 960,
+    });
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::ArrowRight, true, Modifiers::SHIFT)],
+    );
+    assert_eq!(timing(&studio, clip), [(480, 720)]);
+    assert_eq!(
+        studio.piano_span,
+        Some(PianoSpan {
+            start: 480,
+            end: 1200
+        })
+    );
+}

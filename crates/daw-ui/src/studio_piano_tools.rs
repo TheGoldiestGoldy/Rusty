@@ -460,15 +460,23 @@ impl Studio {
                     .into_iter()
                     .filter(|(id, _)| roll.notes.contains_key(id))
                 {
-                    if let Some(mut note) = self.piano_note(id) {
+                    if let Some(clip) = self.piano_clip(id.clip)
+                        && let Some(mut note) = self.piano_note(id)
+                    {
                         let offset = roll.clip_offset(id.clip);
                         let (start, end) = (note.start.ticks(), note_end(&note));
+                        // A right end grows from where it is seen. A left end
+                        // never moves a tail the clip trimmed away.
+                        let seen = match edge {
+                            ClipTrimEdge::Right => end.min(clip.duration.ticks()),
+                            ClipTrimEdge::Left => end,
+                        };
                         resize_note(&mut note, edge, length);
                         if note.start.ticks() < start {
                             let from = offset.saturating_add(note.start.ticks());
                             reached_from = reached_from.min(from);
                         }
-                        if note_end(&note) > end {
+                        if note_end(&note) > seen {
                             let to = offset.saturating_add(note_end(&note));
                             reached_to = reached_to.max(to);
                         }
