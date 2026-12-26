@@ -417,6 +417,9 @@ use studio_instrument_sources::*;
 mod studio_native_devices;
 use studio_native_devices::*;
 
+#[path = "studio_tines.rs"]
+mod studio_tines;
+
 #[path = "studio_drum_rack.rs"]
 mod studio_drum_rack;
 use studio_drum_rack::*;
@@ -5365,7 +5368,9 @@ impl Studio {
         self.plugin_windows_ui(ctx);
         self.plugin_manager_window(ctx);
         self.settings_window(ctx);
+        self.finish_tines_pointer(ctx);
         if !self.show_devices
+            && !studio_tines::held(ctx, false)
             && let Some(note) = self.keyboard_mouse_note.take()
         {
             self.stop_audition_note(note);

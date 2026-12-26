@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+#[test]
+fn tines_factory_edits_round_trip_and_reach_live_handle() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    for (i, preset) in PRESETS.iter().enumerate() {
+        studio.assign_native_device(BuiltinKind::Tines, i);
+        let id = studio.selected_track.unwrap();
+        let (_, mut values, name) = studio.native_device_of(id).unwrap();
+        assert_eq!(name, preset.name);
+        assert_eq!(values, preset.values);
+        values[15] = 0.815;
+        studio.set_native_values(id, &values, None);
+        let key = studio.instrument_key(id).unwrap();
+        assert_eq!(
+            studio.instrument_handles.native(&key).unwrap().get(15),
+            0.815
+        );
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        let loaded = daw_core::load_project_bytes(&bytes).unwrap();
+        let instrument = loaded
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .instrument
+            .as_ref()
+            .unwrap();
+        assert_eq!(native_values_for(instrument, BuiltinKind::Tines), values);
+    }
+}
+
+#[test]
+fn tines_pages_render_without_labels_or_motion() {
+    let ctx = eg_test_context();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    for page in 0..4 {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = fx_stage(ui);
+                paint_tines(ui, rect, page, PRESETS[0].values, false);
+            });
+        });
+        for color in [EG_COBALT, EG_AMBER, EG_BONE, EG_EMBER] {
+            assert!(
+                out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Circle(c) => c.fill == color || c.stroke.color == color,
+                    egui::Shape::Rect(r) => r.fill == color,
+                    egui::Shape::LineSegment { stroke, .. } => stroke.color == color,
+                    _ => false,
+                }),
+                "page {page} missing {color:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tines_black_keys_take_priority_and_height_sets_velocity() {
+    let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(350., 60.));
+    let keys = keys(area);
+    for &(key, rect, black) in &keys {
+        let c = rect.center();
+        let pos = if black { c } else { Pos2::new(c.x, 50.) };
+        assert_eq!(hit(&keys, pos).unwrap().0, key);
+    }
+    assert_eq!(hit(&keys, Pos2::new(25., 8.)).unwrap().0, 1);
+    assert_eq!(hit(&keys, Pos2::new(25., 48.)).unwrap().0, 2);
+    assert!(hit(&keys, Pos2::new(10., 55.)).unwrap().1 > hit(&keys, Pos2::new(10., 5.)).unwrap().1);
+    assert_eq!(hit(&keys, Pos2::new(-1., 55.)), None);
+}

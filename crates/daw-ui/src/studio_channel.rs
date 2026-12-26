@@ -110,6 +110,7 @@ fn instrument_box_width(bank: &str) -> f32 {
     match bank {
         DRUM_RACK_BANK => 1096.0,
         SAMPLER_BANK => 1072.0,
+        daw_core::TINES73_BANK => 816.0,
         // Its header holds the preset and automation keys.
         MULTISAMPLER_BANK => 790.0,
         _ if daw_core::native_device(bank).is_some()

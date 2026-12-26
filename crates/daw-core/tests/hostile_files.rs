@@ -305,3 +305,23 @@ fn damaged_saved_plugin_state_is_refused_or_bounded() {
         },
     );
 }
+
+#[test]
+fn tines_out_of_range_saved_controls_do_not_change_parameter_metadata() {
+    let mut project = daw_core::Project::new("tines", daw_core::Tempo::from_bpm(120.0).unwrap());
+    let mut track = daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi);
+    track.instrument = Some(daw_core::BuiltinInstrument::native(
+        daw_core::TINES73_BANK,
+        "unknown",
+        vec![-10., 900.],
+    ));
+    project.tracks.push(track);
+    let bytes = project_to_json(&project, false).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    let instrument = loaded.project.tracks[0].instrument.as_ref().unwrap();
+    for index in 0..16 {
+        let info = daw_core::params::instrument_param_info(instrument, index).unwrap();
+        assert!((0.0..=1.0).contains(&info.default));
+    }
+    assert!(daw_core::params::instrument_param_info(instrument, 16).is_none());
+}

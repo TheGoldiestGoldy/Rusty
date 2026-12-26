@@ -55,7 +55,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 </tr>
 <tr>
 <td><b>The dashboard.</b> The dot-matrix RUSTY. logo, transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope. Hover anything and a small readout explains it.</td>
-<td><b>Built-in instruments.</b> SYN-1, FM-1, EPN-1 and PNO-1 ship inside the app, each with presets, a dot-matrix display and a playable keyboard strip.</td>
+<td><b>Built-in instruments.</b> Rusty Tines 73, SYN-1, FM-1, EPN-1 and PNO-1 ship inside the app with factory presets and playable keyboards.</td>
 </tr>
 <tr>
 <td><img src="site/media/closeup-drumrack.png" alt="The drum rack: sixteen pads with LEDs"></td>
@@ -234,6 +234,8 @@ Edition 02 explains the audio graph, real-time contract, multi-core renderer, pl
 Rusty is free software under the [GNU General Public License v3.0 or later](LICENSE).
 
 For every binary release, the corresponding source is the repository tree at the same release tag on [TheGoldiestGoldy/Rusty](https://github.com/TheGoldiestGoldy/Rusty/tags). Release archives must keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` beside the binaries.
+
+[Rusty Tines 73](docs/TINES_73.md) uses [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) stereo samples by **Jeffrey Learman**, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The build converts the FLAC files to PCM without loss. Rusty adapts the CC0 key and velocity mapping and adds effects.
 
 PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. The factory drum kits are original synthesis. Interface fonts are Familjen Grotesk, Doto and Red Hat Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Registry of third-party sound sources for Rusty's factory content. Download sources are limited to CC0-1.0, CC-BY-* and CC-BY-SA-*; repository content is limited to the explicit allowed_repository_licenses list (project-original GPL-3.0-or-later or CC0-1.0, and the MIT-licensed mda tables). Each entry is pinned to an exact upstream commit or an archive with a verified checksum. tools/content/rusty_content.py reads this file. A source's status says whether it ships, and why not when it doesn't. Licence fields describe the AUDIO, verified from the evidence named in license_evidence, not the repository's software licence.",
+  "about": "Registry of third-party sound sources for Rusty's factory content. Download sources are limited to CC0-1.0, CC-BY-* and CC-BY-SA-*; repository content is limited to the explicit allowed_repository_licenses list (project-original GPL-3.0-or-later or CC0-1.0, CC-BY-4.0 for jRhodes3d, and the MIT-licensed mda tables). Each entry is pinned to an exact upstream commit or an archive with a verified checksum. tools/content/rusty_content.py reads this file. A source's status says whether it ships, and why not when it doesn't. Licence fields describe the AUDIO, verified from the evidence named in license_evidence, not the repository's software licence.",
   "allowed_licenses": [
     "CC0-1.0",
     "CC-BY-3.0",
@@ -9,11 +9,23 @@
     "CC-BY-SA-4.0"
   ],
   "allowed_repository_licenses": [
+    "CC-BY-4.0",
     "CC0-1.0",
     "GPL-3.0-or-later",
     "MIT"
   ],
   "repository_content": [
+    {
+      "id": "jrhodes3d-stereo",
+      "name": "Rusty Tines 73 · jRhodes3d stereo",
+      "author": "Jeffrey Learman",
+      "source": "https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0",
+      "license": "CC-BY-4.0",
+      "status": "ships",
+      "files": ["crates/daw-engine/assets/tines/*.flac"],
+      "license_evidence": "crates/daw-engine/assets/tines/LICENSE",
+      "notes": "Original stereo FLAC recordings decoded to PCM at build time. Rusty adapts the CC0 stereo mapping."
+    },
     {
       "id": "mda-ports-and-tables",
       "name": "PNO-1, EPN-1, SYN-1 and FM-1 factory data",

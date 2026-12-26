@@ -680,7 +680,7 @@ impl Studio {
                 self.stop_audition_note(note);
             }
         }
-        if (!rack_visible || !ctx.input(|input| input.focused))
+        if ((!rack_visible && !studio_tines::held(ctx, true)) || !ctx.input(|input| input.focused))
             && let Some(note) = self.keyboard_mouse_note.take()
         {
             self.stop_audition_note(note);

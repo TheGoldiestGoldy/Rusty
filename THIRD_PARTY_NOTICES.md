@@ -1,5 +1,11 @@
 # Third-party notices
 
+## Rusty Tines 73
+
+Samples from [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) by **Jeffrey Learman**, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). Rusty bundles the stereo recordings, losslessly decoded from FLAC to 16-bit PCM, adapts the CC0 key and velocity mapping, and adds a native player and effects. [Source and licence at the bundled revision](https://github.com/sfzinstruments/jlearman.jRhodes3d/blob/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0/LICENSE).
+
+## Software
+
 Rustie / Rusty is licensed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`, see [`LICENSE`](LICENSE)). Every third-party licence listed here is compatible with it. The released binaries also contain the third-party software and assets listed here.
 
 ## Where the full texts are

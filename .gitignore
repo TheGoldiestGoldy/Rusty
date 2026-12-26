@@ -30,6 +30,7 @@ core.*
 !site/media/**/*.mp3
 # Recorded drum kits that are compiled into the program.
 !crates/daw-engine/assets/drums/**/*.flac
+!crates/daw-engine/assets/tines/*.flac
 *.als
 *.rpp
 *.project.json

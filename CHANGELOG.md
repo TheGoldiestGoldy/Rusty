@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · Rusty Tines 73
+
+- Play Jeffrey Learman’s jRhodes3d stereo recordings in a new native instrument. Six presets and sixteen automatable controls cover touch, tone, damper response, amp drive, stereo tremolo and spring reverb. The keyboard responds to where you strike each key. Existing EPN-1 projects keep their original sound.
+
 ## 26 December 2026 · Pictures for Bitcrush, Utility and Chorus, and undo during a performance
 
 - BITCRUSH, UTILITY and CHORUS have pictures in the style of EQ3, COMP and LIMITER. Each part of a picture shows a setting and has the colour of its knob. BITCRUSH is a round creature that turns into blocks as the bits go down. UTILITY is a seesaw with a twin for each channel, and an inverted channel hangs upside down. CHORUS is a choir with one singer for each voice.
