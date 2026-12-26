@@ -977,6 +977,11 @@ impl Default for DrumRackUi {
 }
 
 impl DrumRackUi {
+    pub(super) fn grid_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.grid_id
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+    }
+
     pub(super) fn clear_pad_drop_geometry(&mut self) {
         self.pad_drop_geometry = None;
     }
@@ -1616,7 +1621,7 @@ impl Studio {
                         Rect::NOTHING
                     };
                     let pressed = !library_drag_active && response.is_pointer_button_down_on();
-                    if pressed {
+                    if pressed || (!library_drag_active && response.clicked_by(egui::PointerButton::Primary)) {
                         grid_response.request_focus();
                     }
                     // The seven pads outside the 3x3 map still play from the
