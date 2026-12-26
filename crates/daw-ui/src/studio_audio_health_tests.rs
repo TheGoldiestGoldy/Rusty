@@ -88,6 +88,49 @@ fn parked_buffer_studio() -> Studio {
     studio
 }
 
+/// Stop during a performance, on an output that has just died: no callback will
+/// confirm the end of the take. It must end anyway and free undo.
+#[test]
+fn a_dead_output_after_stop_ends_the_performance() {
+    let mut studio = parked_buffer_studio();
+    let (control, _renderer) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+    studio.session_performance = Some(SessionPerformanceCapture {
+        ticket: 1,
+        telemetry: Arc::clone(control.telemetry()),
+        graph_swaps: 0,
+        awaiting_fresh_graph: false,
+        interrupted_end: None,
+        tracks: Vec::new(),
+        mix: None,
+        ending: true,
+        return_to_arrangement: false,
+        failure: None,
+    });
+    studio.history_step(false);
+    let error = studio.error.take().unwrap();
+    assert!(error.contains("finish recording"), "{error}");
+    let ctx = egui::Context::default();
+    studio.poll_audio_health(&ctx);
+    assert!(studio.session_performance.is_some(), "a live output waits");
+    // The private output runs, so its last callback is made to look old. A
+    // callback can arrive in between; then it is made old again.
+    for _ in 0..200 {
+        let Some(parked) = &studio.parked_driver else {
+            break;
+        };
+        let telemetry = Arc::clone(parked.driver.telemetry());
+        let count = telemetry.callbacks.load(Ordering::Relaxed);
+        let old = Instant::now() - Duration::from_secs(3);
+        studio.audio_health.callback_watch = Some((Arc::as_ptr(&telemetry) as usize, count, old));
+        studio.poll_audio_health(&ctx);
+    }
+    assert!(studio.session_performance.is_none());
+    assert!(studio.parked_driver.is_none());
+    studio.error = None;
+    studio.history_step(false);
+    assert_eq!(studio.error, None);
+}
+
 #[test]
 fn buffer_preference_save_failure_keeps_the_open_stream_and_old_clock() {
     let dir = buffer_fixture_dir("save-failure");

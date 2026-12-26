@@ -14,13 +14,51 @@ The owner asked for pictures for Bitcrusher, Utility and Chorus "like the other 
 | Faces | `studio_beat_fx.rs` | Knobs in one row under each picture. UTILITY's switches are beside its knobs. Names are above the knobs in chorus, delay and filter too. | Working |
 | Rate display | `studio_beat_fx.rs` | Below 10 Hz a frequency knob shows two decimals. The chorus showed "0 Hz" at 0.45 Hz. | Working |
 | Sampler | `studio_sampler.rs` | The face was 2.4 points too tall for its box. | Working |
+| Dead output after Stop | `studio_audio_health.rs` | A performance whose stream dies around Stop now ends. The independent review found that it stayed open and would have blocked undo. | Working |
 | Undo | `studio_history.rs` | `history_step` waits for a Session performance, as it did for audio and MIDI. The shortcuts, the menu, the mastering buttons and the history list all go through it. | Working |
 
 All source paths are under `crates/daw-ui/src/`.
 
 ## 2. Current state and real screenshots
 
-I looked at captures of the running debug app at default settings and at stronger settings, in an isolated display with a test project. The captures are not in the repository.
+I looked at captures of the running debug app at default settings and at stronger settings, in an isolated display with a test project. The picture shows a test project at stronger settings.
+
+![BITCRUSH, UTILITY and CHORUS in the running app](2026-12-26-effect-pictures.png)
+
+### Spec card
+
+```text
+device: bitcrusher
+job: make sound rough and blocky
+metaphor: a round creature built from blocks
+  c1 cobalt -> bits       -> size of its blocks
+  c2 amber  -> downsample -> length of the steps in the wave
+  c3 bone   -> wet        -> length of the arrow
+
+device: utility
+job: level and place two channels
+metaphor: a seesaw with twins
+  c1 cobalt -> gain      -> height of the post
+  c2 amber  -> pan       -> tilt of the plank
+  c3 bone   -> width     -> distance between the twins
+  c4 ember  -> bass mono -> size of the foot
+  switches: mono joins the twins, swap exchanges them, phase hangs one
+  upside down, dc filter closes the ground line
+
+device: chorus
+job: turn one voice into several
+metaphor: a choir
+  c1 cobalt -> rate or sync, feedback -> wave speed, wave height and sign
+  c2 amber  -> depth, voices          -> height differences, number of singers
+  c3 bone   -> delay, ensemble        -> height of the steps, bow ties
+  c4 ember  -> spread, mix            -> distance and size of the lamps
+
+signal layer: none: omitted, not faked
+idle: none, like EQ3, COMP and LIMITER
+bypass look: the same picture in grey
+```
+
+Rubric, scored by the author: colour wiring 2, live readout 2, one-frame response 2, four controls 1 (the chorus keeps its nine), metaphor 2, navigation 2, idle life 0, no fuzz 2, palette 2, type and copy 1 (the switches keep their capitals), performance 1 (nothing repaints at rest; paint time was not measured), delight 2. Total 19 of 24. The usual pass is 20. The missing points are the idle movement, which the three pictures the owner likes don't have either, and the chorus's nine knobs, which were kept.
 
 ## 3. Verification
 
@@ -28,12 +66,13 @@ I looked at captures of the running debug app at default settings and at stronge
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 3,342 passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | 3,344 passed, 0 failed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | Passed |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | Passed |
 | Undo | `undo_waits_for_every_kind_of_take` | Failed without the fix, passes with it |
 | Pictures | `studio_effect_stages_tests.rs` | Every setting changes its picture, extremes stay on the stage, nothing repaints at rest |
 | Boxes | `every_device_shows_its_whole_face_in_its_box`, now with the app's own theme | It found the cut rows of UTILITY and SAMPLER, and passes after the fixes |
+| Dead output | `a_dead_output_after_stop_ends_the_performance` | Passed with a private test output that is made to look dead |
 | Audio output | none | Not tested. No audio code changed. |
 
 ## 4. Known issues and limitations

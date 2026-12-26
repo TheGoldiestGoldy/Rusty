@@ -86,7 +86,8 @@ fn each_setting_changes_its_picture_and_a_picture_at_rest_sleeps() {
     }
 }
 
-/// The extremes of every knob stay on the stage.
+/// The extremes of every knob stay on the stage. A second switch position is
+/// tried at both ends, because mono and sync hide the width and the rate.
 #[test]
 fn pictures_stay_inside_their_stage_at_every_extreme() {
     let ctx = eg_test_context();
@@ -95,15 +96,25 @@ fn pictures_stay_inside_their_stage_at_every_extreme() {
         BuiltinEffectKind::Utility,
         BuiltinEffectKind::Chorus,
     ] {
-        for high in [false, true] {
+        for (high, switched) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut effect = BuiltinEffect::new(kind);
             for info in daw_core::params::effect_param_infos(kind) {
                 let end = if high { info.max } else { info.min };
                 effect.set_param_value(info.index, end);
             }
+            effect.utility.mono = switched;
+            effect.utility.phase = if switched {
+                UtilityPhase::Both
+            } else {
+                UtilityPhase::Normal
+            };
+            effect.beat.chorus.sync = if switched {
+                LfoSync::L16
+            } else {
+                LfoSync::Free
+            };
             let mut stage = Rect::NOTHING;
-            let input = egui::RawInput::default();
-            let output = ctx.run(input, |ctx| {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
                 let width = effect_box_width(kind) - 2.0 * BOX_PAD - 1.0;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_max_width(width);
@@ -111,16 +122,55 @@ fn pictures_stay_inside_their_stage_at_every_extreme() {
                     paint_fx_stage(ui, stage, &effect);
                 });
             });
+            let mut drawn = 0;
             for clipped in &output.shapes {
-                if clipped.clip_rect.intersect(stage) != clipped.clip_rect {
+                if !stage.contains_rect(clipped.clip_rect) {
                     continue;
                 }
-                let drawn = clipped.shape.visual_bounding_rect();
+                let part = clipped.shape.visual_bounding_rect();
                 assert!(
-                    stage.expand(1.0).contains_rect(drawn),
-                    "{kind:?} high={high}: {drawn:?} leaves {stage:?}"
+                    stage.expand(1.0).contains_rect(part),
+                    "{kind:?} high={high} switched={switched}: {part:?} leaves {stage:?}"
                 );
+                drawn += 1;
+            }
+            // The dot grid alone is 75 parts.
+            assert!(drawn > 80, "{kind:?}: only {drawn} parts were checked");
+        }
+    }
+}
+
+/// The coarsest settings must still look different from each other: one bit
+/// and two bits fill the same square, and a long hold must keep its steps.
+#[test]
+fn the_coarsest_bitcrusher_settings_show() {
+    let ctx = eg_test_context();
+    let lines = |bits: f32, hold: f32| {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Bitcrusher);
+        effect.beat.bits = bits;
+        effect.beat.downsample = hold;
+        let mut seams = 0;
+        let mut heights = Vec::new();
+        for clipped in drawing(&ctx, &effect).shapes {
+            match clipped.shape {
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == EG_VOID => seams += 1,
+                egui::Shape::Path(path) => {
+                    let amber = egui::epaint::ColorMode::Solid(EG_AMBER);
+                    if path.stroke.color == amber {
+                        heights = path.points.iter().map(|point| point.y).collect();
+                    }
+                }
+                _ => {}
             }
         }
+        let low = heights.iter().copied().fold(f32::MIN, f32::max);
+        let high = heights.iter().copied().fold(f32::MAX, f32::min);
+        (seams, low - high)
+    };
+    let seams = [1.0, 2.0, 3.0].map(|bits| lines(bits, 1.0).0);
+    assert_eq!(seams, [2, 4, 6]);
+    for hold in [1.0, 25.0, 50.0] {
+        let swing = lines(8.0, hold).1;
+        assert!(swing > 20.0, "{hold}x is drawn with a swing of {swing}");
     }
 }
