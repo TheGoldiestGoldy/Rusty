@@ -19,6 +19,10 @@ The owner asked for pictures for Bitcrusher, Utility and Chorus "like the other 
 
 All source paths are under `crates/daw-ui/src/`.
 
+### Readout corrections
+
+The choir shows the selected division directly. Short marks count four quarter notes and tall marks count four bars, independent of tempo and time signature. Free mode keeps the logarithmic frequency scale. The seesaw reserves a seat for each output even with no stereo spread. The square and circle keep their input polarity as they trade sides. Both pictures still read settings only, with no animation or signal simulation.
+
 ## 2. Current state and real screenshots
 
 I looked at captures of the running debug app at default settings and at stronger settings, in an isolated display with a test project. The picture shows a test project at stronger settings.
@@ -42,7 +46,7 @@ metaphor: a seesaw with twins
   c2 amber  -> pan       -> tilt of the plank
   c3 bone   -> width     -> distance between the twins
   c4 ember  -> bass mono -> size of the foot
-  switches: mono joins the twins, swap exchanges them, phase hangs one
+  switches: mono puts the twins side by side, swap exchanges them, phase hangs one
   upside down, dc filter closes the ground line
 
 device: chorus
@@ -66,7 +70,7 @@ Rubric, scored by the author: colour wiring 2, live readout 2, one-frame respons
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 3,344 passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | 3,346 passed, 0 failed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | Passed |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | Passed |
 | Undo | `undo_waits_for_every_kind_of_take` | Failed without the fix, passes with it |
@@ -75,10 +79,11 @@ Rubric, scored by the author: colour wiring 2, live readout 2, one-frame respons
 | Dead output | `a_dead_output_after_stop_ends_the_performance` | Passed with a private test output that is made to look dead |
 | Audio output | none | Not tested. No audio code changed. |
 
+The follow-up picture tests count cycles for all seven divisions and check swapping either inverted channel with mono on or width at zero. The local results above describe the combined revision.
+
 ## 4. Known issues and limitations
 
 - Undo was tested with a performance in place in a test, not by playing a live set in the app.
-- A synced chorus rate is drawn as at 120 bpm in 4/4.
 - The menu items for undo stay available during a take. They say why undo has to wait.
 
 ## 5. What remains: next priorities
