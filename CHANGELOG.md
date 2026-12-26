@@ -4,9 +4,19 @@
 
 - The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.
 - The drum sequencer on the website can play through the effects.
-- The website, manual and README show the app as it looks today and cover what landed since 13 December. They also say what isn't finished.
+- The website, manual and README show the app as it looks today and cover what landed in December. They also say what isn't finished.
 - The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
 - The PDF supplement and the roadmap are up to date.
+
+## 26 December 2026 · Remove devices with an X or the Delete key
+
+- Every device box has an X at its top right: instruments, MIDI effects, effects, plug-ins, racks and the master's effects. Before, instruments and racks could not be removed, and the others had a small "remove" key inside the box. The input, the master fader and the default sine belong to their channel and stay.
+- Click a box beside its controls to select it. It turns orange, and Delete or Backspace removes it. Hold shift to select several effects in a row. Ctrl+Z brings back what you removed, with its settings.
+- With a channel selected, Delete asks whether to remove that channel, or all selected channels. Enter confirms and Escape cancels. Undo restores the channel with its clips.
+- A mixer strip is selected by a click anywhere beside its controls, not only on its name.
+- While you record, devices and channels can't be removed. Before, a channel could be removed during a MIDI recording, and the take was lost.
+- Undo brings a removed plug-in back with the sound it had, also one set in its own window.
+- After a recording, Delete means the new clip.
 
 ## 26 December 2026 · Piano roll editing
 

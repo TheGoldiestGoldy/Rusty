@@ -173,6 +173,8 @@ Reuse these before drawing anything new. To add a glyph, character or painter, p
 | `eg_scope` (589) | honest waveform polyline (book R10) |
 | `eg_list_row` (643) | list row |
 | `eg_glyph_icon` `EgGlyph::Sliders` / `EgGlyph::Ceiling` (1066) | Library category glyphs added 19 Dec 2026: mixing (three fader lanes) and mastering (a ceiling rail above a peak trace), built on the same 1 px geometry as the earlier glyphs. |
+| `EgGlyph::Close` with `device_close` in `studio_device_strip.rs` | the X that removes a device, at the top right of its box |
+| `device_box`, selected | ember edge of 2 px on an ember-low header band. It means that Delete removes this device, so use it for nothing else. |
 | `EgGlyph::Grip` and `EgGlyph::Lock` | Mastering and mixing rows use a six-dot grip when draggable and a padlock while recording or read-only. |
 | `paint_fx_stage` in `studio_effect_faces.rs` | EQ3 elevator cars show band gains. The COMP press shows threshold, ratio and timing. The LIMITER ball, bar and runout show gain, sample ceiling and release. |
 | `paint_bitcrusher`, `paint_utility`, `paint_chorus` in `studio_effect_stages.rs` | BITCRUSH creature: block size shows bits, step length shows downsampling, the arrow shows wet. UTILITY seesaw: lift, tilt, distance and foot show gain, pan, width and bass mono; the square twin is the left channel and the round one the right, and a swap exchanges them. CHORUS choir: singers, height, steps and bow ties show voices, depth, delay and ensemble; the wave shows rate and feedback; the lamps show spread and mix. The owner asked for these on 26 Dec 2026. |

@@ -1585,9 +1585,11 @@ impl Studio {
         if let Some((track, scene)) = focus_slot {
             self.session_slot = Some((track, scene));
             self.selected_track = Some(track);
+            self.selected_tracks = vec![track];
         }
         if let Some(id) = header_click {
             self.selected_track = Some(id);
+            self.selected_tracks = vec![id];
             self.edit_focus = EditFocus::Channel;
         }
         if let Some(id) = open_channel {

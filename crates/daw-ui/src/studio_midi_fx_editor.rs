@@ -68,7 +68,7 @@ fn midi_fx_banks(kind: MidiEffectKind) -> &'static [(&'static str, &'static [u16
     }
 }
 
-fn midi_fx_title(kind: MidiEffectKind) -> &'static str {
+pub(super) fn midi_fx_title(kind: MidiEffectKind) -> &'static str {
     match kind {
         MidiEffectKind::Arp => "arpeggiator",
         MidiEffectKind::Chord => "chord",
@@ -86,7 +86,6 @@ pub(super) enum MidiFxEdit {
     Bypass,
     Earlier,
     Later,
-    Remove,
 }
 
 impl Studio {
@@ -132,7 +131,7 @@ impl Studio {
         let mut edits = Vec::new();
         let mut lane = None;
         let mut preset_action = None;
-        device_header(ui, false, |ui| {
+        device_header(ui, false, true, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(editing, |ui| {
                     let label = if effect.enabled { "on" } else { "bypass" };
@@ -148,13 +147,6 @@ impl Studio {
                     .clicked()
                     {
                         edits.push(MidiFxEdit::Bypass);
-                    }
-                    if ui
-                        .button("remove")
-                        .help("REMOVE", "remove this device. undo restores it.")
-                        .clicked()
-                    {
-                        edits.push(MidiFxEdit::Remove);
                     }
                     for (allowed, label, hint, edit) in [
                         (
@@ -269,10 +261,6 @@ impl Studio {
             MidiFxEdit::Earlier if position > 0 => effects.swap(position, position - 1),
             MidiFxEdit::Later if position + 1 < effects.len() => {
                 effects.swap(position, position + 1)
-            }
-            MidiFxEdit::Remove => {
-                effects.remove(position);
-                self.midi_fx_editor.faces.remove(&uid);
             }
             MidiFxEdit::Earlier | MidiFxEdit::Later => return,
         }
@@ -515,10 +503,10 @@ mod midi_fx_editor_tests {
         assert_eq!(lanes[0].points.len(), 1);
         assert_eq!(reopened, studio.project);
 
-        studio.apply_midi_fx_edit(1, second, MidiFxEdit::Remove);
+        studio.remove_devices(1, &[StripDevice::MidiEffect(second)]);
         studio.apply_midi_fx_edit(1, second, MidiFxEdit::Bypass);
         assert!(studio.project.tracks[0].midi_effects[0].enabled);
-        studio.apply_midi_fx_edit(1, first, MidiFxEdit::Remove);
+        studio.remove_devices(1, &[StripDevice::MidiEffect(first)]);
         assert!(studio.project.tracks[0].midi_effects.is_empty());
         assert_eq!(studio.automation_lanes_mut(1).unwrap()[0].target, target);
     }
@@ -551,10 +539,10 @@ mod midi_fx_editor_tests {
             MidiFxEdit::Set(2, 0.1),
             MidiFxEdit::Bypass,
             MidiFxEdit::Later,
-            MidiFxEdit::Remove,
         ] {
             studio.apply_midi_fx_edit(1, uid, edit);
         }
+        studio.remove_devices(1, &[StripDevice::MidiEffect(uid)]);
         studio.show_midi_effect_lane(&ctx, 1, uid, 2);
         assert_eq!(studio.project, before);
     }

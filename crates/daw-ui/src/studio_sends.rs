@@ -515,13 +515,13 @@ impl Studio {
     fn master_strip(&mut self, ui: &mut egui::Ui, height: f32) {
         let jump = self.mastering.jump_to_devices.take();
         let size = Vec2::new(MASTER_BOX_WIDTH, height);
-        let (rect, ()) = device_box(ui, "master", size, false, |ui| self.master_controls(ui));
+        let (frame, ()) = device_box(ui, "master", size, None, |ui| self.master_controls(ui));
         if jump == Some(false) {
-            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+            ui.scroll_to_rect(frame.rect, Some(egui::Align::Min));
         }
         if self.recipe_panel_shown(RecipeTarget::Master) {
             let size = Vec2::new(RECIPE_BOX_WIDTH, height);
-            device_box(ui, "recipe", size, false, |ui| {
+            device_box(ui, "recipe", size, None, |ui| {
                 self.mastering_recipe_panel(ui, RecipeTarget::Master);
             });
         }
@@ -545,7 +545,7 @@ impl Studio {
 
     fn master_controls(&mut self, ui: &mut egui::Ui) {
         let mut volume = self.project.master.volume;
-        device_header(ui, false, |ui| {
+        device_header(ui, false, false, |ui| {
             ui.label(device_title("MASTER"));
             ui.label(
                 egui::RichText::new("mix → effects → master fader · stereo out")

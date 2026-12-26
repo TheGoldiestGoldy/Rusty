@@ -1464,6 +1464,8 @@ pub(super) enum EgGlyph {
     Sliders,
     Grip,
     Lock,
+    /// Remove: two crossed lines.
+    Close,
     /// Mastering: a ceiling with a peak under it.
     Ceiling,
 }
@@ -1599,6 +1601,10 @@ pub(super) fn eg_glyph_icon(painter: &egui::Painter, rect: Rect, glyph: EgGlyph,
             painter.circle_stroke(at(0.5, 0.35), side * 0.27, stroke);
             painter.rect_filled(Rect::from_min_max(at(0.1, 0.4), at(0.9, 0.97)), 0.0, ink);
             painter.circle_filled(at(0.5, 0.64), 1.0, EG_VOID);
+        }
+        EgGlyph::Close => {
+            painter.line_segment([at(0.0, 0.0), at(1.0, 1.0)], stroke);
+            painter.line_segment([at(1.0, 0.0), at(0.0, 1.0)], stroke);
         }
         EgGlyph::Ceiling => {
             painter.line_segment([at(0.0, 0.12), at(1.0, 0.12)], stroke);

@@ -16,6 +16,8 @@ const HEADER_HEIGHT: f32 = 34.0;
 const HEADER_ROW: f32 = 24.0;
 /// Room for the grip that the channel draws at the left of an effect's header.
 pub(super) const GRIP_WIDTH: f32 = 26.0;
+/// Room for the X at the right of a header.
+const CLOSE_WIDTH: f32 = 26.0;
 
 /// Zoom moves in steps, so text keeps to a few sizes and stays sharp.
 const ZOOM_STEP: f32 = 0.05;
@@ -130,15 +132,22 @@ pub(super) fn from_screen(ui: &egui::Ui, pos: Pos2) -> Pos2 {
 }
 
 /// The frame every device shares: a border, a header band and the contents.
-/// Returns the box and what `draw` returned.
+/// `selected` is `None` for a box that can't be selected. Returns the box, which
+/// reports clicks beside its controls, and what `draw` returned.
 pub(super) fn device_box<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     size: Vec2,
-    selected: bool,
+    selected: Option<bool>,
     draw: impl FnOnce(&mut egui::Ui) -> R,
-) -> (Rect, R) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+) -> (egui::Response, R) {
+    let sense = if selected.is_some() {
+        Sense::CLICK
+    } else {
+        Sense::hover()
+    };
+    let selected = selected == Some(true);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, EG_CARBON);
     let band = rect.with_max_y(rect.top() + HEADER_HEIGHT);
@@ -148,11 +157,12 @@ pub(super) fn device_box<R>(
         sw: 0,
         se: 0,
     };
-    painter.rect_filled(band, top, EG_GRAPHITE);
+    let ground = if selected { EG_EMBER_LO } else { EG_GRAPHITE };
+    painter.rect_filled(band, top, ground);
     let line = Stroke::new(1.0_f32, EG_LINE2);
     painter.hline(band.x_range(), band.bottom(), line);
     let edge = if selected {
-        Stroke::new(1.0_f32, EG_EMBER)
+        Stroke::new(2.0_f32, EG_EMBER)
     } else {
         line
     };
@@ -169,19 +179,62 @@ pub(super) fn device_box<R>(
     );
     contents.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.0)));
     contents.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+    // A click on a label selects the device instead of the label's text.
+    contents.style_mut().interaction.selectable_labels = false;
     let result = draw(&mut contents);
     #[cfg(test)]
     note_overflow(ui, contents.min_rect().max - inner.max);
-    (rect, result)
+    (response, result)
 }
 
-/// The first row of a box. What follows starts under the header band.
+/// The X at the top right of a device's box. Returns whether it was clicked.
+/// `lock` says why the device has to stay for now.
+pub(super) fn device_close(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    frame: Rect,
+    lock: Option<&str>,
+) -> bool {
+    let place = Rect::from_min_size(
+        Pos2::new(frame.right() - 30.0, frame.top() + 5.0),
+        Vec2::splat(HEADER_ROW),
+    );
+    let sense = if lock.is_some() {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let response = ui.interact(place, ui.id().with(("remove", id)), sense);
+    let ink = if lock.is_some() {
+        EG_SMOKE
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(place.shrink(1.0), 3.0, EG_LINE2);
+        EG_BONE
+    } else {
+        EG_ASH
+    };
+    eg_glyph_icon(ui.painter(), place.shrink(7.0), EgGlyph::Close, ink);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, lock.is_none(), "remove device")
+    });
+    response
+        .help(
+            "REMOVE",
+            lock.unwrap_or("remove this device. undo restores it. or select it and press delete."),
+        )
+        .clicked()
+}
+
+/// The first row of a box. What follows starts under the header band. `grip`
+/// and `close` keep room for what the strip draws at its ends.
 pub(super) fn device_header<R>(
     ui: &mut egui::Ui,
     grip: bool,
+    close: bool,
     draw: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let size = Vec2::new(ui.available_width(), HEADER_ROW);
+    let close = if close { CLOSE_WIDTH } else { 0.0 };
+    let size = Vec2::new(ui.available_width() - close, HEADER_ROW);
     let row = egui::Layout::left_to_right(egui::Align::Center);
     let result = ui
         .allocate_ui_with_layout(size, row, |ui| {

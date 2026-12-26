@@ -278,7 +278,7 @@ fn reverb_return_keeps_rendering_after_the_source_stops() {
 fn deleting_a_return_removes_every_send_to_it() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.project = project_with_send(Some(0.5), 0.4, false);
-    studio.remove_track_confirmed(3);
+    studio.remove_tracks(&[3]);
     assert!(
         studio
             .project
@@ -541,7 +541,7 @@ fn deleting_a_return_and_its_sends_is_one_undo_step() {
     let selection = studio.editor_selection();
     studio.history = ProjectHistory::new(&studio.project);
     let before = studio.project.clone();
-    studio.remove_track_confirmed(3);
+    studio.remove_tracks(&[3]);
     studio
         .history
         .observe(&mut studio.project, selection, false);
@@ -567,7 +567,7 @@ fn copy_duplicate_and_paste_keep_sends_to_returns_that_still_exist() {
         .unwrap();
     assert_eq!(copy.sends, studio.project.tracks[0].sends);
     studio.copy_channel(1);
-    studio.remove_track_confirmed(3);
+    studio.remove_tracks(&[3]);
     studio.paste_channel(None);
     let pasted = studio
         .project

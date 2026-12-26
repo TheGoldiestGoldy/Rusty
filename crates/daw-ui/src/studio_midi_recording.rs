@@ -1753,7 +1753,7 @@ impl Studio {
                 MusicalTime::from_ticks(clip.duration.ticks().max(offset.saturating_add(duration)));
             self.selected_clip = Some(target);
             self.selected_track = Some(track_id);
-            self.detail = Detail::Clip;
+            self.show_recorded_clip();
             self.dirty = true;
             self.status = "midi overdub added to the existing clip".into();
             return;
@@ -1793,7 +1793,7 @@ impl Studio {
             self.next_id = self.next_id.saturating_add(1);
             self.selected_clip = Some(new_id);
             self.selected_track = Some(track_id);
-            self.detail = Detail::Clip;
+            self.show_recorded_clip();
             self.dirty = true;
             return true;
         }
@@ -1842,7 +1842,9 @@ fn overdub_preserves_authored_pre_overdub_hold_in_both_timing_modes() {
         take.member_controller(1, ControllerTarget::Cc(64), 127, studio.tick_to_frame(480));
         studio.midi_take = Some(take);
         studio.playhead_frame = studio.tick_to_frame(1200);
+        studio.edit_focus = EditFocus::Channel;
         studio.finish_midi_take();
+        assert_eq!(studio.edit_focus, EditFocus::Clips, "Delete means the clip");
         let ClipKind::Midi(merged) = &studio.project.tracks[0].clips[0].kind else {
             panic!("expected MIDI clip")
         };

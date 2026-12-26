@@ -176,7 +176,7 @@ impl Studio {
         }
     }
 
-    fn mastering_capture_active(&self) -> bool {
+    pub(super) fn mastering_capture_active(&self) -> bool {
         self.audio_take_present()
             || self.midi_take_present()
             || self.session_performance.is_some()
@@ -1044,7 +1044,7 @@ impl Studio {
         let mut action = None;
         let mut edits: Vec<(usize, f32)> = Vec::new();
         ui.push_id(("mastering-recipe-panel", def.name), |ui| {
-                device_header(ui, false, |ui| {
+                device_header(ui, false, false, |ui| {
                     let kind = if target.is_master() { "MASTER" } else { "BUS" };
                     let title = format!("{kind} CHAIN · {}", def.name.to_uppercase());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1567,7 +1567,10 @@ impl Studio {
         ) {
             return;
         }
-        if self.mastering.pending.is_some() || self.mastering.variation_name.is_some() {
+        if self.mastering.pending.is_some()
+            || self.mastering.variation_name.is_some()
+            || !self.track_delete.is_empty()
+        {
             return;
         }
         if ctx.wants_keyboard_input()
