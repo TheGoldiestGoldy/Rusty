@@ -160,10 +160,15 @@ impl PianoNotePatch {
             return clip.duration.ticks();
         };
         let before = self.indices.iter().map(|&index| &midi.notes[index]);
-        let edited_end = if resizing == Some(ClipTrimEdge::Right) {
-            // Lengths count from the visible end, so the clip holds the longest.
-            self.output.iter().max_by_key(|note| note_end(note))
-        } else if resizing == Some(ClipTrimEdge::Left) {
+        if resizing == Some(ClipTrimEdge::Right) {
+            // The clip grows to hold the longest note as far as it is seen.
+            let length = clip.duration.ticks();
+            return before.zip(&self.output).fold(length, |held, (old, new)| {
+                let end = note_end(old);
+                held.max(resized_end(end, note_end(new), end.min(length)))
+            });
+        }
+        let edited_end = if resizing == Some(ClipTrimEdge::Left) {
             // Every end stays where it was.
             None
         } else if self.indices.len() == self.output.len() {
@@ -320,6 +325,8 @@ impl Studio {
         let mut patches = BTreeMap::<u64, PianoNotePatch>::new();
         let mut pasted_span = None;
         let mut moved_span_delta = None;
+        // The part of the roll that resized notes reach into.
+        let (mut reached_from, mut reached_to) = (i64::MAX, i64::MIN);
         let resizing = match &edit {
             PianoEdit::Resize(edge, _) => Some(*edge),
             _ => None,
@@ -458,8 +465,21 @@ impl Studio {
                     .into_iter()
                     .filter(|(id, _)| roll.notes.contains_key(id))
                 {
-                    if let Some(mut note) = self.piano_note(id) {
+                    if let Some(clip) = self.piano_clip(id.clip)
+                        && let Some(mut note) = self.piano_note(id)
+                    {
+                        let offset = roll.clip_offset(id.clip);
+                        let (start, end) = (note.start.ticks(), note_end(&note));
+                        let seen = end.min(clip.duration.ticks());
                         resize_note(&mut note, edge, length);
+                        if note.start.ticks() < start {
+                            let from = offset.saturating_add(note.start.ticks());
+                            reached_from = reached_from.min(from);
+                        }
+                        if note_end(&note) > end {
+                            let to = resized_end(end, note_end(&note), seen);
+                            reached_to = reached_to.max(offset.saturating_add(to));
+                        }
                         let patch = patches.entry(id.clip).or_default();
                         patch.indices.push(id.index);
                         patch.output.push(note);
@@ -639,12 +659,12 @@ impl Studio {
                 self.piano_selected = selection.first().copied();
                 self.piano_selection = selection;
                 self.piano_span = pasted_span;
-            } else if let Some(delta) = moved_span_delta
-                && let Some(span) = self.piano_span
-            {
+            } else if let Some(span) = self.piano_span {
+                // A move carries the box along. A resize only stretches it.
+                let delta = moved_span_delta.unwrap_or(0);
                 self.piano_span = Some(PianoSpan {
-                    start: span.start.saturating_add(delta).max(0),
-                    end: span.end.saturating_add(delta).max(0),
+                    start: span.start.saturating_add(delta).min(reached_from).max(0),
+                    end: span.end.saturating_add(delta).max(reached_to).max(0),
                 });
             }
             let after_selection = self.editor_selection();
@@ -905,8 +925,9 @@ impl Studio {
             return true;
         }
         let Some(clip) = self.piano_editable_clip() else {
-            // Hidden notes cannot take Delete, but neither can the parent clip.
-            return delete_key || time_nudge;
+            // Hidden notes cannot take Delete or a length chord, but neither
+            // can the parent clip.
+            return delete_key || time_nudge || length.is_some();
         };
         let clip_id = clip.id;
         if delete_key && !delete {

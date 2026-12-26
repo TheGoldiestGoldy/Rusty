@@ -1543,7 +1543,8 @@ impl Studio {
                          let (from, to) = match side {
                              // The stored end stays, so the start takes the change.
                              ClipTrimEdge::Left => (note_end(note).saturating_sub(length), end),
-                             ClipTrimEdge::Right => (start, start.saturating_add(length)),
+                             ClipTrimEdge::Right => (start,
+                                 resized_end(note_end(note), start.saturating_add(length), end)),
                          };
                          rect_of(note.pitch, from, to).unwrap_or(bounds)
                      } else {
