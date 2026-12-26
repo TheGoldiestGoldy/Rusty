@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Queue 07: resizing a selection, creating notes and pitch row height, all
+// driven through real pointer, wheel and key events.
+
+use super::*;
+use egui::{CursorIcon, Event, Key, Modifiers, MouseWheelUnit, PointerButton};
+
+/// Three unequal notes and a fourth one that is never selected.
+const PHRASE: [(u8, i64, i64); 4] = [
+    (60, 480, 960),
+    (62, 720, 720),
+    (64, 960, 480),
+    (65, 1200, 720),
+];
+
+/// A sixteenth grid at two ticks per pixel.
+fn gesture_studio(notes: &[(u8, i64, i64)]) -> (Studio, u64, egui::Context) {
+    let (mut studio, clip, ctx) = phrase_studio();
+    studio.project.tracks[0].clips[0].kind = ClipKind::Midi(MidiClip::new(
+        notes
+            .iter()
+            .map(|&(pitch, start, length)| test_note(pitch, start, length))
+            .collect(),
+    ));
+    studio.history = ProjectHistory::new(&studio.project);
+    studio.choose_piano_division(EditDivision::Sixteenth);
+    studio.piano_snap = true;
+    studio.piano_zoom = 480.0;
+    prime_editor(&mut studio, &ctx);
+    (studio, clip, ctx)
+}
+
+fn select(studio: &mut Studio, clip: u64, indices: &[usize]) {
+    for (count, &index) in indices.iter().enumerate() {
+        studio.select_note(PianoNoteId { clip, index }, count > 0);
+    }
+    studio.piano_keyboard_focus = true;
+    observe_frame(studio);
+}
+
+fn timing(studio: &Studio, clip: u64) -> Vec<(i64, i64)> {
+    let ClipKind::Midi(midi) = &studio.piano_clip(clip).unwrap().kind else {
+        unreachable!()
+    };
+    midi.notes
+        .iter()
+        .map(|note| (note.start.ticks(), note.duration.ticks()))
+        .collect()
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Painted note bodies, lowest pitch first.
+fn bodies(output: &egui::FullOutput, row: f32) -> Vec<Rect> {
+    let mut rects: Vec<Rect> = Vec::new();
+    for entry in &output.shapes {
+        if let egui::Shape::Rect(shape) = &entry.shape
+            && (shape.rect.height() - (row - 3.0)).abs() < 0.05
+            && shape.rect.width() >= 5.9
+            && entry.clip_rect.contains(shape.rect.center())
+            && !rects.contains(&shape.rect)
+        {
+            rects.push(shape.rect);
+        }
+    }
+    rects.sort_by(|a, b| b.top().total_cmp(&a.top()));
+    rects
+}
+
+fn frame_bodies(studio: &mut Studio, ctx: &egui::Context) -> Vec<Rect> {
+    bodies(&editor_frame(studio, ctx, vec![]), PIANO_ROW_H)
+}
+
+fn pause(studio: &mut Studio, ctx: &egui::Context) {
+    for _ in 0..30 {
+        let _ = editor_frame(studio, ctx, vec![]);
+    }
+}
+
+fn wheel(studio: &mut Studio, ctx: &egui::Context, lines: f32, modifiers: Modifiers) {
+    let _ = editor_frame(
+        studio,
+        ctx,
+        vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, lines),
+            modifiers,
+        }],
+    );
+}
+
+fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn right_edge_lengthens_the_whole_selection_by_one_delta() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let selection = studio.piano_selection.clone();
+    let before = studio.project.clone();
+    let note = frame_bodies(&mut studio, &ctx)[1];
+    let press = note.right_center() - Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(130.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 1200), (720, 960), (960, 720), (1200, 720)]
+    );
+    assert_eq!(studio.piano_selection, selection);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn left_edge_moves_every_start_and_keeps_every_end() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let selection = studio.piano_selection.clone();
+    let before = studio.project.clone();
+    let note = frame_bodies(&mut studio, &ctx)[1];
+    let press = note.left_center() + Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(110.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(720, 720), (960, 480), (1200, 240), (1200, 720)]
+    );
+    assert_eq!(studio.piano_selection, selection);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn off_grid_notes_keep_their_offset_when_the_shared_delta_snaps() {
+    for (edge, expected) in [
+        (1.0, [(241, 481), (607, 723)]),
+        (-1.0, [(481, 1), (847, 243)]),
+    ] {
+        let (mut studio, clip, ctx) = gesture_studio(&[(60, 241, 241), (64, 607, 483)]);
+        select(&mut studio, clip, &[0, 1]);
+        let note = frame_bodies(&mut studio, &ctx)[1];
+        let press = Pos2::new(
+            note.center().x + edge * (note.width() * 0.5 - 3.0),
+            note.center().y,
+        );
+        drag_band(&mut studio, &ctx, press, press + Vec2::new(125.0, 0.0));
+        assert_eq!(timing(&studio, clip), expected, "edge {edge}");
+    }
+}
+
+#[test]
+fn a_resize_reaches_every_open_clip_in_one_undo() {
+    let mut studio = studio_with_open_clips();
+    studio.piano_zoom = 480.0;
+    studio.piano_snap = false;
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    prime_editor(&mut studio, &ctx);
+    studio.select_note(FIRST, false);
+    studio.select_note(SECOND, true);
+    observe_frame(&mut studio);
+    let before = studio.project.clone();
+    let leftmost = frame_bodies(&mut studio, &ctx)
+        .into_iter()
+        .min_by(|a, b| {
+            a.left()
+                .total_cmp(&b.left())
+                .then(b.top().total_cmp(&a.top()))
+        })
+        .unwrap();
+    let press = leftmost.right_center() - Vec2::new(2.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(15.5, 0.0));
+    for id in [FIRST, SECOND] {
+        let note = studio.piano_note(id).unwrap();
+        assert_eq!(
+            (note.start.ticks(), note.duration.ticks()),
+            (109, PPQ / 2 + 31)
+        );
+    }
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn a_resize_stops_for_the_whole_group_at_its_first_limit() {
+    // Snap off: the shortest note keeps one tick.
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    studio.piano_snap = false;
+    select(&mut studio, clip, &[0, 1, 2]);
+    let press = frame_bodies(&mut studio, &ctx)[0].right_center() - Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press - Vec2::new(400.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 481), (720, 241), (960, 1), (1200, 720)]
+    );
+    // Snap on: the last whole step the shortest note allows.
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let press = frame_bodies(&mut studio, &ctx)[0].right_center() - Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press - Vec2::new(400.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 720), (720, 480), (960, 240), (1200, 720)]
+    );
+    // The left end can't cross the start of the clip.
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let press = frame_bodies(&mut studio, &ctx)[2].left_center() + Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press - Vec2::new(400.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(0, 1440), (240, 1200), (480, 960), (1200, 720)]
+    );
+}
+
+#[test]
+fn a_left_resize_onto_another_start_is_refused_whole() {
+    let (mut studio, clip, ctx) = gesture_studio(&[(60, 480, 480), (64, 960, 480), (64, 720, 120)]);
+    select(&mut studio, clip, &[0, 1]);
+    let before = studio.project.clone();
+    let press = frame_bodies(&mut studio, &ctx)[0].left_center() + Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press - Vec2::new(120.0, 0.0));
+    assert_eq!(studio.project, before);
+    assert!(studio.error.as_deref().unwrap().contains("already starts"));
+    observe_frame(&mut studio);
+    assert!(!studio.history.can_undo());
+}
+
+#[test]
+fn every_selected_note_previews_the_resize_it_will_get() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let before = studio.project.clone();
+    let rest = frame_bodies(&mut studio, &ctx);
+    let press = rest[0].left_center() + Vec2::new(4.0, 0.0);
+    let end = press + Vec2::new(120.0, 0.0);
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(press)]);
+    let _ = editor_frame(&mut studio, &ctx, vec![button(press, true)]);
+    let shown = bodies(
+        &editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(end)]),
+        PIANO_ROW_H,
+    );
+    assert_eq!(studio.project, before, "a preview is not an edit");
+    let _ = editor_frame(&mut studio, &ctx, vec![button(end, false)]);
+    let saved = frame_bodies(&mut studio, &ctx);
+    assert_eq!(shown.len(), 4);
+    for index in 0..4 {
+        assert!((shown[index].left() - saved[index].left()).abs() < 0.1);
+        assert!((shown[index].right() - saved[index].right()).abs() < 0.1);
+        let moved = if index < 3 { 120.0 } else { 0.0 };
+        assert!((shown[index].left() - rest[index].left() - moved).abs() < 0.1);
+    }
+}
+
+#[test]
+fn escape_and_focus_loss_drop_a_left_resize() {
+    for cancel in [
+        key_event(Key::Escape, true, Modifiers::NONE),
+        Event::WindowFocused(false),
+    ] {
+        let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+        select(&mut studio, clip, &[0, 1, 2]);
+        let before = studio.project.clone();
+        let press = frame_bodies(&mut studio, &ctx)[0].left_center() + Vec2::new(4.0, 0.0);
+        let end = press + Vec2::new(120.0, 0.0);
+        for event in [
+            Event::PointerMoved(press),
+            button(press, true),
+            Event::PointerMoved(end),
+        ] {
+            let _ = editor_frame(&mut studio, &ctx, vec![event]);
+        }
+        assert!(studio.piano_note_drag.is_some());
+        let _ = editor_frame(&mut studio, &ctx, vec![cancel]);
+        assert!(studio.piano_note_drag.is_none());
+        let _ = editor_frame(&mut studio, &ctx, vec![button(end, false)]);
+        assert_eq!(studio.project, before);
+        observe_frame(&mut studio);
+        assert!(!studio.history.can_undo());
+    }
+}
+
+#[test]
+fn the_edge_of_an_unselected_note_resizes_only_that_note() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let press = frame_bodies(&mut studio, &ctx)[3].left_center() + Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(120.0, 0.0));
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 960), (720, 720), (960, 480), (1440, 480)]
+    );
+    assert_eq!(
+        studio.piano_selection,
+        BTreeSet::from([PianoNoteId { clip, index: 3 }])
+    );
+}
+
+#[test]
+fn edges_reach_just_outside_a_note_and_the_middle_still_moves_it() {
+    // Two pixels outside the right end, over free grid.
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0]);
+    let press = frame_bodies(&mut studio, &ctx)[0].right_center() + Vec2::new(1.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(120.0, 0.0));
+    assert_eq!(timing(&studio, clip)[0], (480, 1200));
+    // A nine pixel note is split into thirds.
+    for (x, expected) in [(1.0, (497, 1)), (4.5, (560, 18)), (8.0, (480, 98))] {
+        let (mut studio, clip, ctx) = gesture_studio(&[(60, 480, 18)]);
+        studio.piano_snap = false;
+        select(&mut studio, clip, &[0]);
+        let note = frame_bodies(&mut studio, &ctx)[0];
+        let press = note.left_center() + Vec2::new(x, 0.0);
+        drag_band(&mut studio, &ctx, press, press + Vec2::new(40.0, 0.0));
+        assert_eq!(timing(&studio, clip)[0], expected, "{x} px in");
+    }
+    // Where two notes touch, the body under the pointer wins.
+    let (mut studio, clip, ctx) = gesture_studio(&[(60, 480, 480), (60, 960, 480)]);
+    let left = frame_bodies(&mut studio, &ctx)
+        .into_iter()
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .unwrap();
+    let press = left.right_center() + Vec2::new(1.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press + Vec2::new(120.0, 0.0));
+    assert_eq!(timing(&studio, clip), [(480, 480), (1200, 240)]);
+}
+
+#[test]
+fn the_pointer_shows_an_edge_before_the_press() {
+    let (mut studio, _, ctx) = gesture_studio(&PHRASE);
+    let note = frame_bodies(&mut studio, &ctx)[0];
+    for (pos, resize) in [
+        (note.left_center() + Vec2::new(3.0, 0.0), true),
+        (note.right_center() - Vec2::new(3.0, 0.0), true),
+        (note.right_center() + Vec2::new(1.0, 0.0), true),
+        (note.center(), false),
+    ] {
+        let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(pos)]);
+        let icon = editor_frame(&mut studio, &ctx, vec![])
+            .platform_output
+            .cursor_icon;
+        assert_eq!(icon == CursorIcon::ResizeHorizontal, resize, "{pos:?}");
+    }
+}
+
+#[test]
+fn a_left_resize_keeps_expression_at_its_own_time() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    let points = |ticks: [i64; 2]| {
+        ticks
+            .map(|tick| daw_core::model::NoteExpressionPoint { tick, value: 9000 })
+            .to_vec()
+    };
+    let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    midi.notes[0].expression = Some(daw_core::model::NoteExpression {
+        channel: Some(3),
+        pitch: points([360, 600]),
+        ..Default::default()
+    });
+    studio.history = ProjectHistory::new(&studio.project);
+    for (drag, start, expected) in [(120.0, 720, [120, 360]), (-240.0, 240, [600, 840])] {
+        select(&mut studio, clip, &[0]);
+        let press = frame_bodies(&mut studio, &ctx)[0].left_center() + Vec2::new(4.0, 0.0);
+        drag_band(&mut studio, &ctx, press, press + Vec2::new(drag, 0.0));
+        let note = studio.piano_note(PianoNoteId { clip, index: 0 }).unwrap();
+        assert_eq!((note.start.ticks(), note_end(&note)), (start, 1440));
+        let expression = note.expression.unwrap();
+        assert_eq!(expression.channel, Some(3));
+        assert_eq!(expression.pitch, points(expected));
+    }
+}
+
+#[test]
+fn only_a_double_click_on_empty_grid_creates_a_note() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1]);
+    let note = frame_bodies(&mut studio, &ctx)[0];
+    let before = studio.project.clone();
+    // Two rows below the lowest note, at tick 1000.
+    let empty = Pos2::new(note.left() + 260.0, note.center().y + 2.0 * PIANO_ROW_H);
+    click_at(&mut studio, &ctx, empty);
+    assert_eq!(studio.project, before, "one click creates nothing");
+    let cleared = frame_bodies(&mut studio, &ctx)[0];
+    assert!(
+        (cleared.top() - note.top()).abs() < 0.1,
+        "clearing the selection keeps the grid still: {cleared:?} {note:?}"
+    );
+    assert!(
+        studio.piano_selection.is_empty(),
+        "one click clears the selection"
+    );
+    pause(&mut studio, &ctx);
+    drag_band(&mut studio, &ctx, empty, empty + Vec2::new(80.0, 20.0));
+    pause(&mut studio, &ctx);
+    click_at(&mut studio, &ctx, empty);
+    pause(&mut studio, &ctx);
+    assert_eq!(
+        studio.project, before,
+        "slow clicks and drags create nothing"
+    );
+    observe_frame(&mut studio);
+    for _ in 0..5 {
+        click_at(&mut studio, &ctx, empty);
+    }
+    let notes = clip_notes(&studio, clip);
+    assert_eq!(notes.len(), 5, "rapid clicks still create one note");
+    let added = notes.iter().find(|note| note.pitch == 58).unwrap();
+    assert_eq!(added.start.ticks(), 960);
+    assert_eq!(added.duration.ticks(), studio.piano_note_length.ticks());
+    assert_eq!(studio.piano_selection.len(), 1);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn double_clicks_on_the_ruler_the_keys_or_a_note_create_nothing() {
+    let (mut studio, _, ctx) = gesture_studio(&PHRASE);
+    let output = editor_frame(&mut studio, &ctx, vec![]);
+    let ruler = ruler_rect(&output);
+    let note = bodies(&output, PIANO_ROW_H)[0];
+    let before = studio.project.clone();
+    for pos in [
+        Pos2::new(note.center().x, ruler.center().y),
+        Pos2::new(ruler.left() + 20.0, note.center().y),
+        note.center(),
+    ] {
+        click_at(&mut studio, &ctx, pos);
+        click_at(&mut studio, &ctx, pos);
+        assert_eq!(studio.project, before, "{pos:?}");
+        pause(&mut studio, &ctx);
+    }
+}
+
+#[test]
+fn a_chord_stamp_needs_a_double_click_on_empty_grid() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    studio.piano_stamp = Some(PianoStamp {
+        kind: ChordKind::Minor7,
+        inversion: 0,
+    });
+    // The stamp button can wrap the toolbar, so look after it appears.
+    let note = frame_bodies(&mut studio, &ctx)[0];
+    let before = studio.project.clone();
+    let empty = note.center() + Vec2::new(500.0, 0.0);
+    click_at(&mut studio, &ctx, empty);
+    assert_eq!(studio.project, before);
+    pause(&mut studio, &ctx);
+    click_at(&mut studio, &ctx, note.center());
+    click_at(&mut studio, &ctx, note.center());
+    assert_eq!(studio.project, before, "a note body is not empty grid");
+    pause(&mut studio, &ctx);
+    click_at(&mut studio, &ctx, empty);
+    click_at(&mut studio, &ctx, empty);
+    assert_eq!(clip_notes(&studio, clip).len(), 8);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn alt_wheel_changes_row_height_around_the_pointer() {
+    for fold in [false, true] {
+        let (mut studio, _, ctx) = gesture_studio(&[(60, 480, 960), (64, 960, 480)]);
+        studio.fold = fold;
+        // Folding changes the rows, so center on the notes again.
+        studio.piano_scroll_clip = None;
+        prime_editor(&mut studio, &ctx);
+        let before = studio.project.clone();
+        let time_zoom = studio.piano_zoom;
+        let note = frame_bodies(&mut studio, &ctx)[0];
+        // A quarter of the way down the row.
+        let row_top = note.top() - 1.0;
+        let pointer = Pos2::new(note.center().x, row_top + PIANO_ROW_H * 0.25);
+        let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(pointer)]);
+        wheel(&mut studio, &ctx, 3.0, Modifiers::ALT);
+        pause(&mut studio, &ctx);
+        let zoomed = bodies(&editor_frame(&mut studio, &ctx, vec![]), 24.0);
+        assert_eq!(zoomed.len(), 2, "three notches make rows 24 px high");
+        let anchor = (pointer.y - (zoomed[0].top() - 1.0)) / 24.0;
+        // egui may round the scroll offset by up to half a pixel.
+        assert!((anchor - 0.25).abs() * 24.0 < 1.0, "fold {fold}: {anchor}");
+        assert!((zoomed[0].left() - note.left()).abs() < 0.1);
+        // A drag of one tall row is one pitch row.
+        let grab = zoomed[0].center();
+        drag_band(&mut studio, &ctx, grab, grab - Vec2::new(0.0, 24.0));
+        let step = if fold { 2 } else { 1 };
+        assert_eq!(
+            studio
+                .piano_note(studio.piano_selected.unwrap())
+                .unwrap()
+                .pitch,
+            60 + step
+        );
+        verify_one_undo(&mut studio, &before);
+        assert_eq!(studio.piano_zoom, time_zoom);
+    }
+}
+
+#[test]
+fn row_height_is_view_state_with_limits_and_a_reset() {
+    let (mut studio, _, ctx) = gesture_studio(&PHRASE);
+    let before = studio.project.clone();
+    studio.dirty = false;
+    let pointer = frame_bodies(&mut studio, &ctx)[1].center();
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(pointer)]);
+    for (lines, height) in [
+        (40.0, 48.0),
+        (-1.0, 46.0),
+        (-40.0, 12.0),
+        (0.5, 12.0),
+        (0.5, 14.0),
+    ] {
+        wheel(&mut studio, &ctx, lines, Modifiers::ALT);
+        pause(&mut studio, &ctx);
+        assert!(
+            !bodies(&editor_frame(&mut studio, &ctx, vec![]), height).is_empty(),
+            "{lines} notches should give {height} px"
+        );
+    }
+    studio.reset_zoom(ZoomTarget::Detail);
+    pause(&mut studio, &ctx);
+    assert!(!frame_bodies(&mut studio, &ctx).is_empty());
+    assert_eq!(studio.project, before);
+    assert!(!studio.dirty);
+    observe_frame(&mut studio);
+    assert!(!studio.history.can_undo());
+}
+
+#[test]
+fn a_plain_wheel_still_scrolls_and_row_zoom_waits_for_a_held_note() {
+    let (mut studio, _, ctx) = gesture_studio(&PHRASE);
+    let note = frame_bodies(&mut studio, &ctx)[1];
+    let press = note.center();
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(press)]);
+    let _ = editor_frame(&mut studio, &ctx, vec![button(press, true)]);
+    let held = press + Vec2::new(120.0, 0.0);
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(held)]);
+    let dragging = frame_bodies(&mut studio, &ctx);
+    wheel(&mut studio, &ctx, 2.0, Modifiers::ALT);
+    pause(&mut studio, &ctx);
+    let during = frame_bodies(&mut studio, &ctx);
+    assert_eq!(during.len(), 4, "rows keep their height during the drag");
+    assert!(
+        (during[1].top() - dragging[1].top()).abs() < 0.1,
+        "and do not scroll"
+    );
+    let _ = editor_frame(&mut studio, &ctx, vec![button(held, false)]);
+    prime_editor(&mut studio, &ctx);
+    let after = bodies(&editor_frame(&mut studio, &ctx, vec![]), 22.0);
+    assert_eq!(after.len(), 4, "the zoom applies after release");
+    wheel(&mut studio, &ctx, 1.0, Modifiers::NONE);
+    pause(&mut studio, &ctx);
+    let scrolled = bodies(&editor_frame(&mut studio, &ctx, vec![]), 22.0);
+    assert!(scrolled[1].top() > after[1].top() + 20.0);
+}
+
+#[test]
+fn alt_space_arrows_step_the_selected_lengths_without_playing() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    // Steps are grid steps even while the mouse moves by ticks.
+    studio.piano_snap = false;
+    studio.playing = true;
+    let before = studio.project.clone();
+    let alt = Modifiers::ALT;
+    let _ = editor_frame(&mut studio, &ctx, vec![key_event(Key::Space, true, alt)]);
+    assert!(studio.playing, "alt+space is not the transport");
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::ArrowRight, true, alt)],
+    );
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 1200), (720, 960), (960, 720), (1200, 720)]
+    );
+    verify_one_undo(&mut studio, &before);
+    // Two arrows in one frame are two steps. Space is let go in it too.
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![
+            key_event(Key::ArrowLeft, true, alt),
+            key_event(Key::ArrowLeft, false, alt),
+            key_event(Key::ArrowLeft, true, alt),
+            key_event(Key::Space, false, alt),
+        ],
+    );
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 720), (720, 480), (960, 240), (1200, 720)]
+    );
+    // The chord is over: Alt+arrow moves notes in time again.
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::ArrowRight, true, alt)],
+    );
+    assert_eq!(timing(&studio, clip)[0], (481, 720));
+    // Losing the window while Space is down also ends the chord.
+    let _ = editor_frame(&mut studio, &ctx, vec![key_event(Key::Space, true, alt)]);
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::WindowFocused(false)]);
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::ArrowRight, true, alt)],
+    );
+    assert_eq!(timing(&studio, clip)[0], (482, 720));
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::Space, true, Modifiers::NONE)],
+    );
+    assert!(!studio.playing, "space alone is the transport");
+}
+
+#[test]
+fn one_click_on_empty_grid_moves_the_paste_line() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1]);
+    let note = frame_bodies(&mut studio, &ctx)[0];
+    // Two rows below the lowest note, at tick 1000.
+    let empty = Pos2::new(note.left() + 260.0, note.center().y + 2.0 * PIANO_ROW_H);
+    click_at(&mut studio, &ctx, empty);
+    assert_eq!(studio.piano_insertion, Some(960));
+}
+
+#[test]
+fn shift_arrows_step_lengths_when_the_desktop_keeps_alt_space() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1, 2]);
+    let before = studio.project.clone();
+    let start = timing(&studio, clip);
+    let press = |studio: &mut Studio, key| {
+        let _ = editor_frame(studio, &ctx, vec![key_event(key, true, Modifiers::SHIFT)]);
+    };
+    press(&mut studio, Key::ArrowRight);
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 1200), (720, 960), (960, 720), (1200, 720)]
+    );
+    verify_one_undo(&mut studio, &before);
+    press(&mut studio, Key::ArrowLeft);
+    assert_eq!(timing(&studio, clip), start);
+    press(&mut studio, Key::ArrowLeft);
+    assert_eq!(
+        timing(&studio, clip),
+        [(480, 720), (720, 480), (960, 240), (1200, 720)]
+    );
+    // The shortest note is now one step long, so nothing moves.
+    press(&mut studio, Key::ArrowLeft);
+    assert_eq!(timing(&studio, clip)[2], (960, 240));
+    assert!(studio.status.contains("limit"));
+}
+
+#[test]
+fn the_tools_menu_steps_the_selected_lengths() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    for (title, expected) in [("lengthen one step", 1200), ("shorten one step", 960)] {
+        select(&mut studio, clip, &[0, 1, 2]);
+        let toolbar = editor_frame(&mut studio, &ctx, vec![]);
+        let tools = text_shape_center(&toolbar, "TOOLS").expect("tools menu");
+        click_at(&mut studio, &ctx, tools);
+        let menu = editor_frame(&mut studio, &ctx, vec![]);
+        let item = text_shape_center(&menu, title).expect("length step in tools");
+        click_at(&mut studio, &ctx, item);
+        assert_eq!(timing(&studio, clip)[0], (480, expected), "{title}");
+    }
+}
+
+/// A five-note voicing, C3 E♭3 G3 B♭3 D4, on one start.
+const FIVE_NOTE_CHORD: [(u8, i64, i64); 5] = [
+    (48, 960, 960),
+    (51, 960, 960),
+    (55, 960, 960),
+    (58, 960, 960),
+    (62, 960, 960),
+];
+
+#[test]
+fn five_selected_notes_resize_together_from_either_edge() {
+    for (from_left, drag, expected) in [(false, 120.0, (960, 1200)), (true, 120.0, (1200, 720))] {
+        let (mut studio, clip, ctx) = gesture_studio(&FIVE_NOTE_CHORD);
+        select(&mut studio, clip, &[0, 1, 2, 3, 4]);
+        let before = studio.project.clone();
+        let notes = frame_bodies(&mut studio, &ctx);
+        assert_eq!(notes.len(), 5, "every voice is in view");
+        let press = if from_left {
+            notes[2].left_center() + Vec2::new(4.0, 0.0)
+        } else {
+            notes[2].right_center() - Vec2::new(4.0, 0.0)
+        };
+        drag_band(&mut studio, &ctx, press, press + Vec2::new(drag, 0.0));
+        assert_eq!(timing(&studio, clip), [expected; 5]);
+        assert_eq!(studio.piano_selection.len(), 5);
+        verify_one_undo(&mut studio, &before);
+    }
+}

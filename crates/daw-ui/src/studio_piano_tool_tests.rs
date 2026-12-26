@@ -624,13 +624,16 @@ fn precision_growth_rejects_revealing_hidden_onsets() {
         studio.select_note(SECOND, true);
         let before = studio.project.clone();
         let edit = if resize {
-            PianoEdit::Resize(SECOND, 125)
+            PianoEdit::Resize(ClipTrimEdge::Right, vec![(SECOND, 125)])
         } else {
             PianoEdit::Positions(studio.piano_positions(&roll, 5, |p| p))
         };
         assert!(!studio.apply_piano_edit(&roll, edit));
         assert_eq!(studio.project, before);
-        assert!(studio.apply_piano_edit(&roll, PianoEdit::Resize(SECOND, 122)));
+        assert!(studio.apply_piano_edit(
+            &roll,
+            PianoEdit::Resize(ClipTrimEdge::Right, vec![(SECOND, 122)])
+        ));
         assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(), 364);
         assert!(
             !open_roll(&studio)
@@ -1242,7 +1245,7 @@ fn ghost_notes_are_visible_context_without_editable_ids() {
     for edit in [
         PianoEdit::Delete(BTreeSet::from([GHOST, TRIMMED])),
         PianoEdit::Positions(vec![(GHOST, PPQ, 70), (TRIMMED, PPQ, 70)]),
-        PianoEdit::Resize(GHOST, 2 * PPQ),
+        PianoEdit::Resize(ClipTrimEdge::Right, vec![(GHOST, 2 * PPQ)]),
         PianoEdit::Velocities(vec![(GHOST, 1), (TRIMMED, 1)]),
         PianoEdit::Replace(GHOST, vec![test_note(36, 0, PPQ)]),
         PianoEdit::Insert(GHOST.clip, vec![test_note(36, 0, PPQ)]),
@@ -1883,6 +1886,10 @@ fn folded_phrase_studio() -> (Studio, u64, egui::Context) {
 #[cfg(test)]
 #[path = "studio_piano_zoom_tests.rs"]
 mod pitch_zoom;
+
+#[cfg(test)]
+#[path = "studio_piano_gesture_tests.rs"]
+mod piano_gesture_tests;
 
 #[test]
 fn real_band_drag_then_note_keys_work_without_refocusing() {

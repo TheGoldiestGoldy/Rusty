@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 26 December 2026 · Piano roll editing
+
+- Notes resize from either end. The pointer and a line at the end show which one you have. With several notes selected, dragging one end changes all of them by the same amount, in one undo step.
+- **Double-click** empty grid to add a note or stamp a chord. A single click now clears the selection and sets the paste line, so a stray click no longer adds a note.
+- **Alt+scroll** makes the pitch rows taller or shorter around the pointer, from 12 to 48. Resetting the zoom brings the rows back.
+- **Shift+Left/Right** shorten or lengthen the selected notes by one grid step. **Alt+Space+Left/Right** does the same where the desktop passes Alt+Space on. **TOOLS** has both steps.
+- The grid no longer moves when you select or deselect a note.
+
 ## 25 December 2026 · Devices side by side in equal boxes
 
 - The CHANNEL tab is one row from left to right. Every instrument, MIDI effect, effect, plug-in and rack sits in its own box with a border and a header. All boxes have the same height, and a device that shows more is wider, never taller.
