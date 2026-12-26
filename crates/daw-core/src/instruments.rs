@@ -250,6 +250,7 @@ pub const LNF1_BANK: &str = "lnf-1";
 /// The engine side lives in `daw_engine::native`.
 pub const PNO1_BANK: &str = "rusty-pno-1";
 pub const EPN1_BANK: &str = "rusty-epn-1";
+pub const TINES73_BANK: &str = "rusty-tines-73";
 pub const SYN1_BANK: &str = "rusty-syn-1";
 pub const FM1_BANK: &str = "rusty-fm-1";
 
@@ -278,6 +279,12 @@ pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
         name: "FM-1",
         category: InstrumentCategory::ClassicSynths,
         summary: "Two-operator FM synth for keys, bells, basses. Port of mda DX10 (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: TINES73_BANK,
+        name: "Rusty Tines 73",
+        category: InstrumentCategory::PianosKeys,
+        summary: "1977 Rhodes Mark I Stage 73. jRhodes3d samples by Jeffrey Learman, with stereo tremolo, tube drive and spring reverb.",
     },
     NativeDeviceInfo {
         bank: LNF1_BANK,

@@ -306,7 +306,8 @@ impl Studio {
                 egui::StrokeKind::Inside,
             );
         }
-        let changed = self.keyboard_mouse_note.map(|(_, note)| note) != target;
+        let changed = !studio_tines::held(ui.ctx(), false)
+            && self.keyboard_mouse_note.map(|(_, note)| note) != target;
         if changed {
             if let Some(previous) = self.keyboard_mouse_note.take() {
                 self.stop_audition_note(previous);

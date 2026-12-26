@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 26 December 2026 · Rusty Tines 73
+
+- Play Jeffrey Learman’s jRhodes3d stereo recordings in a new native instrument. Six presets and sixteen automatable controls cover touch, tone, damper response, amp drive, stereo tremolo and spring reverb. The keyboard responds to where you strike each key. Existing EPN-1 projects keep their original sound.
+
 ## 26 December 2026 · Eight silent instruments play
 
 - All 379 recorded instruments in the Library now make a sound. The four Headroom pianos, the Ixox flute, the Shinyguitar and two Pastabass combos were silent or refused to load.

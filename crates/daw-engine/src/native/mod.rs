@@ -33,6 +33,7 @@ mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
 mod mda_piano;
+mod tines;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
@@ -48,6 +49,7 @@ pub enum NativeKind {
     EPiano,
     Poly,
     Fm,
+    Tines,
 }
 
 /// Where a device came from, for the panel's credit line and the licence
@@ -62,12 +64,13 @@ pub struct NativeCredit {
 const MDA_AUTHORS: &str = "Paul Kellett (mda), JUCE edition by Matthijs Hollemans";
 
 impl NativeKind {
-    pub const ALL: [Self; 4] = [Self::Piano, Self::EPiano, Self::Poly, Self::Fm];
+    pub const ALL: [Self; 5] = [Self::Piano, Self::EPiano, Self::Poly, Self::Fm, Self::Tines];
 
     pub const fn bank(self) -> &'static str {
         match self {
             Self::Piano => daw_core::PNO1_BANK,
             Self::EPiano => daw_core::EPN1_BANK,
+            Self::Tines => daw_core::TINES73_BANK,
             Self::Poly => daw_core::SYN1_BANK,
             Self::Fm => daw_core::FM1_BANK,
         }
@@ -82,6 +85,7 @@ impl NativeKind {
         match self {
             Self::Piano => "PNO-1",
             Self::EPiano => "EPN-1",
+            Self::Tines => "Rusty Tines 73",
             Self::Poly => "SYN-1",
             Self::Fm => "FM-1",
         }
@@ -92,6 +96,7 @@ impl NativeKind {
         match self {
             Self::Piano => "Acoustic piano",
             Self::EPiano => "Electric piano",
+            Self::Tines => "Stage electric piano",
             Self::Poly => "Analog poly synth",
             Self::Fm => "FM synth",
         }
@@ -99,7 +104,7 @@ impl NativeKind {
 
     pub const fn voices(self) -> usize {
         match self {
-            Self::Piano | Self::EPiano => 32,
+            Self::Piano | Self::EPiano | Self::Tines => 32,
             Self::Poly | Self::Fm => 8,
         }
     }
@@ -110,6 +115,11 @@ impl NativeKind {
                 upstream: Some("mda Piano"),
                 authors: MDA_AUTHORS,
                 licence: "MIT",
+            },
+            Self::Tines => NativeCredit {
+                upstream: Some("jRhodes3d"),
+                authors: "Jeffrey Learman",
+                licence: "CC BY 4.0",
             },
             Self::EPiano => NativeCredit {
                 upstream: Some("mda ePiano"),
@@ -133,6 +143,7 @@ impl NativeKind {
         match self {
             Self::Piano => daw_core::native_params::piano::SPECS,
             Self::EPiano => daw_core::native_params::epiano::SPECS,
+            Self::Tines => daw_core::native_params::tines::SPECS,
             Self::Poly => daw_core::native_params::jx10::SPECS,
             Self::Fm => daw_core::native_params::dx10::SPECS,
         }
@@ -142,6 +153,7 @@ impl NativeKind {
         match self {
             Self::Piano => daw_core::native_params::piano::PRESETS,
             Self::EPiano => daw_core::native_params::epiano::PRESETS,
+            Self::Tines => daw_core::native_params::tines::PRESETS,
             Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
             Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
         }
@@ -183,6 +195,7 @@ impl NativeKind {
         match self {
             Self::Piano => daw_core::native_params::piano::PAGES,
             Self::EPiano => daw_core::native_params::epiano::PAGES,
+            Self::Tines => daw_core::native_params::tines::PAGES,
             Self::Poly => daw_core::native_params::jx10::PAGES,
             Self::Fm => daw_core::native_params::dx10::PAGES,
         }
@@ -339,6 +352,7 @@ pub fn build_native_instrument(
     let sample_rate = sample_rate.max(8_000) as f32;
     let inner: Box<dyn Instrument> = match kind {
         NativeKind::Piano => Box::new(mda_piano::MdaPiano::new(sample_rate, store)),
+        NativeKind::Tines => Box::new(tines::Tines::new(sample_rate, store)),
         NativeKind::EPiano => Box::new(mda_epiano::MdaEPiano::new(sample_rate, store)),
         NativeKind::Poly => Box::new(mda_jx10::MdaJx10::new(sample_rate, store)),
         NativeKind::Fm => Box::new(mda_dx10::MdaDx10::new(sample_rate, store)),
@@ -357,6 +371,7 @@ impl NativeKind {
         match self {
             Self::Piano => 0.32,
             Self::EPiano => 0.6,
+            Self::Tines => 0.43,
             Self::Poly => 0.35,
             Self::Fm => 0.7,
         }
@@ -371,6 +386,9 @@ struct Trimmed {
 }
 
 impl Instrument for Trimmed {
+    fn release_tail_frames(&self) -> u64 {
+        self.inner.release_tail_frames()
+    }
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
         self.inner.effective_native_parameter(param)

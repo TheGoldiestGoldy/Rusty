@@ -29,6 +29,12 @@ impl AudioGraph {
                 })
                 .max()
                 .unwrap_or(0);
+            let input = match &self.nodes[node].source {
+                super::Source::SoundFont { instrument } => {
+                    input.max(instrument.release_tail_frames())
+                }
+                _ => input,
+            };
             input_tail[node] = input;
             output_tail[node] =
                 input.saturating_add(self.nodes[node].effects.native_spatial_tail());

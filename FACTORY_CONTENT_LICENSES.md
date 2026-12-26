@@ -16,7 +16,7 @@ refuses any source whose licence is not on it.
 
 Content already stored in this repository is separately enumerated in `repository_content` and
 limited by the separate `allowed_repository_licenses` list (`CC0-1.0`, `GPL-3.0-or-later` for
-project originals, and `MIT` for the mda tables). `scripts/check-license-compliance.py` fails if
+project originals, `CC-BY-4.0` for jRhodes3d, and `MIT` for the mda tables). `scripts/check-license-compliance.py` fails if
 a repository entry uses any other licence, and if a factory/demo audio file in a supported format
 (including FLAC, AIFF, M4A, WAV, OGG and MP3), embedded instrument table or SoundFont fixture is
 not covered by exactly one entry.

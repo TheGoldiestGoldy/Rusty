@@ -138,7 +138,11 @@ pub fn role_for_native_preset(bank: &str, preset: &str) -> PreviewRole {
     if bank == crate::DRUM_RACK_BANK {
         return PreviewRole::Kit;
     }
-    if bank == crate::PNO1_BANK || bank == crate::EPN1_BANK || bank == crate::LNF1_BANK {
+    if bank == crate::TINES73_BANK
+        || bank == crate::PNO1_BANK
+        || bank == crate::EPN1_BANK
+        || bank == crate::LNF1_BANK
+    {
         return PreviewRole::Keys;
     }
     let name = normalized_words(preset);
