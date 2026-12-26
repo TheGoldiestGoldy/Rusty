@@ -50,6 +50,12 @@ pub(in crate::studio) fn with_fixture(test: impl FnOnce(PathBuf)) -> bool {
     with_fixture_paths(Some(paths), test)
 }
 
+/// Like `with_fixture`, but a missing fixture fails the test instead of
+/// passing it without running the body.
+pub(in crate::studio) fn with_required_fixture(test: impl FnOnce(PathBuf)) {
+    assert!(with_fixture(test), "the plug-in worker must be built");
+}
+
 fn with_fixture_paths(paths: Option<(PathBuf, PathBuf)>, test: impl FnOnce(PathBuf)) -> bool {
     let Some((worker, clap)) = paths else {
         return false;

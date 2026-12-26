@@ -345,7 +345,12 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let status = match args.get(1).and_then(|s| s.to_str()) {
+    let mode = args.get(1).and_then(|s| s.to_str());
+    // These are the modes that can show the plug-in's own window.
+    if mode.is_some_and(|mode| mode.starts_with("stream-clap") || mode.starts_with("stream-vst3")) {
+        editor_window::outlive_x_errors();
+    }
+    let status = match mode {
         Some("scan-clap") if args.len() == 3 =>
             clap_render::scan(Path::new(&args[2])),
         Some("save-state-clap") if args.len() == 6 =>
