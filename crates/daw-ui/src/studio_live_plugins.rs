@@ -805,7 +805,9 @@ pub(super) fn prepare_live_plugin_with_transport(
             let mut command = Command::new(host);
             limit_plugin_worker(&mut command, limited);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
-            if !offline {
+            if offline {
+                command.env_remove(daw_engine::live_plugin::LIVE_WORKER_ENV);
+            } else {
                 command.env(daw_engine::live_plugin::LIVE_WORKER_ENV, "1");
             }
             if is_lv2 {
