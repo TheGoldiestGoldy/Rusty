@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "25 DEC 2026 21:35  /  LISBON",
-  "note": "Q07 and Q13: merged pitch zoom foundation and STEP history repairs; exact specified gestures and owner acceptance remain open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q07: merged view-only pitch-button zoom foundation; exact Alt-wheel/range and remaining selected-note gestures open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
+  "asof": "26 DEC 2026 02:51  /  LISBON",
+  "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: actual two-worker fixture merged; real mixed plug-in desktop replay open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -178,16 +178,25 @@
             [
               35,
               25
+            ],
+            [
+              36,
+              50
             ]
           ],
           "unscored": false,
-          "evidence": "25 Dec 21:35 UTC: #289 merged at f99caf3 after exact 4ceb09d passed Rust checks, DevSkim and Speed/coverage; review threads cleared. View-only pitch-row height, folded/unfolded geometry, view-center anchoring after scrolling/bottom zoom, selected-note one-row drag and Undo/Redo regression landed. Limited hidden-screen check on f9e0b5e saw PITCH + enlarge rows with C4 visible. This is the first scoped zoom foundation, not full Q07 acceptance: buttons use 10–42 px / 4 px steps; specified Alt-wheel 12–48 px / 2 px fractional pitch anchor, both-edge group resize, keyboard duration steps, double-click creation, saved nonzero-offset clip, narrow/real desktop acceptance and selection handoff remain open.",
+          "evidence": "26 Dec 02:51 UTC: #373 merged at 1c2f1ed after exact 12d3557 passed Rust checks, DevSkim and Speed/coverage. Both-edge shared-delta resizing, group previews and one Undo, double-click-only creation, keyboard duration steps, and Alt-wheel 12–48 px/2 per notch pointer anchoring are implemented. Report records 144 local piano tests and a hidden-screen debug run; screenshot predates the final trimmed-outline fix. Right-end edits on trimmed notes use the visible end, cutting hidden tails rather than the specified stored-duration delta; prior tests require this behavior and Undo restores tails. Real compositor Alt-wheel/Alt+Space (GNOME intercepts Alt+Space), saved 440-0 nonzero-offset clip, narrow toolbar, exact installed owner acceptance and selection handoff remain open. Independent hosted review started after owner merge.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/289",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51848744147",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51848744100",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/289#issuecomment-8076224636",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/4ceb09d6c96223e8c20872e28e897c9fae5249df/docs/agent-reports/2026-12-25-q07-pitch-zoom-merge-report.md"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/4ceb09d6c96223e8c20872e28e897c9fae5249df/docs/agent-reports/2026-12-25-q07-pitch-zoom-merge-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/373",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51884307185",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51884307347",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51884307256",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/12d35575b9f001ba94fdd3317aa38eb09e11cdc0/docs/agent-reports/2026-12-26-q07-piano-editing-report.md"
           ]
         },
         {
@@ -1715,6 +1724,11 @@
       "25 DEC 21:35 · GESTURES",
       "#b695e2",
       "2026-12-25T21:35:20+00:00"
+    ],
+    [
+      "26 DEC 02:51 · PIANO EDIT",
+      "#64c7b9",
+      "2026-12-26T02:51:49+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1753,10 +1767,11 @@
     "#8aa55e",
     "#b7c16f",
     "#a29dd7",
+    "#b695e2",
     "#ff6a32"
   ],
   "ember_session_indexes": [
-    35
+    36
   ],
-  "rendered_at": "2026-12-25T21:37:00+00:00"
+  "rendered_at": "2026-12-26T02:53:08.271417+00:00"
 }

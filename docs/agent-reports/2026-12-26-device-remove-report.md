@@ -43,7 +43,7 @@ I looked at the running debug app in an isolated display with test projects: dru
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | @TESTS@ passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | 3,387 passed, 0 failed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | Passed |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | Passed |
 | Every device | `every_device_goes_with_its_x_or_the_delete_key_and_comes_back_with_undo` | The X and the key remove every instrument, MIDI effect, effect, plug-in and rack. Undo restores the same project. No key or label is under an X. |

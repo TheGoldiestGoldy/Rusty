@@ -7,9 +7,8 @@ pub(super) const PIANO_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 pub(super) const PIANO_ROW_H: f32 = 18.0;
-const PIANO_ROW_H_MIN: f32 = 10.0;
-const PIANO_ROW_H_MAX: f32 = 42.0;
-const PIANO_ROW_H_STEP: f32 = 4.0;
+/// Height of the selected-note controls above the grid.
+const PIANO_NOTE_STRIP_H: f32 = 28.0;
 pub(super) const PIANO_RULER_H: f32 = 22.0;
 pub(super) const PIANO_KEY_W: f32 = 58.0;
 
@@ -25,32 +24,6 @@ pub(super) fn velocity_from_lane_y(y: f32, top: f32, bottom: f32) -> u8 {
     }
     let normalized = ((bottom - y) / (bottom - top)).clamp(0.0, 1.0);
     (normalized * 127.0).round().clamp(1.0, 127.0) as u8
-}
-
-/// What the Piano Roll shows, never saved with the project.
-pub(super) struct PianoView {
-    row_height: f32,
-    pub(super) pending_scroll: Option<f32>,
-    /// Last frame's vertical scroll offset and viewport height.
-    shown: (f32, f32),
-}
-
-impl Default for PianoView {
-    fn default() -> Self {
-        Self {
-            row_height: PIANO_ROW_H,
-            pending_scroll: None,
-            shown: (0.0, 0.0),
-        }
-    }
-}
-
-/// The scroll offset that keeps the pitch in the middle of the note area in place.
-fn zoomed_scroll_offset(offset: f32, viewport: f32, old_row: f32, new_row: f32) -> f32 {
-    // The pinned ruler covers the top of the viewport.
-    let middle = (viewport + PIANO_RULER_H) * 0.5;
-    let rows_above = (offset + middle - PIANO_RULER_H) / old_row;
-    (PIANO_RULER_H + rows_above * new_row - middle).max(0.0)
 }
 
 // Center the first view on the selected clip's middle pitch, so expanding
@@ -88,10 +61,10 @@ pub(super) struct PianoNoteId {
 }
 
 pub(super) struct PianoNoteDrag {
+    /// The note that was pressed.
     pub(super) id: PianoNoteId,
-    pub(super) resize: bool,
-    stored_length: i64,
-    visible_length: i64,
+    /// Set for a resize, with every note it changes as it was at the press.
+    pub(super) resize: Option<PianoResize>,
     pub(super) press: Pos2,
     /// Division, SNAP and scale frozen when the drag was accepted.
     pub(super) snap: EditGestureSnap<EditDivision>,
@@ -258,10 +231,16 @@ impl Studio {
             self.error = Some("the notes changed, so the waiting note edit was discarded.".into());
             return Ok(BTreeMap::new());
         }
-        let note_matches = self.piano_note_drag.as_ref().is_some_and(|drag| {
-            drag.id.clip == clip_id
-                || !drag.resize && self.piano_selection.iter().any(|id| id.clip == clip_id)
-        });
+        let note_matches = self
+            .piano_note_drag
+            .as_ref()
+            .is_some_and(|drag| match &drag.resize {
+                Some(resize) => resize.touches(clip_id),
+                None => {
+                    drag.id.clip == clip_id
+                        || self.piano_selection.iter().any(|id| id.clip == clip_id)
+                }
+            });
         let lane_matches = self.piano_lanes.gesture_affects_clip(clip_id);
         if !note_matches && !lane_matches {
             return Ok(BTreeMap::new());
@@ -903,7 +882,7 @@ impl Studio {
         let mut root = scale.root.semitone();
         let mut mode = scale.mode;
         let mut changed_scale = false;
-        let original_row_height = self.piano_view.row_height;
+        let original_row_height = self.piano_view.row_height();
         let mut action: Option<PianoEdit> = None;
         let mut finish_gesture = false;
         let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
@@ -991,7 +970,7 @@ impl Studio {
             }
             if ui
                 .add_enabled(
-                    self.piano_view.row_height < PIANO_ROW_H_MAX,
+                    self.piano_view.row_height() < PIANO_ROW_H_MAX,
                     egui::Button::new("PITCH +"),
                 )
                 .help(
@@ -1000,12 +979,11 @@ impl Studio {
                 )
                 .clicked()
             {
-                self.piano_view.row_height =
-                    (self.piano_view.row_height + PIANO_ROW_H_STEP).min(PIANO_ROW_H_MAX);
+                self.piano_view.step_rows(PIANO_ROW_H_STEP);
             }
             if ui
                 .add_enabled(
-                    self.piano_view.row_height > PIANO_ROW_H_MIN,
+                    self.piano_view.row_height() > PIANO_ROW_H_MIN,
                     egui::Button::new("PITCH -"),
                 )
                 .help(
@@ -1014,8 +992,7 @@ impl Studio {
                 )
                 .clicked()
             {
-                self.piano_view.row_height =
-                    (self.piano_view.row_height - PIANO_ROW_H_STEP).max(PIANO_ROW_H_MIN);
+                self.piano_view.step_rows(-PIANO_ROW_H_STEP);
             }
             if eg_key(ui, "piano-in-key", Vec2::new(64.0, 24.0), "IN KEY", self.scale_lock, EgKeyStyle::Toggle)
                 .help("IN KEY", "only allow new notes in the scale.").clicked() {
@@ -1063,7 +1040,7 @@ impl Studio {
             self.piano_view_menu(ui);
             if let Some(stamp) = self.piano_stamp
                 && ui.button(format!("STAMP · {} ×", stamp.kind.label()))
-                    .help("CHORD STAMP", "click the grid to stamp this chord. click here or press esc to exit.").clicked() {
+                    .help("CHORD STAMP", "double-click empty grid to stamp this chord. click here or press esc to exit.").clicked() {
                 self.piano_stamp = None;
             }
             ui.add_space(EG_GRID);
@@ -1095,7 +1072,18 @@ impl Studio {
         // FOLD or a scale change can hide selected pitches immediately.
         self.sync_piano_selection(&roll);
         let mut timing_slot = None;
-        ui.horizontal(|ui| {
+        // Exactly this tall with or without a note, so selecting never moves
+        // the grid under the pointer.
+        let (strip, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), PIANO_NOTE_STRIP_H),
+            Sense::hover(),
+        );
+        let strip = egui::UiBuilder::new()
+            .max_rect(strip)
+            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(strip, |ui| {
+            // Without this an empty strip gives its height back.
+            ui.expand_to_include_rect(ui.max_rect());
             if let Some(id) = self.piano_selected
                 && let Some(note) = roll.notes.get(&id)
             {
@@ -1140,7 +1128,9 @@ impl Studio {
                     );
                 let mut velocity = (level.round() as u8).saturating_add(1).clamp(1, 127);
                 // The readout also takes a typed value, as the old slider did.
-                let typed = ui.add_sized([34.0, 18.0], egui::DragValue::new(&mut velocity).range(1..=127).speed(0.5))
+                // `add_sized` would grow the strip to fit, and move the grid.
+                ui.spacing_mut().interact_size = Vec2::new(34.0, 18.0);
+                let typed = ui.add(egui::DragValue::new(&mut velocity).range(1..=127).speed(0.5))
                     .help("VELOCITY", "type a velocity from 1 to 127, or drag the number.");
                 timing_slot = Some((id, note.start.ticks(), Pos2::new(ui.cursor().left(), typed.rect.center().y)));
                 if (response.changed() || typed.changed()) && velocity != note.velocity {
@@ -1154,7 +1144,7 @@ impl Studio {
             .rev()
             .filter(|&note| !self.fold || scale.contains_midi_note(note))
             .collect::<Vec<_>>();
-        let row_height = self.piano_view.row_height;
+        let row_height = self.piano_view.row_height();
         let hidden = roll
             .notes
             .values()
@@ -1178,7 +1168,7 @@ impl Studio {
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
         let mut zoom_result: Option<(f32, f32)> = None;
         let width = PIANO_KEY_W + canvas_ticks as f32 / PPQ as f32 * px_beat;
-        let height = PIANO_RULER_H + rows.len() as f32 * row_height + 4.0;
+        let height = piano_grid_height(rows.len(), row_height);
         let division = self.effective_piano_division();
         let quantum = division.ticks();
         let ghost_notes = self.piano_ghost_notes(&roll, canvas_ticks);
@@ -1226,6 +1216,10 @@ impl Studio {
             Some(x) => scroll_area.horizontal_scroll_offset(x),
             None => scroll_area,
         };
+        let scroll_area = match self.piano_view.take_scroll_y() {
+            Some(y) => scroll_area.vertical_scroll_offset(y),
+            None => scroll_area,
+        };
         // Set before the grid is laid out, while the offset still fits the old row height.
         let scroll_area = if row_height == original_row_height {
             scroll_area
@@ -1238,6 +1232,7 @@ impl Studio {
                 row_height,
             ))
         };
+        let viewport_top = ui.cursor().top();
         let scroll_output = scroll_area.show(ui, |ui| {
                 let (rect, canvas_response) = ui.allocate_exact_size(
                     Vec2::new(width, height), Sense::click_and_drag()
@@ -1246,7 +1241,7 @@ impl Studio {
                 painter.rect_filled(rect, 0.0, EG_VOID);
                 let visible = ui.clip_rect();
                 help_at(ui, Rect::from_min_max(rect.min + Vec2::new(PIANO_KEY_W, 0.0), rect.max), "NOTE GRID",
-                    "click to draw a note. right-click a note to delete it. ctrl+scroll zooms.");
+                    "double-click to draw a note. click to set the paste line. right-click a note to delete it. ctrl+scroll zooms time and alt+scroll zooms pitch.");
                 help_at(ui, Rect::from_min_size(Pos2::new(visible.left(), rect.top()), Vec2::new(PIANO_KEY_W, rect.height())),
                     "KEYS", "the pitch of each row. the root row is marked in ember.");
                 if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
@@ -1259,6 +1254,15 @@ impl Studio {
                     zoom_result = Some((new_zoom, zoom_anchor_offset(px_beat, new_zoom,
                         PIANO_KEY_W, scroll_x, anchor_view_x)));
                 }
+                // A captured edit keeps its rows until it ends.
+                let busy = self.piano_note_drag.is_some()
+                    || self.piano_lanes.gesture().is_some()
+                    || self.piano_rubber.is_some();
+                // `visible` reaches past the viewport by egui's clip margin,
+                // so the offset is measured from where the viewport starts.
+                let below_ruler = Rect::from_min_max(
+                    Pos2::new(visible.left(), viewport_top + PIANO_RULER_H), visible.max);
+                self.piano_view.row_zoom(ui, below_ruler, viewport_top - rect.top(), rows.len(), busy);
                  let origin = rect.left() + PIANO_KEY_W;
                  // Anchor x(tick) on the visible left edge so far ticks keep
                  // viewport-relative precision.
@@ -1390,8 +1394,19 @@ impl Studio {
                  let mut note_rects = Vec::new();
                  let mut widgets = Vec::new();
                  let mut moving = BTreeMap::new();
-                 let mut resizing = None;
                  let mut preview_velocity = velocity_preview.clone();
+                 // Where each note in view answers the pointer.
+                 let mut bodies = Vec::new();
+                 for range in &roll.clips {
+                     for (id, note) in roll.notes_of(range.id) {
+                         let end = note_end(note).min(range.offset.saturating_add(range.length));
+                         if let Some(bounds) = rect_of(note.pitch, note.start.ticks(), end)
+                             && bounds.intersects(grid_visible) {
+                             bodies.push((id, note.pitch, bounds));
+                         }
+                     }
+                 }
+                 let reach = note_reach(bodies);
                  for range in &roll.clips {
                      for (id, note) in roll.notes_of(range.id) {
                          let start = note.start.ticks();
@@ -1399,14 +1414,27 @@ impl Studio {
                          let Some(bounds) = rect_of(note.pitch, start, end) else { continue };
                          let captured = self.piano_note_drag.as_ref().is_some_and(|drag| drag.id == id)
                              || self.piano_lanes.drags_note_stems(id);
-                         let hit_rect = bounds.intersect(grid_visible);
-                         if !hit_rect.is_positive() && !captured { continue; }
-                         note_rects.push((id, hit_rect));
+                         let body = bounds.intersect(grid_visible);
+                         if !body.is_positive() && !captured { continue; }
+                         note_rects.push((id, body));
+                         let hit_rect = reach.get(&id).copied().unwrap_or(bounds).intersect(grid_visible);
                          let mut hovered = false;
+                         let mut edge = None;
                          if self.piano_stamp.is_none() {
                              let response = ui.interact(hit_rect, ui.id().with(("piano_note", id.clip, id.index)),
                                  Sense::click_and_drag());
                              hovered = response.hovered();
+                             // Alt drags velocity, so it shows no edge.
+                             edge = match &self.piano_note_drag {
+                                 Some(drag) => drag.resize.as_ref()
+                                     .filter(|_| drag.id == id).map(PianoResize::edge),
+                                 None => response.hover_pos()
+                                     .filter(|_| !ui.input(|input| input.modifiers.alt))
+                                     .and_then(|pos| note_edge_in(bounds, hit_rect, pos.x)),
+                             };
+                             if edge.is_some() {
+                                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                             }
                              let primary = egui::PointerButton::Primary;
                              let stopped = response.drag_stopped_by(primary);
                              let pointer = response.interact_pointer_pos()
@@ -1419,9 +1447,9 @@ impl Studio {
                                      let base = self.velocity_targets(&roll.notes);
                                      self.piano_lanes.begin_note_stems(clip.id, id, press.y, base);
                                  } else {
-                                     let resize = press.x >= bounds.right() - (bounds.width() / 3.0).clamp(2.0, 9.0);
+                                     let resize = note_edge_in(bounds, hit_rect, press.x)
+                                         .map(|edge| PianoResize::new(&roll, &self.piano_selection, edge));
                                      self.piano_note_drag = Some(PianoNoteDrag { id, resize, press,
-                                         stored_length: note.duration.ticks(), visible_length: end.saturating_sub(start),
                                          snap: EditGestureSnap {
                                          grid: division, enabled: self.piano_snap, px_per_quarter: px_beat,
                                          scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W },
@@ -1429,35 +1457,17 @@ impl Studio {
                                  }
                              }
                              if let Some(pos) = pointer && (response.dragged() || stopped) && !self.piano_lanes.preview_refused {
-                                 if let Some((resize, press, frozen, stored_length, visible_length)) = self.piano_note_drag.as_ref()
+                                 if let Some((resize, press, frozen)) = self.piano_note_drag.as_ref()
                                      .filter(|drag| drag.id == id)
-                                     .map(|drag| (drag.resize, drag.press, drag.snap, drag.stored_length, drag.visible_length)) {
+                                     .map(|drag| (drag.resize.clone(), drag.press, drag.snap)) {
                                      let delta = pos - press;
                                      let raw = frozen.raw_ticks(delta.x.abs());
                                      let drag_quantum = frozen.grid.ticks();
                                      let ticks = if frozen.enabled { snap_piano_tick(raw, drag_quantum) } else { raw }
                                          * if delta.x < 0.0 { -1 } else { 1 };
-                                     if resize {
-                                         if ticks == 0 {
-                                             self.piano_note_drag.as_mut().unwrap().preview = None;
-                                         } else {
-                                             let length = visible_length.saturating_add(ticks)
-                                                 .max(if frozen.enabled { drag_quantum } else { 1 });
-                                             if length != stored_length || length > visible_length {
-                                                 let local = start.saturating_sub(range.offset);
-                                                 if !self.piano_growth_conflict(id.clip, local.saturating_add(length)) {
-                                                     resizing = Some((id, length));
-                                                     self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Resize(id, length));
-                                                 } else {
-                                                     self.piano_note_drag.as_mut().unwrap().preview = None;
-                                                     if stopped {
-                                                         self.error = Some(TRIMMED_NOTE_ERROR.into());
-                                                     }
-                                                 }
-                                             } else {
-                                                 self.piano_note_drag.as_mut().unwrap().preview = None;
-                                             }
-                                         }
+                                     let preview = if let Some(resize) = resize {
+                                         let step = if frozen.enabled { drag_quantum } else { 1 };
+                                         self.piano_resize_preview(&roll, &resize, ticks, step, stopped)
                                      } else {
                                          let steps = (delta.y / row_height).round() as i64;
                                          let positions = self.piano_positions(&roll, ticks, |pitch| {
@@ -1469,13 +1479,16 @@ impl Studio {
                                              self.piano_growth_conflict(clip, end));
                                          if !conflict {
                                              moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
-                                             self.piano_note_drag.as_mut().unwrap().preview = Some(PianoEdit::Positions(positions));
+                                             Some(PianoEdit::Positions(positions))
                                          } else {
-                                             self.piano_note_drag.as_mut().unwrap().preview = None;
                                              if stopped {
                                                  self.error = Some(TRIMMED_NOTE_ERROR.into());
                                              }
+                                             None
                                          }
+                                     };
+                                     if let Some(drag) = &mut self.piano_note_drag {
+                                         drag.preview = preview;
                                      }
                                      if stopped {
                                          finish_gesture = true;
@@ -1496,20 +1509,23 @@ impl Studio {
                              if hovered || response.dragged() {
                                  let tick = moving.get(&id).map_or(start, |&(delta, _)| start.saturating_add(delta));
                                  response.help("NOTE", format!(
-                                     "{} · {} · velocity {}. {}. drag to move, drag the right edge to resize.",
+                                     "{} · {} · velocity {}. {}. drag to move, drag either end to resize. shift+left or right changes length by a grid step.",
                                      range.label, piano_note_name(note.pitch), note.velocity,
                                      self.note_timing_label(&roll, id, tick)));
                              }
                          }
-                         widgets.push((id, note, bounds, range.color, end, hovered));
+                         widgets.push((id, note, bounds, range.color, end, hovered, edge));
                      }
                  }
+                 let mut resizing: Option<(ClipTrimEdge, BTreeMap<PianoNoteId, i64>)> = None;
                  if let Some(drag) = &self.piano_note_drag {
                      match &drag.preview {
                          Some(PianoEdit::Positions(positions)) => {
                              moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
                          }
-                         Some(PianoEdit::Resize(id, length)) => resizing = Some((*id, *length)),
+                         Some(PianoEdit::Resize(edge, lengths)) => {
+                             resizing = Some((*edge, lengths.iter().copied().collect()));
+                         }
                          _ => {}
                      }
                  }
@@ -1518,12 +1534,18 @@ impl Studio {
                  {
                      *tick = tick.saturating_add(delta);
                  }
-                 for (id, note, bounds, color, end, hovered) in widgets {
+                 for (id, note, bounds, color, end, hovered, edge) in widgets {
                      let start = note.start.ticks();
                      let preview = if let Some(&(ticks, pitch)) = moving.get(&id) {
                          rect_of(pitch, start.saturating_add(ticks), end.saturating_add(ticks)).unwrap_or(bounds)
-                     } else if let Some((_, length)) = resizing.filter(|(target, _)| *target == id) {
-                         rect_of(note.pitch, start, start.saturating_add(length)).unwrap_or(bounds)
+                     } else if let Some((side, &length)) = resizing.as_ref()
+                         .and_then(|(side, lengths)| lengths.get(&id).map(|length| (*side, length))) {
+                         let (from, to) = match side {
+                             // The stored end stays, so the start takes the change.
+                             ClipTrimEdge::Left => (note_end(note).saturating_sub(length), end),
+                             ClipTrimEdge::Right => (start, start.saturating_add(length)),
+                         };
+                         rect_of(note.pitch, from, to).unwrap_or(bounds)
                      } else {
                          bounds
                      };
@@ -1558,6 +1580,13 @@ impl Studio {
                              Stroke::new(1.0_f32, Color32::from_black_alpha(140)));
                      }
                      if selected { eg_crop_marks(&note_painter, preview.expand(2.0), EG_EMBER); }
+                     if let Some(edge) = edge {
+                         let x = match edge {
+                             ClipTrimEdge::Left => preview.left() + 1.0,
+                             ClipTrimEdge::Right => preview.right() - 1.0,
+                         };
+                         note_painter.vline(x, preview.y_range(), Stroke::new(2.0_f32, EG_COBALT));
+                     }
                      if self.piano_note_names && preview.width() >= 31.0 {
                          let pitch = moving.get(&id).map_or(note.pitch, |&(_, pitch)| pitch);
                          note_painter.text(preview.left_center() + Vec2::new(5.0, 0.0),
@@ -1754,19 +1783,32 @@ impl Studio {
                         self.status = "click at or after the active clip's start.".into();
                     }
                 }
+                // Empty grid: one click moves the paste line, two make a note.
                 if canvas_response.clicked()
-                    && let Some(pos) = canvas_response.interact_pointer_pos() {
-                        let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
+                    && let Some(pos) = canvas_response.interact_pointer_pos()
+                    && grid_visible.contains(pos)
+                    && pos.y >= rect.top() + PIANO_RULER_H
+                    // In stamp mode the notes take no clicks of their own.
+                    && !note_rects.iter().any(|(_, body)| body.contains(pos))
+                {
+                    let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
+                    let tick = roll.placement_tick(raw, quantum, self.piano_snap);
+                    let double = canvas_response.double_clicked();
+                    if self.piano_view.empty_grid_click(ui.ctx(), pos, double) {
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / row_height).floor() as usize;
-                        if pos.y >= pinned_top + PIANO_RULER_H
-                            && pos.y >= rect.top() + PIANO_RULER_H
-                            && let Some(&pitch) = rows.get(row)
-                            && let Some(tick) = roll.placement_tick(raw, quantum, self.piano_snap)
+                        if let Some(&pitch) = rows.get(row)
+                            && let Some(tick) = tick
                             && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
                         {
                             action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
                         }
+                    } else if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                        self.piano_selection.clear();
+                        self.piano_selected = None;
+                        self.piano_span = None;
+                        self.piano_insertion = tick.map(|local| roll.active_offset().saturating_add(local));
                     }
+                }
             });
         self.piano_view.shown = (
             scroll_output.state.offset.y,

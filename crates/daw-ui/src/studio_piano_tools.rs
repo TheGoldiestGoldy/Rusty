@@ -120,7 +120,7 @@ impl PianoEdit {
         match self {
             Self::Positions(notes) => notes.iter().map(|&(id, ..)| id).collect(),
             Self::Velocities(notes) => notes.iter().map(|&(id, _)| id).collect(),
-            Self::Resize(id, _) => vec![*id],
+            Self::Resize(_, lengths) => lengths.iter().map(|&(id, _)| id).collect(),
             _ => Vec::new(),
         }
     }
@@ -136,7 +136,10 @@ pub(super) enum PianoEdit {
     Positions(Vec<(PianoNoteId, i64, u8)>),
     /// Whole-selection semitone shift; rejected as a group out of range.
     Semitones(i16),
-    Resize(PianoNoteId, i64),
+    /// New lengths for one end of every listed note.
+    Resize(ClipTrimEdge, Vec<(PianoNoteId, i64)>),
+    /// Grid steps to add to the selected lengths, from the right ends.
+    StepLengths(i64),
     Velocities(Vec<(PianoNoteId, u8)>),
     Controller(ControllerLane),
     Duplicate,
@@ -152,13 +155,17 @@ pub(super) struct PianoNotePatch {
 }
 
 impl PianoNotePatch {
-    fn proposed_duration(&self, clip: &Clip, resizing: bool) -> i64 {
+    fn proposed_duration(&self, clip: &Clip, resizing: Option<ClipTrimEdge>) -> i64 {
         let ClipKind::Midi(midi) = &clip.kind else {
             return clip.duration.ticks();
         };
         let before = self.indices.iter().map(|&index| &midi.notes[index]);
-        let edited_end = if resizing {
-            self.output.first()
+        let edited_end = if resizing == Some(ClipTrimEdge::Right) {
+            // Lengths count from the visible end, so the clip holds the longest.
+            self.output.iter().max_by_key(|note| note_end(note))
+        } else if resizing == Some(ClipTrimEdge::Left) {
+            // Every end stays where it was.
+            None
         } else if self.indices.len() == self.output.len() {
             before
                 .zip(&self.output)
@@ -245,6 +252,9 @@ impl Studio {
             self.error = Some("retry or cancel the waiting note edit first.".into());
             return false;
         }
+        if let PianoEdit::StepLengths(steps) = edit {
+            return self.piano_step_lengths(roll, steps);
+        }
         self.apply_piano_edit_with_changes(roll, edit, &mut BTreeMap::new(), &mut false)
     }
 
@@ -310,7 +320,12 @@ impl Studio {
         let mut patches = BTreeMap::<u64, PianoNotePatch>::new();
         let mut pasted_span = None;
         let mut moved_span_delta = None;
-        let resizing = matches!(&edit, PianoEdit::Resize(..));
+        // The part of the roll that resized notes reach into.
+        let (mut reached_from, mut reached_to) = (i64::MAX, i64::MIN);
+        let resizing = match &edit {
+            PianoEdit::Resize(edge, _) => Some(*edge),
+            _ => None,
+        };
         let precision_edit = matches!(
             &edit,
             PianoEdit::Resize(..)
@@ -321,6 +336,7 @@ impl Studio {
             PianoEdit::Paste(..) => Some("paste"),
             PianoEdit::Semitones(_) => Some("transpose"),
             PianoEdit::Positions(_) => Some("move"),
+            PianoEdit::Resize(ClipTrimEdge::Left, _) => Some("resize"),
             _ => None,
         };
         let update_selection = match edit {
@@ -439,20 +455,40 @@ impl Studio {
                 }
                 false
             }
-            PianoEdit::Resize(id, length) => {
-                if let Some(mut note) = self.piano_note(id).filter(|_| roll.notes.contains_key(&id))
+            PianoEdit::Resize(edge, lengths) => {
+                for (id, length) in lengths
+                    .into_iter()
+                    .filter(|(id, _)| roll.notes.contains_key(id))
                 {
-                    note_tools::set_length(std::slice::from_mut(&mut note), None, length);
-                    patches.insert(
-                        id.clip,
-                        PianoNotePatch {
-                            indices: vec![id.index],
-                            output: vec![note],
-                        },
-                    );
+                    if let Some(clip) = self.piano_clip(id.clip)
+                        && let Some(mut note) = self.piano_note(id)
+                    {
+                        let offset = roll.clip_offset(id.clip);
+                        let (start, end) = (note.start.ticks(), note_end(&note));
+                        // A right end grows from where it is seen. A left end
+                        // never moves a tail the clip trimmed away.
+                        let seen = match edge {
+                            ClipTrimEdge::Right => end.min(clip.duration.ticks()),
+                            ClipTrimEdge::Left => end,
+                        };
+                        resize_note(&mut note, edge, length);
+                        if note.start.ticks() < start {
+                            let from = offset.saturating_add(note.start.ticks());
+                            reached_from = reached_from.min(from);
+                        }
+                        if note_end(&note) > seen {
+                            let to = offset.saturating_add(note_end(&note));
+                            reached_to = reached_to.max(to);
+                        }
+                        let patch = patches.entry(id.clip).or_default();
+                        patch.indices.push(id.index);
+                        patch.output.push(note);
+                    }
                 }
                 false
             }
+            // Turned into a resize before it gets here.
+            PianoEdit::StepLengths(_) => return false,
             PianoEdit::Velocities(velocities) => {
                 for (id, velocity) in velocities
                     .into_iter()
@@ -623,12 +659,12 @@ impl Studio {
                 self.piano_selected = selection.first().copied();
                 self.piano_selection = selection;
                 self.piano_span = pasted_span;
-            } else if let Some(delta) = moved_span_delta
-                && let Some(span) = self.piano_span
-            {
+            } else if let Some(span) = self.piano_span {
+                // A move carries the box along. A resize only stretches it.
+                let delta = moved_span_delta.unwrap_or(0);
                 self.piano_span = Some(PianoSpan {
-                    start: span.start.saturating_add(delta).max(0),
-                    end: span.end.saturating_add(delta).max(0),
+                    start: span.start.saturating_add(delta).min(reached_from).max(0),
+                    end: span.end.saturating_add(delta).max(reached_to).max(0),
                 });
             }
             let after_selection = self.editor_selection();
@@ -835,7 +871,14 @@ impl Studio {
         } else {
             0
         };
-        let time_nudge = modifiers.alt && !modifiers.command && (vertical != 0 || horizontal != 0);
+        // Shift and the arrows mean nothing to the roll with no notes picked.
+        let length = ctx
+            .input(length_steps)
+            .filter(|_| modifiers.alt || !self.piano_selection.is_empty());
+        let time_nudge = length.is_none()
+            && modifiers.alt
+            && !modifiers.command
+            && (vertical != 0 || horizontal != 0);
         let plain = !modifiers.any();
         let delete = !modifiers.any() && (held(Key::Delete) || held(Key::Backspace));
         let delete_key = !modifiers.command && (held(Key::Delete) || held(Key::Backspace));
@@ -845,6 +888,7 @@ impl Studio {
         let duplicate = plain && held(Key::D) && !self.computer_keyboard_owns_key(Key::D);
         let quantize = plain && held(Key::Q) && !self.computer_keyboard_owns_key(Key::Q);
         let note_command = delete_key
+            || length.is_some()
             || select_all
             || duplicate
             || vertical != 0
@@ -881,8 +925,9 @@ impl Studio {
             return true;
         }
         let Some(clip) = self.piano_editable_clip() else {
-            // Hidden notes cannot take Delete, but neither can the parent clip.
-            return delete_key || time_nudge;
+            // Hidden notes cannot take Delete or a length chord, but neither
+            // can the parent clip.
+            return delete_key || time_nudge || length.is_some();
         };
         let clip_id = clip.id;
         if delete_key && !delete {
@@ -899,6 +944,12 @@ impl Studio {
                 clip_id,
                 PianoToolDialog::Transform(PianoTool::Quantize(self.piano_quantize)),
             );
+            return true;
+        }
+        if let Some(steps) = length {
+            let roll = self.piano_roll(clip);
+            self.sync_piano_selection(&roll);
+            self.apply_piano_edit(&roll, PianoEdit::StepLengths(steps));
             return true;
         }
         if !(select_all || duplicate || transpose != 0 || time_nudge || plain && velocity.is_some())
@@ -1244,7 +1295,18 @@ impl Studio {
                 }
             }
             ui.separator();
-            if button(ui, "chord stamp…", "choose a voicing, then click the grid to place a chord.") {
+            for (title, help, steps) in [
+                ("lengthen one step", "add one grid step to every selected note (shift+right).", 1),
+                ("shorten one step", "take one grid step from every selected note (shift+left).", -1),
+            ] {
+                if ui.add_enabled(!self.piano_selection.is_empty(), egui::Button::new(title))
+                    .help(title, help).clicked() {
+                    ui.close();
+                    edit = Some(PianoEdit::StepLengths(steps));
+                }
+            }
+            ui.separator();
+            if button(ui, "chord stamp…", "choose a voicing, then double-click the grid to place a chord.") {
                 self.open_piano_tool(active, PianoToolDialog::Stamp(self.piano_stamp.unwrap_or(PianoStamp {
                     kind: ChordKind::Minor7, inversion: 0,
                 })));

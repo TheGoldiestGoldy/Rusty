@@ -1083,6 +1083,7 @@ impl Studio {
             ZoomTarget::Arrangement => self.zoom = ARRANGE_ZOOM_DEFAULT,
             ZoomTarget::Detail => {
                 self.piano_zoom = PIANO_ZOOM_DEFAULT;
+                self.piano_view.reset_row_height();
                 self.audio_editor.reset_zoom();
             }
         }
