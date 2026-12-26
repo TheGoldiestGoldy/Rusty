@@ -28,6 +28,8 @@ jobs:
           sudo apt-get install -y -qq poppler-utils
           pdfinfo /tmp/rusty-site-checks/rusty-architecture-explainer.pdf
           test "$(pdfinfo /tmp/rusty-site-checks/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
+          cp /tmp/rusty-site-checks/rusty-architecture-explainer.pdf site/manual/
+          python3 -m unittest scripts.tests.test_illustrations
           pdftotext /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/manual.txt
           grep -iq 'What landed since Edition 02' /tmp/manual.txt
           grep -iq 'From implementation to acceptance' /tmp/manual.txt

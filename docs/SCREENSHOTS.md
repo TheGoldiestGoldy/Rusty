@@ -4,7 +4,7 @@
 
 ## 26 December 2026 — effect pictures, equal device boxes and Afterburn
 
-Release build of `main` at `1c2f1ed`, captured on a private X11 display with a private null audio sink and a disposable home folder. The projects are *Afterburn* (the download on the website) and a small project with the six pictured effects in one chain. These are the pictures the website, manual and README now use. They show appearance and visible state, not audio quality or measured latency. Crops leave out the status row, because a loaded capture machine counts dropouts into it.
+Release builds of `main` at `1c2f1ed` and `bcc1507`, captured on a private X11 display with a private null audio sink and a disposable home folder. The projects are *Afterburn* (the download on the website) and a small project with the six pictured effects in one chain. The master, Grand channel, drum rack and device shots in the PDF screen tour and film show `bcc1507`. The remaining gallery and instrument stills are from `1c2f1ed`. They show appearance and visible state, not audio quality or measured latency. Crops leave out the status row, because a loaded capture machine counts dropouts into it.
 
 - [Arrangement with the mixer, playing](../site/media/app/arrangement.webp)
 - [Session, scene 3 playing](../site/media/app/session.webp)
@@ -14,7 +14,7 @@ Release build of `main` at `1c2f1ed`, captured on a private X11 display with a p
 - [Master chain in the Channel](../site/media/app/master.webp)
 - [PNO-1](../site/media/app/pno-1.webp), [EPN-1](../site/media/app/epn-1.webp), [SYN-1](../site/media/app/syn-1.webp) and [FM-1](../site/media/app/fm-1.webp)
 - [Top bar](../site/manual/img/topbar.webp), [effects in the Channel](../site/manual/img/channel.webp), [drum rack](../site/manual/img/drumrack.webp) and [Library mastering chains](../site/manual/img/library.webp)
-- [The six effect pictures moving](../site/media/faces.gif). Each frame is a capture of the app while a knob was dragged. The frames were assembled into a loop that plays forwards and then backwards, so its speed isn't the app's.
+- [The six effect pictures moving](../site/media/faces.gif). The loop shows the displays and knobs cropped from the running app as a knob was dragged. The frames were assembled into a loop that plays forwards and then backwards, so its speed isn't the app's.
 
 `site/media/og-faces.png`, the picture shown when somebody shares the website, is not an app capture. It is rendered from the website's own drawings in `site/fx.js`.
 

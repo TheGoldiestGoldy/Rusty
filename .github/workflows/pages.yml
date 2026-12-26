@@ -36,6 +36,7 @@ jobs:
           sudo apt-get install -y -qq poppler-utils
           pdfinfo site/manual/rusty-architecture-explainer.pdf
           test "$(pdfinfo site/manual/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
+          python3 -m unittest scripts.tests.test_illustrations
           pdftotext site/manual/rusty-architecture-explainer.pdf /tmp/rusty-manual.txt
           grep -iq 'What landed since Edition 02' /tmp/rusty-manual.txt
           grep -iq 'From implementation to acceptance' /tmp/rusty-manual.txt

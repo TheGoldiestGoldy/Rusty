@@ -7,6 +7,12 @@
 - When a CLAP plug-in closes its own window, Rusty confirms it as the standard asks, so the plug-in can clean up and open the window again.
 - After a plug-in crash, the plug-in manager says how the plug-in ended. Before, it could say that the plug-in had stopped responding.
 
+## 26 December 2026 · Afterburn and the illustrated manuals
+
+- At 38 seconds in the Afterburn film, hear the mix follow the Utility pan knob, then dip and recover as the compressor threshold moves.
+- Watch the Grand clip slide into place, turn two master controls and launch a scene in Afterburn. The film brings the piano forward with a longer hall reverb. The session replay and project retain the original mix. Both videos have English captions.
+- Download the dark studio manual from the manual page. The separate architecture guide has a new screen tour with the current sequencer, instruments and effects.
+
 ## 26 December 2026 · A new website, manual and README
 
 - The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.

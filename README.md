@@ -13,7 +13,7 @@ Write a beat, play a synth, record a take, launch clips, mix it and master it. N
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Play with it in your browser**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) · [**Build it**](#build-and-run) · [What's new](#new-this-december) · [What's not ready](#where-it-stands-today) · [Support Rusty](#free-for-life) · [Press kit](#press-kit)
+[**Play with it in your browser**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) · [**Manual PDF**](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-manual.pdf) · [**Build it**](#build-and-run) · [What's new](#new-this-december) · [What's not ready](#where-it-stands-today) · [Support Rusty](#free-for-life) · [Press kit](#press-kit)
 
 [**Launch Queue progress: 162 briefs**](docs/launch-progress/README.md)
 
@@ -182,7 +182,7 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 Rusty is a free digital audio workstation for Linux, written in Rust and available as a development preview.
 
-- **Hear it.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the film soundtrack](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). Unzip the folder and open `Afterburn.rusty`.
+- **Hear it.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the original project mix](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). The film brings the grand piano forward with extra hall reverb. Unzip the folder and open `Afterburn.rusty` to remix the original.
 - **Play it.** Build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play), then [send it through the effects](https://thegoldiestgoldy.github.io/Rusty/#effects).
 - **Show it.** [Arrangement](site/media/app/arrangement.webp), [drum sequencer](site/media/app/beats.webp), [piano roll](site/media/app/notes.webp), [Session](site/media/app/session.webp), [mixer](site/media/app/mixer.webp), [master chain](site/media/app/master.webp) and [effect pictures](site/media/faces.gif), all captured from the running app on 26 December 2026. [Instrument and asset credits](THIRD_PARTY_NOTICES.md)
 - **Test a Linux audio trade-off.** On an AIR 192|6 at 44.1 kHz with 32 frames selected, raising the output request to 256 frames brought the first 100 ms of playback from zero exact matches in six starts to six in six. Median time from pressing Play to signal on the PulseAudio stream monitor rose from 16.95 to 22.27 ms. [Repeat the test on another interface](https://github.com/TheGoldiestGoldy/Rusty/pull/202). The measurement ends at the stream monitor. Physical output latency remains unmeasured.
