@@ -35,9 +35,10 @@ A lower web master trim leaves room for simultaneous hits.
 ## 3. Verification
 
 - `scripts/test-site-mobile.py` checks default viewport fit at 320×568, 390×844,
-  667×375, 844×390, 768×1024 and 1280×720. It also checks playback, touch,
+  667×375, 844×390, 932×430, 768×1024, 1024×600 and 1280×720. It also checks playback, touch,
   mouse painting, grid changes during playback, retained off-grid hits,
-  accessibility controls and gain reaching the audition source.
+  accessibility controls, visible loading failures with the pad controls
+  closed and gain reaching the audition source.
 - Chromium decoded all 176 assets at 48 kHz. The snare was 2.9–3.1 dB below
   the kick across all kits. The default grooves peaked between −2.2 and
   −1.9 dBFS. A stress render firing all 16 pads together peaked below −1 dBFS

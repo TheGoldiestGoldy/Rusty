@@ -8,8 +8,9 @@ url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: igno
 out.mkdir(exist_ok=True)
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
-    for width, height in [(320, 568), (390, 844), (667, 375), (844, 390), (768, 1024), (1280, 720)]:
-        mobile = width <= 900
+    for width, height in [(320, 568), (390, 844), (667, 375), (844, 390), (932, 430), (768, 1024),
+                          (1024, 600), (1280, 720)]:
+        mobile = width <= 932
         page = browser.new_page(viewport={"width": width, "height": height},
                                 is_mobile=mobile, has_touch=mobile, reduced_motion="reduce")
         errors = []
@@ -52,6 +53,8 @@ with sync_playwright() as pw:
         mapped_step = 33 - 32 // default_steps
         expect(page.get_by_role("button", name=f"Kick step {mapped_step}", exact=True)).to_have_attribute("aria-pressed", "true")
         late = page.get_by_role("button", name="Kick step 32", exact=True)
+        if mobile:
+            assert late.bounding_box()["width"] >= 24
         if scroller.evaluate("(el) => el.scrollWidth > el.clientWidth + 1"):
             expect(page.locator("#seqRight")).to_be_visible()
             scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
@@ -221,6 +224,17 @@ with sync_playwright() as pw:
     assert len(kits) == 11
     editor = page.locator("#padEditorToggle")
     expect(page.locator("#padEditor")).to_be_hidden()
+    failed_sample = "**/punch-kit/ride.mp3"
+    page.route(failed_sample, lambda route: route.abort())
+    selectors.select_option("Punch")
+    expect(page.locator("#kitStatus")).to_contain_text("play to retry")
+    expect(page.locator("#kitStatus")).to_be_visible()
+    expect(page.locator("#padEditor")).to_be_hidden()
+    page.unroute(failed_sample)
+    page.locator("#playBtn").tap()
+    expect(page.locator("#playBtn")).to_have_text("■ stop")
+    expect(page.locator("#kitStatus")).to_have_text("")
+    page.locator("#playBtn").tap()
     editor.tap()
     expect(editor).to_have_attribute("aria-expanded", "true")
     expect(page.locator("#padEditor")).to_be_visible()

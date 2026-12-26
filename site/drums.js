@@ -161,7 +161,7 @@
   async function prepareKit() {
     const name = kit;
     const token = kitRequest;
-    kitStatus.textContent = buffers.has(name) ? "" : `loading ${name.toLowerCase()}…`;
+    kitStatus.textContent = buffers.has(name) ? "" : "loading kit…";
     try {
       await audio();
       await loadKit(name);
@@ -253,7 +253,7 @@
     volEls[voice]?.setAttribute("aria-label", `${name} volume`);
     volEls[voice]?.paintKnob(levels[kit][voice]);
     halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-label",
-      `${name}: fill half the steps ${offset ? "off" : "on"} the beat`));
+      `${name}: fill ${offset ? "even" : "odd"} steps`));
   }
 
   function selectPad(voice) {
@@ -667,6 +667,7 @@
     stride = 32 / Number(resolution.value);
     steps = ticksPerBar / stride;
     seq.style.setProperty("--steps", steps);
+    seq.dataset.resolution = resolution.value;
     seq.setAttribute("aria-label", `${meter.value} drum sequencer, ${steps} steps at 1/${resolution.value}`);
     ui("stepCount").textContent = `${steps} steps`;
     seq.replaceChildren();
@@ -703,12 +704,12 @@
       const half = document.createElement("div");
       half.className = "half-fill";
       half.setAttribute("role", "group");
-      halfEls[voice] = [["on", "on the beat: steps 1, 3, 5…", 0], ["off", "off the beat: steps 2, 4, 6…", 1]].map(([label, hint, offset]) => {
+      halfEls[voice] = [["odd", "1, 3, 5…", 0], ["even", "2, 4, 6…", 1]].map(([label, hint, offset]) => {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "half-key";
         button.textContent = label;
-        button.title = `Fill half the steps ${hint} Press again to clear.`;
+        button.title = `Fill ${label} steps (${hint}). Press again to clear.`;
         button.addEventListener("click", () => halfFill(voice, offset));
         half.appendChild(button);
         return button;

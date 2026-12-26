@@ -192,6 +192,8 @@ main > .hero { padding-top: 16px; }
 .pad-key { color: var(--ash); font-size: 10px; white-space: nowrap; }
 .pad.sel { border-color: var(--bone); }
 .pad.hit { background: var(--ember-lo); border-color: var(--ember); }
+.pad-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#kitStatus { font-size: 10px; color: var(--ash); }
 .pad-editor { display: flex; flex-direction: column; min-width: 0; gap: 8px; }
 .rack-screen {
   flex: 1;
@@ -241,6 +243,9 @@ main > .hero { padding-top: 16px; }
   grid-template-columns: var(--voice-width) repeat(var(--steps, 16), minmax(var(--step-min), 1fr));
   gap: 2px;
   user-select: none;
+}
+@media (pointer: coarse) {
+  .seq[data-resolution="16"], .seq[data-resolution="32"] { --step-min: 24px; }
 }
 .seq-resolution { display: inline-flex; gap: 4px; align-items: center; }
 .seq-resolution select { min-height: 30px; padding: 2px 4px; }
@@ -329,7 +334,7 @@ main > .hero { padding-top: 16px; }
   .pad > :last-child { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .pad-key { display: none; }
   .device .pad-editor-toggle { display: block; justify-self: start; min-height: 25px; }
-  .pad-editor-toggle[aria-expanded="false"] + .pad-editor { display: none; }
+  .pad-tools:has(.pad-editor-toggle[aria-expanded="false"]) + .pad-editor { display: none; }
   .seq { --voice-width: 83px; --step-min: 11px; --step-height: 25px; gap: 1px; }
   .seq-resolution select { min-height: 27px; }
   .seq-count { font-size: 9px; }
@@ -338,10 +343,18 @@ main > .hero { padding-top: 16px; }
   .device .key { min-height: 27px; padding-inline: 5px; }
   .seq-controls, .seq-guide { margin-bottom: 2px; }
 }
+@media (min-width: 720px) and (max-height: 620px) {
+  .device .pad-editor-toggle { display: block; }
+  .pad-tools:has(.pad-editor-toggle[aria-expanded="false"]) + .pad-editor { display: none; }
+}
 @media (min-width: 560px) and (max-height: 460px) {
   .device-body { grid-template-columns: minmax(136px, 22%) minmax(0, 1fr); gap: 6px; padding: 4px; }
   .device .key { min-height: 26px; }
-  .seq-controls, .seq-guide { margin-bottom: 3px; }
+  .seq-controls, .seq-guide { margin-bottom: 2px; }
+  .beat-screen { min-height: 30px; min-width: 65px; grid-template-rows: 1fr; }
+  .beat-screen-label { display: none; }
+  .beat-cat { width: 30px; height: 22px; }
+  .seq-count { line-height: 1.2; }
   .device-head { padding: 4px 6px; gap: 4px 8px; }
   .device-name { display: none; }
   .rack-kit select { max-width: 146px; }
@@ -352,10 +365,11 @@ main > .hero { padding-top: 16px; }
   .seq .knob { width: 16px; height: 12px; flex-basis: 16px; }
   .seq .row-head, .seq-corner { padding-block: 0; white-space: nowrap; }
   .device select { min-height: 29px; }
+  .seq-guide select { min-height: 26px; }
   .pad { min-height: 31px; padding: 1px 3px; line-height: 1.1; }
   .rack-panel { gap: 4px; }
   .device .pad-editor-toggle { display: block; }
-  .pad-editor-toggle[aria-expanded="false"] + .pad-editor { display: none; }
+  .pad-tools:has(.pad-editor-toggle[aria-expanded="false"]) + .pad-editor { display: none; }
   .seq { --step-height: 25px; --voice-width: 90px; }
 }
 @media (max-width: 359px) {

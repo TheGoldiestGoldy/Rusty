@@ -147,12 +147,15 @@
     <div class="device-body">
       <div class="rack-panel">
         <div class="pads" id="pads" aria-label="Drum pads" role="group"></div>
-        <button type="button" class="key pad-editor-toggle" id="padEditorToggle" aria-expanded="false" aria-controls="padEditor">pad controls</button>
+        <div class="pad-tools">
+          <button type="button" class="key pad-editor-toggle" id="padEditorToggle" aria-expanded="false" aria-controls="padEditor">pad controls</button>
+          <span id="kitStatus" role="status"></span>
+        </div>
         <div class="pad-editor" id="padEditor">
           <div class="rack-screen">
             <div class="rack-screen-head"><span id="padName">kick</span><span id="rackPosition">step —</span></div>
             <canvas id="padWave" aria-label="Selected pad waveform" role="img"></canvas>
-            <div class="rack-screen-foot"><span id="kitStatus" role="status"></span><span id="padDuration"></span></div>
+            <div class="rack-screen-foot"><span id="padDuration"></span></div>
           </div>
           <div class="pad-controls" aria-label="Selected pad controls" role="group">
             <label class="knob-label"><span>level</span><output id="padLevelOut">100%</output><input type="range" id="padLevel" aria-label="Pad level" min="0" max="100" value="100"></label>
