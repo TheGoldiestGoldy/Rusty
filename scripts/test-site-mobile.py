@@ -1,4 +1,4 @@
-"""Browser acceptance for the compact drum timeline and larger editing view."""
+"""Browser acceptance for the compact drum timeline and variable step resolution."""
 from pathlib import Path
 import os
 from playwright.sync_api import sync_playwright, expect
@@ -16,12 +16,15 @@ with sync_playwright() as pw:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(f"{url}/#play")
         steps = page.locator("#seq .step")
-        expect(steps).to_have_count(128)
-        expect(page.locator("#seq .step:visible")).to_have_count(128)
-        expect(page.locator("#seq .seq-count")).to_have_count(16)
+        default_steps = 8 if mobile else 16
+        grid = page.get_by_role("combobox", name="Step resolution")
+        expect(grid).to_have_value(str(default_steps))
+        expect(steps).to_have_count(default_steps * 8)
+        expect(page.locator("#seq .step:visible")).to_have_count(default_steps * 8)
+        expect(page.locator("#seq .seq-count")).to_have_count(default_steps)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
         first = page.get_by_role("button", name="Kick step 1", exact=True)
-        last = page.get_by_role("button", name="Kick step 16", exact=True)
+        last = page.get_by_role("button", name=f"Kick step {default_steps}", exact=True)
         page.evaluate("document.fonts.ready")
         page.locator("#play").evaluate("(el) => el.scrollIntoView({behavior: 'instant'})")
         rack = page.locator(".device").bounding_box()
@@ -41,22 +44,35 @@ with sync_playwright() as pw:
         page.locator("#clearBtn").click()
         first.tap() if mobile else first.click()
         expect(first).to_have_attribute("aria-pressed", "true")
-        page.locator("#seqLarge").click()
-        expect(page.locator("#seqLarge")).to_have_attribute("aria-pressed", "true")
-        assert last.bounding_box()["width"] >= 43.9
-        scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
+        # A hit at the end of the bar maps to the same time in the finer grids.
         last.tap() if mobile else last.click()
         expect(last).to_have_attribute("aria-pressed", "true")
-        scroller.evaluate("(el) => el.scrollLeft = 0")
+        grid.select_option("32")
+        expect(page.locator("#seq .seq-count")).to_have_count(32)
+        mapped_step = 33 - 32 // default_steps
+        expect(page.get_by_role("button", name=f"Kick step {mapped_step}", exact=True)).to_have_attribute("aria-pressed", "true")
+        late = page.get_by_role("button", name="Kick step 32", exact=True)
+        if scroller.evaluate("(el) => el.scrollWidth > el.clientWidth + 1"):
+            expect(page.locator("#seqRight")).to_be_visible()
+            scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
+        late.tap() if mobile else late.click()
+        expect(late).to_have_attribute("aria-pressed", "true")
+        grid.select_option("16")
+        expect(page.locator("#seq .seq-count")).to_have_count(16)
+        snapped = page.get_by_role("button", name="Kick step 16", exact=True)
+        expect(snapped).to_have_attribute("aria-description", "Contains hits on a finer grid")
+        grid.select_option(str(default_steps))
         expect(first).to_have_attribute("aria-pressed", "true")
         expect(last).to_have_attribute("aria-pressed", "true")
+        grid.select_option("16")
         page.locator("#meter").select_option("6/8")
         expect(page.locator("#seq .seq-count")).to_have_count(12)
         expect(page.locator("#seq .seq-count.beat")).to_have_count(6)
         expect(page.locator("#seq .seq-count.group")).to_have_count(2)
         expect(first).to_have_attribute("aria-pressed", "true")
         page.locator("#meter").select_option("4/4")
-        expect(last).to_have_attribute("aria-pressed", "true")
+        grid.select_option("32")
+        expect(late).to_have_attribute("aria-pressed", "true")
         page.locator("#presetBtn").click()
         page.locator("#bpm").focus()
         page.keyboard.press("Home")
@@ -78,6 +94,8 @@ with sync_playwright() as pw:
         expect(page.locator("#beatCatStep")).to_have_text("01")
         expect(page.locator("#beatScreen")).to_have_attribute("data-pose", "a", timeout=2000)
         expect(page.locator("#beatCatStep")).to_have_text("02", timeout=2000)
+        grid.select_option("16")
+        expect(page.locator("#playBtn")).to_have_text("■ stop")
         page.locator("#meter").select_option("7/8")
         expect(page.locator("#seq .seq-count")).to_have_count(14)
         expect(page.locator("#rackPosition")).to_contain_text("/ 14")
@@ -85,9 +103,8 @@ with sync_playwright() as pw:
         expect(page.locator("#playBtn")).to_have_text("▶ play")
         expect(page.locator("#seq .step.play")).to_have_count(0)
         page.locator("#meter").select_option("4/4")
-        page.locator("#seqLarge").click()
-        expect(page.locator("#seqLarge")).to_have_attribute("aria-pressed", "false")
-        print(f"PASS {width}×{height} continuous timeline, meter and playback")
+        grid.select_option(str(default_steps))
+        print(f"PASS {width}×{height} rack fit, 1/8–1/32 edits, meter and playback")
         assert not errors, errors
         scroller.evaluate("(el) => el.scrollLeft = 0")
         page.close()
@@ -186,14 +203,19 @@ with sync_playwright() as pw:
     page.close()
 
     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
-    page.add_init_script("""() => {
-        const connect = AudioBufferSourceNode.prototype.connect;
-        AudioBufferSourceNode.prototype.connect = function(target) {
-            if (target instanceof GainNode) window.lastDrumGain = target.gain.value;
-            return connect.call(this, target);
+    page.goto(f"{url}/#play")
+    page.evaluate("""() => {
+        const create = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function() {
+            const node = create.call(this);
+            const connect = node.connect.bind(node);
+            node.connect = target => {
+                if (target instanceof GainNode) window.lastDrumGain = target.gain.value;
+                return connect(target);
+            };
+            return node;
         };
     }""")
-    page.goto(f"{url}/#play")
     selectors = page.locator("#kitSelect")
     kits = selectors.locator("option").evaluate_all("options => options.map(o => o.value)")
     assert len(kits) == 11

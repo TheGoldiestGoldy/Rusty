@@ -2,7 +2,7 @@
 
 ## 26 December 2026 · The browser drum rack
 
-- See the default 16-step drum rack in one view on phones and desktops, with a larger-step option for editing.
+- See the drum rack in one view on phones and desktops. Choose 1/8, 1/16 or 1/32 steps without shifting your hits.
 - All eleven browser kits start with pad volumes matched to their samples. Change a pad's level, switch kits and come back to your edit.
 
 ## 26 December 2026 · Afterburn and the illustrated manuals

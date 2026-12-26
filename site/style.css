@@ -242,7 +242,9 @@ main > .hero { padding-top: 16px; }
   gap: 2px;
   user-select: none;
 }
-.seq.large { --step-min: 44px; --step-height: 44px; }
+.seq-resolution { display: inline-flex; gap: 4px; align-items: center; }
+.seq-resolution select { min-height: 30px; padding: 2px 4px; }
+.seq .step.substeps { border-bottom-color: var(--cobalt); }
 .seq-count { font: 500 11px var(--mono); color: var(--ash); text-align: center; padding: 1px 0; }
 .seq-count.beat { color: var(--bone); border-left: 1px solid var(--ember); }
 .seq-count.group { border-left: 2px solid var(--ember); }
@@ -276,7 +278,6 @@ main > .hero { padding-top: 16px; }
 .knob-pointer { stroke: var(--bone); stroke-width: 2; stroke-linecap: round; }
 .knob:hover .knob-body { stroke: var(--smoke); }
 .half-key[aria-pressed=true] { border-color: var(--ember); color: var(--ember-hi); }
-.seq.large .half-key { min-height: 24px; }
 .seq .row-head:has(.row-name.sel) .row-name { color: var(--bone); }
 .step { min-height: var(--step-height); border-radius: 3px; border: 1px solid var(--edge); background: var(--unlit); cursor: crosshair; padding: 0; touch-action: manipulation; }
 .step.beat { background: var(--steel); }
@@ -330,10 +331,10 @@ main > .hero { padding-top: 16px; }
   .device .pad-editor-toggle { display: block; justify-self: start; min-height: 25px; }
   .pad-editor-toggle[aria-expanded="false"] + .pad-editor { display: none; }
   .seq { --voice-width: 83px; --step-min: 11px; --step-height: 25px; gap: 1px; }
-  .seq.large { --voice-width: 110px; gap: 2px; }
+  .seq-resolution select { min-height: 27px; }
   .seq-count { font-size: 9px; }
   .seq .row-head, .seq-corner { font-size: 9px; }
-  .seq:not(.large) .knob { flex-basis: 16px; width: 16px; height: 14px; }
+  .seq .knob { flex-basis: 16px; width: 16px; height: 14px; }
   .device .key { min-height: 27px; padding-inline: 5px; }
   .seq-controls, .seq-guide { margin-bottom: 2px; }
 }
@@ -348,7 +349,7 @@ main > .hero { padding-top: 16px; }
   .rack-timing { display: flex; flex: 0 1 auto; gap: 4px 8px; }
   .rack-timing .knob-label { grid-template-columns: auto 44px max-content; gap: 4px; }
   .rack-timing .rack-meter { flex-direction: row; }
-  .seq:not(.large) .knob { width: 16px; height: 12px; flex-basis: 16px; }
+  .seq .knob { width: 16px; height: 12px; flex-basis: 16px; }
   .seq .row-head, .seq-corner { padding-block: 0; white-space: nowrap; }
   .device select { min-height: 29px; }
   .pad { min-height: 31px; padding: 1px 3px; line-height: 1.1; }
@@ -359,9 +360,6 @@ main > .hero { padding-top: 16px; }
 }
 @media (max-width: 359px) {
   #play { margin-inline: -8px; }
-}
-@media (pointer: coarse) {
-  .seq.large .half-key { min-height: 28px; }
 }
 
 /* the song */

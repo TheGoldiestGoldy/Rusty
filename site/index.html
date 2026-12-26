@@ -17,7 +17,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=drum-rack-1">
+<link rel="stylesheet" href="style.css?v=drum-rack-2">
 <link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
@@ -174,7 +174,11 @@
           <span id="stepCount">16 steps</span>
           <div class="seq-scroll-keys">
             <button type="button" class="key small" id="seqLanes" aria-controls="seq" aria-pressed="false">all voices</button>
-            <button type="button" class="key small" id="seqLarge" aria-controls="seq" aria-pressed="false">large steps</button>
+            <label class="seq-resolution" for="seqResolution">grid
+              <select id="seqResolution" aria-label="Step resolution" aria-controls="seq">
+                <option value="8">1/8</option><option value="16" selected>1/16</option><option value="32">1/32</option>
+              </select>
+            </label>
             <button type="button" class="key small" id="seqFollow" hidden aria-pressed="false" aria-label="Follow the playhead">follow</button>
             <button type="button" class="key small" id="seqLeft" hidden aria-label="Scroll to earlier steps">←</button>
             <button type="button" class="key small" id="seqRight" hidden aria-label="Scroll to later steps">→</button>
@@ -360,8 +364,8 @@
   <span>Fonts: Doto, Familjen Grotesk and Red Hat Mono (SIL OFL)</span>
 </footer>
 
-<script src="drum-levels.js?v=drum-rack-1"></script>
-<script src="drums.js?v=drum-rack-1"></script>
+<script src="drum-levels.js?v=drum-rack-2"></script>
+<script src="drums.js?v=drum-rack-2"></script>
 <script src="fx.js?v=faces-1"></script>
 <script src="site.js?v=faces-1"></script>
 </body>

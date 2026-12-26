@@ -4,11 +4,16 @@ Codex · `codex/web-drum-mix` · Homepage sequencer
 
 ## 1. What changed
 
-The drums link brings the rack itself into view. The default grid fits all 16
-steps across the rack, with eight lanes and sixteen pads visible. Use **all
-voices** for every lane and **large steps** for larger editing targets. The
-selected pad controls open on demand on phones. Desktop Rusty already mixes
-kit pads when they load through `drum_mix.rs`.
+The drums link brings the rack itself into view. The default grid fits the
+entire bar, with eight lanes and sixteen pads visible. The grid menu switches
+between 1/8, 1/16 and 1/32, starting at 1/8 on phones and touch screens and
+1/16 on desktop. Use **all voices** for every lane. The selected pad controls
+open on demand on phones. Desktop Rusty already mixes kit pads through
+`drum_mix.rs`.
+
+The sequencer stores hits on a 1/32 grid. The visible resolution does not
+move or erase finer hits. A blue edge marks each visible cell that contains
+a finer hit. The scheduler retains the original sixteenth-note swing timing.
 
 The eleven browser kits now load with measured pad gains. Pads and steps use
 the same gain. Switching kits recalls the level edits for that kit. Double-click
@@ -31,8 +36,8 @@ A lower web master trim leaves room for simultaneous hits.
 
 - `scripts/test-site-mobile.py` checks default viewport fit at 320×568, 390×844,
   667×375, 844×390, 768×1024 and 1280×720. It also checks playback, touch,
-  mouse painting, larger steps, accessibility controls and gain reaching
-  the audition source.
+  mouse painting, grid changes during playback, retained off-grid hits,
+  accessibility controls and gain reaching the audition source.
 - Chromium decoded all 176 assets at 48 kHz. The snare was 2.9–3.1 dB below
   the kick across all kits. The default grooves peaked between −2.2 and
   −1.9 dBFS. A stress render firing all 16 pads together peaked below −1 dBFS
@@ -45,8 +50,8 @@ A lower web master trim leaves room for simultaneous hits.
 
 Loudness measurements give a repeatable starting mix. Room, genre, sample
 tails and individual preference affect a finished mix. A compact phone view
-uses narrow steps across the bar. Expanded lanes and the optional larger
-editing view can take more space. Physical phone and speaker listening
+starts with wider eighth-note cells. Expanded lanes and finer grids can
+take more space. Physical phone and speaker listening
 remain open.
 
 ## 5. Next priorities
