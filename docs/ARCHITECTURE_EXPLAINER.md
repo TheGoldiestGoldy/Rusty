@@ -1,6 +1,6 @@
 # Rusty — Architecture Explainer
 
-**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 12 December**
+**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 26 December**
 
 [Read the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived 49-page PDF](rusty-architecture-explainer.pdf) ·
 [HTML source and build notes](explainer/README.md)
@@ -11,11 +11,11 @@ live edits, project persistence, plug-in isolation and parameters, mixing,
 recording, devices, export, testing evidence, the launch plan, a screen tour,
 a glossary and contributor rules.
 
-## Development update — 12 December 2026
+## Development update — 26 December 2026
 
-The two-page supplement covers merged recording, Arrangement, Session, plug-in, preset and project-recovery workflows. It also tracks audio stretch and pitch, Session performance capture, native PipeWire and the remaining Beta 1 checks.
+The two-page supplement covers effect pictures, drum kits, stretch, mastering chains, the Library and project safety. It also lists the remaining Beta 1 checks.
 
-[Read the online supplement](https://thegoldiestgoldy.github.io/Rusty/manual/#dec08-progress) · [See the latest changes and evidence](../README.md#development-update--12-december-2026) · [Roadmap](ROADMAP.md)
+[Read the supplement in the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf#page=49) · [See what is new](../README.md#new-this-december) · [Roadmap](ROADMAP.md)
 
 ## What changed since Edition 01
 

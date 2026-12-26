@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 26 December 2026 · A new website, manual and README
+
+- The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.
+- The drum sequencer on the website can play through the effects.
+- The website, manual and README show the app with its effect pictures and cover what landed in December. They also say what isn't finished.
+- The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
+- The PDF supplement and the roadmap are up to date.
+
 ## 26 December 2026 · Use sampler gain from the first note
 
 - A newly loaded multisampler starts at its saved gain and controller levels, so the first note no longer starts at unity before the gain settles.
