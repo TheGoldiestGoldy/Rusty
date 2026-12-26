@@ -3,7 +3,7 @@
 ## 26 December 2026 · The status line knows when a preview ends
 
 - When a Library preview or one of your samples has played to its end, the status line no longer says that it plays.
-- The player's STOP key says "preview stopped", also while the sound still loads.
+- The player's STOP key says "preview stopped", even while the sound is still loading.
 - Losing the sound device while one of your samples plays shows an error in the status line.
 
 ## 26 December 2026 · Steadier Library previews

@@ -22,7 +22,7 @@ Checked in the running debug app on an isolated display with a silent null outpu
 | New tests first | `a_finished_preview_no_longer_says_that_it_plays`, `a_finished_sample_says_what_to_do_with_it` | Both failed before the fix and pass after it |
 | Review findings | `the_stop_key_says_that_the_preview_was_stopped`, `losing_the_output_during_a_sample_is_not_its_end` | Added after the private review. Both fail when their fix is taken out |
 | Format, Clippy, layout, licences, script tests | the commands in `AGENTS.md` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 3,406 passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | 3,406 passed, 0 failed. The last merge of `main` came after this and changed no Rust code; the script, layout and licence checks ran again. |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 1 ignored |
 | Audio output | Listening | **Not tested** |
 
