@@ -10,6 +10,7 @@
 - Undo brings a removed plug-in back with the sound it had, also one set in its own window.
 - After a recording, Delete means the new clip.
 - After playing a drum pad, Delete leaves the drum rack alone while the pads have keyboard focus.
+- Creating a channel or group selects the new one without leaving the source channel selected.
 
 ## 26 December 2026 · Piano roll editing
 

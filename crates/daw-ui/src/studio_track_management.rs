@@ -394,6 +394,7 @@ impl Studio {
                 self.project.tracks.insert(index, group);
                 self.project.keep_returns_last();
                 self.selected_track = Some(id);
+                self.selected_tracks = vec![id];
                 self.dirty = true;
                 self.restart_for_edit();
             }

@@ -1011,6 +1011,50 @@ fn delete_means_the_channel_whose_menu_was_used_last() {
     assert_eq!(strip.studio.selected_channels(&ctx), [8, 9], "both stay");
 }
 
+/// Creating a channel replaces the menu's selection, including after Shift.
+#[test]
+fn creating_a_channel_does_not_leave_the_source_selected() {
+    for kind in ["group", "midi", "audio"] {
+        let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+        strip.studio.next_id = 100;
+        strip
+            .studio
+            .project
+            .tracks
+            .push(Track::new(8, "Other", TrackKind::Audio));
+        strip.studio.click_track_header(7, false);
+        match kind {
+            "group" => strip
+                .studio
+                .apply_track_action(TrackAction::NewGroup(Some(7))),
+            "midi" => {
+                strip.studio.project.tracks[0].kind = TrackKind::Group;
+                strip
+                    .studio
+                    .apply_track_action(TrackAction::AddMidiToGroup(7));
+            }
+            "audio" => strip.studio.add_audio_track(),
+            _ => unreachable!(),
+        }
+        let created = strip.studio.selected_track.unwrap();
+        assert_ne!(created, 7, "{kind} creates a different channel");
+        strip.studio.click_track_header(8, true);
+        strip.key(egui::Key::Delete);
+        let expected: Vec<_> = strip
+            .studio
+            .project
+            .tracks
+            .iter()
+            .map(|track| track.id)
+            .filter(|id| *id == created || *id == 8)
+            .collect();
+        assert_eq!(
+            strip.studio.track_delete, expected,
+            "only the new channel and the shift-clicked channel: {kind}"
+        );
+    }
+}
+
 /// After a click on a pad the keyboard plays pads. Delete is no answer to one.
 #[test]
 fn delete_after_playing_a_pad_keeps_the_drum_rack() {

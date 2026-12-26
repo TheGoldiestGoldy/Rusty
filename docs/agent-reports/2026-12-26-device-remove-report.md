@@ -26,6 +26,7 @@ Decisions:
 - A knob or key keeps the selection where it is. While the drum pads have keyboard focus, Delete leaves the rack alone.
 - A device in a channel that isn't shown, or without a box, is out of reach of the Delete key.
 - Pointing at an Arrangement row shows its channel, but Delete keeps to the channels that were clicked.
+- Creating a channel or group selects the new one, so a later Shift-click cannot accidentally include the source.
 
 The independent review found that Delete did nothing after a click on a grip, that a channel could go during a MIDI take, that an instrument behind a plug-in could be removed unseen, that undo lost a sound set in a plug-in's own window, and that Delete meant the channel after a recording. A second review found that removing a plug-in could select the instrument behind it, a new Session take could leave Delete on the channel, and a channel menu could leave Delete on a different channel. A further review found that stale piano-edit focus could also keep Delete from reaching a new Session clip. The fixes have regression coverage. Drum-pad keyboard focus also keeps Delete from removing the rack.
 
@@ -43,7 +44,8 @@ I looked at the running debug app in an isolated display with test projects: dru
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `rusty-cargo +1.97.0 clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed after the second review fixes |
-| Focused recording and device tests | `python3 scripts/test-local.py -p daw-ui -- session_recording midi_recording recorder device_strip` | 247 passed, 0 failed after the further review fix |
+| Focused channel tests | `python3 scripts/test-local.py -p daw-ui -- device_strip track_management input_picker channel_clipboard` | 64 passed, 0 failed after the channel-creation selection fix |
+| Earlier recording and device tests | `python3 scripts/test-local.py -p daw-ui -- session_recording midi_recording recorder device_strip` | 247 passed, 0 failed at `448856f12b1943cef1d4f8653ebf5e61bccdf390` |
 | Earlier focused tests | `python3 scripts/test-local.py -p daw-ui -- device_strip session_recording drum_rack_ui undo_brings midi_recording channel mastering` | 196 passed, 0 failed at `29ffad615a65b95a1a44d31233df41c16dbc6524`, before the further review fix |
 | Earlier workspace tests | `python3 scripts/test-local.py` | 3,387 passed, 0 failed at `4cdc79cb7aee410522c768bfdeb77672eaa506a8`, before the second review fixes |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | Passed at `4cdc79cb7aee410522c768bfdeb77672eaa506a8` |
