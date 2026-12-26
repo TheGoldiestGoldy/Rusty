@@ -1977,3 +1977,36 @@ fn stop_does_not_wait_for_a_held_knob_while_recording() {
         plays_and_saves(studio, folder, 0.9);
     });
 }
+
+/// A sound set in the plug-in's own window is not in the project yet. Undo
+/// after a removal must bring the plug-in back with it, in one step.
+#[test]
+fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
+    for whole_channel in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let mut studio = playing_pair(&folder, &clap);
+            studio.history = ProjectHistory::new(&studio.project);
+            move_level(&studio, 1, 0, 0.6);
+            if whole_channel {
+                studio.remove_tracks(&[1]);
+                assert_eq!(studio.project.tracks.len(), 1);
+            } else {
+                let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
+                studio.remove_devices(1, &[plugin]);
+                assert_eq!(studio.project.tracks[0].live_inserts.len(), 1);
+            }
+            let selection = studio.editor_selection();
+            let history = &mut studio.history;
+            history.observe(&mut studio.project, selection, false);
+            assert_eq!(studio.history.undo_len(), 1, "one step");
+            studio.history_step(false);
+            let inserts = &studio.project.tracks[0].live_inserts;
+            assert_level(saved_level(&inserts[0]), 0.6, "the removed plug-in");
+            assert_level(saved_level(&inserts[1]), 0.2, "the other plug-in");
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}

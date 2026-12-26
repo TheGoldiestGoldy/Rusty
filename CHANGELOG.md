@@ -6,7 +6,9 @@
 - Click a box beside its controls to select it. It turns orange, and Delete or Backspace removes it. Hold shift to select several effects in a row. Ctrl+Z brings back what you removed, with its settings.
 - With a channel selected, Delete asks whether to remove that channel, or all selected channels. Enter confirms and Escape cancels. Undo restores the channel with its clips.
 - A mixer strip is selected by a click anywhere beside its controls, not only on its name.
-- While you record, devices and channels can't be removed.
+- While you record, devices and channels can't be removed. Before, a channel could be removed during a MIDI recording, and the take was lost.
+- Undo brings a removed plug-in back with the sound it had, also one set in its own window.
+- After a recording, Delete means the new clip.
 
 ## 26 December 2026 · Pictures for Bitcrush, Utility and Chorus, and undo during a performance
 

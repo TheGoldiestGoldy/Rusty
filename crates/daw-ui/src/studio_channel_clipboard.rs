@@ -107,6 +107,10 @@ impl Studio {
             }
             return;
         }
+        if self.edit_focus.is_device_of(MASTER_CHANNEL_KEY) {
+            // The master can't be copied, and no other channel is meant.
+            return;
+        }
         if matches!(
             self.edit_focus,
             EditFocus::Channel | EditFocus::Device { .. }

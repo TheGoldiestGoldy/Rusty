@@ -448,7 +448,7 @@ impl Studio {
             self.selected_track = Some(slot.track);
             self.selected_clip = Some(id);
             self.session_slot = Some((slot.track, slot.scene));
-            self.detail = Detail::Clip;
+            self.show_recorded_clip();
             self.dirty = true;
             if self.playing {
                 self.session_uncompiled_clips.insert(id);

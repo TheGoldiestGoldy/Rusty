@@ -6466,7 +6466,7 @@ impl Studio {
                     self.finish_recording_history_pass();
                     self.selected_track = Some(recording.track_id);
                     self.selected_clip = Some(id);
-                    self.detail = Detail::Clip;
+                    self.show_recorded_clip();
                     self.dirty = true;
                     self.status = if fault_position.is_some() {
                         format!(
@@ -6930,7 +6930,7 @@ impl Studio {
             self.selected_track = Some(track_id);
             self.selected_clip = Some(clip_id);
         }
-        self.detail = Detail::Clip;
+        self.show_recorded_clip();
         self.dirty = true;
         let mut warnings = Vec::new();
         if let Some(message) = group_fault_message {
@@ -7199,7 +7199,7 @@ impl Studio {
                     self.finish_recording_history_pass();
                     self.selected_track = Some(recording.track_id);
                     self.selected_clip = Some(id);
-                    self.detail = Detail::Clip;
+                    self.show_recorded_clip();
                     self.dirty = true;
                     self.status = if capture_fault {
                         format!(
@@ -7841,7 +7841,7 @@ impl Studio {
             self.selected_track = Some(track_id);
             self.selected_clip = Some(clip_id);
         }
-        self.detail = Detail::Clip;
+        self.show_recorded_clip();
         self.dirty = true;
         let mut warnings = Vec::new();
         if let Some(message) = group_fault_message {

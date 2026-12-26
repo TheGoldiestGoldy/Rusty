@@ -85,8 +85,9 @@ pub(super) struct ChannelEffectDrag {
 
 #[derive(Clone, Default)]
 pub(super) struct ChannelStrip {
-    pub(super) effects: Vec<TrackEffectRef>,
-    pub(super) reveal: Option<TrackEffectRef>,
+    effects: Vec<TrackEffectRef>,
+    devices: Vec<StripDevice>,
+    reveal: Option<StripDevice>,
     offset: f32,
     max_offset: f32,
     view_width: f32,
@@ -348,26 +349,22 @@ impl Studio {
         let ctx = ui.ctx().clone();
         let saved_strip = ctx.data(|data| data.get_temp::<ChannelStrip>(strip_id));
         let effects: Vec<_> = cards.iter().filter_map(|(_, effect, ..)| *effect).collect();
-        let reveal = saved_strip.as_ref().and_then(|old| {
-            old.reveal.or_else(|| {
-                effects
-                    .iter()
-                    .copied()
-                    .find(|effect| !old.effects.contains(effect))
-            })
+        let devices_shown: Vec<_> = cards.iter().filter_map(|(.., device, _)| *device).collect();
+        let added = saved_strip.as_ref().and_then(|old| {
+            let mut shown = devices_shown.iter().copied();
+            shown.find(|device| !old.devices.contains(device))
         });
+        let reveal = saved_strip.as_ref().and_then(|old| old.reveal).or(added);
         let mut strip = saved_strip.unwrap_or_default();
         strip.reveal = None;
         strip.effects = effects;
+        strip.devices = devices_shown;
         // A device that was just added is selected, unless clips or automation
         // points have the Delete key.
-        if let Some(effect) = reveal
+        if let Some(device) = added
             && (self.edit_focus == EditFocus::Channel || self.edit_focus.is_device_of(track_id))
         {
-            self.edit_focus = EditFocus::Device {
-                owner: track_id,
-                device: StripDevice::Insert(effect),
-            };
+            self.select_device(&ctx, track_id, device, &strip.effects, false);
         }
         let (_, selected) = self.selected_devices(&ctx);
         let lock = self.device_lock(track_id);
@@ -456,7 +453,7 @@ impl Studio {
                                     removed = Some(device);
                                 }
                             }
-                            let mut show_card = (effect.is_some() && reveal == effect)
+                            let mut show_card = (device.is_some() && reveal == device)
                                 || (jump && position == 0)
                                 || matches!(card, ChannelCard::MidiEffect(index)
                                     if self.take_midi_fx_reveal(track_id, index));
@@ -482,10 +479,7 @@ impl Studio {
                                 ui.scroll_to_rect(rect, jump.then_some(egui::Align::Min));
                             }
                             if let ChannelCard::PluginInstrument(index) = card
-                                && (self.fallback_plays(track_id, index)
-                                    || ui
-                                        .data(|data| data.get_temp(fallback_open_id(track_id)))
-                                        .unwrap_or(false))
+                                && self.fallback_shown(&ctx, track_id, index)
                             {
                                 let fallback = StripDevice::Instrument;
                                 let chosen = selected.contains(&fallback);
@@ -558,12 +552,14 @@ impl Studio {
             && self.move_channel_effect(track_id, effect, before)
         {
             // The source is now elsewhere. Resolve its screen rectangle in the next frame.
-            picked = Some(StripDevice::Insert(effect));
-            strip.reveal = Some(effect);
+            let moved = Some(StripDevice::Insert(effect));
+            picked = moved;
+            strip.reveal = moved;
             ctx.request_repaint();
         }
         if let Some(device) = picked {
-            self.select_device(&ctx, track_id, device, &strip.effects);
+            let range = ctx.input(|input| input.modifiers.shift);
+            self.select_device(&ctx, track_id, device, &strip.effects, range);
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
         if let Some(device) = removed {
@@ -812,6 +808,12 @@ impl Studio {
                         .live_plugin_errors
                         .contains_key(&(track_id, insert.uid))
             })
+    }
+
+    /// Whether that instrument has a box: when it plays, or on request.
+    pub(super) fn fallback_shown(&self, ctx: &egui::Context, track_id: u64, index: usize) -> bool {
+        let open = ctx.data(|data| data.get_temp(fallback_open_id(track_id)));
+        open.unwrap_or(false) || self.fallback_plays(track_id, index)
     }
 
     /// The box of that instrument, after the plug-in's own.

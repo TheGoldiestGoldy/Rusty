@@ -124,23 +124,39 @@ impl Studio {
             }
             _ => vec![device],
         };
-        devices.retain(|device| self.device_name(owner, *device).is_some());
+        devices.retain(|device| {
+            self.device_name(owner, *device).is_some()
+                && (*device != StripDevice::Instrument || self.own_instrument_shown(ctx, owner))
+        });
         (owner, devices)
     }
 
-    /// Select a device. With shift, effects from the last one to this.
+    /// Whether the strip has a box for the track's own instrument. A plug-in
+    /// or a rack that plays instead can hide it.
+    fn own_instrument_shown(&self, ctx: &egui::Context, track_id: u64) -> bool {
+        let Some(track) = self.project.tracks.iter().find(|t| t.id == track_id) else {
+            return false;
+        };
+        channel_cards(track).into_iter().any(|card| match card {
+            ChannelCard::Instrument => true,
+            ChannelCard::PluginInstrument(index) => self.fallback_shown(ctx, track_id, index),
+            _ => false,
+        })
+    }
+
+    /// Select a device. `extend` adds the effects from the last one to this.
     pub(super) fn select_device(
         &mut self,
         ctx: &egui::Context,
         owner: u64,
         device: StripDevice,
         order: &[TrackEffectRef],
+        extend: bool,
     ) {
         let mut range = RackCardSelection::read(ctx, owner);
         match device {
             StripDevice::Insert(insert) if order.contains(&insert) => {
-                let shift = ctx.input(|input| input.modifiers.shift);
-                let extend = shift && self.edit_focus.is_device_of(owner);
+                let extend = extend && self.edit_focus.is_device_of(owner);
                 range.select(insert, order, extend);
             }
             _ => range = RackCardSelection::default(),
@@ -148,6 +164,17 @@ impl Studio {
         range.write(ctx, owner);
         self.focus_detail();
         self.edit_focus = EditFocus::Device { owner, device };
+    }
+
+    /// Store what running plug-ins sound like now, as part of the state that
+    /// undo goes back to. Call before their inserts are removed.
+    pub(super) fn keep_plugin_sound(&mut self, tracks: &[u64]) {
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        for track in tracks {
+            self.capture_live_plugin_states(Some(*track));
+        }
+        self.history.absorb(&mut self.project);
     }
 
     /// Remove devices in one undo step. The focus stays on them, so undo also
@@ -173,8 +200,7 @@ impl Studio {
         let plugin = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Plugin(_))));
         let rack = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Rack(_))));
         if plugin || rack {
-            // Undo brings the plug-in back with the sound it has now.
-            self.capture_live_plugin_states(Some(owner));
+            self.keep_plugin_sound(&[owner]);
         }
         self.edit_project(|project| {
             if owner == MASTER_CHANNEL_KEY {
@@ -211,12 +237,15 @@ impl Studio {
                 .current
                 .retain(|(track, key), _| *track != owner || *key >> 63 == 0);
         }
-        if has(|device| *device == StripDevice::Instrument) {
+        let instrument = has(|device| *device == StripDevice::Instrument);
+        if instrument {
             self.drum_ui = DrumRackUi::default();
-            self.soundfont_rebuild_pending = true;
         }
+        // One rebuild is enough, whatever was removed.
         if plugin {
             self.restart_for_edit();
+        } else if instrument {
+            self.soundfont_rebuild_pending = true;
         } else {
             self.fx_rebuild_pending = true;
         }
@@ -251,7 +280,7 @@ impl Studio {
             EditFocus::Channel => (
                 "delete channel…",
                 "remove the selected channel. rusty asks first.",
-                !self.selected_channels().is_empty(),
+                !self.selected_channels(ctx).is_empty(),
             ),
         }
     }
@@ -266,7 +295,10 @@ impl Studio {
                 let (owner, devices) = self.selected_devices(ctx);
                 self.remove_devices(owner, &devices);
             }
-            EditFocus::Channel => self.ask_to_remove_channels(),
+            EditFocus::Channel => {
+                let channels = self.selected_channels(ctx);
+                self.ask_to_remove_channels(channels);
+            }
             EditFocus::Automation => self.delete_selected_automation_points(),
             EditFocus::Clips if self.midi_detail_owns_edits() => {
                 if let Some(clip) = self.piano_editable_clip() {
@@ -279,12 +311,39 @@ impl Studio {
         }
     }
 
+    /// The Delete key while a widget has the keyboard, such as the grip of the
+    /// selected device. Only a text field keeps the key for itself.
+    pub(super) fn delete_device_key(&mut self, ctx: &egui::Context) {
+        let focused = ctx.memory(|memory| memory.focused());
+        let typing = |id| egui::text_edit::TextEditState::load(ctx, id).is_some();
+        if focused.is_some_and(|id| !typing(id))
+            && matches!(self.edit_focus, EditFocus::Device { .. })
+        {
+            self.delete_edit_selection(ctx);
+        }
+    }
+
+    /// Pointing at an Arrangement row shows its channel below. That is not a
+    /// choice, so remember what was chosen before it.
+    pub(super) fn note_hovered_channel(&self, ctx: &egui::Context, track: u64) {
+        let chosen = self.selected_channels(ctx);
+        ctx.data_mut(|data| data.insert_temp(hovered_channel_id(), (track, chosen)));
+    }
+
     /// The channels that Delete would remove, in track order. Never the master.
-    pub(super) fn selected_channels(&self) -> Vec<u64> {
+    pub(super) fn selected_channels(&self, ctx: &egui::Context) -> Vec<u64> {
         let Some(selected) = self.selected_track.filter(|_| !self.master_selected()) else {
             return Vec::new();
         };
         let several = self.selected_tracks.contains(&selected);
+        let hovered = ctx.data(|data| data.get_temp::<(u64, Vec<u64>)>(hovered_channel_id()));
+        if !several
+            && let Some((track, mut chosen)) = hovered
+            && track == selected
+        {
+            chosen.retain(|id| self.project.tracks.iter().any(|track| track.id == *id));
+            return chosen;
+        }
         self.project
             .tracks
             .iter()
@@ -294,15 +353,29 @@ impl Studio {
     }
 
     /// A channel takes its clips along, so Rusty asks first.
-    fn ask_to_remove_channels(&mut self) {
-        let channels = self.selected_channels();
-        if channels.is_empty() {
-            return;
+    pub(super) fn ask_to_remove_channels(&mut self, channels: Vec<u64>) {
+        if self.channels_can_go() {
+            self.track_delete = channels;
         }
-        if self.audio_take_active() {
-            self.error = Some("finish the take before removing channels.".into());
-            return;
-        }
-        self.track_delete = channels;
     }
+
+    /// A take needs its channel until it has ended. Says so when there is one.
+    pub(super) fn channels_can_go(&mut self) -> bool {
+        let taking = self.mastering_capture_active();
+        if taking {
+            self.error = Some("finish the take before removing channels.".into());
+        }
+        !taking
+    }
+
+    /// Show a finished take. Delete then acts on its clip, not on the channel
+    /// that was selected before the recording.
+    pub(super) fn show_recorded_clip(&mut self) {
+        self.detail = Detail::Clip;
+        self.edit_focus = EditFocus::Clips;
+    }
+}
+
+fn hovered_channel_id() -> egui::Id {
+    egui::Id::new("hovered_channel")
 }

@@ -451,8 +451,17 @@ impl Studio {
         {
             return;
         }
-        let selection = RackCardSelection::read(ctx, track_id);
-        match self.project.group_effects(track_id, &selection.devices) {
+        // What is orange, which can be newer than the last range.
+        let devices: Vec<_> = self
+            .selected_devices(ctx)
+            .1
+            .into_iter()
+            .filter_map(|device| match device {
+                StripDevice::Insert(insert) => Some(insert),
+                _ => None,
+            })
+            .collect();
+        match self.project.group_effects(track_id, &devices) {
             Ok(_) => {
                 RackCardSelection::default().write(ctx, track_id);
                 self.dirty = true;

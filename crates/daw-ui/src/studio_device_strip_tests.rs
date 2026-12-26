@@ -816,3 +816,172 @@ fn a_mixer_strip_is_selected_by_a_click_anywhere_on_it() {
     strip.key(egui::Key::Delete);
     assert_eq!(strip.studio.track_delete, [8]);
 }
+
+/// The grip takes the keyboard for its arrow keys, and Delete must still work.
+#[test]
+fn delete_works_after_the_grip_selected_the_device_but_not_in_a_text_field() {
+    let kinds = [BuiltinEffectKind::Eq3, BuiltinEffectKind::Compressor];
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&kinds));
+    let frame = boxes(&strip.frame(vec![]))[2];
+    let zoom = frame.height() / DEVICE_HEIGHT;
+    strip.click(frame.left_top() + Vec2::new(17.0, 17.0) * zoom);
+    assert!(
+        strip.ctx.wants_keyboard_input(),
+        "the grip has the keyboard"
+    );
+    assert_eq!(orange(&strip.frame(vec![])), [false, false, true]);
+    strip.key(egui::Key::Delete);
+    assert_eq!(strip.effects().len(), 1);
+
+    let frame = boxes(&strip.frame(vec![]))[1];
+    strip.pick(frame);
+    let picked = strip.studio.edit_focus;
+    let mut words = String::from("name");
+    let id = egui::Id::new("a text field");
+    for events in [
+        vec![],
+        vec![Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    ] {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = strip.ctx.run(input, |ctx| {
+            strip.studio.editor_shortcuts(ctx);
+            egui::Area::new(id.with("area")).show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut words).id(id));
+            });
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        });
+    }
+    assert_eq!(strip.studio.edit_focus, picked);
+    assert_eq!(strip.effects().len(), 1, "typing keeps its own key");
+}
+
+/// The track's own instrument stays behind a plug-in instrument, without a
+/// box unless it is asked for. Delete must not reach it there.
+#[test]
+fn delete_cannot_reach_an_instrument_behind_a_plugin() {
+    let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {
+        track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
+    });
+    let frame = boxes(&strip.frame(vec![]))[0];
+    strip.pick(frame);
+    let rack = strip.studio.edit_focus;
+    strip.studio.project.tracks[0]
+        .live_inserts
+        .push(ClapLiveInsert {
+            uid: 42,
+            bundle: "/nowhere/Synth.clap".into(),
+            class_id: String::new(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        });
+    // The plug-in that was just added is selected instead.
+    assert_eq!(orange(&strip.frame(vec![])), [true]);
+    let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
+    assert_eq!(strip.studio.selected_devices(&strip.ctx).1, [plugin]);
+    // Even if the hidden rack were still in focus, it is out of reach.
+    strip.studio.edit_focus = rack;
+    strip.key(egui::Key::Delete);
+    let track = &strip.studio.project.tracks[0];
+    assert!(track.instrument.is_some() && track.live_inserts.len() == 1);
+    // With its box open it is shown, and can go.
+    let open = egui::Id::new(("channel_native_fallback", 7_u64));
+    strip.ctx.data_mut(|data| data.insert_temp(open, true));
+    assert_eq!(orange(&strip.frame(vec![])), [false, true]);
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project.tracks[0].instrument.is_none());
+}
+
+#[test]
+fn group_takes_the_device_that_was_just_added() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[BuiltinEffectKind::Eq3]));
+    let frame = boxes(&strip.frame(vec![]))[1];
+    strip.pick(frame);
+    let delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+    let added = StripDevice::Insert(TrackEffectRef::Builtin(delay.uid));
+    strip.studio.project.tracks[0].effects.push(delay);
+    strip.frame(vec![]);
+    assert_eq!(strip.studio.selected_devices(&strip.ctx).1, [added]);
+    let ctx = strip.ctx.clone();
+    strip.studio.group_selected_native_devices(&ctx, 7);
+    let track = &strip.studio.project.tracks[0];
+    assert_eq!(track.racks.len(), 1);
+    let kinds: Vec<_> = track.effects.iter().map(|effect| effect.kind).collect();
+    assert_eq!(kinds, [BuiltinEffectKind::Eq3], "the other one stays out");
+}
+
+/// A take belongs to its channel, so the channel stays until it has ended,
+/// whichever way it is asked to go.
+#[test]
+fn a_channel_stays_while_a_take_runs_on_it() {
+    let mut strip = Strip::new(TrackKind::Midi, 420.0, |_| {});
+    let take = || MidiTake::new(7, 0, 48_000, daw_core::TempoMap::default());
+    let before = strip.studio.project.clone();
+    strip.studio.midi_take = Some(take());
+    strip.studio.apply_track_action(TrackAction::Remove(7));
+    assert!(
+        strip.studio.track_delete.is_empty(),
+        "the menu asks nothing"
+    );
+    assert!(strip.studio.error.take().unwrap().contains("take"));
+
+    strip.studio.midi_take = None;
+    strip.studio.apply_track_action(TrackAction::Remove(7));
+    assert_eq!(strip.studio.track_delete, [7]);
+    strip.studio.midi_take = Some(take());
+    strip.key(egui::Key::Enter);
+    assert!(strip.studio.project == before, "a take started meanwhile");
+    assert!(strip.studio.error.take().unwrap().contains("take"));
+}
+
+/// Pointing at another Arrangement row shows its channel, but Delete still
+/// means the channels that were clicked.
+#[test]
+fn delete_means_the_clicked_channels_after_the_pointer_crossed_another() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    for id in [8, 9] {
+        let track = Track::new(id, "Other", TrackKind::Audio);
+        strip.studio.project.tracks.push(track);
+    }
+    let ctx = strip.ctx.clone();
+    strip.studio.click_track_header(7, false);
+    strip.studio.click_track_header(8, true);
+    strip.studio.select_hovered_arrangement_track(&ctx, 9);
+    assert_eq!(strip.studio.selected_track, Some(9));
+    assert_eq!(strip.studio.selected_channels(&ctx), [7, 8]);
+    strip.studio.select_hovered_arrangement_track(&ctx, 8);
+    strip.studio.select_hovered_arrangement_track(&ctx, 9);
+    assert_eq!(strip.studio.selected_channels(&ctx), [7, 8]);
+    // A click on the row under the pointer is a choice.
+    strip.studio.click_track_header(9, false);
+    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
+    // So is opening the panel that shows it.
+    strip.studio.select_hovered_arrangement_track(&ctx, 7);
+    strip.studio.detail = Detail::Clip;
+    strip.studio.select_detail_tab(Detail::Mixer, false);
+    assert_eq!(strip.studio.selected_channels(&ctx), [7]);
+}
+
+#[test]
+fn channel_keys_leave_other_channels_alone_while_a_master_effect_is_selected() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    strip.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Eq3)];
+    strip.studio.select_master();
+    let frame = boxes(&strip.frame(vec![]))[1];
+    strip.pick(frame);
+    let before = strip.studio.project.clone();
+    strip.studio.edit_shortcut(true, false, false, false);
+    strip.studio.edit_shortcut(false, false, false, true);
+    assert!(strip.studio.project == before);
+    assert!(strip.studio.channel_clipboard.is_none());
+}

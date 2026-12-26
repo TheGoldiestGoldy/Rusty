@@ -367,16 +367,17 @@ impl Studio {
             }
             TrackAction::MoveToGroup(id, group) => self.assign_group(id, Some(group)),
             TrackAction::Ungroup(id) => self.assign_group(id, None),
-            TrackAction::Remove(id) => self.track_delete = vec![id],
+            TrackAction::Remove(id) => self.ask_to_remove_channels(vec![id]),
         }
     }
 
     /// Remove channels in one undo step.
     pub(super) fn remove_tracks(&mut self, ids: &[u64]) {
-        if self.audio_take_present() {
-            self.error = Some("finish the current wav take before deleting tracks; otherwise its destination could disappear.".into());
+        // A take can have started while the question was open.
+        if !self.channels_can_go() {
             return;
         }
+        self.keep_plugin_sound(ids);
         let before = self.project.tracks.len();
         for &id in ids {
             self.remove_track(id);
@@ -682,7 +683,11 @@ impl Studio {
         let mut clip_reset = None;
         let mut action = None;
         let groups = group_menu_entries(&self.project);
-        let selected = self.selected_track;
+        let shown = if self.edit_focus == EditFocus::Channel {
+            self.selected_channels(ui.ctx())
+        } else {
+            self.selected_track.into_iter().collect()
+        };
         let can_paste = self.channel_clipboard.is_some();
         let mut open_channel = None;
         let input_meter = self.visible_input_meter();
@@ -772,8 +777,8 @@ impl Studio {
                             if ui.response().clicked() { select = Some(id); }
                             ui.style_mut().interaction.selectable_labels = false;
                             egui::Frame::new()
-                            .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
-                            .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
+                            .fill(if shown.contains(&id) { EG_EMBER_LO } else { EG_CARBON })
+                            .stroke(Stroke::new(1.0_f32, if shown.contains(&id) {
                                 EG_EMBER
                             } else { EG_LINE }))
                             .corner_radius(3)
@@ -789,7 +794,7 @@ impl Studio {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(egui::RichText::new(format!("{:02}", index + 1))
                                             .font(eg_mono(10.0))
-                                            .color(if selected == Some(id) { EG_EMBER } else { EG_ASH }));
+                                            .color(if shown.contains(&id) { EG_EMBER } else { EG_ASH }));
                                         ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
                                             else if is_return { "RETURN" }
                                             else if kind == TrackKind::Midi { "INSTRUMENT" }
@@ -803,7 +808,7 @@ impl Studio {
                                     } else { label.clone() };
                                     let name = ui.add_sized([115.0, 28.0],
                                         egui::Button::new(egui::RichText::new(short)
-                                            .font(eg_ui(11.5)).color(if selected == Some(id) {
+                                            .font(eg_ui(11.5)).color(if shown.contains(&id) {
                                                 EG_EMBER
                                             } else { EG_BONE }))
                                             .fill(EG_CARBON)).help("CHANNEL", format!(

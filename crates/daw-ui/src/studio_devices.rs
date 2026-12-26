@@ -1314,7 +1314,8 @@ impl Studio {
                 .flatten()
                 .map(|effect| TrackEffectRef::Builtin(effect.uid))
                 .collect();
-            self.select_device(ui.ctx(), id, device, &order);
+            let range = ui.input(|input| input.modifiers.shift);
+            self.select_device(ui.ctx(), id, device, &order, range);
         }
         if let Some(device) = removed {
             self.remove_devices(id, &[device]);

@@ -176,7 +176,7 @@ impl Studio {
         }
     }
 
-    fn mastering_capture_active(&self) -> bool {
+    pub(super) fn mastering_capture_active(&self) -> bool {
         self.audio_take_present()
             || self.midi_take_present()
             || self.session_performance.is_some()
@@ -1567,7 +1567,10 @@ impl Studio {
         ) {
             return;
         }
-        if self.mastering.pending.is_some() || self.mastering.variation_name.is_some() {
+        if self.mastering.pending.is_some()
+            || self.mastering.variation_name.is_some()
+            || !self.track_delete.is_empty()
+        {
             return;
         }
         if ctx.wants_keyboard_input()

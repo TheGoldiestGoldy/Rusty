@@ -24,6 +24,12 @@ Decisions:
 - After Delete nothing else is selected. A held key can't clear the whole chain, and undo selects the device again.
 - The input, the master fader and the default sine have no X and can't be selected.
 - A knob or key keeps the selection where it is.
+- A device in a channel that isn't shown, or without a box, is out of reach of the Delete key.
+- Pointing at an Arrangement row shows its channel, but Delete keeps to the channels that were clicked.
+
+The independent review found that Delete did nothing after a click on a grip, that a channel could go during a MIDI take, that an instrument behind a plug-in could be removed unseen, that undo lost a sound set in a plug-in's own window, and that Delete meant the channel after a recording. All are fixed, each with a test that fails without its fix or an assertion in an existing test.
+
+Rubric for the changed header, scored by the author: colour wiring 2, live readout 2, one-frame response 2, four controls n/a, metaphor n/a, navigation 2, idle life n/a, no fuzz 2, palette 2, type and copy 2, performance 2 (nothing repaints at rest), delight 0. Total 16 of 18.
 
 ## 2. Current state and real screenshots
 
@@ -37,17 +43,18 @@ I looked at the running debug app in an isolated display with test projects: dru
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 3,353 passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | @TESTS@ passed, 0 failed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | Passed |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | Passed |
 | Every device | `every_device_goes_with_its_x_or_the_delete_key_and_comes_back_with_undo` | The X and the key remove every instrument, MIDI effect, effect, plug-in and rack. Undo restores the same project. No key or label is under an X. |
 | Safety | `delete_leaves_devices_alone_when_they_are_locked_hidden_or_not_in_focus` | A recording, another channel, the mixer and an automation focus all keep the device |
 | Channels | `delete_asks_before_it_removes_the_selected_channels` | Nothing goes unasked, and undo restores the clips |
+| Plug-in sound | `undo_brings_a_removed_plugin_back_with_its_latest_sound` | A running test plug-in comes back with the value set in its window, for a removed device and a removed channel |
 | Audio output | none | Not tested |
 
 ## 4. Known issues and limitations
 
-- Real plug-ins were not removed while they played. The tests use a plug-in that isn't installed.
+- Real plug-ins were not removed while they played. The tests use Rusty's own test plug-in.
 - Automation of a removed device stays in the project, as before, so that undo finds it.
 
 ## 5. What remains: next priorities
