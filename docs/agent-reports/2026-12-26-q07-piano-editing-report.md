@@ -34,7 +34,7 @@ Design notes: no new colour or type. The edge line uses the existing hover accen
 | Rust tests | `python3 scripts/test-local.py` | 3362 passed, 0 failed before the review fixes; CI covers the final commit |
 | Realtime | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 1 ignored before the review fixes, which do not touch the engine |
 | Scripts, layout, licences | `unittest`, `check-source-layout.py`, `check-license-compliance.py` | Passed (85 script tests); layout passed again after the fixes |
-| New tests | `studio_piano_gestures_tests.rs`: 22 for the brief, 4 for the review findings | See the pull request |
+| New tests | `studio_piano_gestures_tests.rs`: 23 for the brief, 4 for the review findings | Run by the pull request's `check` job. Not run on this computer after the review fixes: another agent's session held the shared build lock |
 | App launch/UI | Debug build before the review fixes, demo song, private hidden screen without sound devices | Edge line and help on hover; one click adds nothing; double-click adds one note; right-end drag and undo; box select then Shift+Right and a left-end drag change four notes; Alt+Space+Right lengthens without playing; Alt+wheel keeps the row under the pointer; Space alone plays |
 | Audio output | not applicable | Not tested |
 
@@ -54,7 +54,7 @@ P2: UX19-05 and UX20-06 take the handoff below.
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `claude/q07-note-editing`, based on `main` `add7672`
+- Branch and HEAD: `claude/q07-note-editing`, based on `main` `058508d`
 - Committed: see the pull request. Pushed: see the pull request.
 - Changed/untracked files: `crates/daw-ui/src/studio.rs`, `studio_editing.rs`, `studio_piano.rs`, `studio_piano_tools.rs`, `studio_piano_tool_tests.rs`, `studio_piano_gestures.rs` (new), `studio_piano_gestures_tests.rs` (new), `CHANGELOG.md`, four docs
 - New artifacts/screenshots: none
