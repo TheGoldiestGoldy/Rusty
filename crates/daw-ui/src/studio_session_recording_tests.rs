@@ -673,6 +673,47 @@ fn session_record_follow_again_at_the_exclusive_end_keeps_the_take() {
 }
 
 #[test]
+fn delete_after_session_recording_targets_the_clip_not_the_previous_piano_editor() {
+    for overdub in [false, true] {
+        for keyboard_focus in [false, true] {
+            let mut studio = slot_studio(TrackKind::Midi);
+            let mut slot = destination(None);
+            if overdub {
+                studio.session_append_midi(slot.track, slot.scene);
+                slot.overdub = studio.selected_clip;
+            }
+            studio.piano_note_owned = !keyboard_focus;
+            studio.piano_keyboard_focus = keyboard_focus;
+            studio.finish_session_midi_take(slot, MidiClip::default(), PPQ, 0);
+            assert!(
+                studio.project.tracks[0]
+                    .session_slots
+                    .contains_key(&slot.scene)
+            );
+
+            let ctx = eg_test_context();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| studio.editor_shortcuts(ctx));
+            assert!(
+                !studio.project.tracks[0]
+                    .session_slots
+                    .contains_key(&slot.scene),
+                "Delete removes the recorded clip: overdub={overdub}, keyboard_focus={keyboard_focus}"
+            );
+        }
+    }
+}
+
+#[test]
 fn session_record_publishes_without_a_live_rebuild_and_rejects_stale_launch() {
     let mut studio = slot_studio(TrackKind::Midi);
     studio.playing = true;

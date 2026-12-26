@@ -381,6 +381,8 @@ impl Studio {
     pub(super) fn show_recorded_clip(&mut self) {
         self.detail = Detail::Clip;
         self.edit_focus = EditFocus::Clips;
+        self.piano_note_owned = false;
+        self.piano_keyboard_focus = false;
     }
 }
 
