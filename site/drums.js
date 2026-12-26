@@ -546,7 +546,7 @@
     const clear = halfFillMatches(voice, offset);
     // Keep hits on a finer grid and hits beyond the current bar.
     for (let s = 0; s < steps; s++) pattern[voice][s * stride] = !clear && s % 2 === offset;
-    stepEls[voice].forEach((_, s) => renderStep(voice, s));
+    stepEls[voice]?.forEach((_, s) => renderStep(voice, s));
     renderHalfFill(voice);
     if (!clear && !playing && !starting) audition(voice);
     else selectPad(voice);
