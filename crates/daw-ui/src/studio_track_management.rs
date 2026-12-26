@@ -367,15 +367,38 @@ impl Studio {
             }
             TrackAction::MoveToGroup(id, group) => self.assign_group(id, Some(group)),
             TrackAction::Ungroup(id) => self.assign_group(id, None),
-            TrackAction::Remove(id) => self.track_delete = Some(id),
+            TrackAction::Remove(id) => self.track_delete = vec![id],
         }
     }
 
-    pub(super) fn remove_track_confirmed(&mut self, id: u64) {
+    /// Remove channels in one undo step.
+    pub(super) fn remove_tracks(&mut self, ids: &[u64]) {
         if self.audio_take_present() {
             self.error = Some("finish the current wav take before deleting tracks; otherwise its destination could disappear.".into());
             return;
         }
+        let before = self.project.tracks.len();
+        for &id in ids {
+            self.remove_track(id);
+        }
+        if self.project.tracks.len() == before {
+            return;
+        }
+        self.selected_tracks.retain(|id| !ids.contains(id));
+        self.selected_track = self.project.tracks.first().map(|t| t.id);
+        self.selected_clip = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .next()
+            .map(|clip| clip.id);
+        self.piano_selected = None;
+        self.dirty = true;
+        self.restart_for_edit();
+    }
+
+    fn remove_track(&mut self, id: u64) {
         let Some(index) = self.project.tracks.iter().position(|t| t.id == id) else {
             return;
         };
@@ -405,66 +428,71 @@ impl Studio {
                 .retain(|lane| lane.target != AutomationTarget::Send { return_id: id });
         }
         self.session_active.remove(&id);
-        self.selected_track = self.project.tracks.first().map(|t| t.id);
-        self.selected_clip = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .next()
-            .map(|clip| clip.id);
-        self.piano_selected = None;
-        self.dirty = true;
-        self.restart_for_edit();
     }
 
     pub(super) fn draw_delete_window(&mut self, ctx: &egui::Context) {
         // Drawn here so every track prompt shares one call per frame.
         self.draw_audio_input_prompt(ctx);
-        let Some(id) = self.track_delete else { return };
-        let Some(track) = self.project.tracks.iter().find(|t| t.id == id) else {
-            self.track_delete = None;
-            return;
+        let tracks = &self.project.tracks;
+        self.track_delete
+            .retain(|id| tracks.iter().any(|track| track.id == *id));
+        let asked: Vec<_> = tracks
+            .iter()
+            .filter(|track| self.track_delete.contains(&track.id))
+            .collect();
+        let Some(first) = asked.first() else { return };
+        let question = if asked.len() == 1 {
+            format!("remove ‘{}’?", first.name)
+        } else {
+            let names: Vec<_> = asked.iter().map(|track| track.name.as_str()).collect();
+            format!("remove {} channels? {}", asked.len(), names.join(", "))
         };
-        let is_group = track.kind == TrackKind::Group;
-        let is_return = track.kind == TrackKind::Return;
-        let name = track.name.clone();
+        let warning = match first.kind {
+            TrackKind::Group if asked.len() == 1 => {
+                "its channels will feed this group’s current output directly."
+            }
+            TrackKind::Return if asked.len() == 1 => {
+                "every send to this return is removed too. undo brings both back."
+            }
+            _ => "clips, devices and automation go too. undo brings everything back.",
+        };
         let mut confirmed = false;
         let mut cancelled = false;
         eg_window("confirm track removal")
             .id(egui::Id::new("slate_delete_track"))
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!("remove ‘{name}’?"));
-                if is_group {
-                    ui.weak("its channels will feed this group’s current output directly.");
-                } else if is_return {
-                    ui.weak("every send to this return is removed too. undo brings both back.");
-                } else {
-                    ui.colored_label(
-                        ACCENT_BRIGHT,
-                        "this deletes the track and its clips. undo is not yet available.",
-                    );
-                }
+                ui.set_max_width(420.0);
+                ui.label(question);
+                ui.weak(warning);
                 ui.horizontal(|ui| {
-                    if ui.button("remove").clicked() {
+                    if ui
+                        .add(egui::Button::new("remove").shortcut_text("enter"))
+                        .clicked()
+                    {
                         confirmed = true;
                     }
-                    if ui.button("cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("cancel").shortcut_text("esc"))
+                        .clicked()
+                    {
                         cancelled = true;
                     }
                 });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancelled = true;
-                }
+                let typing = ui.ctx().wants_keyboard_input();
+                ui.input_mut(|input| {
+                    confirmed |=
+                        !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    cancelled |= input.key_pressed(egui::Key::Escape);
+                });
             });
-        if cancelled {
-            self.track_delete = None;
-        }
-        if confirmed {
-            self.track_delete = None;
-            self.remove_track_confirmed(id);
+        if cancelled || confirmed {
+            let ids = std::mem::take(&mut self.track_delete);
+            if !cancelled {
+                self.remove_tracks(&ids);
+            }
         }
     }
 
@@ -738,7 +766,12 @@ impl Studio {
                         let meter = meter_state.track(id);
                         let rms = meter_state.rms(id);
                         let clipped = meter_state.clipped(id);
-                        let strip = egui::Frame::new()
+                        let look = egui::UiBuilder::new().sense(Sense::CLICK);
+                        let strip = ui.scope_builder(look, |ui| {
+                            // A click beside the controls selects the channel.
+                            if ui.response().clicked() { select = Some(id); }
+                            ui.style_mut().interaction.selectable_labels = false;
+                            egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
                                 EG_EMBER
@@ -928,7 +961,8 @@ impl Studio {
                                         });
                                     });
                                 });
-                            }).response.rect;
+                            }).response.rect
+                        }).inner;
                         if strip_size.is_none() {
                             ui.ctx().data_mut(|data| data.insert_temp(overhead_id, strip.size().y - fader_height));
                         }
@@ -1061,6 +1095,7 @@ impl Studio {
         }
         if let Some(id) = select {
             self.selected_track = Some(id);
+            self.selected_tracks = vec![id];
             self.master_focus = None;
             self.edit_focus = EditFocus::Channel;
         }

@@ -471,7 +471,7 @@ fn group_adds_follow_the_same_rule_and_land_in_the_group() {
     );
 
     studio.apply_track_action(TrackAction::AddAudioToGroup(group));
-    studio.remove_track_confirmed(group);
+    studio.remove_tracks(&[group]);
     studio.advance_audio_add();
     assert!(
         studio.pending_audio_add.is_none(),

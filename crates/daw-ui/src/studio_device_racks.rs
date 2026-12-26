@@ -488,7 +488,7 @@ impl Studio {
         let mut automate = None;
         let mut learn = None;
         let mut structural = None;
-        device_header(ui, rack.kind == RackKind::Audio, |ui| {
+        device_header(ui, rack.kind == RackKind::Audio, true, |ui| {
             let title = if rack.kind == RackKind::Instrument {
                 "instrument rack"
             } else {

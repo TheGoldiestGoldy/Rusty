@@ -1144,16 +1144,7 @@ impl Studio {
                             .clicked() { action = Some("split_clip"); ui.close(); }
                         let note_target = self.piano_editable_clip().is_some();
                         let has_notes = note_target && !self.piano_selection.is_empty();
-                        let (label, help, enabled) = match self.edit_focus {
-                            EditFocus::Clips if self.midi_detail_owns_edits() =>
-                                ("delete notes", "delete only the selected notes.", has_notes),
-                            EditFocus::Clips =>
-                                ("delete clips", "delete the selected clips.", self.selected_clip.is_some()),
-                            EditFocus::Automation =>
-                                ("delete points", "delete the selected automation points.", !self.automation_selected.is_empty()),
-                            EditFocus::Channel =>
-                                ("delete", "select notes, clips or automation points first.", false),
-                        };
+                        let (label, help, enabled) = self.delete_target(ctx, has_notes);
                         if ui.add_enabled(enabled && !self.settings.open && !self.show_devices
                                 && self.piano_tool_dialog.is_none(),
                             egui::Button::new(label).shortcut_text("del"))
@@ -1290,7 +1281,11 @@ impl Studio {
                 ));
             }
         }
-        self.menu_action(action);
+        if action == Some("delete_selection") {
+            self.delete_edit_selection(ctx);
+        } else {
+            self.menu_action(action);
+        }
         if canceled_wheel {
             self.status.push_str(" • tempo scroll preview canceled");
         }
@@ -1350,7 +1345,6 @@ impl Studio {
             Some("paste_clip") => self.paste_clip(),
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
-            Some("delete_selection") => self.delete_edit_selection(),
             Some("copy_notes") => {
                 self.piano_keyboard_focus = true;
                 self.piano_note_owned = true;

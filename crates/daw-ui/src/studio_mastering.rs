@@ -1044,7 +1044,7 @@ impl Studio {
         let mut action = None;
         let mut edits: Vec<(usize, f32)> = Vec::new();
         ui.push_id(("mastering-recipe-panel", def.name), |ui| {
-                device_header(ui, false, |ui| {
+                device_header(ui, false, false, |ui| {
                     let kind = if target.is_master() { "MASTER" } else { "BUS" };
                     let title = format!("{kind} CHAIN · {}", def.name.to_uppercase());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

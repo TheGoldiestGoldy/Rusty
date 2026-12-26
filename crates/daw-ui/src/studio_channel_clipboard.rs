@@ -18,8 +18,17 @@ pub(super) enum EditFocus {
     Clips,
     /// A channel header (or its menu) was used last: they edit the channel.
     Channel,
+    /// A device in the CHANNEL strip was selected last: Delete removes it, and
+    /// the other shortcuts edit its channel.
+    Device { owner: u64, device: StripDevice },
     /// An automation lane was used last: they edit its selected points.
     Automation,
+}
+
+impl EditFocus {
+    pub(super) fn is_device_of(self, channel: u64) -> bool {
+        matches!(self, Self::Device { owner, .. } if owner == channel)
+    }
 }
 
 /// A copied channel. Group buses copy as an empty bus (no member tracks).
@@ -81,25 +90,6 @@ pub(super) fn channel_clipboard_menu(
 }
 
 impl Studio {
-    /// Edit → Delete and the Delete key must never disagree about the target.
-    pub(super) fn delete_edit_selection(&mut self) {
-        if self.settings.open || self.show_devices || self.piano_tool_dialog.is_some() {
-            return;
-        }
-        match self.edit_focus {
-            EditFocus::Channel => {}
-            EditFocus::Automation => self.delete_selected_automation_points(),
-            EditFocus::Clips if self.midi_detail_owns_edits() => {
-                if let Some(clip) = self.piano_editable_clip() {
-                    let roll = self.piano_roll(clip);
-                    self.sync_piano_selection(&roll);
-                    self.apply_piano_edit(&roll, PianoEdit::Delete(self.piano_selection.clone()));
-                }
-            }
-            EditFocus::Clips => self.delete_selected_clip(),
-        }
-    }
-
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
     /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
     pub(super) fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
@@ -117,7 +107,10 @@ impl Studio {
             }
             return;
         }
-        if self.edit_focus == EditFocus::Channel {
+        if matches!(
+            self.edit_focus,
+            EditFocus::Channel | EditFocus::Device { .. }
+        ) {
             let Some(id) = self
                 .selected_track
                 .filter(|id| self.project.tracks.iter().any(|track| track.id == *id))

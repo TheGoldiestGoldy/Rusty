@@ -877,7 +877,7 @@ impl Studio {
             return false;
         }
         if delete {
-            self.delete_edit_selection();
+            self.delete_edit_selection(ctx);
             return true;
         }
         let Some(clip) = self.piano_editable_clip() else {

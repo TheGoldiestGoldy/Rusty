@@ -48,6 +48,7 @@ The current project format now persists track mute and solo settings but does no
 ## Shortcuts
 
 - Space: Play/Stop (unless editing text)
+- Delete or Backspace: remove what is selected. That can be clips, notes, automation points, the orange device in **Channel**, or a channel, after a question.
 - F1 or Ctrl+/: search Settings, hover explanations, manual excerpts and shortcuts. Press Enter when the top result is a setting to jump to it.
 - Tab: Arrangement/Session overview (unless editing text)
 - Shift+Tab: Clip/Device detail (unless editing text)
@@ -79,7 +80,7 @@ Run `./scripts/start-ux-review.sh` or use the **Rustie UX Review** GNOME app ent
 
 ## Track management / mixer: UX Round 2
 
-Right-click a track name in Arrangement or Session. Create a new MIDI or empty audio track, rename a track, group it into a new bus, move another track into that bus, or remove a group without deleting children. A right-click on an audio track offers importing a clip into that track. Deleting a track now requires confirmation because graphical undo is not implemented. The **Mixer** lower-editor tab offers VOL, PAN, M and S for individual and group channels, with a real master peak meter, and appears automatically when switching to Session. Use `docs/UX_REVIEW_ROUND2.md` to assess scrolling/drift and mixing.
+Right-click a track name in Arrangement or Session. Create a new MIDI or empty audio track, rename a track, group it into a new bus, move another track into that bus, or remove a group without deleting children. A right-click on an audio track offers importing a clip into that track. Removing a track asks first, because its clips go too. Undo restores everything. The **Mixer** lower-editor tab offers VOL, PAN, M and S for individual and group channels, with a real master peak meter, and appears automatically when switching to Session. Use `docs/UX_REVIEW_ROUND2.md` to assess scrolling/drift and mixing.
 
 
 ## UX review Round 3

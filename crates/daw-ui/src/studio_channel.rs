@@ -86,7 +86,6 @@ pub(super) struct ChannelEffectDrag {
 #[derive(Clone, Default)]
 pub(super) struct ChannelStrip {
     pub(super) effects: Vec<TrackEffectRef>,
-    pub(super) selected: Option<TrackEffectRef>,
     pub(super) reveal: Option<TrackEffectRef>,
     offset: f32,
     max_offset: f32,
@@ -121,7 +120,8 @@ fn instrument_box_width(bank: &str) -> f32 {
                 1040.0
             }
         }
-        _ => 620.0,
+        // The same, without automation.
+        _ => 660.0,
     }
 }
 
@@ -204,12 +204,16 @@ impl Studio {
     }
 
     fn can_group_devices(&self, ctx: &egui::Context, track_id: u64) -> bool {
+        let (_, devices) = self.selected_devices(ctx);
         self.project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
             .is_some_and(track_accepts_native_rack_groups)
-            && !RackCardSelection::read(ctx, track_id).devices.is_empty()
+            && !devices.is_empty()
+            && devices
+                .iter()
+                .all(|device| matches!(device, StripDevice::Insert(TrackEffectRef::Builtin(_))))
             && !self.audio_take_present()
             && !self.midi_take_present()
     }
@@ -292,7 +296,10 @@ impl Studio {
             .map(|track| {
                 let cards = channel_cards(track)
                     .into_iter()
-                    .map(|card| (card, card.effect(track), card.width(track)))
+                    .map(|card| {
+                        let device = StripDevice::of(card, track);
+                        (card, card.effect(track), device, card.width(track))
+                    })
                     .collect::<Vec<_>>();
                 (
                     track.id,
@@ -340,7 +347,7 @@ impl Studio {
         let strip_id = ChannelStrip::id(track_id);
         let ctx = ui.ctx().clone();
         let saved_strip = ctx.data(|data| data.get_temp::<ChannelStrip>(strip_id));
-        let effects: Vec<_> = cards.iter().filter_map(|(_, effect, _)| *effect).collect();
+        let effects: Vec<_> = cards.iter().filter_map(|(_, effect, ..)| *effect).collect();
         let reveal = saved_strip.as_ref().and_then(|old| {
             old.reveal.or_else(|| {
                 effects
@@ -351,10 +358,21 @@ impl Studio {
         });
         let mut strip = saved_strip.unwrap_or_default();
         strip.reveal = None;
-        strip.selected = reveal
-            .or(strip.selected)
-            .filter(|effect| effects.contains(effect));
         strip.effects = effects;
+        // A device that was just added is selected, unless clips or automation
+        // points have the Delete key.
+        if let Some(effect) = reveal
+            && (self.edit_focus == EditFocus::Channel || self.edit_focus.is_device_of(track_id))
+        {
+            self.edit_focus = EditFocus::Device {
+                owner: track_id,
+                device: StripDevice::Insert(effect),
+            };
+        }
+        let (_, selected) = self.selected_devices(&ctx);
+        let lock = self.device_lock(track_id);
+        let mut picked = None;
+        let mut removed = None;
         let scroll_by = std::mem::take(&mut strip.scroll_by);
         let offset = strip.offset;
         let recipe = RecipeTarget::Track(track_id);
@@ -382,11 +400,13 @@ impl Studio {
                     ui.horizontal_top(|ui| {
                         if show_recipe {
                             let size = Vec2::new(RECIPE_BOX_WIDTH, height);
-                            device_box(ui, "recipe", size, false, |ui| {
+                            device_box(ui, "recipe", size, None, |ui| {
                                 self.mastering_recipe_panel(ui, recipe);
                             });
                         }
-                        for (position, (card, effect, width)) in cards.into_iter().enumerate() {
+                        for (position, (card, effect, device, width)) in
+                            cards.into_iter().enumerate()
+                        {
                             if effect.is_none() && position > 0 {
                                 signal_arrow(ui, height, "→");
                             }
@@ -402,10 +422,10 @@ impl Studio {
                                     move_effect = Some((source, effect));
                                 }
                             }
-                            let chosen = effect.is_some() && strip.selected == effect;
+                            let chosen = device.map(|device| selected.contains(&device));
                             let key = ("card", effect, effect.is_none().then_some(card));
                             let size = Vec2::new(width, height);
-                            let (rect, ()) = device_box(ui, key, size, chosen, |ui| match card {
+                            let (frame, ()) = device_box(ui, key, size, chosen, |ui| match card {
                                 ChannelCard::Instrument if kind == TrackKind::Midi => {
                                     self.instrument_header(
                                         ui,
@@ -427,6 +447,15 @@ impl Studio {
                                     );
                                 }
                             });
+                            let rect = frame.rect;
+                            if let Some(device) = device {
+                                if frame.clicked() {
+                                    picked = Some(device);
+                                }
+                                if device_close(ui, device, rect, lock) {
+                                    removed = Some(device);
+                                }
+                            }
                             let mut show_card = (effect.is_some() && reveal == effect)
                                 || (jump && position == 0)
                                 || matches!(card, ChannelCard::MidiEffect(index)
@@ -436,15 +465,18 @@ impl Studio {
                                     rect.min + Vec2::new(5.0, 5.0),
                                     Vec2::new(GRIP_WIDTH - 2.0, 24.0),
                                 );
-                                show_card |= self.device_grip(
+                                if self.device_grip(
                                     ui,
                                     grip,
                                     track_id,
                                     effect,
                                     can_reorder,
-                                    &mut strip,
+                                    &strip,
                                     &mut move_effect,
-                                );
+                                ) {
+                                    picked = device;
+                                    show_card = true;
+                                }
                             }
                             if show_card {
                                 ui.scroll_to_rect(rect, jump.then_some(egui::Align::Min));
@@ -455,7 +487,20 @@ impl Studio {
                                         .data(|data| data.get_temp(fallback_open_id(track_id)))
                                         .unwrap_or(false))
                             {
-                                self.native_fallback_box(ui, track_id, height, has_instrument);
+                                let fallback = StripDevice::Instrument;
+                                let chosen = selected.contains(&fallback);
+                                let frame = self.native_fallback_box(
+                                    ui,
+                                    track_id,
+                                    height,
+                                    has_instrument.then_some(chosen),
+                                );
+                                if frame.clicked() {
+                                    picked = Some(fallback);
+                                }
+                                if has_instrument && device_close(ui, fallback, frame.rect, lock) {
+                                    removed = Some(fallback);
+                                }
                             }
                         }
                         let gap = channel_gap(ui, height, true);
@@ -513,11 +558,17 @@ impl Studio {
             && self.move_channel_effect(track_id, effect, before)
         {
             // The source is now elsewhere. Resolve its screen rectangle in the next frame.
-            strip.selected = Some(effect);
+            picked = Some(StripDevice::Insert(effect));
             strip.reveal = Some(effect);
             ctx.request_repaint();
         }
+        if let Some(device) = picked {
+            self.select_device(&ctx, track_id, device, &strip.effects);
+        }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
+        if let Some(device) = removed {
+            self.remove_devices(track_id, &[device]);
+        }
         if let Some((before, result)) = drop {
             match result {
                 Ok(item) => self.apply_library_drop_at(
@@ -533,16 +584,16 @@ impl Studio {
     }
 
     /// The handle that moves a device, by drag or with the arrow keys.
-    /// Returns whether its box should scroll into view.
+    /// Returns whether it was picked, so that its box is selected and shown.
     #[allow(clippy::too_many_arguments)]
     fn device_grip(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         rect: Rect,
         track: u64,
         effect: TrackEffectRef,
         can_reorder: bool,
-        strip: &mut ChannelStrip,
+        strip: &ChannelStrip,
         move_effect: &mut Option<(TrackEffectRef, Option<TrackEffectRef>)>,
     ) -> bool {
         let sense = if can_reorder {
@@ -580,15 +631,10 @@ impl Studio {
             let shown = to_screen(ui, rect);
             ui.data_mut(|data| data.insert_temp(egui::Id::new(("grip", effect)), shown));
         }
-        let mut show = false;
         if grip.clicked() {
             grip.request_focus();
         }
-        if grip.clicked() || grip.gained_focus() {
-            self.focus_detail();
-            strip.selected = Some(effect);
-            show = true;
-        }
+        let picked = grip.clicked() || grip.gained_focus();
         if can_reorder {
             grip.dnd_set_drag_payload(ChannelEffectDrag { track, effect });
         }
@@ -619,7 +665,7 @@ impl Studio {
                 }
             }
         }
-        show
+        picked
     }
 
     /// Swap, presets and automation of the track's own instrument.
@@ -630,7 +676,12 @@ impl Studio {
         armed: bool,
         swap: &mut bool,
     ) {
-        device_header(ui, false, |ui| {
+        let own = self
+            .project
+            .tracks
+            .iter()
+            .any(|track| track.id == track_id && track.instrument.is_some());
+        device_header(ui, false, own, |ui| {
             ui.label(device_title("instrument"));
             ui.add_space(6.0);
             *swap = eg_key(
@@ -769,8 +820,9 @@ impl Studio {
         ui: &mut egui::Ui,
         track_id: u64,
         height: f32,
-        has_instrument: bool,
-    ) {
+        // Whether it is selected, if it is more than the default sine.
+        selected: Option<bool>,
+    ) -> egui::Response {
         let width = self
             .project
             .tracks
@@ -779,8 +831,9 @@ impl Studio {
             .map_or(0.0, |track| ChannelCard::Instrument.width(track));
         signal_arrow(ui, height, "/");
         let size = Vec2::new(width, height);
-        device_box(ui, "fallback", size, false, |ui| {
-            device_header(ui, false, |ui| {
+        let has_instrument = selected.is_some();
+        let (frame, ()) = device_box(ui, "fallback", size, selected, |ui| {
+            device_header(ui, false, has_instrument, |ui| {
                 ui.label(device_title("fallback"));
                 ui.add_space(6.0);
                 self.instrument_tools(ui, track_id);
@@ -789,6 +842,7 @@ impl Studio {
                 self.channel_instrument_card(ui, track_id, has_instrument);
             });
         });
+        frame
     }
 
     fn channel_input_card(&mut self, ui: &mut egui::Ui, track_id: u64) {
@@ -801,7 +855,7 @@ impl Studio {
         let mut armed = false;
         let mut monitored = false;
         let mut toggle_monitor = false;
-        device_header(ui, false, |ui| {
+        device_header(ui, false, false, |ui| {
             ui.label(device_title("INPUT"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(track) = self
@@ -934,7 +988,7 @@ impl Studio {
         let mut sidechain = saved.sidechain.clone();
         let mut key_changed = false;
         let mut action = None;
-        device_header(ui, !midi, |ui| {
+        device_header(ui, !midi, true, |ui| {
             if !editing {
                 ui.disable();
             }
@@ -959,7 +1013,7 @@ impl Studio {
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy();
-            let name_width = (ui.available_width() - 100.0).max(0.0);
+            let name_width = (ui.available_width() - 40.0).max(0.0);
             let name_label = ui
                 .add_sized(
                     Vec2::new(name_width, 22.0),
@@ -991,13 +1045,6 @@ impl Studio {
                     .font(eg_mono(9.0))
                     .color(EG_ASH),
             );
-            if ui
-                .button("remove")
-                .help("REMOVE", "remove the plug-in from this track.")
-                .clicked()
-            {
-                action = Some("remove");
-            }
         });
         if midi && !self.fallback_plays(track_id, index) {
             let id = fallback_open_id(track_id);
@@ -1093,20 +1140,6 @@ impl Studio {
                             insert.enabled = !insert.enabled;
                         }
                     });
-                    self.restart_for_edit();
-                }
-            }
-            Some("remove") => {
-                self.capture_live_plugin_states(Some(track_id));
-                if self.project.tracks.iter().any(|track| track.id == track_id) {
-                    self.edit_project(|project| {
-                        if let Some(track) = project.track_mut(track_id) {
-                            track.remove_live_insert(index);
-                        }
-                    });
-                    self.live_plugin_errors
-                        .retain(|(track, _), _| *track != track_id);
-                    self.status = "plug-in removed".into();
                     self.restart_for_edit();
                 }
             }

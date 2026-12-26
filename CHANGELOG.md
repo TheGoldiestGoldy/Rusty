@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 26 December 2026 · Remove devices with an X or the Delete key
+
+- Every device box has an X at its top right: instruments, MIDI effects, effects, plug-ins, racks and the master's effects. Before, instruments and racks could not be removed, and the others had a small "remove" key inside the box. The input, the master fader and the default sine belong to their channel and stay.
+- Click a box beside its controls to select it. It turns orange, and Delete or Backspace removes it. Hold shift to select several effects in a row. Ctrl+Z brings back what you removed, with its settings.
+- With a channel selected, Delete asks whether to remove that channel, or all selected channels. Enter confirms and Escape cancels. Undo restores the channel with its clips.
+- A mixer strip is selected by a click anywhere beside its controls, not only on its name.
+- While you record, devices and channels can't be removed.
+
 ## 26 December 2026 · Pictures for Bitcrush, Utility and Chorus, and undo during a performance
 
 - BITCRUSH, UTILITY and CHORUS have pictures in the style of EQ3, COMP and LIMITER. Each part of a picture shows a setting and has the colour of its knob. BITCRUSH is a round creature that turns into blocks as the bits go down. UTILITY is a seesaw with a twin for each channel, and an inverted channel hangs upside down. CHORUS is a choir with one singer for each voice.

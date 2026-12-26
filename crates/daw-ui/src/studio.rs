@@ -160,6 +160,10 @@ use studio_device_racks::*;
 mod studio_device_strip;
 use studio_device_strip::*;
 
+#[path = "studio_device_remove.rs"]
+mod studio_device_remove;
+use studio_device_remove::*;
+
 #[path = "studio_rack_editor.rs"]
 mod studio_rack_editor;
 use studio_rack_editor::*;
@@ -1128,7 +1132,7 @@ pub struct Studio {
     /// Last rendered horizontal viewport of the Arrangement lane content:
     /// (scroll offset, visible width). The overview strip reads it next frame.
     arrangement_viewport: Option<(f32, f32)>,
-    track_delete: Option<u64>,
+    track_delete: Vec<u64>,
     clip_delete: Option<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
     slice_dialog: Option<SliceDialog>,
@@ -2053,7 +2057,7 @@ impl Studio {
             time_selection: None,
             follow_playhead: false,
             arrangement_viewport: None,
-            track_delete: None,
+            track_delete: Vec::new(),
             clip_delete: None,
             slice_dialog: None,
             fold: false,
@@ -4278,7 +4282,7 @@ impl Studio {
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;
         self.pending_empty_lane_seek = None;
-        self.track_delete = None;
+        self.track_delete.clear();
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
         // A finished plug-in render would call add_audio on whatever project
@@ -4897,7 +4901,7 @@ impl Studio {
                 }
             } else {
                 if key_delete && !midi_owns_keys {
-                    self.delete_edit_selection();
+                    self.delete_edit_selection(ctx);
                 }
                 if key_s
                     && !steps_own_keys
