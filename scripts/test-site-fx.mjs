@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The website's effects must sound like the app's. This renders one signal
 // through site/fx-worklet.js and compares it with what the Rust engine made of
-// the same signal (crates/daw-engine/examples/site_fx_reference.rs).
+// the same signal (crates/daw-engine/tests/site_fx_reference.rs).
 // Run: node scripts/test-site-fx.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";

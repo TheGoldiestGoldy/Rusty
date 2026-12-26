@@ -122,7 +122,7 @@ cd Rusty
       <p>Add your own sample folders under places. Rusty indexes them in the background and notices when files come and go. Search by name, or filter by loop, one-shot, tempo and key. Tempo and key come from the file names.</p>
       <p>Right-click a row to favourite it, tag it or put it in one of six colours. With the song stopped, <kbd>Space</kbd> plays the selected sample while your pointer is over the Library.</p>
       <p>Files from your desktop land on whatever is under the pointer: a drum pad, a sampler, a track, a mixer strip or a Session slot. The target lights up before you let go.</p>
-      <p>Under factory, <em class="k">REAL</em> lists recorded acoustic and electric instruments that passed Rusty’s catalogue check. Their sound packs don’t come with Rusty: you fetch and build them with <code>tools/content/rusty_content.py</code> in the source tree.</p>
+      <p>Under factory, <em class="k">REAL</em> lists recorded acoustic and electric instruments that passed Rusty’s catalogue check. Their sound packs don’t come with Rusty: you fetch and build them with <code>tools/content/rusty_content.py</code> in the source tree. Start with <code>build --tier core</code>; with nothing after <code>build</code> it fetches every approved source.</p>
     </div>
     <figure>
       <div class="frame"><img loading="lazy" src="img/library.webp" width="506" height="1390" alt="The Library with its category keys, six colour dots and seven master chains"></div>
@@ -138,10 +138,10 @@ cd Rusty
 
   <h3>the channel</h3>
   <p>The Channel shows the selected track’s instrument and effects in the order the sound passes through them, one box each, all the same height. Drag the panel up and every box grows with it. Press <em class="k">swap</em> on a device, then click a sound in the Library to replace it in place. Undo brings the old one back.</p>
-  <p>Each box has an X at its top right. You can also click a box beside its controls and press <kbd>Delete</kbd>. <kbd>Ctrl</kbd> <kbd>Z</kbd> brings the device back with its settings.</p>
+  <p>Every instrument and effect box has an X at its top right. You can also click a box beside its controls and press <kbd>Delete</kbd>. <kbd>Ctrl</kbd> <kbd>Z</kbd> brings the device back with its settings.</p>
   <figure class="wide">
     <div class="frame"><img loading="lazy" src="img/channel.webp" width="1800" height="741" alt="The Channel with EQ3, COMP and LIMITER side by side, each with a picture and knobs in matching colours"></div>
-    <figcaption>EQ3, COMP and LIMITER side by side. Each picture shows what the knobs below it are doing.</figcaption>
+    <figcaption>EQ3, COMP and LIMITER side by side. Each picture shows what the knobs below it are doing. Captured just before the X replaced the remove key.</figcaption>
   </figure>
 
   <h3>how knobs behave</h3>

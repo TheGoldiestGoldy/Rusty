@@ -51,6 +51,7 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 - The web effects are a port, not the app. The reference test covers the settings in the fixture, not every setting.
 - The web knobs ignore the mouse wheel, unlike the app's, so the page still scrolls.
 - Nobody has listened to the web effects.
+- The app pictures were taken before the device boxes got their X (they show a small remove key). The pages say so.
 - `scripts/showcase/capture.sh` still has click positions for the older layout.
 - `rusty --help` opens the app instead of printing help.
 - The website says what is unfinished; Beta 1 is not ready.
