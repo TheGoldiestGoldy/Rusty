@@ -327,3 +327,82 @@ fn the_add_device_rack_and_plugin_section_are_gone_from_the_bottom_panel() {
     assert!(!detail.contains(concat!("PLUG-IN INSERT ", "(CLAP / VST3)")));
     assert!(!detail.contains(concat!("Detail::", "Fx")));
 }
+
+#[test]
+fn compact_channel_arrows_scroll_the_strip_past_nested_device_controls() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut track = with_effects(TrackKind::Audio, 4, true);
+    track.id = studio.next_id;
+    studio.selected_track = Some(track.id);
+    let strip_id = ChannelStrip::id(track.id);
+    studio.project.tracks = vec![track];
+    studio.select_detail_tab(Detail::Channel, true);
+
+    let mut time = 0.0;
+    let mut frame = |events| {
+        time += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| studio.detail_panel(ctx),
+        )
+    };
+    let strip = || {
+        ctx.data(|data| data.get_temp::<ChannelStrip>(strip_id))
+            .unwrap()
+    };
+    let arrow = |output: &egui::FullOutput, label| {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.text() == label
+                {
+                    Some(text.visual_bounding_rect().center())
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    frame(Vec::new());
+    let start = frame(Vec::new());
+    assert!(strip().max_offset > 0.0);
+    assert_eq!(strip().offset, 0.0);
+    let right = arrow(&start, "›");
+    frame(vec![egui::Event::PointerMoved(right), click(right, true)]);
+    frame(vec![click(right, false)]);
+    let mut moved = frame(Vec::new());
+    for _ in 0..8 {
+        moved = frame(Vec::new());
+    }
+    assert!(
+        strip().offset > 0.0,
+        "right arrow must reveal later devices"
+    );
+
+    let left = arrow(&moved, "‹");
+    frame(vec![egui::Event::PointerMoved(left), click(left, true)]);
+    frame(vec![click(left, false)]);
+    for _ in 0..8 {
+        frame(Vec::new());
+    }
+    assert_eq!(
+        strip().offset,
+        0.0,
+        "left arrow must reveal the first device"
+    );
+}

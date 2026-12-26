@@ -8,6 +8,10 @@
 - The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
 - The PDF supplement and the roadmap are up to date.
 
+## 26 December 2026 · Scroll the Channel devices with the arrows
+
+- The Channel arrows reveal earlier and later devices when the rack is wider than the panel.
+
 ## 26 December 2026 · Use sampler gain from the first note
 
 - A newly loaded multisampler starts at its saved gain and controller levels, so the first note no longer starts at unity before the gain settles.
