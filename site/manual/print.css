@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Loaded only by scripts/print-manual.py. Keep the screenshots at their native aspect. */
+@page { size: A4; margin: 0; background: #000 }
+html, body { margin: 0; padding: 0; color: #d9d6cf; background: #000; color-scheme: dark; print-color-adjust: exact }
+body { --ash: #bab7b0; --ember: #ff703c; --edge: #444 }
+.hero, .chap {
+  box-sizing: border-box; position: relative; width: 210mm; max-width: none; height: 296.8mm;
+  padding: 14mm 16mm 18mm; margin: 0; break-after: page; line-height: 1.34;
+}
+.chap:last-child { break-after: auto }
+.hero { background: black; color: #eeebe4; text-align: left; padding-top: 11mm }
+.hero h1 { margin: 0; font: 900 60pt/1 var(--display); text-transform: uppercase; color: #eeebe4 }
+.hero h1::after { content: '.'; color: #ff5a1f }
+.hero .sub { margin: 1mm 0 6mm; font: 700 22pt/1.1 var(--label); color: #ff5a1f }
+.hero .go, .hero .readouts, .lab { display: none }
+.hero figure { margin: 0 }
+.hero ol { columns: 2; column-gap: 9mm; list-style: none; padding: 0; margin: 6mm 0 0 }
+.hero li { break-inside: avoid; border-top: 1px solid #444; padding: 1.4mm 0; font: 500 11pt/1.2 var(--label) }
+.hero i { font: 500 9pt var(--mono); color: #ff5a1f; margin-right: 5mm }
+.hero a, .hero figcaption { color: #eeebe4 }
+.hero ol a { text-decoration: none }
+.hero .frame { background: black; border: 0 }
+.hero figure img { max-height: 129mm; object-fit: contain }
+.chap-head { align-items: baseline; margin: 0 0 4mm; padding-bottom: 3mm; border-bottom: 2pt solid #ff5a1f }
+.chap-no { font: 500 14pt var(--mono) }
+.chap h2 { font: 700 29pt/1.05 var(--label); letter-spacing: -.035em }
+.chap h3, .chap .try-title { margin: 1.1em 0 .4em; font: 700 1.29em/1.1 var(--label); color: var(--bone) }
+.chap p, .chap ol, .chap ul, .chap li { font-size: 1em; max-width: none; line-height: inherit; margin: 0 0 .68em }
+.chap li { margin-bottom: .28em }
+.chap .lede { font: 500 1.19em/1.28 var(--label); margin: 0 0 .88em }
+.chap a, .chap a:visited { color: var(--ember-hi); text-decoration: underline }
+.chap .try, .chap .gate, .chap .note { border: 0; border-left: 3pt solid #ff5a1f; padding: .5em 1em; margin: .9em 0; background: #141416 }
+.chap .try-title, .chap .gate p, .chap .try ol { margin: .2em 0 }
+.chap .cmd, .chap code, .chap kbd { font: 500 .9em/1.4 var(--mono); color: var(--bone); background: #19191b }
+.chap .cmd { white-space: pre-wrap; margin: .65em 0; padding: .8em; border: none }
+.chap kbd { padding: .05em .26em; border: 1px solid #555 }
+.chap .cells { display: grid; grid-template-columns: repeat(2, 1fr); gap: .55em 1.4em; margin: .9em 0; border: 0 }
+.chap .cells > div { background: none; border: 0; padding: 0; display: block }
+.chap .cells b { font: 700 1em var(--label); color: var(--ember) }
+.chap .cells p { margin: 0; font-size: .96em }
+.chap figure { margin: .85em auto; width: 100% }
+.chap .frame { display: block; border: 0 }
+.chap img { width: 100%; max-height: 24em; object-fit: contain }
+.chap .beside img { max-height: 15em }
+#start img { max-height: 17em }
+#beats img, #sound img, #window img { max-height: 14em }
+figcaption { font: 500 .86em/1.3 var(--label); text-align: left; margin: .48em 0 }
+.chap .tablewrap { overflow: visible; margin: 0 }
+.chap table { width: 100%; min-width: 0; font: inherit }
+.chap td, .chap th { padding: .58em .4em; font-size: .94em; line-height: 1.35; border-bottom: 1px solid #454545 }
+.chap .links { display: block }
+.links a.key { display: block; padding: .2em 0; background: none; border: none; font-size: 1em }
+.chap footer { position: absolute; bottom: 9mm; left: 16mm; right: 16mm; border-top: 1px solid #555; padding-top: 2mm; display: flex; justify-content: space-between; font: 500 8pt var(--mono); white-space: pre }
+.chap pre.cmd { max-width: none; padding: .56em .8em; overflow: visible }
+.chap pre.cmd code { font: inherit }
+.chap .try ol li { font-size: 1em; margin-bottom: .35em; padding-left: 2.4em }
+.chap .try ol li::before { font-size: .92em }
+.chap .try-title { font-size: 1.07em }

@@ -36,6 +36,7 @@
   <figure class="film">
     <video id="heroVideo" src="media/afterburn-film.mp4" poster="media/afterburn-film.jpg"
            width="1920" height="1080" controls playsinline preload="none" aria-label="Rusty in one minute, featuring Afterburn">
+      <track kind="captions" src="media/afterburn-film.vtt" srclang="en" label="English">
       <a href="media/afterburn-film.mp4">watch the Rusty film</a>
     </video>
     <button class="watch" type="button" aria-controls="heroVideo" hidden>
@@ -166,12 +167,13 @@
   <article class="song" aria-labelledby="song-title">
     <header>
       <h3 id="song-title">watch <em>Afterburn</em> play in Rusty.</h3>
-      <p>8 tracks · 176 bpm · F minor</p>
+      <p>We made Afterburn with eight tracks and no paid plug-ins.</p>
     </header>
     <div class="session">
       <div class="replay">
         <video id="sessionVideo" src="media/afterburn-session.mp4" poster="media/afterburn-session.jpg"
                width="1920" height="1176" playsinline controls preload="none" aria-label="Afterburn, the film soundtrack playing in Rusty">
+          <track kind="captions" src="media/afterburn-session.vtt" srclang="en" label="English">
           <a href="media/afterburn-session.mp4">watch the session</a>
         </video>
         <button class="watch" type="button" aria-controls="sessionVideo" hidden>
@@ -189,7 +191,7 @@
     </div>
     <div class="project">
       <a class="btn ember" href="media/afterburn.zip" download>download project <small>ZIP · 34 MB</small></a>
-      <p>Unzip the folder and open <em>Afterburn.rusty</em> in the <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Linux development preview</a>. Edit the piano and drums or remix the six audio tracks. All samples are included.</p>
+      <p>Unzip the folder and open <em>Afterburn.rusty</em> in the <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Linux development preview</a>. At 176 bpm in F minor, the project pairs editable piano and drum parts with six audio tracks. All samples are included.</p>
       <a href="media/afterburn.m4a" download>audio only ↓</a>
     </div>
   </article>
@@ -236,7 +238,7 @@
     <article>
       <span class="code">REAL METERS</span>
       <h3>Meters driven by audio</h3>
-      <p>Track meters, the output scope and the compressor needle read real peaks from the audio engine. If it moves, sound is moving.</p>
+      <p>Follow peaks on the mixer and the waveform in the output scope. Open COMP to see how its threshold, ratio, attack and release shape the sound.</p>
     </article>
     <article>
       <span class="code">SAFE AUDIO</span>
@@ -246,7 +248,7 @@
     <article>
       <span class="code">BATTERIES IN</span>
       <h3>Built-in instruments</h3>
-      <p>Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
+      <p>Pianos, synths and eleven drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
     </article>
     <article>
       <span class="code">IN THE OPEN</span>
@@ -274,7 +276,8 @@
     <li><time>10 DEC</time><div><h3>Edit the whole song</h3><p>Set tempo ramps and time signatures, add markers, blend overlapping clips, and insert or remove time across tracks. Bounce and freeze timing fixes landed alongside a built-in chorus.</p></div></li>
     <li><time>11 DEC</time><div><h3>Record, perform and recover</h3><p>Keep every loop pass and combine the best parts. Record knob moves, map hardware controllers, launch Session clips on the beat, and save sounds with presets and A/B comparison. Use supported LV2 plug-ins, collect project audio and recover from a backup.</p></div></li>
     <li><time datetime="2026-12-12">12 DEC</time><div><h3>Shape clips and hear the mix</h3><p>Session can record into slots and edit clip envelopes. Rusty adds spatial reverbs, a spectrum display and a tuner. The browser drum sequencer gained step editing with undo, per-pad controls and two recorded kits.</p></div></li>
-    <li class="now"><time datetime="2026-12-13">13 DEC</time><div><h3>The final retouch</h3><p>The whole interface was redone in three passes: a cobalt accent, black glass with no grey panels, wheel knobs and hardware faders in place of every slider, bone-white text, boxed lamp-red keys for everything you can press, and the dot-matrix RUSTY. logo. The pictures, tour and video on this page and in the manual were recaptured from that build.</p></div></li>
+    <li><time datetime="2026-12-13">13 DEC</time><div><h3>The final retouch</h3><p>The whole interface was redone in three passes: a cobalt accent, black glass with no grey panels, wheel knobs and hardware faders in place of every slider, bone-white text, boxed lamp-red keys for everything you can press, and the dot-matrix RUSTY. logo.</p></div></li>
+    <li class="now"><time datetime="2026-12-26">26 DEC</time><div><h3>Inside Afterburn</h3><p>Follow the piano into the breakbeat in the <a href="#top">new cut</a>. See how the effects shape the mix, switch kits in the drum sequencer and resize notes from either end. <a href="#listen">Open the song</a> or <a href="manual/rusty-manual.pdf">download the illustrated manual</a>.</p></div></li>
   </ol>
 </section>
 
@@ -289,11 +292,11 @@
   </ul>
   <h3 style="margin-top:24px">Coming next</h3>
   <ul class="limits">
-    <li>Fit audio to a new tempo or pitch without changing the source. The stretch engine is in review, with clip settings and controls still ahead.</li>
-    <li>Turn a live Session performance into an editable Arrangement. Capture is in review, with playback matching still to verify at clip starts and crossfades.</li>
+    <li>Extend time stretching to streamed and Session clips. Warp is available for Arrangement clips that fit in memory.</li>
+    <li>Check how closely a recorded Session performance matches live playback at clip starts and crossfades.</li>
     <li>Test opt-in native PipeWire and finish Beta 1 hardware listening, recording-to-export, recovery and Linux packaging checks.</li>
   </ul>
-  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a> · <a href="manual/#dec08-progress">Latest manual update</a></p>
+  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a> · <a href="manual/#sound">Mixing and effects</a></p>
 </section>
 
 <!-- FREE -->
