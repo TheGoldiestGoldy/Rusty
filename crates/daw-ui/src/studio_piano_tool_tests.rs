@@ -1888,8 +1888,8 @@ fn folded_phrase_studio() -> (Studio, u64, egui::Context) {
 mod pitch_zoom;
 
 #[cfg(test)]
-#[path = "studio_piano_gesture_tests.rs"]
-mod piano_gesture_tests;
+#[path = "studio_piano_gestures_tests.rs"]
+mod piano_gestures_tests;
 
 #[test]
 fn real_band_drag_then_note_keys_work_without_refocusing() {

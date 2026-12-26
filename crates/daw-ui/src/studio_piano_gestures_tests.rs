@@ -704,3 +704,109 @@ fn five_selected_notes_resize_together_from_either_edge() {
         verify_one_undo(&mut studio, &before);
     }
 }
+
+#[test]
+fn a_held_space_never_turns_into_the_transport_while_the_roll_has_keys() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0]);
+    studio.playing = true;
+    let space = |studio: &mut Studio, pressed, modifiers| {
+        let event = key_event(Key::Space, pressed, modifiers);
+        let _ = editor_frame(studio, &ctx, vec![event]);
+    };
+    space(&mut studio, true, Modifiers::ALT);
+    // Alt is let go first, so key repeat goes on sending a bare Space.
+    space(&mut studio, true, Modifiers::NONE);
+    assert!(studio.playing, "a key repeat is not a new press");
+    space(&mut studio, true, Modifiers::NONE);
+    assert!(studio.playing, "nor is the next one");
+    space(&mut studio, false, Modifiers::NONE);
+    space(&mut studio, true, Modifiers::NONE);
+    assert!(!studio.playing, "a new press of space is the transport");
+}
+
+#[test]
+fn a_box_selection_grows_with_the_notes_it_holds() {
+    let (mut studio, clip, ctx) = gesture_studio(&[(60, 960, 480), (64, 960, 480)]);
+    select(&mut studio, clip, &[0, 1]);
+    studio.piano_span = Some(PianoSpan {
+        start: 960,
+        end: 1440,
+    });
+    let note = frame_bodies(&mut studio, &ctx)[0];
+    let press = note.left_center() + Vec2::new(4.0, 0.0);
+    drag_band(&mut studio, &ctx, press, press - Vec2::new(120.0, 0.0));
+    assert_eq!(timing(&studio, clip), [(720, 720), (720, 720)]);
+    assert_eq!(
+        studio.piano_span,
+        Some(PianoSpan {
+            start: 720,
+            end: 1440
+        })
+    );
+    let _ = editor_frame(
+        &mut studio,
+        &ctx,
+        vec![key_event(Key::ArrowRight, true, Modifiers::SHIFT)],
+    );
+    assert_eq!(
+        studio.piano_span,
+        Some(PianoSpan {
+            start: 720,
+            end: 1680
+        })
+    );
+    // The copied phrase starts where the paste line is.
+    assert!(studio.piano_copy());
+    studio.piano_insertion = Some(2880);
+    assert!(studio.piano_paste(), "{:?}", studio.error);
+    assert_eq!(timing(&studio, clip)[2..], [(2880, 960), (2880, 960)]);
+}
+
+#[test]
+fn a_longer_note_keeps_the_tail_the_clip_trimmed_away() {
+    let (mut studio, clip, ctx) = gesture_studio(&[(60, 480, 3840), (64, 480, 240)]);
+    studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(960);
+    studio.history = ProjectHistory::new(&studio.project);
+    select(&mut studio, clip, &[0, 1]);
+    let before = studio.project.clone();
+    let rest = frame_bodies(&mut studio, &ctx);
+    let press = rest[0].right_center() - Vec2::new(4.0, 0.0);
+    let end = press + Vec2::new(120.0, 0.0);
+    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(press)]);
+    let _ = editor_frame(&mut studio, &ctx, vec![button(press, true)]);
+    let shown = bodies(
+        &editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(end)]),
+        PIANO_ROW_H,
+    );
+    for index in 0..2 {
+        let grown = shown[index].right() - rest[index].right();
+        assert!((grown - 120.0).abs() < 0.1, "note {index} grew {grown}");
+    }
+    let _ = editor_frame(&mut studio, &ctx, vec![button(end, false)]);
+    assert_eq!(timing(&studio, clip), [(480, 4080), (480, 480)]);
+    assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(), 1200);
+    verify_one_undo(&mut studio, &before);
+}
+
+#[test]
+fn a_length_chord_stays_with_a_roll_that_cannot_edit() {
+    let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
+    select(&mut studio, clip, &[0, 1]);
+    studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+        path: "unused.wav".into(),
+        frames: 1,
+    });
+    studio.playing = false;
+    let before = studio.project.clone();
+    for (key, modifiers) in [
+        (Key::Space, Modifiers::ALT),
+        (Key::ArrowRight, Modifiers::ALT),
+        (Key::ArrowRight, Modifiers::SHIFT),
+    ] {
+        let _ = editor_frame(&mut studio, &ctx, vec![key_event(key, true, modifiers)]);
+    }
+    assert_eq!(studio.project, before);
+    assert_eq!(studio.error, None);
+    assert!(!studio.status.contains("moved clip"), "{}", studio.status);
+}
