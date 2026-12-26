@@ -15,6 +15,7 @@
 
 ## 26 December 2026 · The browser drum rack
 
+- On phones, the full 4/4 bar fits across the rack in both the 1/8 and 1/16 grids.
 - See the drum rack in one view on phones and desktops. Choose 1/8, 1/16 or 1/32 steps without shifting your hits.
 - All eleven browser kits start with pad volumes matched to their samples. Change a pad's level, switch kits and come back to your edit.
 
