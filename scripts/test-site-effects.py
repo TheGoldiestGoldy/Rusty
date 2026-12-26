@@ -11,14 +11,14 @@ out = Path(os.environ.get("RUSTY_SITE_SCREENSHOTS", "/tmp/rusty-site-checks"))
 url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
 out.mkdir(exist_ok=True)
 NAMES = ["eq3", "comp", "limiter", "bitcrush", "utility", "chorus"]
-# Pictures without a size of their own, or drawn out of shape. A missing size moves the text as they load.
+# Pictures that do not load, have no size of their own, or are drawn out of shape. A missing size moves the text.
 MISSHAPEN = """async () => {
     const pictures = [...document.images];
     pictures.forEach(i => i.loading = 'eager');
     await Promise.all(pictures.map(i => i.decode().catch(() => {})));
     return pictures.filter(i => {
         const want = i.naturalWidth / i.naturalHeight, off = got => Math.abs(got - want) > 0.02 * want;
-        return !i.getAttribute('width') || !i.getAttribute('height')
+        return !i.naturalWidth || !i.getAttribute('width') || !i.getAttribute('height')  // broken: zero wide
             || off(i.getAttribute('width') / i.getAttribute('height'))
             || Math.abs(i.clientHeight - i.clientWidth / want) > 1.5;  // whole pixels, so a thin strip rounds
     }).map(i => i.getAttribute('src'));
