@@ -65,7 +65,7 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 | New tests on the old code | Self-close, crossed close, X11 error, priority and crash message | Failed as expected |
 | Focused tests, before review | `scripts/test-local.py -p daw-plugin-host -p daw-ui`, filtered to editors and lifecycle | 49 passed (earlier head; superseded by the full run below) |
 | Lifecycle fixture guard | The six lifecycle tests use `with_required_fixture`, which fails when the plug-in worker is missing instead of passing | Added after review |
-| All checks in `AGENTS.md` | `cargo fmt --check`, `clippy -D warnings`, `rt_no_alloc`, `check-source-layout.py`, `check-license-compliance.py`, `unittest discover` (92 tests), full `scripts/test-local.py` | All passed, return code 0; test-local 3423 passed, 0 failed, no skips printed |
+| All checks in `AGENTS.md` | `cargo fmt --check`, `clippy -D warnings`, `rt_no_alloc`, `check-source-layout.py`, `check-license-compliance.py`, `unittest discover` (92 tests), full `scripts/test-local.py` | All passed, return code 0. test-local: 3423 passed, 0 failed. Three tests failed beside other programs and passed when run alone: `damaged_audio_files_are_refused_or_finite`, `clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker`, `editor_opens_and_closes_twenty_times_without_a_late_audio_block`. The runner counts a test only if it fails twice. Its output does not show skips from passing tests, so skipped branches were not ruled out |
 | VST3 fixture matrix | `vst3_editor_playback.py`, pipe and shared memory | Passed, 0 late blocks |
 | Touch to arm | A press in the CLAP window and an edit from the VST3 editor each select the parameter, and "+ automation" adds its lane | Passed on both bridges |
 | Largest state | Ten saves of the largest state a project may hold, then one byte more, on both bridges | Same bytes, larger one refused, audio stayed wet |
@@ -82,9 +82,11 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 - The bridge allocates memory for saved states and parameter reports between audio blocks. Inside a test program with many busy threads, one such allocation waited 64 ms and the audio went dry. That did not happen in a process of its own. The lifecycle tests therefore wait for each reply, and late blocks are counted only at the device's pace.
 - The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
 - A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
-- Without permission for real-time priority, LV2 effects behave as before. The real-time test returns early, without failing, when the account may not use real-time priority.
+- Without permission for real-time priority, LV2 effects behave as before. The real-time test returns early, without failing, when the account may not use real-time priority. On a computer where Rusty gets real-time priority only through RTKit, the LV2 worker probably is not raised (`realtime.rs` falls back to `MakeThreadRealtime`, which may not accept another process's thread). Not tested.
+- The LV2 half of the real-time test is skipped, without failing, when the LV2 fixture cannot be built (no pkg-config `lv2` or no compiler). That is the main LV2 fix of this change, so it may be untested.
 - Two editor tests (20 cycles and the press test) return early, without failing, when no private X server is available. Their editor claims are untested in that case.
-- Advisory, not fixed: `studio_live_plugins.rs` sets SCHED_FIFO on the LV2 worker's process. Threads it creates later inherit that priority, because `realtime.rs` does not set `SCHED_RESET_ON_FORK`.
+- Three tests failed beside other programs on the first run and passed when run alone (see section 3). Under load, the editor timing test is the one this change is about, so its load result is not established.
+- Advisory, not fixed: `studio_live_plugins.rs` sets SCHED_FIFO on the LV2 worker's process. Threads the plug-in creates later from its main thread inherit that priority, because `realtime.rs` does not set `SCHED_RESET_ON_FORK`. A follow-up should add it when raising another process's thread.
 - Exports that mix plug-in formats have their own gate and were left out.
 
 ## 5. What remains
@@ -95,7 +97,7 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 
 ## 6. Git state and deliverables
 
-- One draft pull request from `claude/q11-lifecycle`. It names the exact head, checks and review.
+- Review of head `1baa0a9` by Opus 5.5 at high (separate process) returned APPROVE with five low or advisory findings. Those are recorded above. One draft pull request from `claude/q11-lifecycle` names the exact head, checks and review. Merge is not requested and needs the owner's approval.
 - `CHANGELOG.md`, `docs/AUDIO_ENGINE.md` and `docs/KNOWN_LIMITATIONS.md` are updated.
 - Raw logs and recordings stay on the owner's computer.
 - I read the changes for private paths and secrets.
