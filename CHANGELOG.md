@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 26 December 2026 · Piano roll editing
+
+- Notes resize from either end. The pointer and a line at the end show which one you have. With several notes selected, dragging one end changes all of them by the same amount, in one undo step.
+- **Double-click** empty grid to add a note or stamp a chord. A single click now clears the selection and sets the paste line, so a stray click no longer adds a note.
+- **Alt+scroll** makes the pitch rows taller or shorter around the pointer, from 12 to 48. Resetting the zoom brings the rows back.
+- **Shift+Left/Right** shorten or lengthen the selected notes by one grid step. **Alt+Space+Left/Right** does the same where the desktop passes Alt+Space on. **TOOLS** has both steps.
+- The grid no longer moves when you select or deselect a note.
+
 ## 26 December 2026 · Pictures for Bitcrush, Utility and Chorus, and undo during a performance
 
 - BITCRUSH, UTILITY and CHORUS have pictures in the style of EQ3, COMP and LIMITER. Each part of a picture shows a setting and has the colour of its knob. BITCRUSH is a round creature that turns into blocks as the bits go down. UTILITY is a seesaw with a twin for each channel, and an inverted channel hangs upside down. CHORUS is a choir with one singer for each voice.

@@ -246,6 +246,10 @@ use studio_piano::*;
 mod studio_piano_tools;
 use studio_piano_tools::*;
 
+#[path = "studio_piano_gestures.rs"]
+mod studio_piano_gestures;
+use studio_piano_gestures::*;
+
 #[path = "studio_midi_lanes.rs"]
 mod studio_midi_lanes;
 use studio_midi_lanes::*;
@@ -4773,7 +4777,10 @@ impl Studio {
         // A released drag waiting for history room is not held: note edits and
         // undo refuse on their own, and every other shortcut keeps working.
         if self.piano_note_drag.is_some() && !self.piano_lanes.preview_refused {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || i.events.contains(&egui::Event::WindowFocused(false))
+            }) {
                 self.piano_note_drag = None;
                 ctx.stop_dragging();
                 self.status = "note edit canceled".into();
@@ -5013,7 +5020,12 @@ impl Studio {
                 self.change_view(next);
             }
         }
-        if !tool_modal && shortcuts.0 && !library_preview && !ctx.wants_keyboard_input() {
+        if !tool_modal
+            && shortcuts.0
+            && !library_preview
+            && !ctx.wants_keyboard_input()
+            && !self.piano_holds_space(ctx)
+        {
             if self.playing {
                 self.stop_playback();
             } else {
