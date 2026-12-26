@@ -71,3 +71,26 @@ fn tines_black_keys_take_priority_and_height_sets_velocity() {
     assert!(hit(&keys, Pos2::new(10., 55.)).unwrap().1 > hit(&keys, Pos2::new(10., 5.)).unwrap().1);
     assert_eq!(hit(&keys, Pos2::new(-1., 55.)), None);
 }
+
+#[test]
+fn tines_assignment_bypasses_the_previous_instrument_and_keeps_effects() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut track = Track::new(77, "keys", TrackKind::Midi);
+    let mut plugin = super::super::plugin_param_tests::fixture_insert("keys.clap".into());
+    plugin.uid = 81;
+    let mut effect = super::super::plugin_param_tests::fixture_insert("amp.clap".into());
+    effect.uid = 82;
+    track.live_inserts = vec![effect, plugin];
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument: Some(81),
+        instrument_rack: None,
+        effects: vec![TrackEffectRef::Plugin(82)],
+    });
+    studio.project.tracks = vec![track];
+    studio.selected_track = Some(77);
+    studio.assign_native_device(BuiltinKind::Tines, 0);
+    let t = &studio.project.tracks[0];
+    assert_eq!(t.instrument.as_ref().unwrap().bank, daw_core::TINES73_BANK);
+    assert!(!t.live_clap().unwrap().enabled);
+    assert!(t.live_inserts[0].enabled);
+}

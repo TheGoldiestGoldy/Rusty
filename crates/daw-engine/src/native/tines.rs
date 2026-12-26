@@ -12,6 +12,7 @@ use std::f32::consts::TAU;
 mod tests;
 
 static PCM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tines.pcm"));
+const TAIL_SECONDS: f32 = 4.;
 const ROOTS: [u8; 15] = [29, 35, 40, 45, 50, 55, 59, 62, 65, 71, 76, 81, 86, 91, 96];
 const TOPS: [u8; 15] = [32, 37, 42, 47, 52, 57, 60, 63, 68, 73, 78, 83, 88, 93, 108];
 const LAYERS: [(f32, f32); 4] = [(25., 60.), (61., 84.), (85., 103.), (104., 119.)];
@@ -323,7 +324,7 @@ impl Tines {
         let p = &self.smooth;
         let active = self.voices.iter().any(Option::is_some);
         if active {
-            self.tail = (self.rate * 4.) as usize;
+            self.tail = (self.rate * TAIL_SECONDS) as usize;
         } else if self.tail == 0 {
             return [0.; 2];
         } else {
@@ -369,12 +370,29 @@ impl Tines {
             l.process(dry[0] + 0.12 * r.low),
             r.process(dry[1] - 0.12 * l.low),
         ];
+        let wet_mid = (wet[0] + wet[1]) * 0.5;
         let gain = level(p[LEVEL]) * self.volume;
-        std::array::from_fn(|i| gain * (dry[i] * (1. - 0.35 * p[SPRING]) + p[SPRING] * wet[i]))
+        let mut out: Pair = std::array::from_fn(|i| {
+            let spring = wet_mid + width.min(1.) * (wet[i] - wet_mid);
+            gain * (dry[i] * (1. - 0.35 * p[SPRING]) + p[SPRING] * spring)
+        });
+        // Leave ordinary strikes linear. Above the knee, apply the same
+        // gain to both channels so dense sustained chords keep their image.
+        let peak = out[0].abs().max(out[1].abs()) * super::NativeKind::Tines.output_trim();
+        if peak > 0.8 {
+            let gain = (0.8 + 0.19 * ((peak - 0.8) / 0.19).tanh()) / peak;
+            out[0] *= gain;
+            out[1] *= gain;
+        }
+        out
     }
 }
 
 impl Instrument for Tines {
+    // Automation may open the spring even if the preset starts dry.
+    fn release_tail_frames(&self) -> u64 {
+        (self.rate * TAIL_SECONDS) as u64
+    }
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
         self.feed.values.get(param).copied()

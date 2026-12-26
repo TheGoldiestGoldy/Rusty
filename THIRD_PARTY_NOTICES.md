@@ -92,7 +92,7 @@ Standard MIDI file import and export use `midly` 0.5.3 (https://github.com/negam
 
 ## Not distributed
 
-- No third-party plug-in binary (CLAP, VST3 or VST2), SoundFont bank or sample library is distributed. The only third-party sample data are the two small mda tables credited above. Plug-ins and SoundFonts are found on the user's own system at run time.
+- Embedded samples include the mda tables and Jeffrey Learman’s jRhodes3d recordings credited above. Plug-ins and SoundFonts are found on the user's own system at run time.
 - The QA SoundFont in `crates/daw-engine/tests/fixtures/` is used only by tests and is not compiled into the shipped binaries.
 - No copied Ableton or Teenage Engineering assets are in the codebase. The Ember/Grid interface is original work, drawn in code.
 

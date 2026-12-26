@@ -26,6 +26,8 @@ The drawings show settings. The hammer and damper respond to the on-screen and t
 
 The instrument plays A0–C8 with up to 32 simultaneous voices. A MIDI keyboard can send sustain (CC64, including partial damping), volume (CC7), extra width (CC1), pitch bend (±2 semitones) and the six factory programs (0–5). Program changes affect playback locally. Use preset buttons to store the starting sound with the project.
 
+Full-song exports reserve four seconds for the damper and spring, including presets that start dry because automation may turn the spring up. Exact time ranges keep the selected length. The stereo output stays linear up to 0.8 full scale and softens peaks above that point to keep loud chords below full scale.
+
 ## Recordings and distribution
 
 Samples from [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) by **Jeffrey Learman** under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Learman recorded his 1977 Rhodes Mark I Stage 73. The stereo patch includes subtle doubling. Reduce width to zero for the mono sum. Rusty uses the full-length stereo set, adapts the CC0 mapping and supplies its own effects. See [the source record](../crates/daw-engine/assets/tines/README.md) and [the author's licence](../crates/daw-engine/assets/tines/LICENSE).

@@ -386,6 +386,9 @@ struct Trimmed {
 }
 
 impl Instrument for Trimmed {
+    fn release_tail_frames(&self) -> u64 {
+        self.inner.release_tail_frames()
+    }
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
         self.inner.effective_native_parameter(param)

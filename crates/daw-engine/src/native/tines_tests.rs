@@ -84,3 +84,40 @@ fn tines_presets_and_every_control_change_audio() {
         assert!((0.05..1.0).contains(&chord));
     }
 }
+
+#[test]
+fn tines_zero_width_includes_spring_and_loud_chords_have_headroom() {
+    let mut p = PRESETS[3].values.to_vec();
+    p[WIDTH] = 0.;
+    p[SPRING] = 1.;
+    let mut t = Tines::new(48000., NativeParamStore::new(&p));
+    for note in 30..62 {
+        t.note_on(note, 127);
+    }
+    let pcm = render(&mut t, 16000);
+    assert_eq!(pcm[..16000], pcm[16000..]);
+    let peak = peak(&pcm) * super::super::NativeKind::Tines.output_trim();
+    assert!(peak > 0.1 && peak < 1.);
+}
+
+#[test]
+fn tines_song_export_includes_instrument_tail_through_automation() {
+    use crate::instruments::AutomatedInstrument;
+    use crate::native::{NativeKind, build_native_instrument};
+    use crate::{GraphBuilder, NodeSpec, Source};
+    let mut builder = GraphBuilder::new(48000);
+    builder.add_node(NodeSpec::master(100));
+    let mut node = NodeSpec::midi(1);
+    let kind = NativeKind::Tines;
+    let sound = &PRESETS[5];
+    let spec = daw_core::BuiltinInstrument::native(kind.bank(), sound.name, sound.values.to_vec());
+    let piano = build_native_instrument(kind, 48000, NativeParamStore::new(sound.values));
+    node.source = Source::SoundFont {
+        instrument: AutomatedInstrument::wrap(&spec, piano),
+    };
+    builder.add_node(node).route(1, 100, 1.);
+    assert_eq!(
+        builder.build().unwrap().native_spatial_tail_frames(),
+        192000
+    );
+}

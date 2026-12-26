@@ -112,11 +112,12 @@ impl Studio {
         let preset = &kind.presets()[preset.min(kind.presets().len() - 1)];
         let values = preset.values.to_vec();
         if let Some(track) = self.project.track_mut(track_id) {
-            track.instrument = Some(BuiltinInstrument::native(
-                kind.bank(),
-                preset.name,
-                values.clone(),
-            ));
+            track.instrument = Some(BuiltinInstrument::native(kind.bank(), preset.name, values));
+            // The graph gives a live instrument priority over the built-in
+            // source. Keep its saved state, bypass it and leave inserts alone.
+            if let Some(plugin) = track.live_clap_mut() {
+                plugin.enabled = false;
+            }
         }
         self.native_panels
             .insert(track_id, NativePanelState::default());
