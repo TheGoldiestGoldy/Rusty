@@ -600,6 +600,10 @@ mod midi_lane_clip_tests;
 mod studio_effect_faces;
 use studio_effect_faces::*;
 
+#[path = "studio_effect_stages.rs"]
+mod studio_effect_stages;
+use studio_effect_stages::*;
+
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
 const AUDIO_OFFSET: u32 = 10_000;

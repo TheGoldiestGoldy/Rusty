@@ -14,6 +14,8 @@ struct Strip {
 impl Strip {
     fn new(kind: TrackKind, height: f32, edit: impl FnOnce(&mut Track)) -> Self {
         let ctx = eg_test_context();
+        // The spacing of the app decides what fits.
+        install_midnight_ember_theme(&ctx);
         ctx.style_mut(|style| style.animation_time = 0.0);
         let mut studio = Studio::with_sample_rate(48_000);
         let mut track = Track::new(7, "T", kind);

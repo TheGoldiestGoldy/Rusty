@@ -30,6 +30,8 @@ fn eg_mapped_knob(
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
                 ui.set_width(58.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new(label).font(eg_ui(11.0)).color(EG_BONE));
                 let mut normal = to_normal(*value).clamp(0.0, 1.0);
                 let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
                 if response.double_clicked() {
@@ -54,10 +56,9 @@ fn eg_mapped_knob(
                 }
                 ui.label(
                     egui::RichText::new(format(*value))
-                        .font(eg_mono(9.5))
-                        .color(EG_BONE),
+                        .font(eg_mono(10.0))
+                        .color(color),
                 );
-                ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
             },
         );
     });
@@ -88,6 +89,8 @@ fn eg_hz_knob(
         |hz| {
             if hz >= 1000.0 {
                 format!("{:.1}k", hz / 1000.0)
+            } else if hz < 10.0 {
+                format!("{hz:.2} Hz")
             } else {
                 format!("{hz:.0} Hz")
             }
@@ -174,6 +177,7 @@ pub(super) fn draw_utility(
     use daw_core::UtilityPhase;
     let defaults = BuiltinEffect::new(effect.kind);
     let d = &defaults.utility;
+    let stage = fx_stage(ui);
     let mut changed = false;
     let key = |name: &'static str| (name, track_id, index);
     let params = &mut effect.utility;
@@ -185,91 +189,97 @@ pub(super) fn draw_utility(
         }
     };
     ui.horizontal(|ui| {
-        changed |= eg_device_knob(
-            ui,
-            key("util-gain"),
-            "GAIN",
-            &mut params.gain_db,
-            -60.0..=24.0,
-            d.gain_db,
-            gain_text,
-            "channel gain. the bottom is silence. double-click resets.",
-        );
-        changed |= eg_device_knob(
-            ui,
-            key("util-pan"),
-            "PAN",
-            &mut params.pan,
-            -1.0..=1.0,
-            d.pan,
-            |pan| {
-                if pan.abs() < 0.02 {
-                    "C".to_owned()
-                } else if pan < 0.0 {
-                    format!("L{:.0}", -pan * 100.0)
-                } else {
-                    format!("R{:.0}", pan * 100.0)
+        ui.vertical(|ui| {
+            ui.set_width(258.0);
+            fx_dials(ui, 4, |ui| {
+                changed |= eg_device_knob(
+                    ui,
+                    key("util-gain"),
+                    "gain",
+                    &mut params.gain_db,
+                    -60.0..=24.0,
+                    d.gain_db,
+                    gain_text,
+                    "channel gain. the bottom is silence. double-click resets.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("util-pan"),
+                    "pan",
+                    &mut params.pan,
+                    -1.0..=1.0,
+                    d.pan,
+                    |pan| {
+                        if pan.abs() < 0.02 {
+                            "C".to_owned()
+                        } else if pan < 0.0 {
+                            format!("L{:.0}", -pan * 100.0)
+                        } else {
+                            format!("R{:.0}", pan * 100.0)
+                        }
+                    },
+                    "balance between left and right. double-click centres.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("util-width"),
+                    "width",
+                    &mut params.width,
+                    0.0..=2.0,
+                    d.width,
+                    |width| format!("{:.0}%", width * 100.0),
+                    "stereo width: 0 % sums to mono, 100 % is unchanged, 200 % widens.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("util-bass"),
+                    "bass mono",
+                    &mut params.bass_mono_hz,
+                    0.0..=500.0,
+                    d.bass_mono_hz,
+                    |hz| {
+                        if hz <= 1.0 {
+                            "OFF".to_owned()
+                        } else {
+                            format!("{hz:.0} Hz")
+                        }
+                    },
+                    "folds everything below this frequency to mono. the bottom is off.",
+                );
+                let snapped = daw_core::utility::bass_cutoff_from_hz(params.bass_mono_hz);
+                if snapped != params.bass_mono_hz {
+                    params.bass_mono_hz = snapped;
+                    changed = true;
                 }
-            },
-            "balance between left and right. double-click centres.",
-        );
-        changed |= eg_device_knob(
-            ui,
-            key("util-width"),
-            "WIDTH",
-            &mut params.width,
-            0.0..=2.0,
-            d.width,
-            |width| format!("{:.0}%", width * 100.0),
-            "stereo width: 0 % sums to mono, 100 % is unchanged, 200 % widens.",
-        );
-        changed |= eg_device_knob(
-            ui,
-            key("util-bass"),
-            "BASS MONO",
-            &mut params.bass_mono_hz,
-            0.0..=500.0,
-            d.bass_mono_hz,
-            |hz| {
-                if hz <= 1.0 {
-                    "OFF".to_owned()
-                } else {
-                    format!("{hz:.0} Hz")
-                }
-            },
-            "folds everything below this frequency to mono. the bottom is off.",
-        );
-        let snapped = daw_core::utility::bass_cutoff_from_hz(params.bass_mono_hz);
-        if snapped != params.bass_mono_hz {
-            params.bass_mono_hz = snapped;
-            changed = true;
-        }
-    });
-    ui.horizontal(|ui| {
-        changed |= eg_flag_key(
-            ui,
-            key("util-mono"),
-            "MONO",
-            &mut params.mono,
-            "MONO",
-            "fold the whole channel to mono.",
-        );
-        changed |= eg_flag_key(
-            ui,
-            key("util-swap"),
-            "SWAP L/R",
-            &mut params.swap,
-            "SWAP",
-            "exchange the left and right channels.",
-        );
-        changed |= eg_flag_key(
-            ui,
-            key("util-dc"),
-            "DC FILTER",
-            &mut params.dc_filter,
-            "DC FILTER",
-            "remove dc offset and sub-audio rumble.",
-        );
+            });
+        });
+        ui.vertical(|ui| {
+            ui.add_space(5.0);
+            changed |= eg_flag_key(
+                ui,
+                key("util-mono"),
+                "MONO",
+                &mut params.mono,
+                "MONO",
+                "fold the whole channel to mono.",
+            );
+            changed |= eg_flag_key(
+                ui,
+                key("util-swap"),
+                "SWAP L/R",
+                &mut params.swap,
+                "SWAP",
+                "exchange the left and right channels.",
+            );
+            changed |= eg_flag_key(
+                ui,
+                key("util-dc"),
+                "DC FILTER",
+                &mut params.dc_filter,
+                "DC FILTER",
+                "remove dc offset and sub-audio rumble.",
+            );
+        });
     });
     ui.horizontal(|ui| {
         ui.label(
@@ -287,6 +297,7 @@ pub(super) fn draw_utility(
             "invert the left, the right or both channels.",
         );
     });
+    paint_fx_stage(ui, stage, effect);
     changed
 }
 
@@ -678,13 +689,14 @@ pub(super) fn draw_beat_fx(
             fx_meter(ui, effect.uid, gain_reduction, effect.enabled);
         }
         BuiltinEffectKind::Chorus => {
+            let stage = fx_stage(ui);
             let chorus = &mut effect.beat.chorus;
             let defaults_chorus = &d.chorus;
-            ui.horizontal(|ui| {
+            fx_dials(ui, 9, |ui| {
                 changed |= eg_choice_knob(
                     ui,
                     key("chorus-sync"),
-                    "SYNC",
+                    "sync",
                     &LfoSync::ALL,
                     &mut chorus.sync,
                     defaults_chorus.sync,
@@ -695,7 +707,7 @@ pub(super) fn draw_beat_fx(
                     changed |= eg_hz_knob(
                         ui,
                         key("chorus-rate"),
-                        "RATE",
+                        "rate",
                         &mut chorus.rate_hz,
                         0.05,
                         20.0,
@@ -706,7 +718,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-depth"),
-                    "DEPTH",
+                    "depth",
                     &mut chorus.depth,
                     0.0..=1.0,
                     defaults_chorus.depth,
@@ -716,7 +728,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-delay"),
-                    "DELAY",
+                    "delay",
                     &mut chorus.delay_ms,
                     2.0..=30.0,
                     defaults_chorus.delay_ms,
@@ -726,20 +738,17 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-spread"),
-                    "SPREAD",
+                    "spread",
                     &mut chorus.spread,
                     0.0..=1.0,
                     defaults_chorus.spread,
                     percent,
                     "phase offset between left and right.",
                 );
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-feedback"),
-                    "FEEDBACK",
+                    "feedback",
                     &mut chorus.feedback,
                     -0.75..=0.75,
                     defaults_chorus.feedback,
@@ -749,7 +758,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_choice_knob(
                     ui,
                     key("chorus-voices"),
-                    "VOICES",
+                    "voices",
                     &[2, 3, 4],
                     &mut chorus.voices,
                     defaults_chorus.voices,
@@ -763,7 +772,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_choice_knob(
                     ui,
                     key("chorus-ensemble"),
-                    "ENSEMBLE",
+                    "ensemble",
                     &[false, true],
                     &mut chorus.ensemble,
                     defaults_chorus.ensemble,
@@ -773,7 +782,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("chorus-wet"),
-                    "MIX",
+                    "mix",
                     &mut effect.wet,
                     0.0..=1.0,
                     defaults.wet,
@@ -781,17 +790,19 @@ pub(super) fn draw_beat_fx(
                     "blend between original and delayed audio.",
                 );
             });
+            paint_fx_stage(ui, stage, effect);
         }
         BuiltinEffectKind::Flanger | BuiltinEffectKind::Phaser | BuiltinEffectKind::AutoPan => {
             changed |= modulation_face::draw(ui, effect);
         }
         BuiltinEffectKind::Bitcrusher => {
             let beat = &mut effect.beat;
-            ui.horizontal(|ui| {
+            let stage = fx_stage(ui);
+            fx_dials(ui, 3, |ui| {
                 changed |= eg_device_knob(
                     ui,
                     key("crush-bits"),
-                    "BITS",
+                    "bits",
                     &mut beat.bits,
                     1.0..=16.0,
                     d.bits,
@@ -801,7 +812,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("crush-ds"),
-                    "DOWNSAMPLE",
+                    "hold",
                     &mut beat.downsample,
                     1.0..=50.0,
                     d.downsample,
@@ -811,7 +822,7 @@ pub(super) fn draw_beat_fx(
                 changed |= eg_device_knob(
                     ui,
                     key("crush-wet"),
-                    "WET",
+                    "wet",
                     &mut effect.wet,
                     0.0..=1.0,
                     defaults.wet,
@@ -819,6 +830,7 @@ pub(super) fn draw_beat_fx(
                     "dry to crushed blend. double-click resets.",
                 );
             });
+            paint_fx_stage(ui, stage, effect);
         }
         _ => {}
     }

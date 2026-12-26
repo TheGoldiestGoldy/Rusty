@@ -227,6 +227,40 @@ fn audio_take(track_id: u64) -> ActiveRecording {
     }
 }
 
+fn begin_take(studio: &mut Studio, take: &str, track: u64) {
+    match take {
+        "audio" => studio.recorder = Some(audio_take(track)),
+        "midi" => {
+            studio.midi_take = Some(MidiTake::new(
+                track,
+                0,
+                48_000,
+                daw_core::TempoMap::default(),
+            ));
+        }
+        _ => {
+            studio.session_performance = Some(SessionPerformanceCapture {
+                ticket: 0,
+                telemetry: Arc::default(),
+                graph_swaps: 0,
+                awaiting_fresh_graph: false,
+                interrupted_end: None,
+                tracks: Vec::new(),
+                mix: None,
+                ending: false,
+                return_to_arrangement: false,
+                failure: None,
+            });
+        }
+    }
+}
+
+fn end_take(studio: &mut Studio) {
+    studio.recorder = None;
+    studio.midi_take = None;
+    studio.session_performance = None;
+}
+
 /// Every way to put another kit or sound on a rack, in every kind of take.
 /// None may change the project: the rack could not follow until the take ends.
 #[test]
@@ -240,31 +274,7 @@ fn kits_and_pad_sounds_wait_for_every_kind_of_take() {
     let preset = daw_core::instrument_preset(&punch, "Punch");
     let before = serde_json::to_value(&studio.project).unwrap();
     for take in ["audio", "midi", "session"] {
-        match take {
-            "audio" => studio.recorder = Some(audio_take(track)),
-            "midi" => {
-                studio.midi_take = Some(MidiTake::new(
-                    track,
-                    0,
-                    48_000,
-                    daw_core::TempoMap::default(),
-                ));
-            }
-            _ => {
-                studio.session_performance = Some(SessionPerformanceCapture {
-                    ticket: 0,
-                    telemetry: Arc::default(),
-                    graph_swaps: 0,
-                    awaiting_fresh_graph: false,
-                    interrupted_end: None,
-                    tracks: Vec::new(),
-                    mix: None,
-                    ending: false,
-                    return_to_arrangement: false,
-                    failure: None,
-                });
-            }
-        }
+        begin_take(&mut studio, take, track);
         studio.soundfont_rebuild_pending = false;
         let mut refused = |way: &str, act: &mut dyn FnMut(&mut Studio)| {
             studio.status.clear();
@@ -301,12 +311,56 @@ fn kits_and_pad_sounds_wait_for_every_kind_of_take() {
             let clear = text_centers(&output, "CLEAR")[0];
             click(&ctx, s, clear);
         });
-        studio.recorder = None;
-        studio.midi_take = None;
-        studio.session_performance = None;
+        end_take(&mut studio);
     }
     studio.apply_library_drop(Some(track), dropped);
     assert_eq!(rack(&studio, track).kit.as_deref(), Some("Room"));
+}
+
+/// Undo, redo and a click in the history wait for the take, whichever kind it
+/// is, and lose nothing: the same steps work once it has ended.
+#[test]
+fn undo_waits_for_every_kind_of_take() {
+    let (mut studio, _ctx, track) = sequencer();
+    let kits = factory_kits();
+    studio.load_drum_kit(track, DrumBank::A, &KitChoice::Factory(&kits[1]));
+    studio.history_step(false);
+    studio.history_step(true);
+    studio.load_drum_kit(track, DrumBank::A, &KitChoice::Factory(&kits[2]));
+    let newest = serde_json::to_value(&studio.project).unwrap();
+    studio.history_step(false);
+    let state = |studio: &Studio| {
+        let project = serde_json::to_value(&studio.project).unwrap();
+        (
+            project,
+            studio.history.position(),
+            studio.history.redo.len(),
+        )
+    };
+    let middle = state(&studio);
+    assert!(middle.1 > 0 && middle.2 > 0 && middle.0 != newest);
+    for take in ["audio", "midi", "session"] {
+        begin_take(&mut studio, take, track);
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut Studio));
+        let ways: [Way; 4] = [
+            ("undo", &|s| s.history_step(false)),
+            ("redo", &|s| s.history_step(true)),
+            ("jump back", &|s| s.history_jump_to(0)),
+            ("jump ahead", &|s| s.history_jump_to(middle.1 + middle.2)),
+        ];
+        for (way, act) in ways {
+            studio.error = None;
+            act(&mut studio);
+            let error = studio.error.clone().unwrap_or_default();
+            assert!(error.contains("finish recording"), "{take} {way}: {error}");
+            assert_eq!(state(&studio), middle, "{take} {way}");
+        }
+        end_take(&mut studio);
+    }
+    studio.history_step(true);
+    assert_eq!(state(&studio).0, newest);
+    studio.history_step(false);
+    assert_eq!(state(&studio), middle);
 }
 
 /// Replacing the drum that limits a pack kit's level must not make its other

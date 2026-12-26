@@ -1,5 +1,14 @@
 # Rusty changelog
 
+## 26 December 2026 · Pictures for Bitcrush, Utility and Chorus, and undo during a performance
+
+- BITCRUSH, UTILITY and CHORUS have pictures in the style of EQ3, COMP and LIMITER. Each part of a picture shows a setting and has the colour of its knob. BITCRUSH is a round creature that turns into blocks as the bits go down. UTILITY is a seesaw with a twin for each channel, and an inverted channel hangs upside down. CHORUS is a choir with one singer for each voice.
+- The chorus's nine knobs are in one row under its picture, and UTILITY's switches are beside its knobs. The bitcrusher's DOWNSAMPLE knob is now called "hold", because it holds each sample that many times.
+- Slow chorus and filter speeds show their real value, such as 0.45 Hz. Before, they showed "0 Hz".
+- The knobs of the chorus, delay and filter all have their name above and their value below.
+- The bottom of the SAMPLER is no longer cut off by two pixels.
+- Undo, redo and the history list now wait while you record a Session performance into the arrangement, as they already did for audio and MIDI recordings. Before, an undo could change tracks and clips that the recording still needed.
+
 ## 25 December 2026 · Devices side by side in equal boxes
 
 - The CHANNEL tab is one row from left to right. Every instrument, MIDI effect, effect, plug-in and rack sits in its own box with a border and a header. All boxes have the same height, and a device that shows more is wider, never taller.

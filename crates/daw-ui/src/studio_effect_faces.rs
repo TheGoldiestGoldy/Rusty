@@ -12,7 +12,7 @@ pub(super) const RECIPE_BOX_WIDTH: f32 = 480.0;
 pub(super) fn effect_box_width(kind: BuiltinEffectKind) -> f32 {
     match kind {
         BuiltinEffectKind::Eq8 => 520.0,
-        BuiltinEffectKind::Chorus => 340.0,
+        BuiltinEffectKind::Chorus => 572.0,
         BuiltinEffectKind::Multiband => 470.0,
         BuiltinEffectKind::Filter => 420.0,
         BuiltinEffectKind::Utility => 372.0,
@@ -68,11 +68,12 @@ pub(super) fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
             p.circle_filled(at(x + dx, y), 2.0, EG_VOID);
         }
     };
-    let [blue, amber, bone, ember] = if fx.enabled {
+    let inks = if fx.enabled {
         [EG_COBALT, EG_AMBER, EG_BONE, EG_EMBER]
     } else {
         [EG_ASH; 4]
     };
+    let [blue, amber, bone, ember] = inks;
     p.rect_filled(rect, 0.0, EG_VOID);
     p.rect_stroke(
         rect,
@@ -80,7 +81,8 @@ pub(super) fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
         Stroke::new(1.0_f32, EG_LINE),
         egui::StrokeKind::Inside,
     );
-    for x in -7..=7 {
+    let columns = ((rect.width() * 0.5 - 16.0) / 18.0) as i32;
+    for x in -columns..=columns {
         for y in -2..=2 {
             p.circle_filled(at(x as f32 * 18.0, y as f32 * 18.0), 0.8, EG_LINE);
         }
@@ -166,6 +168,9 @@ pub(super) fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
                 line(at(end - 6.0, 34.0 + dy), at(end, 34.0), bone);
             }
         }
+        BuiltinEffectKind::Bitcrusher => paint_bitcrusher(&p, rect, fx, inks),
+        BuiltinEffectKind::Utility => paint_utility(&p, rect, fx, inks),
+        BuiltinEffectKind::Chorus => paint_chorus(&p, rect, fx, inks),
         _ => {}
     }
 }

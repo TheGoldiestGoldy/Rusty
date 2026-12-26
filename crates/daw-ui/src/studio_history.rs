@@ -773,7 +773,9 @@ impl Studio {
     }
 
     pub(super) fn history_step(&mut self, redo: bool) {
-        if self.audio_take_present() || self.midi_take_present() {
+        // The playing graph can't follow a restored project until the take
+        // ends, and the take is placed on tracks and clips that undo removes.
+        if self.audio_take_active() {
             self.error = Some("finish recording before undo or redo".into());
             return;
         }
