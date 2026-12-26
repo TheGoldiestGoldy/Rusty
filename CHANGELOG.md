@@ -8,6 +8,10 @@
 - The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
 - The PDF supplement and the roadmap are up to date.
 
+## 26 December 2026 · Headroom for recorded factory instruments
+
+- Newly loaded factory patches that exceeded full scale in the qualification phrase start with measured instrument gain to leave headroom. The gain remains editable.
+
 ## 26 December 2026 · Remove devices with an X or the Delete key
 
 - Every device box has an X at its top right: instruments, MIDI effects, effects, plug-ins, racks and the master's effects. Before, instruments and racks could not be removed, and the others had a small "remove" key inside the box. The input, the master fader and the default sine belong to their channel and stay.
