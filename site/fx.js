@@ -343,6 +343,7 @@
     const head = el("header", "fx-head");
     const power = el("button", "key fx-on", "on");
     power.type = "button";
+    power.setAttribute("aria-label", `${spec.name} power on or off`);
     power.addEventListener("click", () => { device.on = !device.on; device.changed(); });
     head.append(el("span", "fx-slot", String(ORDER.indexOf(id) + 1).padStart(2, "0")), el("span", "fx-name", spec.name), power);
     const canvas = el("canvas", "fx-stage");
@@ -411,7 +412,6 @@
       host.classList.toggle("off", !device.on);
       power.textContent = device.on ? "on" : "off";
       power.setAttribute("aria-pressed", String(device.on));
-      power.setAttribute("aria-label", `${spec.name} power`);
       knobs.forEach((dial, i) => dial.paint(!!spec.knobs[i].off?.(values)));
       for (const [button, active] of keys) button.setAttribute("aria-pressed", String(!!active()));
       device.draw();

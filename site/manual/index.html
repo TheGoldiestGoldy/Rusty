@@ -75,11 +75,11 @@
 
   <h3>install it</h3>
   <p>On Debian or Ubuntu, or on an Arch-based system, the bootstrap script installs the build dependencies and Rust, builds Rusty, and adds it to your app menu. It uses <code>apt-get</code> or <code>pacman</code>.</p>
-<pre class="cmd"><code>git clone https://github.com/TheGoldiestGoldy/Rusty.git
+<pre class="cmd" tabindex="0"><code>git clone https://github.com/TheGoldiestGoldy/Rusty.git
 cd Rusty
 ./scripts/bootstrap-rusty.sh</code></pre>
   <p>To build manually, including on other distributions, install the equivalent development packages. You need Rust 1.89 or newer, a C toolchain, <code>pkg-config</code> and the ALSA, JACK, PulseAudio, X11 or Wayland, and OpenGL development packages. Then build and launch:</p>
-<pre class="cmd"><code>cargo build --locked --release -p daw-ui -p daw-plugin-host
+<pre class="cmd" tabindex="0"><code>cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui</code></pre>
 
   <div class="try">
@@ -409,7 +409,7 @@ cd Rusty
 <section class="chap" id="keys">
   <header class="chap-head"><span class="chap-no">13</span><h2>keyboard</h2></header>
   <p class="lede">The shortcuts worth learning first.</p>
-  <div class="tablewrap">
+  <div class="tablewrap" role="region" aria-label="keyboard shortcuts" tabindex="0">
   <table>
     <thead><tr><th>keys</th><th>what happens</th></tr></thead>
     <tbody>

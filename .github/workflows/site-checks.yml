@@ -1,14 +1,19 @@
 name: Website and manual checks
 on:
   pull_request:
-    paths: ["site/**", "docs/explainer/**", "scripts/test-site-*", "scripts/fixtures/site-fx-reference.json", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/explainer/**", "scripts/test-site-*", "scripts/site-checks/**", "scripts/fixtures/site-fx-reference.json", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+
+concurrency:
+  group: site-checks-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check JavaScript and browser interactions
         run: |
           for script in site/*.js site/manual/*.js; do node --check "$script"; done
@@ -18,6 +23,14 @@ jobs:
           python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
           python scripts/test-site-mobile.py
           python scripts/test-site-effects.py
+      - name: Check homepage and manual accessibility
+        run: |
+          deps="$RUNNER_TEMP/rusty-site-checks"
+          mkdir -p "$deps"
+          cp scripts/site-checks/package*.json "$deps/"
+          npm ci --prefix "$deps" --ignore-scripts --no-audit --no-fund
+          export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          python scripts/test-site-accessibility.py "$deps/node_modules/axe-core/axe.min.js"
       - name: Render manual and verify both supplement pages
         if: always()
         run: |
@@ -34,7 +47,7 @@ jobs:
           grep -iq 'What landed since Edition 02' /tmp/manual.txt
           grep -iq 'From implementation to acceptance' /tmp/manual.txt
           pdftoppm -f 49 -l 50 -r 120 -png /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/rusty-site-checks/supplement
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: website-and-manual-verification

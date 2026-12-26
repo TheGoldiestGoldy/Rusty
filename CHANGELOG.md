@@ -25,6 +25,7 @@
 - The drum sequencer on the website can play through the effects.
 - The website, manual and README show the app with its effect pictures and cover what landed in December. They also say what isn't finished.
 - The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
+- The manual's chapter numbers are easier to read, and you can scroll wide command examples and keyboard tables with the keyboard. Effect power buttons have names that include the text shown on them.
 - The PDF supplement and the roadmap are up to date.
 
 ## 26 December 2026 · Scroll the Channel devices with the arrows
