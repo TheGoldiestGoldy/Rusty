@@ -15,7 +15,9 @@ Codex · branch `codex/afterburn-current` · Website and manual update.
 
 Loaded a disposable copy of the bundled project in compiled Rusty on an isolated X11 display, at 2× scale. Inspected Arrangement, Session, Mixer, the piano roll, the drum sequencer and Channel. The main views use `1c2f1ed`. The updated device headers use `bcc1507`. The extra texture example adds Bitcrush and Chorus to a copy of Reese. It leaves the original song intact.
 
-For the film, printed the piano and the backing separately from Rusty. At 27.27 seconds the grand takes the lead, with the original compressor and EQ followed by a stereo hall. A 44 ms gap before the reflections keeps the attack clear. The backing returns to its original balance at the breakbeat. The 60-second cut holds the effect panels in frame, shows the entire piano keyboard and preserves the caption sequence.
+For the film, printed the piano and the backing separately from Rusty. At 27.27 seconds the grand takes the lead, with the original compressor and EQ followed by a stereo hall. A 44 ms gap before the reflections keeps the attack clear. The backing returns to its original balance at the breakbeat. The 60-second cut preserves the caption sequence and shows the entire piano keyboard.
+
+The Arrangement take shows a four-bar Grand clip moving into the break. There is one effects shot at 38 seconds. The image follows the pan and threshold controls on the first two master inserts, UTILITY and COMP. The launch of Scene 09 and the mixer response come from the same Session recording. The pointer and all control changes were captured in Rusty. These actions demonstrate the workflow on a copy. Both film exports retain the approved piano mix.
 
 ![Afterburn drum sequencer](../../site/manual/img/steps-detail3.jpg)
 
@@ -31,7 +33,7 @@ For the film, printed the piano and the backing separately from Rusty. At 27.27 
 | `scripts/test-site-mobile.py` and browser inspection | Playback, six chapter cues, project download, no-JS controls and drum interaction passed. Checked 140 local references, six interactive effects on both pages, 16 film and 12 replay caption cues. |
 | Video | Each MP4 has 1,800 frames at 30 fps. The session AAC matches the downloadable audio. The 4K and 1080p cuts use the new film mix at −11.7 LUFS integrated and −1.5 dB true peak. Both decoded with no black or duplicate frames. The closing code decoded to the listening section at 55.5 and 58.8 seconds. |
 | PDF | Rendered the chapters and guide, inspected the screen tour and contact sheets. Checked dark backgrounds on all 17 portrait and 51 landscape pages, plus working image references and no local file links. |
-| Full Rust workspace and release allocation tests | The isolated workspace passed 3,395 tests. The release guard passed 99 tests with one opt-in timing probe ignored. This change contains no Rust edits. |
+| Full Rust workspace and release allocation tests | The isolated workspace passed 3,395 tests. The release guard discovered 100 tests. 99 passed and the opt-in timing probe was ignored. This change contains no Rust edits. |
 
 ## 4. Known issues and limitations
 
