@@ -219,15 +219,15 @@
       knob("bits", "bits", 0, 1, 16, 8, (v) => v.toFixed(1)), knob("hold", "hold", 1, 1, 50, 1, (v) => v.toFixed(1) + "x"),
       knob("wet", "wet", 2, 0, 1, 1, percent)] },
     utility: { name: "UTILITY", width: 372, about: "left and right on a seesaw. pan tips it, width moves them apart.", knobs: [
-      knob("gain", "gain", 0, -60, 24, 0, db),
+      knob("gain", "gain", 0, -60, 24, 0, (v) => (v <= -59.5 ? "-INF" : db(v))),
       knob("pan", "pan", 1, -1, 1, 0, (v) => (Math.abs(v) < 0.005 ? "C" : (v < 0 ? "L" : "R") + Math.round(Math.abs(v) * 100))),
       knob("width", "width", 2, 0, 2, 1, percent),
-      knob("bass", "bass mono", 3, 0, 500, 0, (v) => (v < 50 ? "OFF" : v.toFixed(0) + " Hz"), { snap: (v) => (v < 25 ? 0 : Math.max(50, v)) })],
+      knob("bass", "bass mono", 3, 0, 500, 0, (v) => (v < 50 ? "OFF" : v.toFixed(0) + " Hz"), { snap: (v) => (v < 25 ? 0 : Math.max(50, v)), gap: [0, 50] })],
       keys: [["mono", "MONO"], ["swap", "SWAP L/R"], ["dc", "DC FILTER"]],
       choice: ["phase", ["NORMAL", "INVERT L", "INVERT R", "INVERT L+R"]] },
     chorus: { name: "CHORUS", width: 572, least: 440, about: "one singer for each voice. depth spreads them out, ensemble hands out the bow ties.", knobs: [
       knob("sync", "sync", 0, 0, 7, 0, (v) => SYNC[v], { whole: true }),
-      knob("rate", "rate", 0, 0.05, 20, 0.45, (v) => v.toFixed(2) + " Hz", { log: true }),
+      knob("rate", "rate", 0, 0.05, 20, 0.45, (v) => v.toFixed(2) + " Hz", { log: true, off: (values) => values.sync > 0 }),
       knob("depth", "depth", 1, 0, 1, 0.35, percent), knob("delay", "delay", 2, 2, 30, 15, (v) => v.toFixed(1) + " ms"),
       knob("spread", "spread", 3, 0, 1, 0.7, percent),
       knob("feedback", "feedback", 0, -0.75, 0.75, 0.1, (v) => signed(v * 100, 0) + "%"),
@@ -250,14 +250,6 @@
     if (text !== undefined) node.textContent = text;
     return node;
   };
-  const SVG = "http://www.w3.org/2000/svg";
-  const svg = (tag, attributes, parent) => {
-    const node = document.createElementNS(SVG, tag);
-    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
-    parent?.append(node);
-    return node;
-  };
-
   /** Same geometry as the app's knob: 270 degrees, ticks, a ring in the control's colour. */
   function makeDial(k, read, write) {
     const START = -225 * Math.PI / 180, SWEEP = 270 * Math.PI / 180;
@@ -270,24 +262,24 @@
     cell.style.setProperty("--ink", INK[k.ink]);
     cell.append(el("span", "dial-name", k.label));
     const dial = el("div", "dial");
-    const art = svg("svg", { viewBox: "0 0 60 60", "aria-hidden": "true" }, dial);
-    for (let i = 0; i <= 10; i++) {
+    const ticks = Array.from({ length: 11 }, (_, i) => {
       const [x1, y1] = at(i / 10, 28), [x2, y2] = at(i / 10, 25.5);
-      svg("line", { x1, y1, x2, y2, class: "dial-tick" }, art);
-    }
-    svg("path", { d: arc(0, 1, 21), class: "dial-track" }, art);
-    const fill = svg("path", { class: "dial-fill" }, art);
-    svg("circle", { cx: 30, cy: 30, r: 15, class: "dial-body" }, art);
-    const hand = svg("line", { class: "dial-hand" }, art);
+      return `<line class="dial-tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+    }).join("");
+    // Numbers only, so the markup holds nothing from outside this file.
+    dial.innerHTML = `<svg viewBox="0 0 60 60" aria-hidden="true">${ticks}<path class="dial-track" d="${arc(0, 1, 21)}"/>` +
+      `<path class="dial-fill"/><circle class="dial-body" cx="30" cy="30" r="15"/><line class="dial-hand"/></svg>`;
+    const fill = dial.querySelector(".dial-fill"), hand = dial.querySelector(".dial-hand");
     const out = el("output", "dial-value");
     cell.append(dial, out);
     dial.tabIndex = 0;
     for (const [name, value] of [["role", "slider"], ["aria-valuemin", k.min], ["aria-valuemax", k.max]]) dial.setAttribute(name, value);
 
     const turn = (u) => write(fromUnit(k, u));
+    const unused = () => dial.getAttribute("aria-disabled") === "true";
     let drag = null;
     dial.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || unused()) return;
       drag = { x: event.clientX, y: event.clientY, u: toUnit(k, read()) };
       dial.setPointerCapture(event.pointerId);
       dial.focus({ preventScroll: true });
@@ -302,17 +294,27 @@
       turn(drag.u);
     });
     for (const name of ["pointerup", "pointercancel"]) dial.addEventListener(name, () => { drag = null; });
-    dial.addEventListener("dblclick", () => write(k.rest));
+    dial.addEventListener("dblclick", () => { if (!unused()) write(k.rest); });
     dial.addEventListener("keydown", (event) => {
+      if (unused()) return;
       const small = k.whole ? 1 / (k.max - k.min) : event.shiftKey ? 0.005 : 0.04;
       const u = toUnit(k, read());
       const to = { ArrowUp: u + small, ArrowRight: u + small, ArrowDown: u - small, ArrowLeft: u - small, PageUp: u + 0.2, PageDown: u - 0.2, Home: 0, End: 1 }[event.key];
-      if (to !== undefined) turn(to);
-      else if (event.key === "Enter") write(k.rest);
+      if (to !== undefined) {
+        const before = read();
+        turn(to);
+        // A knob that skips a range (bass mono: off, then 50 Hz) must not stick at its edge.
+        if (k.gap && read() === before) {
+          if (to > u && before === k.gap[0]) write(k.gap[1]);
+          if (to < u && before === k.gap[1]) write(k.gap[0]);
+        }
+      } else if (event.key === "Enter") write(k.rest);
       else return;
       event.preventDefault();
     });
-    const paint = () => {
+    const paint = (off) => {
+      cell.classList.toggle("unused", off);
+      dial.setAttribute("aria-disabled", String(off));
       const value = read(), u = clamp(toUnit(k, value), 0, 1), text = k.show(value);
       fill.setAttribute("d", u > 0.002 ? arc(0, u, 21) : "");
       const [x1, y1] = at(u, 6), [x2, y2] = at(u, 13);
@@ -410,7 +412,7 @@
       power.textContent = device.on ? "on" : "off";
       power.setAttribute("aria-pressed", String(device.on));
       power.setAttribute("aria-label", `${spec.name} power`);
-      knobs.forEach((dial) => dial.paint());
+      knobs.forEach((dial, i) => dial.paint(!!spec.knobs[i].off?.(values)));
       for (const [button, active] of keys) button.setAttribute("aria-pressed", String(!!active()));
       device.draw();
     };

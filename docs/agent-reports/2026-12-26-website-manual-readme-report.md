@@ -8,15 +8,17 @@
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
-| Website home page | `site/index.html`, `site/style.css`, `site/fx.css` | New order: film, effect pictures, drum sequencer, sounds, the app, what landed since 13 December, what is open, free. `site/tour.js` was unused and is removed. | Working |
+| Website home page | `site/index.html`, `site/style.css`, `site/fx.css` | New order: film, effect pictures, drum sequencer, sounds, the app, what landed in December, what is open, free. `site/tour.js` was unused and is removed. | Working |
 | Effect pictures on the web | `site/fx.js`, `site/fx-worklet.js`, `site/drums.js` | Six live pictures (EQ3, COMP, LIMITER, BITCRUSH, UTILITY, CHORUS) with a JavaScript port of the six processors. Beat, piano, synth or a song can play through them. | Working in Brave |
-| Port accuracy | `crates/daw-engine/examples/site_fx_reference.rs`, `scripts/fixtures/site-fx-reference.json`, `scripts/test-site-fx.mjs` | The engine writes reference audio and the test compares the port with it. | Working |
+| Port accuracy | `crates/daw-engine/tests/site_fx_reference.rs`, `scripts/fixtures/site-fx-reference.json`, `scripts/test-site-fx.mjs` | The port is compared with reference audio from the engine. A Rust test fails when the engine no longer matches that file, so the required check catches a changed effect. | Working |
 | Website tests | `scripts/test-site-effects.py`, `.github/workflows/site-checks.yml` | Local links, knobs, sources, layout at three widths, and pictures without JavaScript. | Working |
 | Manual | `site/manual/index.html`, `site/manual/manual.css`, `site/manual/img/` | New captures, live effect pictures, and Library, Channel, stretch, mastering, plug-in permission, monitoring and Recover Session text. | Working |
 | README and docs | `README.md`, `docs/ROADMAP.md`, `docs/ARCHITECTURE_EXPLAINER.md`, `docs/SCREENSHOTS.md`, `docs/explainer/rusty.html`, `CHANGELOG.md` | README rebuilt. PDF supplement pages 49–50 rewritten. | Working |
 | Capture helper | `scripts/showcase/env.sh` | The virtual screen keeps its full size, so the pointer can reach the whole window. | Working |
 
-The DAW itself is unchanged. The only Rust change is the new example.
+The DAW itself is unchanged. The only Rust change is the new test.
+
+An independent review asked for changes, all made: claims that said more than the app does (every effect, the date range, what stretch works on), a browser test that only passed with loud audio, one bad sample silencing the web effects, the bass mono knob sticking under the arrow keys, the synced chorus rate, the gain readout at its floor, and a still scope under reduced motion. `main` moved during the work and is merged in, with its removal of devices added to the pages.
 
 ## 2. Current state and real screenshots
 
@@ -33,9 +35,9 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
-| Rust tests | workspace tests | Not run locally (only an example was added); CI runs them |
-| Clippy | `rusty-cargo clippy -p daw-engine --example site_fx_reference --locked` | No warning in the new file. The local 1.100 toolchain reports 9 warnings in unchanged `daw-engine` files. CI pins 1.97.0. |
-| Effect port | `node scripts/test-site-fx.mjs` | Passed, every difference at -93 dB or lower |
+| Rust test | `rusty-cargo test --locked -p daw-engine --test site_fx_reference` | Passed. It failed on a deliberately changed value first. Writing the file again gave the same bytes. The workspace tests are left to CI. |
+| Clippy | `rusty-cargo clippy --locked -p daw-engine --all-targets` | No warning in the new file. The local 1.100 toolchain warns in unchanged `daw-engine` files. CI pins 1.97.0. |
+| Effect port | `node scripts/test-site-fx.mjs` | Passed, every difference at -93 dB or lower. The new bad-sample case failed before the fix. |
 | Website | `scripts/test-site-mobile.py`, `scripts/test-site-effects.py` (Brave) | Passed |
 | Scripts | `python3 -m unittest discover -s scripts/tests` | 85 passed |
 | Layout and licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -47,6 +49,7 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 ## 4. Known issues and limitations
 
 - The web effects are a port, not the app. The reference test covers the settings in the fixture, not every setting.
+- The web knobs ignore the mouse wheel, unlike the app's, so the page still scrolls.
 - Nobody has listened to the web effects.
 - `scripts/showcase/capture.sh` still has click positions for the older layout.
 - `rusty --help` opens the app instead of printing help.
@@ -60,17 +63,17 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `claude/site-refresh`, on top of `985c697`.
+- Branch and HEAD: `claude/site-refresh`, with `main` at `6bc7276` merged in.
 - Committed and pushed: with this report, in one draft pull request.
 - Changed files: as listed in section 1.
 - Secret and privacy checks: the diff was searched for home paths, addresses and key patterns before the commit.
 
 ## 7. Next-agent handoff
 
-If a processor in `daw-engine` changes, write the reference again and run the test:
+If one of the six processors in `daw-engine` changes, `site_fx_reference` fails. Write the reference again, then make the port match it:
 
 ```bash
-cargo run --locked -p daw-engine --example site_fx_reference -- "$PWD/scripts/fixtures/site-fx-reference.json"
+RUSTY_WRITE_SITE_FX=1 cargo test --locked -p daw-engine --test site_fx_reference
 node scripts/test-site-fx.mjs
 ```
 

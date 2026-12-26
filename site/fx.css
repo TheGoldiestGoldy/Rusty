@@ -34,5 +34,10 @@
 .fx-lamps i.lit { background: #ff5a1f; }
 .fx-about { margin: auto 0 0; padding: 10px 12px 12px; font-size: 15px; line-height: 1.35; color: #aaa6a0; }
 .fx.off .dial-cell { --ink: #aaa6a0 !important; }
+/* The app greys a knob that does nothing just now. */
+.dial-cell.unused { opacity: .4; }
+.dial-cell.unused .dial { cursor: default; }
+/* A scope that may not move would show a flat line while sound plays. */
+@media (prefers-reduced-motion: reduce) { .fx-scope { display: none; } }
 .fx.off .fx-name { color: #aaa6a0; }
 @media (max-width: 640px) { .fx-panel .fx-keys { flex-direction: row; } }

@@ -4,7 +4,7 @@
 
 # Rusty
 
-**A free, open-source DAW for Linux, where every knob shows you what it does.**<br>
+**A free, open-source DAW for Linux, with effects that show you what their knobs do.**<br>
 Write a beat, play a synth, record a take, launch clips, mix it and master it. Native, written in Rust, no account.
 
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-ff5a1f?style=flat-square&labelColor=000)](LICENSE)
@@ -27,7 +27,7 @@ Write a beat, play a synth, record a take, launch clips, mix it and master it. N
 
 <br>
 
-## Every effect has a face
+## Six effects have a face
 
 <a href="https://thegoldiestgoldy.github.io/Rusty/#effects"><img src="site/media/faces.gif" width="100%" alt="Six Rusty effects moving as their knobs turn: three lifts, a press on a spring, a ball under a bar, a blocky blue creature, twins on a seesaw and a choir"></a>
 
@@ -80,17 +80,17 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 
 ## New this December
 
-Everything here landed on `main` between 13 and 26 December 2026.
+Everything here landed on `main` in December 2026.
 
 | | |
 |---|---|
-| **Devices** | EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS have pictures. Instruments, effects and plug-ins sit in one row of equal boxes that grow with the panel, and **swap** replaces one in place. |
+| **Devices** | EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS have pictures. Instruments, effects and plug-ins sit in one row of equal boxes that grow with the panel. **swap** replaces one in place, and its X or the Delete key removes it. |
 | **Beats** | The kit menu is in the drum sequencer, with 4 to 16 drums in view and two recorded kits in lossless quality. |
 | **Notes** | Resize notes from both ends, several at a time. Double-click to add one. Alt+scroll makes the rows taller. |
 | **Stretch** | Fit an audio clip to the song with Tonal, Texture or Beats, and move its hits with warp markers. |
 | **Mastering** | Seven chains for the master and three for a bus, all made of devices you can open and change. |
 | **Recording** | Hear yourself with **MON**, only when you ask to. A new track takes the next free input. If an interface disappears, Rusty says what it kept. |
-| **Library** | Your folders are indexed. Search by name, tempo and key, keep favourites, and sort sounds into six colours. Files from the desktop land where you drop them. |
+| **Library** | Your folders are indexed. Search by name, tempo and key, keep favourites, and sort sounds into six colours. **REAL** lists recorded instruments once you've [built their sound packs](tools/content/rusty_content.py). Files from the desktop land where you drop them. |
 | **Safety** | **Recover Session** shows what survived a crash. A shared project can't start a plug-in you haven't allowed, and an optional setting limits what plug-ins can read. |
 | **Flow** | Loading audio, starting plug-ins and choosing files no longer freeze the window. |
 
@@ -118,7 +118,7 @@ Rusty is a **development preview**. You can record, edit, mix, save and export s
 
 - **Hardware and ears.** Beta 1 waits for physical recording, headphone listening, latency and long sessions to be accepted on real devices. [Release decision](docs/BETA1_RELEASE_DECISION.md)
 - **Plug-ins.** CLAP, VST3 and LV2 work in tested combinations. LV2 plug-ins use Rusty's own parameter card, and very small audio buffers need more testing.
-- **Stretch.** It works on Arrangement clips that fit in memory. Long streamed clips and Session clips don't use it yet.
+- **Stretch.** It works on Arrangement clips, and Beats needs a clip that fits in memory. Session clips, reversed clips and repitched clips don't use it yet.
 - **Editing while it plays.** Arrangement edits swap in live. Some Session and recording edits can still restart playback.
 - **Size.** Up to 128 tracks and 4,096 Arrangement clips. Session has 1,024 scenes and 8,192 slots.
 - **Installing.** You build Rusty from source with one script. There is no finished installer.
@@ -127,7 +127,7 @@ Rusty is a **development preview**. You can record, edit, mix, save and export s
 
 ### Where it's going
 
-First comes that acceptance work: recording through to export on real hardware, listening, and packages. After that, stretch for streamed and Session clips, wider plug-in and distribution testing, and accessibility. There is no promised date. [Roadmap](docs/ROADMAP.md)
+First comes that acceptance work: recording through to export on real hardware, listening, and packages. After that, stretch for Session clips, wider plug-in and distribution testing, and accessibility. There is no promised date. [Roadmap](docs/ROADMAP.md)
 
 <br>
 

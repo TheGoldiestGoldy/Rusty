@@ -16,7 +16,7 @@ Rusty is a Linux development preview. Since the 12 December update, audio stretc
 
 1. **Qualify physical recording and playback.** Verify ALSA/JACK routing, analogue loopback, click-free tracking, interrupted-take recovery, long-session streaming and low-buffer operation with production plug-ins.
 2. **Validate the Beta 1 workflow and packages.** Record, edit, mix, save, reopen and export on hardware. Check paired app and worker packages and their licence notices. [Release decision](BETA1_RELEASE_DECISION.md)
-3. **Extend audio stretch.** Warp works on resident Arrangement clips. Streamed and Session clips, pitch accuracy and listening checks remain. [Known limitations](KNOWN_LIMITATIONS.md)
+3. **Extend audio stretch.** Warp works on Arrangement clips, and Beats needs a clip that fits in memory. Session, reversed and repitched clips, pitch accuracy and listening checks remain. [Known limitations](KNOWN_LIMITATIONS.md)
 4. **Qualify native PipeWire.** The opt-in build needs hardware and long-session testing.
 
 Later work includes accessibility and wider plug-in testing. Beta 2 also calls for long-session and cross-distribution testing.

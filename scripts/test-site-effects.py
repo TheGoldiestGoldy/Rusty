@@ -82,6 +82,7 @@ with sync_playwright() as pw:
                 over = box.evaluate("el => [...el.querySelectorAll('*')].filter(x => x.getBoundingClientRect().right > el.getBoundingClientRect().right + 1).length")
                 assert over == 0, f"{path} {name} spills out of its box at {width}"
             assert turned == 26, turned
+            expect(page.locator(".fx-scope")).to_be_hidden()  # a still scope would be a false flat line
         assert not errors, errors
         page.close()
         print(f"PASS {width}×{height} every knob moves its picture on both pages, without overflow")
@@ -96,10 +97,28 @@ with sync_playwright() as pw:
     threshold = page.get_by_role("slider", name="COMP threshold")
     on = lambda key: expect(key).to_have_attribute("aria-pressed", "true")
     off = lambda key: expect(key).to_have_attribute("aria-pressed", "false")
+    dial = lambda name: page.get_by_role("slider", name=name)
+
+    def press(slider, key, want):
+        slider.focus()
+        page.keyboard.press(key)
+        expect(slider).to_have_attribute("aria-valuetext", want)
 
     on(mood("warm"))
     mood("arcade").click()
     on(mood("arcade"))
+    page.wait_for_timeout(700)
+    # A synced chorus has no rate of its own, so the knob is greyed and stays put.
+    expect(dial("CHORUS rate")).to_have_attribute("aria-disabled", "true")
+    press(dial("CHORUS rate"), "End", "2.00 Hz")
+    mood("warm").click()
+    page.wait_for_timeout(700)
+    expect(dial("CHORUS rate")).to_have_attribute("aria-disabled", "false")
+    # Bass mono jumps from off to 50 Hz, and the arrow keys must cross that gap both ways.
+    for key, want in (("Home", "OFF"), ("ArrowUp", "50 Hz"), ("ArrowDown", "OFF")):
+        press(dial("UTILITY bass mono"), key, want)
+    press(dial("UTILITY gain"), "Home", "-INF")
+    mood("arcade").click()
     page.wait_for_timeout(700)
     threshold.scroll_into_view_if_needed()
     box = threshold.bounding_box()
@@ -118,7 +137,12 @@ with sync_playwright() as pw:
     on(power)
     print("PASS moods, dragging, reset and power")
 
-    drawn = "() => { const c = document.getElementById('fxScope'), d = c.getContext('2d').getImageData(0, 0, c.width, 6).data; return d.some(v => v > 0); }"
+    # Painted pixels away from the centre line: sound, not the flat line of silence.
+    drawn = """() => {
+        const c = document.getElementById('fxScope'), w = c.width, h = c.height;
+        const d = c.getContext('2d').getImageData(0, 0, w, h).data;
+        return d.some((v, i) => i % 4 === 3 && v > 0 && Math.abs(Math.floor(i / 4 / w) - h / 2) > 3);
+    }"""
     mood("squash").click()
     for name in ("piano", "synth", "song"):
         source(name).click()

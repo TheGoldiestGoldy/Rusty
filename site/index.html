@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rusty — Free Linux DAW, Open Source</title>
-<meta name="description" content="Rusty is a free, open-source DAW for Linux where every effect draws its own picture. Turn the knobs, write a beat and hear it in your browser.">
+<meta name="description" content="Rusty is a free, open-source DAW for Linux with six effects that draw what their knobs do. Turn them, write a beat and hear it in your browser.">
 <link rel="canonical" href="https://thegoldiestgoldy.github.io/Rusty/">
 <meta property="og:title" content="Rusty — Free Linux DAW, Open Source">
-<meta property="og:description" content="A free, open-source DAW for Linux where every effect draws its own picture. Turn the knobs and hear them in your browser.">
+<meta property="og:description" content="A free, open-source DAW for Linux with six effects that draw what their knobs do. Turn them and hear them in your browser.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://thegoldiestgoldy.github.io/Rusty/">
 <meta property="og:image" content="https://thegoldiestgoldy.github.io/Rusty/media/og-faces.png">
@@ -66,7 +66,7 @@
 
 <!-- EFFECTS -->
 <section id="effects">
-  <h2>every effect has a face.</h2>
+  <h2>six effects have a face.</h2>
   <p class="section-lede">Turn a knob and the picture changes with it. Every part is drawn from a setting, in the colour of its knob. Start a sound and it goes through all six.</p>
   <div id="fxRack">
     <div class="fx-controls">
@@ -166,7 +166,7 @@
           <button type="button" class="key" id="presetBtn">groove</button>
           <button type="button" class="key" id="clearBtn">clear</button>
           <button type="button" class="key" id="undoBtn" disabled>undo</button>
-          <button type="button" class="key" id="fxSend" aria-pressed="false">through the effects</button>
+          <button type="button" class="key" id="fxSend" aria-pressed="false">beat through effects</button>
         </div>
         <div class="seq-guide">
           <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase</span> · on / off fills every other step<span class="touch-guide"> · swipe for more steps</span></span>
@@ -290,11 +290,11 @@
 <!-- NEW -->
 <section id="new">
   <h2>new this december.</h2>
-  <p class="section-lede">Everything here is on the main branch and landed between 13 and 26 December 2026.</p>
+  <p class="section-lede">Everything here is on the main branch and landed in December 2026.</p>
   <dl class="news">
     <div><dt>devices</dt>
       <dd><b>Effects with pictures.</b> EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS each draw what their knobs do.</dd>
-      <dd><b>One row of equal boxes.</b> Instruments, effects and plug-ins sit side by side. Drag the panel up and every box grows with it. Press swap to replace a device in place.</dd></div>
+      <dd><b>One row of equal boxes.</b> Instruments, effects and plug-ins sit side by side. Drag the panel up and every box grows with it. Press swap to replace a device in place, or its X to remove it.</dd></div>
     <div><dt>beats and notes</dt>
       <dd><b>Kits in the sequencer.</b> Eleven kits beside the steps, 4 to 16 drums in view, and mixed volumes from the start.</dd>
       <dd><b>A quicker piano roll.</b> Resize from both ends, several notes at a time. Alt+scroll makes the rows taller.</dd></div>
@@ -306,9 +306,10 @@
       <dd><b>MON on every audio track.</b> Hear yourself only when you ask to. A new track takes the next free input.</dd></div>
     <div><dt>library</dt>
       <dd><b>Your folders, indexed.</b> Search by name, tempo and key, keep favourites, and sort sounds into six colours.</dd>
-      <dd><b>Drop anywhere.</b> Files from the desktop land on the pad, track, strip or slot under the pointer.</dd></div>
+      <dd><b>Drop anywhere.</b> Files from the desktop land on the pad, track, strip or slot under the pointer.</dd>
+      <dd><b>Real instruments.</b> Recorded acoustic and electric instruments have their own tab, once you’ve built their sound packs.</dd></div>
     <div><dt>safety</dt>
-      <dd><b>Plug-ins stay in their place.</b> Each one runs in its own process, a shared project can’t start one you haven’t allowed, and an optional setting limits what they can read.</dd>
+      <dd><b>Plug-ins stay in their place.</b> A shared project can’t start one you haven’t allowed, and an optional setting limits what they can read.</dd>
       <dd><b>Recover Session.</b> After a crash, Rusty shows what it kept and falls back to an earlier copy if the newest one is damaged.</dd></div>
   </dl>
   <p class="fine"><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CHANGELOG.md">Every change, with dates</a>, and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/DEVELOPMENT_STORY.md">the story since Rusty began on 16 November</a>.</p>
@@ -321,7 +322,7 @@
   <ul class="limits">
     <li><b>Recording and listening.</b> Physical recording, headphone listening, latency and long sessions on more sound cards are still to be accepted.</li>
     <li><b>Plug-ins.</b> CLAP, VST3 and LV2 work in tested combinations. LV2 uses Rusty’s own parameter card, and very small audio buffers need more testing.</li>
-    <li><b>Stretch.</b> It works on audio clips in the arrangement that fit in memory. Long streamed clips and Session clips don’t use it yet.</li>
+    <li><b>Stretch.</b> It works on audio clips in the arrangement, and Beats needs a clip that fits in memory. Session clips, reversed clips and repitched clips don’t use it yet.</li>
     <li><b>Packaging.</b> You build Rusty from source with one script. There is no finished installer.</li>
   </ul>
   <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a>, <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/KNOWN_LIMITATIONS.md">known limitations</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">the roadmap</a> are public.</p>
