@@ -27,12 +27,10 @@
   const MAX_TICKS = 56;
   const slug = (s) => s.toLowerCase().replaceAll(" ", "-");
 
-  const GROOVES = [
-    { 0: "x...x.....x.x...", 2: "....x.......x...", 3: "....x.......x..x", 6: "x.x.x.x.x.x.x.x.", 10: "..............x.", 14: "...x.......x...." },
-    { 0: "x.......x.x.....", 2: "....x.......x...", 6: "xxxxxxxxxxxxxxxx", 1: "..x....x..x....x", 12: ".......x.....x.." },
-    { 0: "x...x...x...x...", 3: "....x.......x...", 6: "..x...x...x...x.", 10: "..x...x...x...x.", 14: "xxxxxxxxxxxxxxxx" },
-  ];
+  const groovePools = new Map(Object.entries(drumGrooves).map(([meter, grooves]) =>
+    [meter, { grooves, remaining: [], previous: null }]));
 
+  const rack = ui("play");
   const seq = ui("seq");
   const scroller = ui("seqScroll");
   const meter = ui("meter");
@@ -41,6 +39,7 @@
   const kitSelect = ui("kitSelect");
   const kitStatus = ui("kitStatus");
   const playBtn = ui("playBtn");
+  const grooveName = ui("grooveName");
   const follow = ui("seqFollow");
   const lanes = ui("seqLanes");
   const undoBtn = ui("undoBtn");
@@ -68,7 +67,7 @@
   ui("padLevel").max = drumLevelMax;
   let pattern = VOICES.map(() => Array(MAX_TICKS).fill(false));
   let undo = null;
-  let grooveIndex = 0;
+  let activeGroove = null;
   let selected = 0;
   let ticksPerBeat = 8;
   let ticksPerBar = 32;
@@ -497,8 +496,10 @@
   selectPad(0);
 
   function rememberPattern() {
-    undo = pattern.map((row) => row.slice());
+    undo = { pattern: pattern.map((row) => row.slice()), groove: activeGroove };
     undoBtn.disabled = false;
+    activeGroove = null;
+    renderGrooveName();
   }
 
   function renderStep(voice, s) {
@@ -552,9 +553,33 @@
     else selectPad(voice);
   }
 
+  function renderGrooveName() {
+    grooveName.textContent = activeGroove?.meter === meter.value ? activeGroove.name : "";
+  }
+
   function applyGroove(groove) {
-    pattern = VOICES.map((_, voice) => Array.from({ length: MAX_TICKS }, (_, tick) => tick % 2 === 0 && groove[voice]?.[(tick / 2) % 16] === "x"));
+    const [name, hits] = groove ?? ["", {}];
+    pattern = VOICES.map((voice) => {
+      const row = Array(MAX_TICKS).fill(false);
+      for (const step of hits[slug(voice)] ?? []) row[(step - 1) * 2] = true;
+      return row;
+    });
+    activeGroove = name ? { name, meter: meter.value } : null;
+    renderGrooveName();
     renderPattern();
+  }
+
+  function drawGroove() {
+    const pool = groovePools.get(meter.value);
+    if (!pool.remaining.length) pool.remaining = pool.grooves.slice();
+    // Draw without replacement. At a refill, skip the last groove drawn.
+    const previous = pool.remaining.indexOf(pool.previous);
+    const choices = pool.remaining.length - (previous >= 0 ? 1 : 0);
+    let index = Math.floor(Math.random() * choices);
+    if (previous >= 0 && index >= previous) index++;
+    const [groove] = pool.remaining.splice(index, 1);
+    pool.previous = groove;
+    return groove;
   }
 
   function setStep(button, on) {
@@ -801,16 +826,19 @@
     seq.addEventListener(type, (event) => { if (event.pointerId === gesture?.id) gesture = null; });
   }
 
-  applyGroove(GROOVES[0]);
+  const initialGroove = drumGrooves[meter.value][0];
+  groovePools.get(meter.value).previous = initialGroove;
+  applyGroove(initialGroove);
   buildGrid();
-  ui("clearBtn").addEventListener("click", () => { rememberPattern(); applyGroove({}); });
+  ui("clearBtn").addEventListener("click", () => { rememberPattern(); applyGroove(); });
   ui("presetBtn").addEventListener("click", () => {
     rememberPattern();
-    grooveIndex = (grooveIndex + 1) % GROOVES.length;
-    applyGroove(GROOVES[grooveIndex]);
+    applyGroove(drawGroove());
   });
   undoBtn.addEventListener("click", () => {
-    pattern = undo;
+    pattern = undo.pattern;
+    activeGroove = undo.groove;
+    renderGrooveName();
     undo = null;
     undoBtn.disabled = true;
     renderPattern();
@@ -934,6 +962,7 @@
     // Cancel the lookahead before replacing the columns, then start the new bar.
     resetClock();
     buildGrid();
+    renderGrooveName();
     scroller.scrollLeft = 0;
     if (playing) beginBar();
   });
@@ -1004,6 +1033,21 @@
     ++auditionGeneration;
     if (playing || starting || voices.size) stop(true);
   });
-  playBtn.addEventListener("click", () => (playing || starting ? stop() : start()));
+  function togglePlayback() {
+    if (playing || starting) stop();
+    else start();
+  }
+
+  playBtn.addEventListener("click", togglePlayback);
+  window.addEventListener("keydown", (event) => {
+    if (event.code !== "Space" && event.key !== " ") return;
+    if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const target = event.target;
+    // Keep native Space activation for other controls. Enter edits steps.
+    if (target.closest?.("button:not(.step), a[href], input, textarea, select, [contenteditable], [role=slider], audio, video")) return;
+    if (!rack.contains(target) && (target !== document.body || !rack.matches(":hover"))) return;
+    event.preventDefault();
+    if (!event.repeat) togglePlayback();
+  });
   document.addEventListener("visibilitychange", () => { if (document.hidden && (playing || starting)) stop(); });
 })();

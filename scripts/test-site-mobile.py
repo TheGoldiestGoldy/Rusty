@@ -6,8 +6,108 @@ from playwright.sync_api import sync_playwright, expect
 out = Path(os.environ.get("RUSTY_SITE_SCREENSHOTS", "/tmp/rusty-site-checks"))
 url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
 out.mkdir(exist_ok=True)
+def check_grooves(page):
+    page.goto(f"{url}/#play")
+    meter = page.locator("#meter")
+    page.locator("#seqLanes").click()
+    resolution = page.locator("#seqResolution")
+    resolution.select_option("32")
+    for signature in meter.locator("option").all_text_contents():
+        meter.select_option(signature)
+        beats, denominator = map(int, signature.split("/"))
+        count = 20 if signature == "4/4" else 16
+        draws = page.evaluate("""count => {
+            const button = document.querySelector("#presetBtn");
+            return Array.from({ length: count + 1 }, () => {
+                button.click();
+                return {
+                    name: document.querySelector("#grooveName")?.textContent,
+                    hits: Array.from(document.querySelectorAll("#seq .step.on"),
+                        ({ dataset }) => [Number(dataset.voice), Number(dataset.step)]),
+                };
+            });
+        }""", count)
+        first_round = draws[:count]
+        assert len({draw.get("name") for draw in first_round}) == count, (signature, draws)
+        assert len({tuple(map(tuple, draw["hits"])) for draw in first_round}) == count, signature
+        # The default phone grid must still show distinct patterns.
+        eighth_patterns = {tuple((voice, step) for voice, step in draw["hits"] if step % 4 == 0)
+                           for draw in first_round}
+        assert len(eighth_patterns) == count, signature
+        assert draws[-1]["name"] != draws[-2]["name"], signature
+        assert all(draw["hits"] for draw in draws), signature
+        assert all(0 <= step < beats * 32 // denominator and step % 2 == 0
+                   for draw in draws for _, step in draw["hits"]), signature
+        if signature == "6/8":
+            classic = next(draw for draw in first_round if draw["name"] == "slow blues")
+            assert [hit for hit in classic["hits"] if hit[0] in (0, 2)] == [[0, 0], [2, 12]], classic
+    meter.select_option("5/4")
+    # Load a named pattern in this meter before testing undo.
+    page.locator("#presetBtn").click()
+    before = page.locator("#seq .step.on").evaluate_all("els => els.map(el => el.getAttribute('aria-label'))")
+    name_before = page.locator("#grooveName").text_content()
+    page.locator("#presetBtn").press("Space")
+    expect(page.locator("#grooveName")).not_to_have_text(name_before)
+    assert not page.evaluate("rustyDrums.playing()")
+    meter.select_option("7/4")
+    ticks = page.locator("#seq .step.on").evaluate_all("els => els.map(el => Number(el.dataset.step))")
+    assert ticks and max(ticks) < 40, ticks
+    meter.select_option("5/4")
+    page.locator("#undoBtn").click()
+    expect(page.locator("#grooveName")).to_have_text(name_before)
+    assert page.locator("#seq .step.on").evaluate_all("els => els.map(el => el.getAttribute('aria-label'))") == before
+    print("PASS at least 16 unique grooves per meter, shuffle boundaries, 6/8 blues, groove button and undo")
+
+
+def check_space_transport(page):
+    page.goto(f"{url}/#play")
+    timeline = page.locator("#seqScroll")
+    timeline.scroll_into_view_if_needed()
+    timeline.focus()
+    scroll_before = page.evaluate("scrollY")
+    page.keyboard.down("Space")
+    page.keyboard.down("Space")  # held-key repeat must not stop playback or scroll
+    page.keyboard.up("Space")
+    play = page.locator("#playBtn")
+    expect(play).to_have_text("■ stop", timeout=20000)
+    assert page.evaluate("scrollY") == scroll_before
+    page.keyboard.press("Space")
+    expect(play).to_have_text("▶ play")
+    step = page.get_by_role("button", name="Kick step 1", exact=True)
+    step.focus()
+    page.keyboard.press("Space")
+    expect(play).to_have_text("■ stop")
+    expect(step).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Space")
+    expect(play).to_have_text("▶ play")
+    page.evaluate("document.activeElement.blur()")
+    page.locator("#seq .seq-count").first.hover()
+    page.keyboard.press("Space")
+    expect(play).to_have_text("■ stop")
+    page.keyboard.press("Space")
+    expect(play).to_have_text("▶ play")
+    page.locator("#meter").focus()
+    page.keyboard.press("Space")
+    assert not page.evaluate("rustyDrums.playing()")
+    page.keyboard.press("Escape")
+    page.evaluate("""() => {
+        document.activeElement.blur();
+        document.querySelector("#play").scrollIntoView({ behavior: "instant" });
+    }""")
+    page.mouse.move(1, 1)
+    scroll_before = page.evaluate("scrollY")
+    page.keyboard.press("Space")
+    page.wait_for_function("before => scrollY > before + 50", arg=scroll_before)
+    assert not page.evaluate("rustyDrums.playing()")
+    print("PASS Space toggles transport in the timeline without scrolling and scrolls outside the rack")
+
+
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
+    shortcut_page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+    check_space_transport(shortcut_page)
+    check_grooves(shortcut_page)
+    shortcut_page.close()
     for width, height in [(320, 568), (390, 844), (667, 375), (844, 390), (932, 430), (768, 1024),
                           (1024, 600), (1280, 720)]:
         mobile = width <= 932
@@ -150,7 +250,7 @@ with sync_playwright() as pw:
     page.locator("#undoBtn").click()
     expect(row.and_(page.locator('[aria-pressed="true"]'))).to_have_count(8)
     row.nth(0).focus()
-    page.keyboard.press("Space")
+    page.keyboard.press("Enter")
     expect(row.nth(0)).to_have_attribute("aria-pressed", "false")
 
     pads.scroll_into_view_if_needed()
@@ -181,7 +281,7 @@ with sync_playwright() as pw:
     print("PASS mouse paint/erase, undo, keyboard, selected pad controls, lanes and four synthesized kits")
 
     clap = page.get_by_role("button", name="Clap step 1", exact=True)
-    clap.press("Space")
+    clap.press("Enter")
     expect(clap).to_have_attribute("aria-pressed", "true")
     expect(selector.locator('optgroup[label="Recorded kits"] option')).to_have_count(2)
     responses = []

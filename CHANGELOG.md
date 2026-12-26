@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 26 December 2026 · More grooves in the website drum rack
+
+- Groove shuffles at least 16 patterns for each time signature. The rack shows the pattern name, and 6/8 includes a slow blues backbeat.
+- Space starts and stops the rack while you're working in it. Enter edits a focused step.
+
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
 - LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. CLAP and VST3 effects were already protected from this.
