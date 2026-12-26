@@ -1,0 +1,101 @@
+# Rusty agent report · Queue 11, plug-in lifecycle under load · 26 December 2026
+
+> **Status:** Implemented. Listening, sound hardware, a real graphics driver and other plug-in makers are not tested.
+> **Workspace:** branch `claude/q11-lifecycle`, from main at `cb9eea96dfe3`.
+> **Agent:** Claude.
+
+## 1. What I implemented
+
+| Area | Files | Change | Status |
+| --- | --- | --- | --- |
+| LV2 dry audio under load | `studio_live_plugins.rs` | A live bridge and its LV2 worker both ask for real-time priority. The bridge of an export doesn't. | Working |
+| Errors in a plug-in's window code | `editor_window.rs`, `main.rs` | The worker reports an X11 error. Xlib's own handler ended the worker, and the sound with it. | Working |
+| A CLAP plug-in closes its own window | `clap_host.rs` | `closed(true)` gets exactly one `gui.destroy`, also when Rusty closes the window at the same moment. | Working |
+| Crash message | `studio_live_plugins.rs` | Rusty waits up to 50 ms for the exit status, so it can say how the worker ended. | Working |
+| Test CLAP | `rusty-test-clap` | It can close its own window, make an X11 error, turn a mouse press into a gesture and save a state of any size. | Test only |
+| Tests | `editor_window.rs` tests, `studio_plugin_lifecycle_tests.rs`, `ci.yml` | See section 3. | Test only |
+
+The three CLAP and X11 changes are in `crates/daw-plugin-host/src`, the others in `crates/daw-ui/src`.
+
+### Why LV2 effects went dry
+
+An LV2 effect uses the pipe bridge. Playback waits for the bridge thread and for the worker, and both had normal priority. Raising threads of the unchanged app from outside showed that both need it. 12 runs of each arm took turns with 8 busy processes at 55%:
+
+| Raised | Dry blocks | Runs with dry blocks |
+| --- | ---: | ---: |
+| Neither | 87 | 4 |
+| Bridge only | 102 | 4 |
+| Worker only | 201 | 7 |
+| Both | 3 | 2 |
+
+## 2. Current state and real screenshots
+
+No screen changed. Screenshots of the vendor's window stay out of the repository.
+
+**LV2, the same probe on the old and new builds in turn.** Four CPUs, 16 runs of 400 blocks per cell:
+
+| Load | Dry blocks before | After |
+| --- | ---: | ---: |
+| None | 5 | 0 |
+| 8 processes at 55% | 10 | 0 |
+| Mixed CPU, process and memory load | 22 | 0 |
+| 16 processes at 100% | 168 | 0 |
+| All, of 25,600 blocks | 205 | 0 |
+
+**20 openings and closings of the editor during playback at the device's pace.** Half were closed by Rusty and half by the window's close button:
+
+| Plug-in | Wet blocks | Dry blocks |
+| --- | ---: | ---: |
+| LSP Compressor, CLAP, shared memory | 3,455 | 0 |
+| LSP Compressor, CLAP, pipe forced | 5,706 | 5 |
+| Four other local CLAP effects | 9,042 | 0 |
+| VST3 fixture, separate controller, both bridges | 1,612 | 0 |
+| VST3 fixture, single component, both bridges | 1,613 | 0 |
+
+Each of them, and x42 Balance (LV2, no editor), also played without a dry block through seeks every 500 ms and ten saves. After a kill the input came through dry, and the plug-in started again with its state.
+
+**LSP editor, runs that finished 20 cycles:** 2 of 12 with the installed build, 12 of 12 with an error handler. The refused request comes from LSP's OpenGL code. I have seen it only with Mesa's software renderer.
+
+## 3. Verification
+
+| Check | Procedure | Result |
+| --- | --- | --- |
+| New tests on the old code | Self-close, crossed close, X11 error, priority and crash message | Failed as expected |
+| Focused tests | `scripts/test-local.py -p daw-plugin-host -p daw-ui`, filtered to editors and lifecycle | 49 passed |
+| All checks in `AGENTS.md` | On the exact head | See the pull request |
+| VST3 fixture matrix | `vst3_editor_playback.py`, pipe and shared memory | Passed, 0 late blocks |
+| Touch to arm | A press in the CLAP window and an edit from the VST3 editor each select the parameter, and "+ automation" adds its lane | Passed on both bridges |
+| Largest state | Ten saves of the largest state a project may hold, then one byte more, on both bridges | Same bytes, larger one refused, audio stayed wet |
+| 20 loads and unloads | Each worker continues from the state of the one before | Wet audio only |
+| App on a private desktop | Openbox on a private X server, PulseAudio null output, 128-frame setting. Dismissed LSP's greeting, turned its Output knob, closed by EDIT and by the title bar, reopened three times | Passed. Same workers, both cards at 0 fallback blocks |
+| Audio of that run | 24.5 s recorded from the null output | Level rose with the knob (+19.5 dB). No gap beyond the cue's own |
+| Speakers, headphones, interface | | Not tested |
+
+## 4. Known issues and limitations
+
+- The X11 error test uses the test CLAP. VST3 workers install the same handler, but no VST3 test makes such an error.
+- A plug-in that sets its own X11 error handler keeps it.
+- A CLAP worker on the pipe fallback keeps normal priority. Live playback uses it only when shared memory can't be created.
+- The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
+- A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
+- Without permission for real-time priority, LV2 effects behave as before.
+- Exports that mix plug-in formats have their own gate and were left out.
+
+## 5. What remains
+
+- P1, owner: listen to an LV2 effect on the real interface while the computer is busy.
+- P1, owner: open, close and reopen a CLAP editor on the normal desktop with the NVIDIA driver.
+- P2: repeat the 20 cycles with a vendor's VST3 plug-in once one loads.
+
+## 6. Git state and deliverables
+
+- One draft pull request from `claude/q11-lifecycle`. It names the exact head, checks and review.
+- `CHANGELOG.md`, `docs/AUDIO_ENGINE.md` and `docs/KNOWN_LIMITATIONS.md` are updated.
+- Raw logs and recordings stay on the owner's computer.
+- I read the changes for private paths and secrets.
+
+## 7. Next-agent handoff
+
+Read the comment above `request_realtime_for_tid` in `studio_live_plugins.rs` first. To measure an installed plug-in, run the ignored test `measure_a_lifecycle_at_the_devices_pace`. Its comment lists the variables.
+
+On a private Xvfb the pointer can't pass x = 1279, whatever the screen size. Clicks further right are lost and look like dead buttons. Don't start a private Wayland session on a computer with RustDesk: its service moves to the new display.

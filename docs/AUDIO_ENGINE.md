@@ -181,7 +181,9 @@ both need real-time priority. Every live bridge asks for it, on shared memory
 and on pipes. A CLAP worker on shared memory and a VST3 worker ask for their
 own audio thread. An LV2 worker plays on its main thread and can't tell
 playback from an export, so the live bridge asks for that thread. Raising only
-one of the two doesn't help. The bridge of an export keeps normal priority.
+one of the two doesn't help. The bridge of an export keeps normal priority, and
+so does a CLAP worker on the pipe fallback, which live playback uses only when
+shared memory can't be created.
 
 A worker can report changed latency and tail with its audio reply. The
 engine takes latency from the reply it actually plays and adjusts preallocated

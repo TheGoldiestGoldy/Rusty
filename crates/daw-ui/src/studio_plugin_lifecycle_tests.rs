@@ -194,21 +194,28 @@ impl Screen {
         Some(Self { conn, root })
     }
 
-    /// The visible editor window titled `title` and the plug-in's window in it.
-    fn editor(&self, title: &str) -> Option<(u32, u32)> {
-        let children = |window| Some(self.conn.query_tree(window).ok()?.reply().ok()?.children);
-        children(self.root)?.into_iter().find_map(|window| {
-            let name = self
-                .conn
-                .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
-                .ok()?
-                .reply()
-                .ok()?;
-            let attributes = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
-            (name.value == title.as_bytes() && attributes.map_state == MapState::VIEWABLE)
-                .then_some(())?;
-            Some((window, *children(window)?.first()?))
-        })
+    fn children(&self, window: u32) -> Vec<u32> {
+        let tree = self.conn.query_tree(window).unwrap().reply();
+        tree.map_or_else(|_| Vec::new(), |tree| tree.children)
+    }
+
+    /// The visible editor window titled `title`.
+    fn editor(&self, title: &str) -> Option<u32> {
+        self.children(self.root)
+            .into_iter()
+            .find(|&window| self.is_editor(window, title).unwrap_or(false))
+    }
+
+    /// `None` when the window went away meanwhile.
+    fn is_editor(&self, window: u32, title: &str) -> Option<bool> {
+        let name = self
+            .conn
+            .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
+            .ok()?
+            .reply()
+            .ok()?;
+        let attributes = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
+        Some(name.value == title.as_bytes() && attributes.map_state == MapState::VIEWABLE)
     }
 
     fn send(&self, window: u32, event: impl Into<[u8; 32]>) {
@@ -360,7 +367,8 @@ fn twenty_editor_cycles_and_a_crash_reach_the_audio_only_as_dry_blocks() {
                 heard += rig.play_until("an open editor", |control, _| {
                     control.editor_state() == EditorState::Open
                 });
-                let (window, _) = screen.editor(&title).expect("a visible editor");
+                let window = screen.editor(&title).expect("a visible editor");
+                assert_eq!(screen.children(window).len(), 1, "the plug-in's window");
                 // By the card's button and by the desktop's in turn.
                 if cycle % 2 == 0 {
                     rig.control.close_editor();
@@ -389,7 +397,7 @@ fn twenty_editor_cycles_and_a_crash_reach_the_audio_only_as_dry_blocks() {
             });
             assert_eq!(heard.other, 0, "neither wet nor dry: {heard:?}");
             assert!(heard.missed > 0, "a dead worker's blocks are counted");
-            assert!(screen.editor(&title).is_none(), "its window outlived it");
+            rig.play_until("no window", |_, _| screen.editor(&title).is_none());
             let failure = rig.runtime.failure.get().cloned().unwrap_or_default();
             assert!(failure.contains("worker exited"), "{failure:?}");
             rig.stop();
@@ -408,61 +416,95 @@ fn twenty_editor_cycles_and_a_crash_reach_the_audio_only_as_dry_blocks() {
     });
 }
 
+/// Open the editor of `insert` in a studio, `touch` the plug-in there, and
+/// give the lane that the track menu's "+ automation" then adds. `touch`
+/// gets the window's title and what was touched last when the editor opened.
+fn lane_after_a_touch(
+    insert: &ClapLiveInsert,
+    force_pipe: bool,
+    touch: impl FnOnce(&str, Option<u32>),
+) -> AutomationTarget {
+    let title = format!("Touch {:?} pipe={force_pipe}", insert.class_id);
+    let mut studio = Studio::with_project(RATE, Studio::empty_project());
+    let mut track = Track::new(1, "Audio", TrackKind::Audio);
+    track.live_inserts.push(insert.clone());
+    studio.project.tracks.push(track);
+    let (mut effect, control, mut runtime) =
+        prepare_live_plugin_with_transport(insert, RATE, false, false, force_pipe, false).unwrap();
+    runtime.track = 1;
+    studio.live_plugin_controls.insert((1, insert.uid), 9);
+    studio.live_plugin_runtimes.insert(9, runtime);
+
+    let touched = |studio: &Studio| studio.project.tracks[0].live_inserts[0].last_touched;
+    let mut play_until = |studio: &mut Studio, done: &dyn Fn(&Studio) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(studio) {
+            assert!(Instant::now() < deadline, "{title}");
+            play_block(&mut effect, |_| true);
+            std::thread::sleep(Duration::from_millis(10));
+            studio.poll_native_plugin_edits();
+        }
+    };
+    control.open_editor(title.as_str());
+    play_until(&mut studio, &|_| {
+        control.editor_state() == EditorState::Open
+    });
+    touch(&title, touched(&studio));
+    play_until(&mut studio, &|studio| touched(studio).is_some());
+    studio.add_last_touched_automation(1);
+
+    drop(effect);
+    for (_, runtime) in studio.live_plugin_runtimes.drain() {
+        runtime.bridge.join().unwrap();
+    }
+    studio.project.tracks[0].automation[0].target
+}
+
 #[test]
 fn a_press_in_the_plugins_window_picks_its_parameter_for_automation() {
     let Some(screen) = Screen::private() else {
         return;
     };
     super::plugin_param_tests::with_fixture(|clap| {
+        let insert = insert_with(clap, &wet_state(0.0, &[]));
         for force_pipe in [false, true] {
-            let title = format!("Touch pipe={force_pipe}");
-            let insert = insert_with(clap.clone(), &wet_state(0.0, &[]));
-            let mut studio = Studio::with_project(RATE, Studio::empty_project());
-            let mut track = Track::new(1, "Audio", TrackKind::Audio);
-            track.live_inserts.push(insert.clone());
-            studio.project.tracks.push(track);
-            let Rig {
-                mut effect,
-                control,
-                mut runtime,
-            } = Rig::start(&insert, force_pipe);
-            runtime.track = 1;
-            studio.live_plugin_controls.insert((1, insert.uid), 9);
-            studio.live_plugin_runtimes.insert(9, runtime);
-
-            let mut play_until = |studio: &mut Studio, done: &dyn Fn(&Studio) -> bool| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while !done(studio) {
-                    assert!(Instant::now() < deadline, "pipe={force_pipe}");
-                    play_block(&mut effect, |_| true);
-                    std::thread::sleep(Duration::from_millis(10));
-                    studio.poll_native_plugin_edits();
-                }
-            };
-            control.open_editor(title.as_str());
-            play_until(&mut studio, &|_| {
-                control.editor_state() == EditorState::Open
+            let lane = lane_after_a_touch(&insert, force_pipe, |title, before| {
+                assert_eq!(before, None, "opening the editor is no touch");
+                screen.press(screen.children(screen.editor(title).unwrap())[0]);
             });
-            let picked = |studio: &Studio| studio.project.tracks[0].live_inserts[0].last_touched;
-            assert_eq!(picked(&studio), None, "opening the editor is no touch");
-            screen.press(screen.editor(&title).unwrap().1);
-            play_until(&mut studio, &|studio| picked(studio) == Some(LEVEL));
-            // The track menu's "+ automation" then adds a lane for it.
-            studio.add_last_touched_automation(1);
-            assert_eq!(
-                studio.project.tracks[0].automation[0].target,
-                AutomationTarget::PluginParam {
-                    insert_uid: insert.uid,
-                    param_id: LEVEL
-                }
-            );
-
-            drop(effect);
-            for (_, runtime) in studio.live_plugin_runtimes.drain() {
-                runtime.bridge.join().unwrap();
-            }
+            let expected = AutomationTarget::PluginParam {
+                insert_uid: insert.uid,
+                param_id: LEVEL,
+            };
+            assert_eq!(lane, expected);
         }
     });
+}
+
+/// The VST3 fixture's editor begins an edit of parameter 0 as it opens.
+#[test]
+#[ignore = "requires the VST3 fixture with RUSTY_VST3_TEST_FEEDBACK and _GATE, and a private X server"]
+fn a_vst3_editors_edit_picks_its_parameter_for_automation() {
+    // Without a gate folder the fixture refuses to open its editor.
+    for name in ["RUSTY_VST3_TEST_FEEDBACK", "RUSTY_VST3_TEST_GATE"] {
+        assert!(std::env::var_os(name).is_some(), "{name} is not set");
+    }
+    let _screen = Screen::private().expect("a private X server");
+    let ran = super::plugin_param_tests::with_fixture(|_| {
+        let bundle = std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle");
+        let mut insert = super::plugin_param_tests::fixture_insert(bundle.into());
+        insert.uid = 42;
+        insert.class_id.clear();
+        for force_pipe in [false, true] {
+            let lane = lane_after_a_touch(&insert, force_pipe, |_, _| {});
+            let expected = AutomationTarget::PluginParam {
+                insert_uid: insert.uid,
+                param_id: 0,
+            };
+            assert_eq!(lane, expected);
+        }
+    });
+    assert!(ran, "the plug-in worker must be built");
 }
 
 fn is_real_time(tid: i32) -> bool {
@@ -681,7 +723,7 @@ fn measure_a_lifecycle_at_the_devices_pace() {
                         Box::new(|| control.editor_state() == EditorState::Open),
                     );
                     slowest = slowest.max(asked.elapsed());
-                    let (window, _) = screen.editor(title).expect("a visible editor");
+                    let window = screen.editor(title).expect("a visible editor");
                     std::thread::sleep(Duration::from_millis(100));
                     if cycle % 2 == 0 {
                         control.close_editor();
