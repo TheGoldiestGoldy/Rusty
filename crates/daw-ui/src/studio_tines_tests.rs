@@ -94,3 +94,37 @@ fn tines_assignment_bypasses_the_previous_instrument_and_keeps_effects() {
     assert!(!t.live_clap().unwrap().enabled);
     assert!(t.live_inserts[0].enabled);
 }
+
+#[test]
+fn tines_stage_paint_cost_and_pointer_expiry() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut times = Vec::new();
+    for frame in 0..64 {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(424.);
+                let rect = fx_stage(ui);
+                let start = std::time::Instant::now();
+                paint_tines(ui, rect, frame % 4, PRESETS[3].values, false);
+                times.push(start.elapsed());
+                if frame == 0 {
+                    let pass = ctx.cumulative_pass_nr();
+                    ctx.data_mut(|d| d.insert_temp(pointer_id(), pass));
+                    studio.keyboard_mouse_note = Some((7, 61));
+                    studio.finish_tines_pointer(ctx);
+                    assert!(studio.keyboard_mouse_note.is_some());
+                } else {
+                    studio.finish_tines_pointer(ctx);
+                    assert!(studio.keyboard_mouse_note.is_none());
+                }
+            });
+        });
+    }
+    times.sort_unstable();
+    println!(
+        "Tines stage median {:?} across {} paints",
+        times[times.len() / 2],
+        times.len()
+    );
+}

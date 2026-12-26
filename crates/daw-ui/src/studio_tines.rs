@@ -437,7 +437,7 @@ impl Studio {
                 EG_BONE
             };
             p.rect_filled(rect.shrink2(Vec2::new(0.75, 0.)), 0., ink);
-            if key % 12 == 0 {
+            if key.is_multiple_of(12) {
                 p.text(
                     rect.center_bottom() - Vec2::new(0., 10.),
                     egui::Align2::CENTER_CENTER,

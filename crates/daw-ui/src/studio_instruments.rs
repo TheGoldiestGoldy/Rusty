@@ -651,7 +651,9 @@ impl Studio {
             }
         }
 
-        if self.keyboard_mouse_note.map(|(_, note)| note) != mouse_note {
+        if !studio_tines::held(ui.ctx(), false)
+            && self.keyboard_mouse_note.map(|(_, note)| note) != mouse_note
+        {
             if let Some(previous) = self.keyboard_mouse_note.take() {
                 self.stop_audition_note(previous);
             }
