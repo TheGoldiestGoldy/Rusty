@@ -26,12 +26,12 @@ For the film, printed the piano and the backing separately from Rusty. At 27.27 
 | Check | Result at author handoff |
 | --- | --- |
 | Release build, launch, `cargo fmt --all -- --check` and locked workspace Clippy with warnings denied | Passed. The capture executable identified itself as bcc150761d7d. |
-| `python3 -m unittest discover -s scripts/tests` | 90 passed with Poppler available. The old site failed the shared-picture and manual-download checks. An early print hid the final download link. The test checks its contrast on page 17. |
+| `python3 -m unittest discover -s scripts/tests` | 91 passed with Poppler available. The old site failed the shared-picture and manual-download checks. An early print hid the final download link. The test checks its contrast on page 17. Page 4 links to the interactive knob lab. The automation caption identifies the edited copy. |
 | Source layout, license compliance, notices and JavaScript syntax | Passed. |
-| `scripts/test-site-mobile.py` and browser inspection | Playback, six chapter cues, project download, no-JS controls and drum interaction passed. Checked 139 local references, six interactive effects on both pages, 16 film and 12 replay caption cues. |
+| `scripts/test-site-mobile.py` and browser inspection | Playback, six chapter cues, project download, no-JS controls and drum interaction passed. Checked 140 local references, six interactive effects on both pages, 16 film and 12 replay caption cues. |
 | Video | Each MP4 has 1,800 frames at 30 fps. The session AAC matches the downloadable audio. The 4K and 1080p cuts use the new film mix at −11.7 LUFS integrated and −1.5 dB true peak. Both decoded with no black or duplicate frames. The closing code decoded to the listening section at 55.5 and 58.8 seconds. |
 | PDF | Rendered the chapters and guide, inspected the screen tour and contact sheets. Checked dark backgrounds on all 17 portrait and 51 landscape pages, plus working image references and no local file links. |
-| Full Rust workspace and release allocation tests | The assignment handoff and CI track the integrated revision separately from the original capture build. This change contains no Rust edits. |
+| Full Rust workspace and release allocation tests | The isolated workspace passed 3,395 tests. The release guard passed 99 tests with one opt-in timing probe ignored. This change contains no Rust edits. |
 
 ## 4. Known issues and limitations
 

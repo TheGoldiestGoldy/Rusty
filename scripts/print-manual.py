@@ -51,10 +51,12 @@ def render(output):
           hero.querySelector('h1').textContent = 'Rusty';
           hero.querySelector('.sub').textContent = 'The Linux studio manual';
           hero.append(contents);
+          // The lab needs a browser. Keep its public link in the offline edition.
+          document.getElementById('knob-lab').remove();
           const effects = document.querySelector('#sound .faces');
           const picture = document.createElement('figure');
           picture.innerHTML = '<img src="img/bitcrush-chorus.jpg" alt="BITCRUSH and CHORUS">' +
-            '<figcaption>BITCRUSH and CHORUS in the Channel. Match each knob to its colour above.</figcaption>';
+            '<figcaption>BITCRUSH and CHORUS on a copy of Reese. Match each knob to its colour above.</figcaption>';
           effects.replaceWith(picture);
           document.querySelector('#sound noscript').remove();
           document.body.replaceChildren(hero, ...chapters);

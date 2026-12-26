@@ -36,6 +36,17 @@ class Illustrations(unittest.TestCase):
             self.assertTrue(f'href="{filename}"' in html, filename)
             self.assertTrue((MANUAL / filename).read_bytes().startswith(b"%PDF-"))
 
+    @unittest.skipUnless(shutil.which("pdfinfo") and shutil.which("pdftotext"),
+                         "needs Poppler")
+    def test_print_points_to_the_interactive_lab(self):
+        html = (MANUAL / "index.html").read_text()
+        self.assertIn('id="knob-lab"', html)
+        pdf = MANUAL / "rusty-manual.pdf"
+        links = subprocess.check_output(["pdfinfo", "-url", pdf], text=True)
+        self.assertIn("https://thegoldiestgoldy.github.io/Rusty/manual/#knob-lab", links)
+        text = subprocess.check_output(["pdftotext", pdf, "-"], text=True)
+        self.assertNotIn("Try the four below", " ".join(text.split()))
+
     @unittest.skipUnless(shutil.which("pdftoppm"), "needs Poppler")
     def test_every_download_page_has_a_dark_background(self):
         for name, count in (("rusty-manual", 17), ("rusty-architecture-explainer", 51)):
