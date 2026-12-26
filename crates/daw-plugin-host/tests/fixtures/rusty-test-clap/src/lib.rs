@@ -1196,7 +1196,7 @@ fn probe() {
             "chmod" => fs::set_permissions(target, fs::Permissions::from_mode(0o640)),
             "tcp" => net::TcpStream::connect(target).map(drop),
             "listen" => net::TcpListener::bind(target).map(drop),
-            "udp" => net::UdpSocket::bind("127.0.0.1:0")
+            "udp" => net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
                 .and_then(|socket| socket.send_to(b"plug-in", target))
                 .map(drop),
             "unix" => UnixStream::connect(target).map(drop),

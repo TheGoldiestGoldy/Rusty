@@ -3,7 +3,7 @@
 //! The test CLAP attempts each access while its bundle loads.
 use daw_engine::plugin_sandbox::{LIMITS_ENV, landlock_version, supported};
 use std::fs;
-use std::net::{TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -293,13 +293,14 @@ fn private_places_stay_private_when_the_app_folders_move() {
 fn tcp_is_refused_and_udp_is_not() {
     let home = Home::new("network");
     let clap = fixture_clap().display().to_string();
-    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let tcp = TcpListener::bind(loopback).unwrap();
+    let udp = UdpSocket::bind(loopback).unwrap();
     home.compare(
         &["inspect-clap", &clap],
         &[
             ("tcp", tcp.local_addr().unwrap().to_string(), REFUSED),
-            ("listen", "127.0.0.1:0".into(), REFUSED),
+            ("listen", loopback.to_string(), REFUSED),
             ("udp", udp.local_addr().unwrap().to_string(), "ok"),
         ],
     );

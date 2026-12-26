@@ -32,6 +32,7 @@ CI checks the first three with `scripts/check-source-layout.py`.
 - **Visibility.** Keep items private. Use `pub(super)` only when another file needs the name.
 - **Audio thread.** No allocation, locks, logging, files or unbounded work in a callback. Cover changes in `rt_no_alloc`. A panic must stay inside the node that caused it.
 - **Plug-ins.** Every start of a plug-in goes through `blocked_reason`. Never add a second path. A project or preset must not start a program the user hasn't allowed.
+- **Network tests and fixtures.** Bind only to a typed loopback address on port zero. Read the assigned port from `local_addr()`. Avoid literal endpoints and wildcard binds. Check DevSkim findings on the PR and fix regressions without suppressing the rule.
 - **Project files.** Treat every file as damaged or hostile. Load through `load_project_bytes`. Write to a temporary file, sync it and its folder, then rename. Saved numbers must be finite. Extend `crates/daw-core/tests/hostile_files.rs` when the format grows, and keep old projects opening.
 - **Unsafe code** needs a `// SAFETY:` comment that says why it is sound. `check-source-layout.py` fails for an unsafe block, impl, trait or extern block without one nearby, and allows only the exact counts still open.
 - **New source files** start with `// SPDX-License-Identifier: GPL-3.0-or-later`. A new dependency needs a compatible licence.
