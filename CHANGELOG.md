@@ -4,7 +4,7 @@
 
 - All 379 recorded instruments in the Library now make a sound. The four Headroom pianos, the Ixox flute, the Shinyguitar and two Pastabass combos were silent or refused to load.
 - When every layer of an SFZ file waits for a controller that the file never sets, the first layer starts open.
-- SFZ files can set how long a note rings after you let go, how strongly it follows velocity, and how volume and pan follow a controller. Some saxophones, basses, cellos and tubas from the Library ring out longer or sound a little softer than before, also in saved projects.
+- SFZ files can set how long a note rings after you let go, how strongly it follows velocity, and how volume and pan follow a controller. Some saxophones, basses, cellos and tubas from the Library ring out longer than before, and the MTG saxophones are 2 dB louder, also in saved projects.
 
 ## 26 December 2026 · The status line knows when a preview ends
 
