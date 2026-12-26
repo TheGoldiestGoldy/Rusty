@@ -351,8 +351,13 @@ impl Studio {
         let effects: Vec<_> = cards.iter().filter_map(|(_, effect, ..)| *effect).collect();
         let devices_shown: Vec<_> = cards.iter().filter_map(|(.., device, _)| *device).collect();
         let added = saved_strip.as_ref().and_then(|old| {
-            let mut shown = devices_shown.iter().copied();
-            shown.find(|device| !old.devices.contains(device))
+            // An instrument can also come into view because the plug-in in
+            // front of it was removed. Selecting it would hand it to the same
+            // Delete key.
+            let uncovered = old.devices.iter().any(|old| !devices_shown.contains(old));
+            devices_shown.iter().copied().find(|device| {
+                !old.devices.contains(device) && !(uncovered && *device == StripDevice::Instrument)
+            })
         });
         let reveal = saved_strip.as_ref().and_then(|old| old.reveal).or(added);
         let mut strip = saved_strip.unwrap_or_default();
