@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/ethicalcheck.yml:
+    ignore:
+      # The scanner is deliberately skipped until there is an OpenAPI spec.
+      - '^constant expression "false" in condition\. remove the if: section$'
