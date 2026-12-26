@@ -396,9 +396,6 @@ impl Studio {
                 .min_scrolled_height(0.0)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                    if scroll_by != 0.0 {
-                        ui.scroll_with_delta(Vec2::new(scroll_by, 0.0));
-                    }
                     ui.horizontal_top(|ui| {
                         if show_recipe {
                             let size = Vec2::new(RECIPE_BOX_WIDTH, height);
@@ -541,6 +538,11 @@ impl Studio {
                             }
                         }
                     });
+                    // Nested device scroll areas consume scroll requests as they finish.
+                    // Give the arrow's request to the enclosing strip after drawing them.
+                    if scroll_by != 0.0 {
+                        ui.scroll_with_delta(Vec2::new(scroll_by, 0.0));
+                    }
                 });
             if drop.is_none() {
                 whole = library_drop_on(ui, view, Some(kind));

@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 26 December 2026 · Scroll the Channel devices with the arrows
+
+- The Channel arrows reveal earlier and later devices when the rack is wider than the panel.
+
 ## 26 December 2026 · Use sampler gain from the first note
 
 - A newly loaded multisampler starts at its saved gain and controller levels, so the first note no longer starts at unity before the gain settles.
