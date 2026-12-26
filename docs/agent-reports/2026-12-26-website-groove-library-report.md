@@ -4,13 +4,14 @@
 
 The website drum rack draws from 180 one-bar grooves. There are 20 in 4/4
 and 16 in every other meter. Each meter shuffles through its own pool before
-repeating a pattern. Groove shows the loaded name and Undo restores the prior
-pattern and its name. Changing meter keeps the current edits until Groove
+repeating a pattern. The opening pattern counts towards that shuffle.
+Groove shows the loaded name and skips a groove restored by Undo while it is
+on the grid. Undo restores the prior pattern and its name. Changing meter keeps the current edits until Groove
 loads a bar for the new meter.
 
 Space starts and stops playback when the rack has focus or the pointer is
-over it. Focused controls retain their usual actions, with Enter now editing
-a focused step. A held Space press triggers only one transport action.
+over it. Space also plays from the tempo, swing and volume controls. Buttons
+and selectors keep their usual actions. Enter now edits a focused step. A held Space press triggers only one transport action.
 
 | Meter | Groove sources and emphasis |
 | --- | --- |
@@ -36,8 +37,8 @@ fit within the viewport. Local QA captures are `slow-blues-320.png` and
 
 - Reproduced both regressions against the original website in Chromium.
 - The mobile browser suite drew the full pool in every meter. It checked
-  distinct patterns including on the 1/8 grid, shuffle boundaries, the 6/8
-  backbeat, Undo, and Space activation with focus, hover and key repeat.
+  distinct patterns on the default eight lanes at 1/8, shuffle boundaries, the 6/8
+  backbeat, Undo, and Space activation with focus, sliders, hover and key repeat.
   All eight viewport sizes passed, including the 1/16 phone fit regression.
 - The effects suite passed. Axe found no new WCAG A/AA violations on the
   homepage or manual at desktop and mobile widths. It reported nine known
@@ -45,8 +46,8 @@ fit within the viewport. Local QA captures are `slow-blues-320.png` and
 - JavaScript syntax, site DSP fixtures, 92 script unit tests, source layout,
   license compliance and whitespace checks passed.
 - Native inputs match the base. At local verification, two other suites
-  held or were queued for the shared native lock and storage was 67.18 GB
-  of 70 GB. Native workspace, Clippy and release tests remain for hosted
+  held or were queued for the shared native lock. The storage gate then rose
+  above 70 GB. Native workspace, Clippy and release tests remain for hosted
   checks on this website-only revision.
 
 ## 4. Limits

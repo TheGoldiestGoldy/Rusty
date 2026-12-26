@@ -9,31 +9,43 @@ out.mkdir(exist_ok=True)
 def check_grooves(page):
     page.goto(f"{url}/#play")
     meter = page.locator("#meter")
+    visible_voices = page.locator('#seq .step[data-step="0"]').evaluate_all(
+        "steps => steps.map(step => Number(step.dataset.voice))"
+    )
     page.locator("#seqLanes").click()
     resolution = page.locator("#seqResolution")
     resolution.select_option("32")
-    for signature in meter.locator("option").all_text_contents():
+    initial_meter = meter.input_value()
+    signatures = meter.locator("option").all_text_contents()
+    signatures.remove(initial_meter)
+    for signature in [initial_meter, *signatures]:
         meter.select_option(signature)
         beats, denominator = map(int, signature.split("/"))
         count = 20 if signature == "4/4" else 16
         draws = page.evaluate("""count => {
             const button = document.querySelector("#presetBtn");
-            return Array.from({ length: count + 1 }, () => {
-                button.click();
-                return {
-                    name: document.querySelector("#grooveName")?.textContent,
-                    hits: Array.from(document.querySelectorAll("#seq .step.on"),
-                        ({ dataset }) => [Number(dataset.voice), Number(dataset.step)]),
-                };
+            const snapshot = () => ({
+                name: document.querySelector("#grooveName")?.textContent,
+                hits: Array.from(document.querySelectorAll("#seq .step.on"),
+                    ({ dataset }) => [Number(dataset.voice), Number(dataset.step)]),
             });
+            const loaded = snapshot();
+            const draws = loaded.name ? [loaded] : [];
+            while (draws.length <= count) {
+                button.click();
+                draws.push(snapshot());
+            }
+            return draws;
         }""", count)
         first_round = draws[:count]
         assert len({draw.get("name") for draw in first_round}) == count, (signature, draws)
         assert len({tuple(map(tuple, draw["hits"])) for draw in first_round}) == count, signature
-        # The default phone grid must still show distinct patterns.
-        eighth_patterns = {tuple((voice, step) for voice, step in draw["hits"] if step % 4 == 0)
-                           for draw in first_round}
-        assert len(eighth_patterns) == count, signature
+        # Each groove should look distinct even on the default phone lanes and grid.
+        eighth_patterns = {
+            tuple((voice, step) for voice, step in draw["hits"] if step % 4 == 0 and voice in visible_voices)
+            for draw in first_round
+        }
+        assert len(eighth_patterns) == count and () not in eighth_patterns, signature
         assert draws[-1]["name"] != draws[-2]["name"], signature
         assert all(draw["hits"] for draw in draws), signature
         assert all(0 <= step < beats * 32 // denominator and step % 2 == 0
@@ -56,6 +68,25 @@ def check_grooves(page):
     page.locator("#undoBtn").click()
     expect(page.locator("#grooveName")).to_have_text(name_before)
     assert page.locator("#seq .step.on").evaluate_all("els => els.map(el => el.getAttribute('aria-label'))") == before
+    page.goto(f"{url}/#play")
+    restored, last, picked = page.evaluate("""() => {
+        const button = document.querySelector("#presetBtn");
+        const name = () => document.querySelector("#grooveName").textContent;
+        const random = Math.random;
+        try {
+            Math.random = () => 0;
+            for (let i = 0; i < 19; i++) button.click();
+            const last = name();
+            document.querySelector("#undoBtn").click();
+            const restored = name();
+            Math.random = () => 0.99999;
+            button.click();
+            return [restored, last, name()];
+        } finally {
+            Math.random = random;
+        }
+    }""")
+    assert len({restored, last, picked}) == 3, (restored, last, picked)
     print("PASS at least 16 unique grooves per meter, shuffle boundaries, 6/8 blues, groove button and undo")
 
 
@@ -86,6 +117,14 @@ def check_space_transport(page):
     expect(play).to_have_text("■ stop")
     page.keyboard.press("Space")
     expect(play).to_have_text("▶ play")
+    for slider in ("#bpm", "#swing", "#seq .knob"):
+        page.locator(slider).first.focus()
+        scroll_before = page.evaluate("scrollY")
+        page.keyboard.press("Space")
+        expect(play).to_have_text("■ stop")
+        assert page.evaluate("scrollY") == scroll_before, slider
+        page.keyboard.press("Space")
+        expect(play).to_have_text("▶ play")
     page.locator("#meter").focus()
     page.keyboard.press("Space")
     assert not page.evaluate("rustyDrums.playing()")

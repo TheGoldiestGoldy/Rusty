@@ -554,30 +554,31 @@
   }
 
   function renderGrooveName() {
-    grooveName.textContent = activeGroove?.meter === meter.value ? activeGroove.name : "";
+    grooveName.textContent = activeGroove?.meter === meter.value ? activeGroove.groove[0] : "";
   }
 
   function applyGroove(groove) {
-    const [name, hits] = groove ?? ["", {}];
+    const hits = groove?.[1] ?? {};
     pattern = VOICES.map((voice) => {
       const row = Array(MAX_TICKS).fill(false);
       for (const step of hits[slug(voice)] ?? []) row[(step - 1) * 2] = true;
       return row;
     });
-    activeGroove = name ? { name, meter: meter.value } : null;
+    activeGroove = groove ? { groove, meter: meter.value } : null;
     renderGrooveName();
     renderPattern();
   }
 
   function drawGroove() {
     const pool = groovePools.get(meter.value);
-    if (!pool.remaining.length) pool.remaining = pool.grooves.slice();
-    // Draw without replacement. At a refill, skip the last groove drawn.
-    const previous = pool.remaining.indexOf(pool.previous);
-    const choices = pool.remaining.length - (previous >= 0 ? 1 : 0);
-    let index = Math.floor(Math.random() * choices);
-    if (previous >= 0 && index >= previous) index++;
-    const [groove] = pool.remaining.splice(index, 1);
+    const current = activeGroove?.meter === meter.value ? activeGroove.groove : null;
+    // A one-item remainder can already be on the grid after Undo.
+    if (!pool.remaining.length || (pool.remaining.length === 1 && pool.remaining[0] === current)) {
+      pool.remaining = pool.grooves.slice();
+    }
+    const choices = pool.remaining.filter((groove) => groove !== current && groove !== pool.previous);
+    const groove = choices[Math.floor(Math.random() * choices.length)];
+    pool.remaining.splice(pool.remaining.indexOf(groove), 1);
     pool.previous = groove;
     return groove;
   }
@@ -826,14 +827,17 @@
     seq.addEventListener(type, (event) => { if (event.pointerId === gesture?.id) gesture = null; });
   }
 
-  const initialGroove = drumGrooves[meter.value][0];
-  groovePools.get(meter.value).previous = initialGroove;
+  const initialPool = groovePools.get(meter.value);
+  const [initialGroove, ...remaining] = initialPool.grooves;
+  initialPool.remaining = remaining;
+  initialPool.previous = initialGroove;
   applyGroove(initialGroove);
   buildGrid();
   ui("clearBtn").addEventListener("click", () => { rememberPattern(); applyGroove(); });
   ui("presetBtn").addEventListener("click", () => {
+    const groove = drawGroove();
     rememberPattern();
-    applyGroove(drawGroove());
+    applyGroove(groove);
   });
   undoBtn.addEventListener("click", () => {
     pattern = undo.pattern;
@@ -1043,8 +1047,9 @@
     if (event.code !== "Space" && event.key !== " ") return;
     if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     const target = event.target;
-    // Keep native Space activation for other controls. Enter edits steps.
-    if (target.closest?.("button:not(.step), a[href], input, textarea, select, [contenteditable], [role=slider], audio, video")) return;
+    // Range and volume knobs use arrows. Other controls keep their native
+    // Space action, and Enter edits steps.
+    if (target.closest?.("button:not(.step), a[href], input:not([type=range]), textarea, select, [contenteditable], audio, video")) return;
     if (!rack.contains(target) && (target !== document.body || !rack.matches(":hover"))) return;
     event.preventDefault();
     if (!event.repeat) togglePlayback();
