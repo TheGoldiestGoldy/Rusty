@@ -156,8 +156,8 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "region_label",
     "master_label",
     "global_label",
-    // Only matters when envelope times follow a controller, which Rusty's
-    // envelopes never do, so the result is the same either way.
+    // Only matters when envelope times follow a controller. Release is the one
+    // that does, and it is read when a note starts; the load notes say so.
     "ampeg_dynamic",
     "bend_up",
     "bend_down",
@@ -198,6 +198,37 @@ pub enum CcTarget {
     Pan,
     VelTrack,
     Release,
+}
+
+impl CcTarget {
+    const ALL: [Self; 4] = [Self::Amplitude, Self::Pan, Self::VelTrack, Self::Release];
+}
+
+/// One `_onccN` amount with the curve its `_curveccN` names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CcSource {
+    pub cc: u8,
+    /// Percent, or seconds for a release time.
+    pub amount: f32,
+    /// A built-in curve, 0 (a straight line) to 6.
+    pub curve: u8,
+}
+
+impl CcSource {
+    /// How far the controller at `value` is along its curve: 0..=1, or -1..=1
+    /// for the bipolar curves. Runs on the audio thread.
+    pub fn level(&self, value: u8) -> f32 {
+        let x = f32::from(value) / 127.0;
+        match self.curve {
+            1 => 2.0 * x - 1.0,
+            2 => 1.0 - x,
+            3 => 1.0 - 2.0 * x,
+            4 => x * x,
+            5 => x.sqrt(),
+            6 => (1.0 - x).sqrt(),
+            _ => x,
+        }
+    }
 }
 
 /// Curves 0 to 6 are built into the format. A file can define more with
@@ -309,23 +340,20 @@ pub struct SfzRegion {
     /// `loccN`/`hiccN` MIDI conditions: (controller, low, high). The region
     /// plays only while every controller is inside its range.
     pub cc_conditions: Vec<(u8, u8, u8)>,
-    /// `amplitude_onccN`: (controller, percent). Each one scales the zone
-    /// gain by `controller / 127 * percent / 100`, like sfizz's
+    /// `amplitude_onccN`, in percent. Each one scales the zone gain by
+    /// `level * percent / 100`, like sfizz's
     /// multiplicative amplitude target; a controller at 0 silences it.
     /// Amounts above 100 (for example 200 for a doubled layer) are kept.
-    pub amplitude_oncc: Vec<(u8, f32)>,
-    /// `pan_onccN`: (controller, percent). Added to `pan`, then the final pan
+    pub amplitude_oncc: Vec<CcSource>,
+    /// `pan_onccN`, in percent. Added to `pan`, then the final pan
     /// is clamped to -100..=100 (sfizz's additive pan target). Amounts wider
     /// than 100 are kept so a region at `pan=-100` plus `pan_oncc10=200` can
     /// sweep the full range.
-    pub pan_oncc: Vec<(u8, f32)>,
-    /// `amp_veltrack_onccN`: (controller, percent), added to `amp_veltrack`.
-    pub amp_veltrack_oncc: Vec<(u8, f32)>,
-    /// `ampeg_release_onccN`: (controller, seconds), added to `release`.
-    pub release_oncc: Vec<(u8, f32)>,
-    /// `*_curveccN`: how a controller's travel maps to its amount. Read it
-    /// with [`SfzRegion::cc_value`].
-    pub cc_curves: Vec<(CcTarget, u8, u8)>,
+    pub pan_oncc: Vec<CcSource>,
+    /// `amp_veltrack_onccN`, in percent, added to `amp_veltrack`.
+    pub amp_veltrack_oncc: Vec<CcSource>,
+    /// `ampeg_release_onccN`, in seconds, added to `release`.
+    pub release_oncc: Vec<CcSource>,
     /// MIDI channel range, 1..=16.
     /// Pitch-bend range in cents up and down (`bend_down` is negative).
     pub bend_up: f32,
@@ -387,7 +415,6 @@ impl Default for SfzRegion {
             pan_oncc: Vec::new(),
             amp_veltrack_oncc: Vec::new(),
             release_oncc: Vec::new(),
-            cc_curves: Vec::new(),
             bend_up: 200.0,
             bend_down: -200.0,
             lochan: 1,
@@ -399,26 +426,6 @@ impl Default for SfzRegion {
 }
 
 impl SfzRegion {
-    /// How far controller `cc` at `value` drives `target`: 0..=1, or -1..=1
-    /// for the bipolar curves. Runs on the audio thread.
-    pub fn cc_value(&self, target: CcTarget, cc: u8, value: u8) -> f32 {
-        let x = f32::from(value) / 127.0;
-        let curve = self
-            .cc_curves
-            .iter()
-            .find(|entry| entry.0 == target && entry.1 == cc)
-            .map_or(0, |entry| entry.2);
-        match curve {
-            1 => 2.0 * x - 1.0,
-            2 => 1.0 - x,
-            3 => 1.0 - 2.0 * x,
-            4 => x * x,
-            5 => x.sqrt(),
-            6 => (1.0 - x).sqrt(),
-            _ => x,
-        }
-    }
-
     /// Level for `vel` from the `amp_velcurve_N` points, if the region has any.
     /// Unset ends default to 0 at velocity 0 and 1 at velocity 127.
     pub fn velcurve_gain(&self, vel: u8) -> Option<f32> {
@@ -866,13 +873,37 @@ fn shortened_sample(default_path: &str, sample: &str) -> String {
 }
 
 /// What the merged headers say that is only known once all are read.
-#[derive(Default)]
 struct RegionBuild {
     key_set: bool,
     center_set: bool,
     /// `global_volume`, `master_volume` and `group_volume` in dB. They add to
     /// the region's own volume instead of replacing it.
     header_volume: [f32; 3],
+    /// The curve of each controller per [`CcTarget`], 0 when none is given.
+    /// Resolved last, as a curve can stand before its amount.
+    curves: [[u8; 128]; 4],
+}
+
+impl Default for RegionBuild {
+    fn default() -> Self {
+        Self {
+            key_set: false,
+            center_set: false,
+            header_volume: [0.0; 3],
+            curves: [[0; 128]; 4],
+        }
+    }
+}
+
+impl SfzRegion {
+    fn sources_mut(&mut self, target: CcTarget) -> &mut Vec<CcSource> {
+        match target {
+            CcTarget::Amplitude => &mut self.amplitude_oncc,
+            CcTarget::Pan => &mut self.pan_oncc,
+            CcTarget::VelTrack => &mut self.amp_veltrack_oncc,
+            CcTarget::Release => &mut self.release_oncc,
+        }
+    }
 }
 
 fn finish_region(
@@ -906,6 +937,11 @@ fn finish_region(
         apply(&mut r, name, value, &mut build, offsets);
     }
     r.volume += build.header_volume.iter().sum::<f32>();
+    for target in CcTarget::ALL {
+        for source in r.sources_mut(target) {
+            source.curve = build.curves[target as usize][usize::from(source.cc)];
+        }
+    }
     if r.sample.is_empty() || r.sample.starts_with('*') {
         return Ok(()); // generators (*sine, *noise) are not supported
     }
@@ -1068,6 +1104,7 @@ fn parse_expanded(
             &mut inst,
         )?;
     }
+    let used_dynamic_envelope = used_opcodes.contains_key("ampeg_dynamic");
     for (name, count) in used_opcodes {
         if !is_supported_opcode(&name) && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
@@ -1079,42 +1116,58 @@ fn parse_expanded(
             budget.unnamed_zones
         ));
     }
-    open_a_silent_instrument(&mut inst);
+    if used_dynamic_envelope && inst.regions.iter().any(|r| !r.release_oncc.is_empty()) {
+        inst.approximations.push(
+            "release times follow their controller when a note starts, not while it rings".into(),
+        );
+    }
+    open_a_silent_instrument(&mut inst, budget, cancelled)?;
     Ok(inst)
 }
 
 /// Some files mix layers with controllers they never set, and leave it to the
 /// player to turn one up. Loaded like that, no key makes a sound. When nothing
 /// can play, start the first layer's controllers open and say so.
-fn open_a_silent_instrument(inst: &mut SfzInstrument) {
-    let set = |cc: u8| inst.set_cc.iter().rev().find(|entry| entry.0 == cc);
-    let closed = |&&(cc, lo, hi): &&(u8, u8, u8)| {
-        let value = set(cc).map_or(conventional_cc(cc), |entry| entry.1);
-        !(lo..=hi).contains(&value)
-    };
-    let keys = || {
-        inst.regions
-            .iter()
-            .filter(|r| r.trigger != Trigger::Release && r.on_cc64.is_none())
-    };
-    if keys().any(|r| !r.cc_conditions.iter().any(|c| closed(&c))) {
-        return;
+fn open_a_silent_instrument(
+    inst: &mut SfzInstrument,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), SfzError> {
+    let mut set = [None; 128];
+    for &(cc, value) in &inst.set_cc {
+        set[usize::from(cc)] = Some(value);
     }
-    // CC64 is the sustain pedal: opening it would hold every note.
-    let Some(open) = keys().find_map(|r| {
-        let gates = || r.cc_conditions.iter().filter(closed);
-        gates()
-            .all(|&(cc, lo, hi)| cc != 64 && lo <= hi && set(cc).is_none())
-            .then(|| gates().map(|&(cc, _, hi)| (cc, hi)).collect::<Vec<_>>())
-    }) else {
-        return;
-    };
-    for (cc, value) in open {
+    let mut first_openable: Option<Vec<(u8, u8)>> = None;
+    for r in &inst.regions {
+        budget.check_cancel(cancelled)?;
+        budget.charge_work(r.cc_conditions.len().saturating_add(1))?;
+        // Tracks play channel 1; releases and pedal noises need a note first.
+        if r.trigger == Trigger::Release || r.on_cc64.is_some() || r.lochan > 1 {
+            continue;
+        }
+        let closed = r.cc_conditions.iter().filter(|&&(cc, lo, hi)| {
+            let value = set[usize::from(cc)].unwrap_or(conventional_cc(cc));
+            !(lo..=hi).contains(&value)
+        });
+        if closed.clone().next().is_none() {
+            return Ok(());
+        }
+        // Volume, expression and the sustain pedal are the player's own.
+        if first_openable.is_none()
+            && closed.clone().all(|&(cc, lo, hi)| {
+                lo <= hi && !matches!(cc, 7 | 11 | 64) && set[usize::from(cc)].is_none()
+            })
+        {
+            first_openable = Some(closed.map(|&(cc, _, hi)| (cc, hi)).collect());
+        }
+    }
+    for (cc, value) in first_openable.into_iter().flatten() {
         inst.set_cc.push((cc, value));
         inst.approximations.push(format!(
             "every layer waits for a controller this file never sets; CC{cc} starts at {value}"
         ));
     }
+    Ok(())
 }
 
 fn whole_file(inst: &mut SfzInstrument, name: &str, value: &str) {
@@ -1247,19 +1300,9 @@ fn apply(
             } else if let Some(cc) = cc_opcode(other, "hicc") {
                 set_cc_condition(&mut r.cc_conditions, cc, None, Some(vel()));
             } else if let Some((target, true, cc)) = cc_modulation(other) {
-                r.cc_curves
-                    .retain(|entry| (entry.0, entry.1) != (target, cc));
-                if let Some(curve) = built_in_curve(value) {
-                    r.cc_curves.push((target, cc, curve));
-                }
+                build.curves[target as usize][usize::from(cc)] = built_in_curve(value).unwrap_or(0);
             } else if let Some((target, false, cc)) = cc_modulation(other) {
-                let list = match target {
-                    CcTarget::Amplitude => &mut r.amplitude_oncc,
-                    CcTarget::Pan => &mut r.pan_oncc,
-                    CcTarget::VelTrack => &mut r.amp_veltrack_oncc,
-                    CcTarget::Release => &mut r.release_oncc,
-                };
-                set_cc_modulation(list, cc, finite(f()));
+                set_cc_modulation(r.sources_mut(target), cc, finite(f()));
             }
         }
     }
@@ -1288,11 +1331,15 @@ fn header_volume(value: f32) -> f32 {
 /// Set a controller modulation amount. An opcode at a lower scope, or a
 /// repeated declaration, replaces the amount for the same controller; it does
 /// not stack a second modulation source.
-fn set_cc_modulation(list: &mut Vec<(u8, f32)>, cc: u8, percent: f32) {
-    if let Some(entry) = list.iter_mut().find(|entry| entry.0 == cc) {
-        entry.1 = percent;
+fn set_cc_modulation(list: &mut Vec<CcSource>, cc: u8, amount: f32) {
+    if let Some(entry) = list.iter_mut().find(|entry| entry.cc == cc) {
+        entry.amount = amount;
     } else {
-        list.push((cc, percent));
+        list.push(CcSource {
+            cc,
+            amount,
+            curve: 0,
+        });
     }
 }
 
@@ -1314,6 +1361,17 @@ fn set_cc_condition(list: &mut Vec<(u8, u8, u8)>, cc: u8, lo: Option<u8>, hi: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Straight-line controller sources.
+    fn sources(list: &[(u8, f32)]) -> Vec<CcSource> {
+        list.iter()
+            .map(|&(cc, amount)| CcSource {
+                cc,
+                amount,
+                curve: 0,
+            })
+            .collect()
+    }
 
     fn parse(text: &str) -> SfzInstrument {
         parse_sfz(text, &mut |_| None).unwrap()
@@ -1708,8 +1766,8 @@ mod tests {
         );
         assert_eq!(inst.set_cc, vec![(7, 100), (91, 127)]);
         let r = &inst.regions[0];
-        assert_eq!(r.amplitude_oncc, vec![(91, 100.0)]);
-        assert_eq!(r.pan_oncc, vec![(10, -100.0)]);
+        assert_eq!(r.amplitude_oncc, sources(&[(91, 100.0)]));
+        assert_eq!(r.pan_oncc, sources(&[(10, -100.0)]));
         // A numbered family needs a valid controller number.
         assert_eq!(inst.unsupported.get("amplitude_oncc200"), Some(&1));
         assert_eq!(inst.unsupported.get("loccfoo"), Some(&1));
@@ -1725,12 +1783,12 @@ mod tests {
         );
         assert_eq!(
             inst.regions[0].amplitude_oncc,
-            vec![(1, 80.0), (74, 25.0)],
+            sources(&[(1, 80.0), (74, 25.0)]),
             "the last declaration of the same opcode wins, not appends"
         );
         assert_eq!(
             inst.regions[0].pan_oncc,
-            vec![(10, -50.0)],
+            sources(&[(10, -50.0)]),
             "a region pan_oncc overrides the inherited one"
         );
         assert_eq!(
@@ -1740,10 +1798,10 @@ mod tests {
         );
         assert_eq!(
             inst.regions[1].amplitude_oncc,
-            vec![(1, 50.0), (74, 25.0)],
+            sources(&[(1, 50.0), (74, 25.0)]),
             "each controller keeps one entry at the inherited amount"
         );
-        assert_eq!(inst.regions[1].pan_oncc, vec![(10, 200.0)]);
+        assert_eq!(inst.regions[1].pan_oncc, sources(&[(10, 200.0)]));
         assert_eq!(inst.regions[1].cc_conditions, vec![(1, 20, 100)]);
         assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
     }
@@ -1757,12 +1815,12 @@ mod tests {
         let r = &inst.regions[0];
         assert_eq!(
             r.amplitude_oncc,
-            vec![(1, 200.0), (2, 10_000.0)],
+            sources(&[(1, 200.0), (2, 10_000.0)]),
             "extended amplitude modulation amounts are not clamped to 100"
         );
         assert_eq!(
             r.pan_oncc,
-            vec![(10, 200.0), (11, -300.0)],
+            sources(&[(10, 200.0), (11, -300.0)]),
             "pan modulation amounts wider than the final pan range are kept"
         );
     }
@@ -1879,17 +1937,16 @@ mod tests {
              amp_veltrack_oncc73=100 ampeg_release_oncc72=2 ampeg_release_curvecc72=17",
         );
         let r = &inst.regions[0];
-        let at = |target, cc, value| r.cc_value(target, cc, value);
-        assert_eq!(at(CcTarget::Pan, 10, 0), -1.0);
-        assert!(at(CcTarget::Pan, 10, 64).abs() < 0.01);
-        assert_eq!(at(CcTarget::Pan, 10, 127), 1.0);
+        assert_eq!(r.pan_oncc[0].level(0), -1.0);
+        assert!(r.pan_oncc[0].level(64).abs() < 0.01);
+        assert_eq!(r.pan_oncc[0].level(127), 1.0);
         let half = 64.0 / 127.0;
-        assert!((at(CcTarget::Amplitude, 7, 64) - half * half).abs() < 1.0e-6);
+        // The curve can come first, and the region's replaces the global one.
+        assert_eq!(r.amplitude_oncc[0].level(64), half * half);
         // No curve, and a curve the file defines itself: straight line.
-        assert_eq!(at(CcTarget::VelTrack, 73, 64), half);
-        assert_eq!(at(CcTarget::Release, 72, 64), half);
-        assert_eq!(r.amp_veltrack_oncc, vec![(73, 100.0)]);
-        assert_eq!(r.release_oncc, vec![(72, 2.0)]);
+        assert_eq!(r.amp_veltrack_oncc, sources(&[(73, 100.0)]));
+        assert_eq!(r.release_oncc, sources(&[(72, 2.0)]));
+        assert_eq!(r.release_oncc[0].level(64), half);
         assert_eq!(
             inst.unsupported.keys().collect::<Vec<_>>(),
             ["ampeg_release_curvecc72"],
@@ -1912,6 +1969,7 @@ mod tests {
             "<region> sample=a.wav locc64=1".to_string(),
             "<region> sample=a.wav locc20=90 hicc20=10".to_string(),
             "<region> sample=a.wav locc1=1 trigger=release".to_string(),
+            "<region> sample=a.wav hicc7=0".to_string(),
         ] {
             let inst = parse(&untouched);
             assert!(
@@ -1920,8 +1978,37 @@ mod tests {
             );
             assert!(inst.approximations.is_empty(), "{untouched}");
         }
+        // A layer for another MIDI channel neither counts nor gets opened.
+        let inst = parse(
+            "<region> sample=a.wav lochan=2 locc21=1\n<region> sample=b.wav lochan=2\n<region> sample=c.wav locc20=1",
+        );
+        assert_eq!(inst.set_cc, vec![(20, 127)]);
         // The file sets CC91 to 0 on purpose, so CC92 is the one to open.
         let inst = parse(&format!("<control> set_cc91=0\n{combo}"));
         assert_eq!(inst.set_cc, vec![(91, 0), (92, 127)]);
+    }
+
+    #[test]
+    fn opening_a_silent_file_stays_within_the_work_limits() {
+        // Every zone is closed only by its last condition.
+        let gates: String = (2..90).map(|cc| format!("locc{cc}=0 ")).collect();
+        let text = format!(
+            "{}<global> sample=a.wav {gates}locc1=1\n{}",
+            "set_cc1=0\n".repeat(200_000),
+            "<region>\n".repeat(6_000)
+        );
+        let started = std::time::Instant::now();
+        let inst = parse(&text);
+        assert_eq!(inst.regions.len(), 6_000);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+
+        let mut inst = SfzInstrument {
+            regions: vec![SfzRegion::default(); 2],
+            ..SfzInstrument::default()
+        };
+        let mut budget = ExpansionBudget::new(0).unwrap();
+        assert!(open_a_silent_instrument(&mut inst, &mut budget, &|| true).is_err());
+        budget.work = MAX_SFZ_WORK_UNITS;
+        assert!(open_a_silent_instrument(&mut inst, &mut budget, &|| false).is_err());
     }
 }

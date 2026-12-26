@@ -186,7 +186,7 @@ class RustParity(unittest.TestCase):
         self.assertEqual(patch["pitch_range"], [61, 61])
 
     def test_directives_on_one_line_and_the_sample_folder(self):
-        patch = self.make("#define $E wav\n<control> default_path=one/\n"
+        patch = self.make("#define $E wav\n/* #include \"body.txt\"\n<region> sample=no.wav */<control> default_path=one/\n"
                           "<region> #define $K 60 lokey=59 hikey=61 #include \"body.txt\"\n"
                           "<control> default_path=two/\n<region> sample=b.$E key=62 pan_curvecc1=4 pan_curvecc2=9\n",
                           {"body.txt": "sample=a.$E pitch_keycenter=$K\n"})

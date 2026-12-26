@@ -42,6 +42,7 @@ CC_FAMILIES = ("locc", "hicc", "set_cc", "set_hdcc", *(f"{target}_oncc" for targ
 LAST_BUILT_IN_CURVE = 6
 DIRECTIVE = re.compile(r'(?:(?<=[\s>])|^)#(define|include)(?=[\s"$]|$)')
 MAX_INCLUDE_DEPTH = 16
+COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)|//[^\n]*", re.DOTALL)
 
 
 def known_opcode(name: str, supported: list[str]) -> bool:
@@ -120,8 +121,7 @@ def expand(text: str, folder: Path, defines: dict[str, str], depth: int = 0):
                 part = part.replace(name, defines[name])
         return part
 
-    for line in text.splitlines():
-        rest = line.split("//", 1)[0]
+    for rest in COMMENT.sub(lambda m: " " if m.group().startswith("/*") else "", text).splitlines():
         while m := DIRECTIVE.search(rest):
             yield substitute(rest[:m.start()])
             rest = rest[m.end():]
