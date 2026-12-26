@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bake jRhodes3d into one shared, read-only PCM table. Never decompress
-//! recordings on a key press, graph rebuild or UI thread.
+//! recordings on a key press, graph rebuild or UI thread. The recordings stay
+//! with the engine's other bundled sounds.
 use std::{
     collections::HashMap,
     env,
@@ -13,8 +14,10 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
+const SAMPLES: &str = "../daw-engine/assets/tines";
+
 fn decode(name: &str, out: &mut impl Write) {
-    let source = File::open(format!("assets/tines/{name}")).expect(name);
+    let source = File::open(format!("{SAMPLES}/{name}")).expect(name);
     let stream = MediaSourceStream::new(Box::new(source), Default::default());
     let mut format = get_probe()
         .format(
@@ -46,7 +49,7 @@ fn decode(name: &str, out: &mut impl Write) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/tines");
+    println!("cargo:rerun-if-changed={SAMPLES}");
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("tines.pcm");
     let mut out = BufWriter::new(File::create(path).unwrap());
     // Each of five layers has fifteen regions in upstream SFZ order.
@@ -54,7 +57,7 @@ fn main() {
     let mut index = Vec::new();
     let mut offsets = HashMap::new();
     out.seek_relative(75 * 8).unwrap();
-    for name in include_str!("assets/tines/regions.txt").lines() {
+    for name in include_str!("../daw-engine/assets/tines/regions.txt").lines() {
         let (start, end) = *offsets.entry(name).or_insert_with(|| {
             let start = out.stream_position().unwrap() as u32;
             decode(name, &mut out);

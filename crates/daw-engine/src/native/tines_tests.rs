@@ -121,3 +121,121 @@ fn tines_song_export_includes_instrument_tail_through_automation() {
         192000
     );
 }
+
+/// Two channels of `render` as frames, so steps can be measured.
+fn worst_step(pcm: &[f32]) -> f32 {
+    pcm.chunks(pcm.len() / 2)
+        .flat_map(|side| side.windows(2).map(|w| (w[1] - w[0]).abs()))
+        .fold(0., f32::max)
+}
+
+#[test]
+fn tines_crossfades_do_not_swell_between_velocity_layers() {
+    // Neighbouring recordings are nearly in phase, so summing them with
+    // equal-power gains used to lift the middle of a crossfade by 3 dB.
+    let level = |key, velocity| {
+        let mut t = instrument(0);
+        t.note_on(key, velocity);
+        let pcm = render(&mut t, 9600);
+        let touch = (f32::from(velocity) / 127.).powf(1.5);
+        (pcm.iter().map(|x| x * x).sum::<f32>() / 19200.).sqrt() / touch
+    };
+    for key in ROOTS {
+        for (soft, middle, hard) in [(25, 42, 60), (61, 72, 84), (85, 94, 103), (104, 111, 119)] {
+            let ends = level(key, soft).max(level(key, hard));
+            let swell = 20. * (level(key, middle) / ends).log10();
+            assert!(swell < 1., "key {key} velocity {middle} swells {swell} dB");
+        }
+    }
+}
+
+#[test]
+fn tines_repeated_note_with_pedal_keeps_its_level_and_frees_voices() {
+    let mut t = instrument(0);
+    t.control_change(64, 127);
+    let mut first = 0.;
+    for hit in 0..24 {
+        t.note_on(60, 90);
+        let level = peak(&render(&mut t, 4000));
+        t.note_off(60);
+        render(&mut t, 2000);
+        if hit == 0 {
+            first = level;
+        }
+        let change = 20. * (level / first).log10();
+        assert!(change.abs() < 2.5, "hit {hit} changed by {change} dB");
+        assert!(t.voices.iter().flatten().count() <= 2);
+    }
+}
+
+#[test]
+fn tines_volume_stop_and_sound_off_do_not_step() {
+    let ringing = || {
+        let mut t = instrument(3);
+        for key in [48, 55, 60, 64] {
+            t.note_on(key, 110);
+        }
+        render(&mut t, 24000);
+        t
+    };
+    let steady = worst_step(&render(&mut ringing(), 4800));
+    type Gesture = (&'static str, fn(&mut Tines));
+    let actions: [Gesture; 4] = [
+        ("volume", |t| t.control_change(7, 20)),
+        ("wheel", |t| t.control_change(1, 127)),
+        ("stop", |t| t.reset_performance()),
+        ("sound off", |t| t.control_change(120, 0)),
+    ];
+    for (name, act) in actions {
+        let mut t = ringing();
+        let before = render(&mut t, 1);
+        act(&mut t);
+        let after = render(&mut t, 4800);
+        let mut joined = vec![before[0]];
+        joined.extend(&after[..4800]);
+        joined.push(before[1]);
+        joined.extend(&after[4800..]);
+        let step = worst_step(&joined);
+        assert!(step < 1.5 * steady, "{name} steps {step}, playing {steady}");
+    }
+}
+
+#[test]
+fn tines_all_sound_off_silences_held_notes_and_the_spring() {
+    let mut t = instrument(5);
+    t.control_change(64, 127);
+    for key in [48, 55, 60, 64] {
+        t.note_on(key, 110);
+    }
+    render(&mut t, 24000);
+    t.control_change(120, 0);
+    render(&mut t, 4800);
+    assert!(peak(&render(&mut t, 48000)) < 1e-4);
+    t.note_on(60, 100);
+    assert!(peak(&render(&mut t, 4800)) > 0.01);
+}
+
+#[test]
+fn tines_first_note_uses_the_volume_already_set() {
+    let mut t = instrument(0);
+    t.control_change(7, 0);
+    t.note_on(60, 127);
+    assert_eq!(peak(&render(&mut t, 4800)), 0.);
+}
+
+#[test]
+fn tines_filters_reach_exact_zero_instead_of_subnormals() {
+    let mut t = instrument(4);
+    for key in 30..70 {
+        t.note_on(key, 100);
+        render(&mut t, 64);
+    }
+    t.program_change(0);
+    t.all_notes_off();
+    render(&mut t, 48000 * 5);
+    assert_eq!(t.smooth[DRIVE], 0.);
+    assert_eq!(t.residual, [0.; 2]);
+    for amp in &t.amp {
+        assert_eq!([amp.low, amp.mid, amp.high, amp.dc], [0.; 4]);
+    }
+}

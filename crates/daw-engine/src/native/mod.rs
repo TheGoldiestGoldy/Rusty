@@ -96,7 +96,7 @@ impl NativeKind {
         match self {
             Self::Piano => "Acoustic piano",
             Self::EPiano => "Electric piano",
-            Self::Tines => "Stage electric piano",
+            Self::Tines => "Stage piano",
             Self::Poly => "Analog poly synth",
             Self::Fm => "FM synth",
         }
@@ -371,7 +371,7 @@ impl NativeKind {
         match self {
             Self::Piano => 0.32,
             Self::EPiano => 0.6,
-            Self::Tines => 0.43,
+            Self::Tines => 0.51,
             Self::Poly => 0.35,
             Self::Fm => 0.7,
         }

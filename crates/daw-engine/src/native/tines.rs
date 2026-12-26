@@ -5,17 +5,34 @@
 use super::{NativeParamHandle, ParamFeed};
 use crate::instruments::Instrument;
 use daw_core::native_params::tines::*;
-use std::f32::consts::TAU;
+use daw_tines_pcm::PCM;
+use std::{f32::consts::TAU, hint::black_box, sync::Once};
 
 #[cfg(test)]
 #[path = "tines_tests.rs"]
 mod tests;
 
-static PCM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tines.pcm"));
 const TAIL_SECONDS: f32 = 4.;
 const ROOTS: [u8; 15] = [29, 35, 40, 45, 50, 55, 59, 62, 65, 71, 76, 81, 86, 91, 96];
 const TOPS: [u8; 15] = [32, 37, 42, 47, 52, 57, 60, 63, 68, 73, 78, 83, 88, 93, 108];
 const LAYERS: [(f32, f32); 4] = [(25., 60.), (61., 84.), (85., 103.), (104., 119.)];
+
+/// The recordings are paged in from the executable on first use. Touch every
+/// page once on a helper thread, so the first strikes don't wait for the disk
+/// inside the audio callback.
+fn warm_samples() {
+    static WARM: Once = Once::new();
+    WARM.call_once(|| {
+        // Without the thread, only the first strikes are slower.
+        let _ = std::thread::Builder::new()
+            .name("tines-warm".into())
+            .spawn(|| {
+                for page in PCM.chunks(4096) {
+                    black_box(page[0]);
+                }
+            });
+    });
+}
 
 fn sample(zone: usize, layer: usize) -> &'static [u8] {
     let i = (layer * 15 + zone) * 8;
@@ -24,6 +41,22 @@ fn sample(zone: usize, layer: usize) -> &'static [u8] {
 }
 
 type Pair = [f32; 2];
+
+/// Rusty's audio threads keep subnormals, which are slow on many processors,
+/// so decaying filter states have to be put to rest by hand.
+fn settle(x: f32) -> f32 {
+    if x.abs() < 1e-18 { 0. } else { x }
+}
+
+/// One step of a click-free glide that arrives exactly.
+fn glide(x: &mut f32, target: f32, slew: f32) {
+    let distance = target - *x;
+    *x = if distance.abs() < 1e-6 {
+        target
+    } else {
+        *x + slew * distance
+    };
+}
 
 #[derive(Clone, Copy)]
 struct Layer {
@@ -49,6 +82,7 @@ struct Voice {
     layers: [Layer; 2],
     key: u8,
     down: bool,
+    choked: bool,
     pos: f64,
     step: f64,
     env: f32,
@@ -71,11 +105,6 @@ impl Voice {
         let blend = LAYERS
             .get(band)
             .map_or(0., |&(lo, hi)| ((v - lo) / (hi - lo)).max(0.));
-        let a = sample(zone, band);
-        let b = sample(zone, (band + 1).min(4));
-        // Identical upper-zone recordings must not get a +3 dB bump.
-        let blend = if std::ptr::eq(a, b) { 0. } else { blend };
-        let (gb, ga) = (blend * std::f32::consts::FRAC_PI_2).sin_cos();
         let damp_seconds = match zone {
             0..=2 => 0.5,
             3..=6 => 0.4,
@@ -85,17 +114,21 @@ impl Voice {
         let velocity = touch.powf(3.0 * p[VELOCITY]);
         Self {
             layers: [
+                // Neighbouring layers record the same tine and are nearly in
+                // phase, so their gains add to one. Equal-power gains would
+                // lift the middle of a crossfade by 3 dB.
                 Layer {
-                    bytes: a,
-                    gain: ga / 32768.,
+                    bytes: sample(zone, band),
+                    gain: (1. - blend) / 32768.,
                 },
                 Layer {
-                    bytes: b,
-                    gain: gb / 32768.,
+                    bytes: sample(zone, (band + 1).min(4)),
+                    gain: blend / 32768.,
                 },
             ],
             key,
             down: true,
+            choked: false,
             pos: 0.,
             step: 44100.0 / f64::from(rate)
                 * 2f64.powf((f64::from(key) - f64::from(ROOTS[zone])) / 12.),
@@ -115,6 +148,13 @@ impl Voice {
             self.down = false;
             self.knock = self.env.sqrt() * 0.16;
         }
+    }
+
+    /// The same tine struck again, or All Sound Off: fade out in milliseconds,
+    /// whatever the pedal does, and without the release knock.
+    fn choke(&mut self) {
+        self.down = false;
+        self.choked = true;
     }
 
     fn next(&mut self, piano: &Action) -> Pair {
@@ -144,6 +184,9 @@ impl Voice {
         if !self.down {
             self.env *= 1. - self.damping * piano.damper;
         }
+        if self.choked {
+            self.env *= piano.choke;
+        }
         if i + 8 >= self.layers[0].bytes.len().max(self.layers[1].bytes.len()) {
             self.env = 0.;
         }
@@ -162,6 +205,7 @@ struct Action {
     noise: f32,
     decay: f32,
     damper: f32,
+    choke: f32,
 }
 
 // A short all-pass cascade disperses the attack before two unequal,
@@ -192,15 +236,15 @@ impl Spring {
     }
     fn process(&mut self, input: f32) -> f32 {
         let echo = self.line[self.head];
-        self.low += self.damp * (echo - self.low);
+        self.low = settle(self.low + self.damp * (echo - self.low));
         let mut x = input + 0.74 * self.low;
         for (i, z) in self.dispersion.iter_mut().enumerate() {
             let g = 0.52 + 0.032 * i as f32;
             let y = *z - g * x;
-            *z = x + g * y;
+            *z = settle(x + g * y);
             x = y;
         }
-        self.line[self.head] = if x.abs() < 1e-18 { 0. } else { x };
+        self.line[self.head] = settle(x);
         self.head = (self.head + 1) % self.line.len();
         echo
     }
@@ -221,12 +265,12 @@ impl Amp {
     fn process(&mut self, mut x: f32, eq: &Eq, p: &[f32]) -> f32 {
         // Smooth one-sided pickup nonlinearity. Remove the resulting DC.
         x += p[PICKUP] * 0.55 * x.abs() * x.abs().min(1.);
-        self.dc += eq.dc * (x - self.dc);
+        self.dc = settle(self.dc + eq.dc * (x - self.dc));
         x -= self.dc;
-        self.mid += eq.mid * (x - self.mid);
+        self.mid = settle(self.mid + eq.mid * (x - self.mid));
         x += (p[TONE] - 0.5) * 1.6 * (x - 2. * self.mid);
-        self.low += eq.low * (x - self.low);
-        self.high += eq.high * (x - self.high);
+        self.low = settle(self.low + eq.low * (x - self.low));
+        self.high = settle(self.high + eq.high * (x - self.high));
         x += eq.bass * self.low + eq.treble * (x - self.high);
         let drive = p[DRIVE];
         let hot = x * (1. + 5. * drive);
@@ -253,11 +297,17 @@ pub(super) struct Tines {
     pedal: u8,
     volume: f32,
     wheel: f32,
+    // What is heard now, gliding towards the two controllers above.
+    volume_now: f32,
+    wheel_now: f32,
     phase: f32,
+    pulse: f32,
     amp: [Amp; 2],
     eq: Eq,
     tank: [Spring; 2],
     tail: usize,
+    // Frames left of the spring's fade after All Sound Off.
+    hush: usize,
 }
 impl std::fmt::Debug for Tines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -268,6 +318,7 @@ impl std::fmt::Debug for Tines {
 }
 impl Tines {
     pub(super) fn new(rate: f32, store: NativeParamHandle) -> Self {
+        warm_samples();
         let feed = ParamFeed::new(store);
         Self {
             smooth: std::array::from_fn(|i| feed.values[i]),
@@ -286,11 +337,16 @@ impl Tines {
                 noise: 0.,
                 decay: 1.,
                 damper: 1.,
+                // 60 dB down in 10 ms.
+                choke: (-690.8 / rate).exp(),
             },
             pedal: 0,
             volume: 1.,
             wheel: 0.,
+            volume_now: 1.,
+            wheel_now: 0.,
             phase: 0.,
+            pulse: 0.,
             amp: Default::default(),
             eq: Eq {
                 low: pole(rate, 230.),
@@ -302,7 +358,13 @@ impl Tines {
             },
             tank: [Spring::new(rate, 0.0413), Spring::new(rate, 0.0531)],
             tail: 0,
+            hush: 0,
         }
+    }
+
+    // Long enough for the choked voices to end before the spring is emptied.
+    fn hush_frames(&self) -> usize {
+        (self.rate * 0.05) as usize
     }
 
     fn clear(&mut self) {
@@ -313,14 +375,18 @@ impl Tines {
             tank.clear();
         }
         self.tail = 0;
+        self.hush = 0;
         self.phase = 0.;
+        self.pulse = 0.;
         self.smooth.copy_from_slice(&self.feed.values[..16]);
     }
 
     fn frame(&mut self) -> Pair {
         for (x, &target) in self.smooth.iter_mut().zip(&self.feed.values) {
-            *x += self.slew * (target - *x);
+            glide(x, target, self.slew);
         }
+        glide(&mut self.volume_now, self.volume, self.slew);
+        glide(&mut self.wheel_now, self.wheel, self.slew);
         let p = &self.smooth;
         let active = self.voices.iter().any(Option::is_some);
         if active {
@@ -336,7 +402,7 @@ impl Tines {
         self.action.damper = (1. - (self.pedal as f32 / 64.).min(1.)) / release_scale(p[RELEASE]);
         let mut mix = self.residual;
         for x in &mut self.residual {
-            *x *= 0.95;
+            *x = settle(*x * 0.95);
         }
         for slot in &mut self.voices {
             if let Some(voice) = slot {
@@ -355,8 +421,10 @@ impl Tines {
         }
         let mid = 0.5 * (mix[0] + mix[1]);
         let side = 0.5 * (mix[0] - mix[1]);
-        let width = (2. * p[WIDTH] + self.wheel).min(2.);
-        let pulse = self.phase.sin() * p[TREMOLO];
+        let width = (2. * p[WIDTH] + self.wheel_now).min(2.);
+        // Glided, so that restarting the phase at Stop cannot click.
+        glide(&mut self.pulse, self.phase.sin() * p[TREMOLO], self.slew);
+        let pulse = self.pulse;
         self.phase += TAU * hz(p[SPEED]) / self.rate;
         if self.phase >= TAU {
             self.phase -= TAU;
@@ -371,11 +439,29 @@ impl Tines {
             r.process(dry[1] - 0.12 * l.low),
         ];
         let wet_mid = (wet[0] + wet[1]) * 0.5;
-        let gain = level(p[LEVEL]) * self.volume;
+        let gain = level(p[LEVEL]) * self.volume_now;
+        let spring_gain = if self.hush == 0 {
+            p[SPRING]
+        } else {
+            p[SPRING] * self.hush as f32 / self.hush_frames() as f32
+        };
         let mut out: Pair = std::array::from_fn(|i| {
             let spring = wet_mid + width.min(1.) * (wet[i] - wet_mid);
-            gain * (dry[i] * (1. - 0.35 * p[SPRING]) + p[SPRING] * spring)
+            gain * (dry[i] * (1. - 0.35 * p[SPRING]) + spring_gain * spring)
         });
+        if self.hush > 0 {
+            self.hush -= 1;
+            if self.hush == 0 {
+                for tank in &mut self.tank {
+                    tank.clear();
+                }
+                // The pickup and tone filters still hold a trace of the
+                // silenced notes, which would ring the empty spring again.
+                if self.voices.iter().all(Option::is_none) {
+                    self.amp = Default::default();
+                }
+            }
+        }
         // Leave ordinary strikes linear. Above the knee, apply the same
         // gain to both channels so dense sustained chords keep their image.
         let peak = out[0].abs().max(out[1].abs()) * super::NativeKind::Tines.output_trim();
@@ -418,7 +504,9 @@ impl Instrument for Tines {
             return;
         }
         self.feed.tick(64);
-        self.note_off(key);
+        for voice in self.voices.iter_mut().flatten().filter(|v| v.key == key) {
+            voice.choke();
+        }
         let slot = self
             .voices
             .iter()
@@ -455,7 +543,12 @@ impl Instrument for Tines {
             1 => self.wheel = v,
             7 => self.volume = v * v,
             64 => self.pedal = value,
-            120 => self.clear(),
+            120 => {
+                for voice in self.voices.iter_mut().flatten() {
+                    voice.choke();
+                }
+                self.hush = self.hush_frames();
+            }
             121 => {
                 self.pedal = 0;
                 self.volume = 1.;
@@ -464,6 +557,11 @@ impl Instrument for Tines {
             }
             123 => self.all_notes_off(),
             _ => {}
+        }
+        // Nothing is sounding, so there is nothing to glide from.
+        if self.tail == 0 && self.voices.iter().all(Option::is_none) {
+            self.volume_now = self.volume;
+            self.wheel_now = self.wheel;
         }
     }
     fn program_change(&mut self, program: u8) {
@@ -477,8 +575,10 @@ impl Instrument for Tines {
             voice.lift();
         }
     }
+    // Stop and Seek have already released the notes. Restart only the tremolo,
+    // so a repeated passage sounds the same and the tail is not cut off.
     fn reset_performance(&mut self) {
-        self.reset();
+        self.phase = 0.;
     }
     fn reset(&mut self) {
         self.clear();

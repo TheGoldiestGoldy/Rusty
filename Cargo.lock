@@ -850,6 +850,7 @@ dependencies = [
  "cpal",
  "daw-core",
  "daw-stretch",
+ "daw-tines-pcm",
  "hound",
  "jack",
  "libc",
@@ -892,6 +893,13 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "daw-stretch",
+]
+
+[[package]]
+name = "daw-tines-pcm"
+version = "0.1.0"
+dependencies = [
+ "symphonia",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 daw-core.workspace = true
 daw-stretch = { path = "../daw-stretch" }
+daw-tines-pcm = { path = "../daw-tines-pcm" }
 serde.workspace = true
 serde_json = "1"
 cpal = { version = "0.18.2", features = ["jack", "pulseaudio"] }
@@ -43,7 +44,3 @@ test-gates = []
 # Without `disable_release`, so rt_no_alloc also runs in release builds.
 assert_no_alloc = { version = "1.1.2", default-features = false }
 serde_json = "1"
-
-[build-dependencies]
-# Same decoder used by the engine. Only FLAC is needed for the bundled tines.
-symphonia = { version = "0.5.5", default-features = false, features = ["flac"] }
