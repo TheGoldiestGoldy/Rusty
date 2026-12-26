@@ -3252,8 +3252,8 @@ own work, but include the credit above.\n");
 // ------------------------------------------------------------------ Studio integration
 
 impl Studio {
-    /// Take "playing" back once a preview has played to its end. Any other
-    /// message is newer than the preview and stays.
+    /// Stop saying that a preview plays once it has ended. Any other message is
+    /// newer than the preview and stays.
     fn report_preview_end(&mut self) {
         let previewer = &self.factory.previewer;
         if previewer.is_active() {
@@ -3266,7 +3266,11 @@ impl Studio {
         if playing {
             self.status = "preview ended".into();
         } else if self.status == AUDITIONING_SAMPLE {
-            self.status = "sample selected · drag it onto an audio track or pad to place it".into();
+            // A lost output ends a sample too, and nothing else reports it.
+            self.status = match &previewer.error {
+                Some(error) => format!("sample selected · preview unavailable: {error}"),
+                None => "sample selected · drag it onto an audio track or pad to place it".into(),
+            };
         }
     }
 
@@ -3853,6 +3857,7 @@ impl Studio {
                     {
                         if playing || loading {
                             self.factory.previewer.stop();
+                            self.status = "preview stopped".into();
                         } else {
                             let tempo_match = self.replay_preview_request();
                             if let Some(status) = track

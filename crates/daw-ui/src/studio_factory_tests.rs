@@ -4049,22 +4049,108 @@ fn a_finished_sample_says_what_to_do_with_it() {
     let path = root.join("mine.wav");
     q18_test_wav(&path);
     let mut studio = Studio::with_sample_rate(48_000);
-    studio.factory.previewer.test_stream_ready = true;
-    studio.library_selected = Some(format!("sample:{}", path.display()));
-    studio.audition_library_sample(path);
-    settle_preview_decode(&mut studio, &ctx);
-    studio.poll_factory(&ctx);
-    assert!(
-        studio.status.starts_with("auditioning sample"),
-        "{}",
-        studio.status
-    );
+    audition_own_sample(&mut studio, &ctx, path);
     play_preview_out(&studio);
     studio.poll_factory(&ctx);
     assert_eq!(
         studio.status,
         "sample selected · drag it onto an audio track or pad to place it"
     );
+    drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Audition a sample of the user until it plays.
+fn audition_own_sample(studio: &mut Studio, ctx: &egui::Context, path: PathBuf) {
+    studio.factory.previewer.test_stream_ready = true;
+    studio.library_selected = Some(format!("sample:{}", path.display()));
+    studio.audition_library_sample(path);
+    settle_preview_decode(studio, ctx);
+    studio.poll_factory(ctx);
+    assert!(
+        studio.status.starts_with("auditioning sample"),
+        "{}",
+        studio.status
+    );
+}
+
+#[test]
+fn losing_the_output_during_a_sample_is_not_its_end() {
+    let ctx = eg_test_context();
+    let root = q18_temp_dir("sample-output-lost");
+    let path = root.join("mine.wav");
+    q18_test_wav(&path);
+    let mut studio = Studio::with_sample_rate(48_000);
+    audition_own_sample(&mut studio, &ctx, path);
+    let previewer = &studio.factory.previewer;
+    previewer
+        .stream_error
+        .store(previewer.stream_generation + 1, Ordering::Release);
+    studio.poll_factory(&ctx);
+    assert_eq!(
+        studio.status,
+        "sample selected · preview unavailable: audio output stopped; press play to retry"
+    );
+    drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Click a key of the preview player by its label.
+fn click_preview_player(studio: &mut Studio, ctx: &egui::Context, label: &str) {
+    let mut frame = |events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.factory_preview_player(ui));
+            },
+        )
+    };
+    let output = frame(vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + Vec2::new(4.0, 5.0))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {label} key"));
+    let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }]);
+    }
+}
+
+#[test]
+fn the_stop_key_says_that_the_preview_was_stopped() {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    let root = q18_temp_dir("stop-key");
+    let path = root.join("mine.wav");
+    q18_test_wav(&path);
+    let mut studio = Studio::with_sample_rate(48_000);
+    audition_own_sample(&mut studio, &ctx, path.clone());
+    click_preview_player(&mut studio, &ctx, "■ STOP");
+    studio.poll_factory(&ctx);
+    assert_eq!(studio.status, "preview stopped");
+
+    // Also before the sound has loaded.
+    let (_sender, receiver) = mpsc::channel();
+    studio.factory.previewer.loading = Some((path, receiver));
+    studio.status = "loading preview for mine".into();
+    click_preview_player(&mut studio, &ctx, "… LOADING");
+    studio.poll_factory(&ctx);
+    assert_eq!(studio.status, "preview stopped");
     drop(studio);
     let _ = fs::remove_dir_all(&root);
 }
