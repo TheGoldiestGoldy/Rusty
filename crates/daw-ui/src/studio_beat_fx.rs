@@ -701,7 +701,7 @@ pub(super) fn draw_beat_fx(
                     &mut chorus.sync,
                     defaults_chorus.sync,
                     LfoSync::label,
-                    "tempo-locked modulation period.",
+                    "short ticks show four quarter notes. tall ticks show four bars. free uses hz.",
                 );
                 ui.add_enabled_ui(chorus.sync == LfoSync::Free, |ui| {
                     changed |= eg_hz_knob(

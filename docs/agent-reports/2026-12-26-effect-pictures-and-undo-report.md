@@ -18,9 +18,13 @@ The owner asked for pictures for Bitcrusher, Utility and Chorus "like the other 
 
 All source paths are under `crates/daw-ui/src/`.
 
+### Readout corrections
+
+The choir shows the selected division directly. Short marks count four quarter notes and tall marks count four bars, independent of tempo and time signature. Free mode keeps the logarithmic frequency scale. The seesaw reserves a seat for each output even with no stereo spread. The square and circle keep their input polarity as they trade sides. Both pictures still read settings only, with no animation or signal simulation.
+
 ## 2. Current state and real screenshots
 
-I looked at captures of the running debug app at default settings and at stronger settings, in an isolated display with a test project. The captures are not in the repository.
+I looked at captures of the running debug app at default settings and at stronger settings, in an isolated display with a test project. The captures are not in the repository. They predate the readout corrections.
 
 ## 3. Verification
 
@@ -36,10 +40,11 @@ I looked at captures of the running debug app at default settings and at stronge
 | Boxes | `every_device_shows_its_whole_face_in_its_box`, now with the app's own theme | It found the cut rows of UTILITY and SAMPLER, and passes after the fixes |
 | Audio output | none | Not tested. No audio code changed. |
 
+The follow-up picture tests count cycles for all seven divisions and check swapping either inverted channel with mono on or width at zero. The local results above describe the original revision.
+
 ## 4. Known issues and limitations
 
 - Undo was tested with a performance in place in a test, not by playing a live set in the app.
-- A synced chorus rate is drawn as at 120 bpm in 4/4.
 - The menu items for undo stay available during a take. They say why undo has to wait.
 
 ## 5. What remains: next priorities

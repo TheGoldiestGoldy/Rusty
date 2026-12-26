@@ -114,7 +114,6 @@ pub(super) fn paint_bitcrusher(
 /// twins apart. The foot grows with bass mono. The left twin is square and the
 /// right one round, so a swap shows, and an inverted one hangs upside down.
 pub(super) fn paint_utility(painter: &egui::Painter, rect: Rect, fx: &BuiltinEffect, inks: Inks) {
-    use daw_core::UtilityPhase as Phase;
     let stage = Stage { painter, rect };
     let [blue, amber, bone, ember] = inks;
     let set = &fx.utility;
@@ -150,21 +149,18 @@ pub(super) fn paint_utility(painter: &egui::Painter, rect: Rect, fx: &BuiltinEff
         stage.ball(stage.at(x, height(x)), 3.0, amber);
     }
 
-    let apart = if set.mono {
+    // Folding removes stereo width, but polarity and swap still act on two
+    // outputs. Leave a seat on each side so neither twin hides the other.
+    let width = if set.mono {
         0.0
     } else {
-        46.0 * set.width.clamp(0.0, 2.0)
+        set.width.clamp(0.0, 2.0)
     };
-    let side = if set.swap { 1.0 } else { -1.0 };
+    let apart = 16.0 + 38.0 * width;
+    let left = if set.swap { apart } else { -apart };
     let twins = [
-        (
-            side * apart,
-            matches!(set.phase, Phase::InvertLeft | Phase::Both),
-        ),
-        (
-            -side * apart,
-            matches!(set.phase, Phase::InvertRight | Phase::Both),
-        ),
+        (left, set.phase.inverts_left()),
+        (-left, set.phase.inverts_right()),
     ];
     for (twin, (x, inverted)) in twins.into_iter().enumerate() {
         let up = if inverted { -1.0 } else { 1.0 };
@@ -190,13 +186,24 @@ pub(super) fn paint_chorus(painter: &egui::Painter, rect: Rect, fx: &BuiltinEffe
     let set = &fx.beat.chorus;
     let half = rect.width() * 0.5 - 24.0;
 
-    // A synced rate is drawn as it runs at 120 bpm in 4/4.
-    let hz = set
-        .sync
-        .quarters(4.0)
-        .map_or(set.rate_hz, |beats| 2.0 / beats);
-    let speed = (hz.clamp(0.05, 20.0) / 0.05).ln() / 400.0_f32.ln();
-    let cycles = 1.0 + 15.0 * speed;
+    // Sync shows musical divisions, independent of tempo or meter. Four
+    // short ticks mark quarters of a whole note, tall ticks mark four bars.
+    // Only the free oscillator uses the logarithmic Hz scale.
+    use daw_core::LfoSync;
+    let cycles = if let Some(period) = set.sync.quarters(1.0) {
+        // With one unit per bar, period counts bars for bar sync and
+        // quarter notes for note sync. No conversion to seconds is needed.
+        let bars = matches!(set.sync, LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4);
+        let bottom = if bars { 54.0 } else { 42.0 };
+        for i in 0..4 {
+            let x = half * (i as f32 * 0.5 - 1.0);
+            stage.line(stage.at(x, 38.0), stage.at(x, bottom), EG_LINE2);
+        }
+        4.0 / period
+    } else {
+        let speed = (set.rate_hz.clamp(0.05, 20.0) / 0.05).ln() / 400.0_f32.ln();
+        1.0 + 15.0 * speed
+    };
     let feedback = (set.feedback / 0.75).clamp(-1.0, 1.0);
     let swing = (2.0 + 5.0 * feedback.abs()) * if feedback < 0.0 { -1.0 } else { 1.0 };
     let song = (0..=240).map(|i| {
