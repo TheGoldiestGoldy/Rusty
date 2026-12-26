@@ -39,8 +39,8 @@ No control or layout changed, so there is no new picture and the design rubric d
 
 ## 4. Known issues and limitations
 
-- From reading the code, the builder on `main` can still refuse to continue after a kill while it writes a staged file or its journal. It keeps every file and says which one is in the way. This is not new.
-- Unit tests of the builder can only stop it at two stages.
+- From reading the code, the builder on `main` can still refuse to continue after a kill while it writes a staged file, its journal or the new manifest. A device number that btrfs changes on a restart can stop its rollback too. It keeps every file and says which one is in the way. None of this is new.
+- The kill test stops the builder at two stages, not while it installs a file, and needs a debug build.
 - Physical listening and the full Queue 18 matrix stay open. This work claims no score.
 
 ## 5. What remains: next priorities
