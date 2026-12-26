@@ -205,7 +205,7 @@ def wav_info(path: Path):
     try:
         with wave.open(str(path), "rb") as w:
             return w.getnframes(), w.getnchannels(), w.getframerate()
-    except (wave.Error, EOFError, OSError):
+    except (wave.Error, EOFError, OSError, RuntimeError):  # RuntimeError: a chunk larger than the file
         return None
 
 

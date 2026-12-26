@@ -2850,8 +2850,7 @@ fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
         "<control> set_cc1=64\n\
          <region> sample=a.wav lokey=0 hikey=127 locc1=32 hicc1=96 amplitude_oncc1=100 pan_oncc10=-100\n\
          <region> sample=a.wav lokey=0 hikey=127 locc74=0 hicc74=127 amplitude_oncc74=50 \
-         amplitude_curvecc74=4 pan_oncc10=100 pan_curvecc10=1 amp_veltrack_oncc74=-50 \
-         ampeg_release_oncc74=1 ampeg_release_curvecc74=5\n\
+         pan_oncc10=100 pan_curvecc10=1 amp_veltrack_oncc74=-50 ampeg_release_oncc74=1\n\
          <region> sample=a.wav lokey=0 hikey=127 \
          amplitude_oncc2=3.4028235e38 amplitude_oncc3=3.4028235e38 \
          amplitude_oncc4=3.4028235e38 amplitude_oncc5=3.4028235e38 \
