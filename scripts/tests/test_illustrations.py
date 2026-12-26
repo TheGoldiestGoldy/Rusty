@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+from math import ceil, floor
 from pathlib import Path
 
 
@@ -53,3 +55,28 @@ class Illustrations(unittest.TestCase):
                         # Even the pages with light instrument panels have dark margins.
                         self.assertLess(max(pixels[width + 1], pixels[-width - 2]), 60)
                         self.assertLess(sum(pixels) / len(pixels), 110)
+
+    @unittest.skipUnless(shutil.which("pdftoppm") and shutil.which("pdftotext"),
+                         "needs Poppler")
+    def test_explainer_download_is_legible_on_dark_print(self):
+        pdf = MANUAL / "rusty-manual.pdf"
+        arguments = ["-f", "15", "-l", "15"]
+        positions = ET.fromstring(subprocess.check_output(
+            ["pdftotext", *arguments, "-bbox-layout", pdf, "-"]
+        ))
+        link = next(
+            line for line in positions.iterfind(".//{*}line")
+            if " ".join(word.text for word in line) == "download the explainer (pdf)"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "link"
+            subprocess.run([
+                "pdftoppm", *arguments, "-r", "72", "-gray", "-singlefile", pdf, output
+            ], check=True)
+            _, dimensions, _, pixels = output.with_suffix(".pgm").read_bytes().split(b"\n", 3)
+        width, _ = map(int, dimensions.split())
+        left, top = (floor(float(link.get(key))) for key in ("xMin", "yMin"))
+        right, bottom = (ceil(float(link.get(key))) for key in ("xMax", "yMax"))
+        link_pixels = b"".join(pixels[row * width + left:row * width + right]
+                               for row in range(top, bottom))
+        self.assertGreater(max(link_pixels) - min(link_pixels), 95)

@@ -24,12 +24,12 @@ Loaded a disposable copy of the bundled project in compiled Rusty on an isolated
 | Check | Result at author handoff |
 | --- | --- |
 | Release build, launch, `cargo fmt --all -- --check` and locked workspace Clippy with warnings denied | Passed. The capture executable identified itself as bcc150761d7d. |
-| `python3 -m unittest discover -s scripts/tests` | 89 passed with Poppler available. The initial picture and missing download checks failed on the old site. |
+| `python3 -m unittest discover -s scripts/tests` | 90 passed with Poppler available. The old site failed the shared-picture and manual-download checks. A contrast test reproduced an invisible link on page 15 of the first draft. It passes with the corrected print style. |
 | Source layout, license compliance, notices and JavaScript syntax | Passed. |
 | `scripts/test-site-mobile.py` and browser inspection | Playback, six chapter cues, project download, no-JS controls and drum interaction passed. Checked internal links, twelve tour images and 16 film and 12 replay caption cues. |
 | Video | Each MP4 has 1,800 frames at 30 fps. FFmpeg stream copy hashes match the existing Afterburn audio. The closing code decoded to the listening section at 55.5 and 58.8 seconds. |
 | PDF | Rendered the chapters and guide, inspected the screen tour and contact sheets. Checked dark backgrounds on all 15 portrait and 51 landscape pages, plus working image references and no local file links. |
-| Full Rust workspace and release allocation tests | Tracked separately in the assignment handoff and CI. No Rust source or engine behavior changed. |
+| Full Rust workspace and release allocation tests | The isolated workspace runner passed 3,387 tests. One editor timing case passed on the runner’s serial retry. The release guard is tracked in the assignment handoff and CI. |
 
 ## 4. Known issues and limitations
 
