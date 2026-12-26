@@ -3,7 +3,7 @@
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
 - LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. CLAP and VST3 effects were already protected from this.
-- A mistake in a plug-in's own window code no longer stops the plug-in's sound. Before, closing and reopening the window of some CLAP and VST3 effects could end the plug-in, and the track played on without it.
+- A mistake in a plug-in's own window code no longer stops the plug-in's sound. Before, closing and reopening the window of some CLAP effects could end the plug-in, and the track played on without it. VST3 effects get the same protection, but no VST3 plug-in was tested for it.
 - When a CLAP plug-in closes its own window, Rusty confirms it as the standard asks, so the plug-in can clean up and open the window again.
 - After a plug-in crash, the plug-in manager says how the plug-in ended. Before, it could say that the plug-in had stopped responding.
 

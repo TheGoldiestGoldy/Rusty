@@ -269,7 +269,7 @@ impl Screen {
 
 #[test]
 fn twenty_loads_and_unloads_bring_back_the_state_and_only_wet_audio() {
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         // Each worker continues from what the one before it saved.
         let first = wet_state(0.0, b"opaque bytes of the plug-in");
         let mut state = first.clone();
@@ -290,7 +290,7 @@ fn the_largest_state_crosses_both_bridges_while_the_audio_stays_wet() {
         .map(|at| (at % 251) as u8)
         .collect();
     let largest = wet_state(0.0, &opaque);
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         for force_pipe in [false, true] {
             let mut rig = Rig::start(&insert_with(clap.clone(), &largest), force_pipe);
             let pid = rig.pid();
@@ -329,7 +329,7 @@ fn the_largest_state_crosses_both_bridges_while_the_audio_stays_wet() {
 
 #[test]
 fn a_state_the_plugin_refuses_is_an_error_and_an_empty_one_is_no_state() {
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         let whole = wet_state(0.0, &[]);
         for force_pipe in [false, true] {
             let start = |state: &[u8]| {
@@ -358,7 +358,7 @@ fn twenty_editor_cycles_and_a_crash_reach_the_audio_only_as_dry_blocks() {
     let Some(screen) = Screen::private() else {
         return;
     };
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         for force_pipe in [false, true] {
             let title = format!("Lifecycle pipe={force_pipe}");
             let mut rig = Rig::start(
@@ -470,7 +470,7 @@ fn a_press_in_the_plugins_window_picks_its_parameter_for_automation() {
     let Some(screen) = Screen::private() else {
         return;
     };
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         let insert = insert_with(clap, &wet_state(0.0, &[]));
         for force_pipe in [false, true] {
             let lane = lane_after_a_touch(&insert, force_pipe, |title, before| {
@@ -562,7 +562,7 @@ fn live_plugin_threads_have_real_time_priority_and_exports_do_not() {
         drop(effect);
         runtime.bridge.join().unwrap();
     };
-    super::plugin_param_tests::with_fixture(|clap| {
+    super::plugin_param_tests::with_required_fixture(|clap| {
         let insert = super::plugin_param_tests::fixture_insert(clap);
         check(&insert, false, false);
         check(&insert, false, true);

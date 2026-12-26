@@ -1,7 +1,7 @@
 # Rusty agent report · Queue 11, plug-in lifecycle under load · 26 December 2026
 
 > **Status:** Implemented. Listening, sound hardware, a real graphics driver and other plug-in makers are not tested.
-> **Workspace:** branch `claude/q11-lifecycle`, from main at `cb9eea96dfe3`.
+> **Workspace:** branch `claude/q11-lifecycle`, from `origin/main` at `db73786`.
 > **Agent:** Claude.
 
 ## 1. What I implemented
@@ -58,11 +58,14 @@ Each of them, and x42 Balance (LV2, no editor), also played without a dry block 
 
 ## 3. Verification
 
+Rows marked "earlier" or with no head were run before review, on an earlier commit. They were not re-run on this head.
+
 | Check | Procedure | Result |
 | --- | --- | --- |
 | New tests on the old code | Self-close, crossed close, X11 error, priority and crash message | Failed as expected |
-| Focused tests | `scripts/test-local.py -p daw-plugin-host -p daw-ui`, filtered to editors and lifecycle | 49 passed |
-| All checks in `AGENTS.md` | On the exact head | See the pull request |
+| Focused tests, before review | `scripts/test-local.py -p daw-plugin-host -p daw-ui`, filtered to editors and lifecycle | 49 passed (earlier head; superseded by the full run below) |
+| Lifecycle fixture guard | The six lifecycle tests use `with_required_fixture`, which fails when the plug-in worker is missing instead of passing | Added after review |
+| All checks in `AGENTS.md` | `cargo fmt --check`, `clippy -D warnings`, `rt_no_alloc`, `check-source-layout.py`, `check-license-compliance.py`, `unittest discover` (92 tests), full `scripts/test-local.py` | All passed, return code 0; test-local 3423 passed, 0 failed, no skips printed |
 | VST3 fixture matrix | `vst3_editor_playback.py`, pipe and shared memory | Passed, 0 late blocks |
 | Touch to arm | A press in the CLAP window and an edit from the VST3 editor each select the parameter, and "+ automation" adds its lane | Passed on both bridges |
 | Largest state | Ten saves of the largest state a project may hold, then one byte more, on both bridges | Same bytes, larger one refused, audio stayed wet |
@@ -79,7 +82,9 @@ Each of them, and x42 Balance (LV2, no editor), also played without a dry block 
 - The bridge allocates memory for saved states and parameter reports between audio blocks. Inside a test program with many busy threads, one such allocation waited 64 ms and the audio went dry. That did not happen in a process of its own. The lifecycle tests therefore wait for each reply, and late blocks are counted only at the device's pace.
 - The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
 - A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
-- Without permission for real-time priority, LV2 effects behave as before.
+- Without permission for real-time priority, LV2 effects behave as before. The real-time test returns early, without failing, when the account may not use real-time priority.
+- Two editor tests (20 cycles and the press test) return early, without failing, when no private X server is available. Their editor claims are untested in that case.
+- Advisory, not fixed: `studio_live_plugins.rs` sets SCHED_FIFO on the LV2 worker's process. Threads it creates later inherit that priority, because `realtime.rs` does not set `SCHED_RESET_ON_FORK`.
 - Exports that mix plug-in formats have their own gate and were left out.
 
 ## 5. What remains
