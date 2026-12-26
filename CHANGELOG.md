@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 26 December 2026 · The status line knows when a preview ends
+
+- When a Library preview or one of your samples has played to its end, the status line no longer says that it plays.
+
 ## 26 December 2026 · Steadier Library previews
 
 - The Library no longer waits forever on something that only looks like a sound file, and it says why it can't play it.

@@ -98,6 +98,9 @@ impl PreviewShared {
     }
 }
 
+const AUDITIONING_SAMPLE: &str =
+    "auditioning sample · drag it onto an audio track or pad to place it";
+
 /// How a preview should follow the running project tempo. Only built while
 /// the transport plays; stopping or a plain click previews the raw sound.
 #[derive(Clone, Debug, PartialEq)]
@@ -3249,6 +3252,24 @@ own work, but include the credit above.\n");
 // ------------------------------------------------------------------ Studio integration
 
 impl Studio {
+    /// Take "playing" back once a preview has played to its end. Any other
+    /// message is newer than the preview and stays.
+    fn report_preview_end(&mut self) {
+        let previewer = &self.factory.previewer;
+        if previewer.is_active() {
+            return;
+        }
+        let playing = previewer
+            .track()
+            .and_then(|track| track.presentation.as_ref())
+            .is_some_and(|presentation| presentation.playing_status == self.status);
+        if playing {
+            self.status = "preview ended".into();
+        } else if self.status == AUDITIONING_SAMPLE {
+            self.status = "sample selected · drag it onto an audio track or pad to place it".into();
+        }
+    }
+
     pub(super) fn poll_factory(&mut self, ctx: &egui::Context) {
         // Per-frame History gesture lifecycle cleanup, independent of pad-load
         // polling optimizations.
@@ -3294,9 +3315,10 @@ impl Studio {
             self.status = if let Some(error) = &self.factory.previewer.error {
                 format!("sample selected · preview unavailable: {error}")
             } else {
-                "auditioning sample · drag it onto an audio track or pad to place it".into()
+                AUDITIONING_SAMPLE.into()
             };
         }
+        self.report_preview_end();
         let used = project_multisamplers(&self.project);
         for sfz in &used {
             self.multi_samples.request(sfz);

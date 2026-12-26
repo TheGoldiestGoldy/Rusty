@@ -3983,3 +3983,88 @@ fn factory_load_seeds_measured_gain_only_for_the_exact_patch() {
         assert_eq!(state.gain, expected, "{pack}/{sfz}");
     }
 }
+
+/// Play the audition buffer to its end, as the output callback does.
+fn play_preview_out(studio: &Studio) {
+    let shared = &studio.factory.previewer.shared;
+    let frames = shared
+        .playback
+        .lock()
+        .unwrap()
+        .frames
+        .as_ref()
+        .unwrap()
+        .len();
+    shared.render(&mut vec![0.0; (frames + 1) * 2], 2);
+    assert!(!studio.factory.previewer.is_playing());
+}
+
+#[test]
+fn a_finished_preview_no_longer_says_that_it_plays() {
+    let ctx = eg_test_context();
+    let root = q18_temp_dir("preview-ended");
+    let (library, _, _) = q18_library(&root);
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.factory.library = Some(Arc::new(library));
+    studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+    studio.factory.previewer.test_stream_ready = true;
+    let start = |studio: &mut Studio| {
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        settle_raw_preview(studio);
+        settle_preview_decode(studio, &ctx);
+        studio.poll_factory(&ctx);
+        assert!(
+            studio.status.starts_with("playing raw preview"),
+            "{}",
+            studio.status
+        );
+    };
+    start(&mut studio);
+    play_preview_out(&studio);
+    studio.poll_factory(&ctx);
+    assert_eq!(studio.status, "preview ended");
+
+    // A message that arrived in the meantime stays.
+    start(&mut studio);
+    studio.status = "saved.".into();
+    play_preview_out(&studio);
+    studio.poll_factory(&ctx);
+    assert_eq!(studio.status, "saved.");
+
+    // A looping preview has no end.
+    studio.factory.previewer.set_loop(true);
+    start(&mut studio);
+    let shared = &studio.factory.previewer.shared;
+    shared.render(&mut vec![0.0; 48_000], 2);
+    studio.poll_factory(&ctx);
+    assert!(studio.status.starts_with("playing raw preview"));
+    drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_finished_sample_says_what_to_do_with_it() {
+    let ctx = eg_test_context();
+    let root = q18_temp_dir("sample-ended");
+    let path = root.join("mine.wav");
+    q18_test_wav(&path);
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.factory.previewer.test_stream_ready = true;
+    studio.library_selected = Some(format!("sample:{}", path.display()));
+    studio.audition_library_sample(path);
+    settle_preview_decode(&mut studio, &ctx);
+    studio.poll_factory(&ctx);
+    assert!(
+        studio.status.starts_with("auditioning sample"),
+        "{}",
+        studio.status
+    );
+    play_preview_out(&studio);
+    studio.poll_factory(&ctx);
+    assert_eq!(
+        studio.status,
+        "sample selected · drag it onto an audio track or pad to place it"
+    );
+    drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
