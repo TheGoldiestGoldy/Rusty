@@ -18,6 +18,8 @@
 
 On Chromium 157, axe reported zero new violations on each page at 1280 × 900 and 390 × 844. It reported nine known drum-pad name mismatches at each homepage viewport and none in the manual. The same check before the accessibility fixes failed with 40 unbaselined findings across those four combinations.
 
+The browser fixture constructs its URL from the bound loopback socket and the assigned ephemeral port. The DevSkim alert on the original URL literal prompted that change.
+
 ## 3. Verification
 
 | Check | Result |

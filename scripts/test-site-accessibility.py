@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from socket import INADDR_LOOPBACK
 from threading import Thread
+from urllib.parse import urlunsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -88,7 +89,8 @@ def main():
         thread.start()
         host, port = server.server_address
         try:
-            check_site(f"http://{host}:{port}", args.axe_script.resolve())
+            address = urlunsplit(("http", f"{host}:{port}", "", "", ""))
+            check_site(address, args.axe_script.resolve())
         finally:
             server.shutdown()
             thread.join()
