@@ -23,8 +23,8 @@ const FRAMES: usize = 24_000;
 const STEP: usize = 61;
 
 /// Two tones in short bursts, different on each side. The test repeats this.
-fn input(frame: usize) -> StereoFrame {
-    let t = frame as f64 / f64::from(RATE);
+fn input(frame: usize, rate: u32) -> StereoFrame {
+    let t = frame as f64 / f64::from(rate);
     let burst = (-(t % 0.125) * 18.0).exp();
     let tone = |hz: f64| (std::f64::consts::TAU * hz * t).sin();
     StereoFrame {
@@ -100,27 +100,32 @@ fn render() -> Vec<(&'static str, Vec<f32>)> {
             ],
         )
     };
-    let tempo = RackTempo {
-        bpm: 112.0,
-        quarters_per_bar: 4.0,
-    };
     let all = [&eq3, &comp, &limiter, &bitcrush, &utility, &chorus(0.0)].map(Clone::clone);
-    let cases: [(&str, Vec<BuiltinEffect>); 8] = [
-        ("eq3", vec![eq3]),
-        ("comp", vec![comp]),
-        ("limiter", vec![limiter]),
-        ("bitcrush", vec![bitcrush]),
-        ("utility", vec![utility]),
-        ("chorus", vec![chorus(0.0)]),
-        ("chorus synced", vec![chorus(3.0)]),
-        ("all", all.to_vec()),
+    // Name, sample rate, quarter notes in a bar, devices. The JavaScript test
+    // reads the rate and the 3/4 bar from the names.
+    let cases: [(&str, u32, f32, Vec<BuiltinEffect>); 11] = [
+        ("eq3", RATE, 4.0, vec![eq3]),
+        ("comp", RATE, 4.0, vec![comp]),
+        ("limiter", RATE, 4.0, vec![limiter]),
+        ("bitcrush", RATE, 4.0, vec![bitcrush]),
+        ("utility", RATE, 4.0, vec![utility]),
+        ("chorus", RATE, 4.0, vec![chorus(0.0)]),
+        ("chorus synced", RATE, 4.0, vec![chorus(3.0)]),
+        ("chorus over a 3/4 bar", RATE, 3.0, vec![chorus(5.0)]),
+        ("all", RATE, 4.0, all.to_vec()),
+        ("all at 44100", 44_100, 4.0, all.to_vec()),
+        ("all at 96000", 96_000, 4.0, all.to_vec()),
     ];
     cases
         .iter()
-        .map(|(name, specs)| {
-            let mut rack = EffectRack::prepare_with_tempo(specs, RATE, tempo);
+        .map(|(name, rate, quarters_per_bar, specs)| {
+            let tempo = RackTempo {
+                bpm: 112.0,
+                quarters_per_bar: *quarters_per_bar,
+            };
+            let mut rack = EffectRack::prepare_with_tempo(specs, *rate, tempo);
             let samples = (0..FRAMES)
-                .map(|frame| rack.process(input(frame)))
+                .map(|frame| rack.process(input(frame, *rate)))
                 .step_by(STEP)
                 .flat_map(|StereoFrame { left, right }| [left, right])
                 .collect();
@@ -150,6 +155,10 @@ fn the_website_is_compared_with_the_engine_as_it_is_now() {
     }
     let text = std::fs::read_to_string(path).expect("read the reference");
     let committed: serde_json::Value = serde_json::from_str(&text).expect("parse the reference");
+    // The JavaScript test reads these, so a wrong one would skip samples.
+    for (key, value) in [("rate", RATE as usize), ("frames", FRAMES), ("step", STEP)] {
+        assert_eq!(committed[key].as_u64(), Some(value as u64), "{key}");
+    }
     assert_eq!(
         committed["cases"].as_object().map(|object| object.len()),
         Some(cases.len())

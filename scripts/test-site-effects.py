@@ -11,6 +11,24 @@ out = Path(os.environ.get("RUSTY_SITE_SCREENSHOTS", "/tmp/rusty-site-checks"))
 url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
 out.mkdir(exist_ok=True)
 NAMES = ["eq3", "comp", "limiter", "bitcrush", "utility", "chorus"]
+# Pictures without a size of their own, or drawn out of shape. A missing size moves the text as they load.
+MISSHAPEN = """async () => {
+    const pictures = [...document.images];
+    pictures.forEach(i => i.loading = 'eager');
+    await Promise.all(pictures.map(i => i.decode().catch(() => {})));
+    return pictures.filter(i => {
+        const want = i.naturalWidth / i.naturalHeight, off = got => Math.abs(got - want) > 0.02 * want;
+        return !i.getAttribute('width') || !i.getAttribute('height')
+            || off(i.getAttribute('width') / i.getAttribute('height'))
+            || Math.abs(i.clientHeight - i.clientWidth / want) > 1.5;  // whole pixels, so a thin strip rounds
+    }).map(i => i.getAttribute('src'));
+}"""
+# Records what the page tells the audio strip.
+LISTEN = """(() => {
+    const send = MessagePort.prototype.postMessage;
+    window.posted = [];
+    MessagePort.prototype.postMessage = function (data, ...rest) { window.posted.push(data); return send.call(this, data, ...rest); };
+})()"""
 
 
 class Page(HTMLParser):
@@ -70,6 +88,7 @@ with sync_playwright() as pw:
                 canvas = box.locator("canvas")
                 for dial in box.get_by_role("slider").all():
                     label, before = dial.get_attribute("aria-label"), dial.get_attribute("aria-valuetext")
+                    assert dial.get_attribute("aria-orientation") == "vertical", label
                     picture = canvas.evaluate("el => el.toDataURL()")
                     dial.focus()
                     page.keyboard.press("Home")
@@ -82,6 +101,7 @@ with sync_playwright() as pw:
                 over = box.evaluate("el => [...el.querySelectorAll('*')].filter(x => x.getBoundingClientRect().right > el.getBoundingClientRect().right + 1).length")
                 assert over == 0, f"{path} {name} spills out of its box at {width}"
             assert turned == 26, turned
+            assert page.evaluate(MISSHAPEN) == [], f"{path} at {width}"
             expect(page.locator(".fx-scope")).to_be_hidden()  # a still scope would be a false flat line
         assert not errors, errors
         page.close()
@@ -90,6 +110,7 @@ with sync_playwright() as pw:
     page = browser.new_page(viewport={"width": 1280, "height": 900})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.add_init_script(LISTEN)
     page.goto(url + "/#effects")
     source = lambda name: page.locator(f'[data-source="{name}"]')
     mood = lambda name: page.locator(f'[data-mood="{name}"]')
@@ -135,6 +156,8 @@ with sync_playwright() as pw:
     off(power)
     power.click()
     on(power)
+    power.hover()
+    expect(power).to_have_css("background-color", "rgb(58, 20, 7)")  # still looks pressed under the pointer
     print("PASS moods, dragging, reset and power")
 
     # Painted pixels away from the centre line: sound, not the flat line of silence.
@@ -144,6 +167,11 @@ with sync_playwright() as pw:
         return d.some((v, i) => i % 4 === 3 && v > 0 && Math.abs(Math.floor(i / 4 / w) - h / 2) > 3);
     }"""
     mood("squash").click()
+    # Two keys in quick succession: the second takes over and stays lit.
+    page.evaluate("() => { for (const n of ['piano', 'synth']) document.querySelector(`[data-source=${n}]`).click(); }")
+    page.wait_for_timeout(1000)
+    on(source("synth"))
+    expect(page.locator('[data-source][aria-pressed="true"]')).to_have_count(1)
     for name in ("piano", "synth", "song"):
         source(name).click()
         on(source(name))
@@ -151,6 +179,9 @@ with sync_playwright() as pw:
         expect(page.locator("#fxStatus")).to_be_empty()
     page.wait_for_function("() => document.querySelectorAll('[data-fx=comp] .fx-lamps .lit').length > 0", timeout=15000)
     page.wait_for_function(drawn, timeout=15000)
+    for meter, bar in (("3/4", 3), ("7/8", 3.5), ("4/4", 4)):
+        page.select_option("#meter", meter)
+        page.wait_for_function("bar => posted.filter(m => m.bpm).at(-1)?.bar === bar", arg=bar)
     source("beat").click()
     on(source("beat"))
     off(source("song"))

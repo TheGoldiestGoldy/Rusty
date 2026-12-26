@@ -273,7 +273,7 @@
     const out = el("output", "dial-value");
     cell.append(dial, out);
     dial.tabIndex = 0;
-    for (const [name, value] of [["role", "slider"], ["aria-valuemin", k.min], ["aria-valuemax", k.max]]) dial.setAttribute(name, value);
+    for (const [name, value] of [["role", "slider"], ["aria-orientation", "vertical"], ["aria-valuemin", k.min], ["aria-valuemax", k.max]]) dial.setAttribute(name, value);
 
     const turn = (u) => write(fromUnit(k, u));
     const unused = () => dial.getAttribute("aria-disabled") === "true";
@@ -547,7 +547,7 @@
       input.connect(strip).connect(guard).connect(level).connect(context.destination);
       level.connect(analyser);
       for (const id of ORDER) post(id, devices[id]);
-      strip.port.postMessage({ bpm: drums.bpm() });
+      tempo();
     })().catch((error) => { building = null; throw error; });
     return building;
   }
@@ -596,8 +596,10 @@
         await playMedia(key);
       }
     } catch (error) {
+      // A later key took over before this one began. The mark is the later key's now.
+      if (error.name === "AbortError") return;
       mark(null);
-      if (error.name !== "AbortError") sorry();
+      sorry();
     }
   }));
   for (const name of ["rusty-sequencer-start", "rusty-preview-start"]) document.addEventListener(name, () => { if (!own) hush(); });
@@ -613,7 +615,10 @@
       if (drums.playing()) mark(on ? "beat" : null);
     } catch { sorry(); }
   });
-  document.getElementById("bpm").addEventListener("input", () => strip?.port.postMessage({ bpm: drums.bpm() }));
+  // A synced chorus counts its bars with the drum machine's tempo and meter.
+  const tempo = () => strip?.port.postMessage({ bpm: drums.bpm(), bar: drums.bar() });
+  document.getElementById("bpm").addEventListener("input", tempo);
+  document.getElementById("meter").addEventListener("change", tempo);
 
   // What leaves the strip, drawn from the samples you hear.
   const scope = document.getElementById("fxScope"), ink = scope.getContext("2d");

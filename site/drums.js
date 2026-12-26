@@ -914,6 +914,11 @@
     stop: () => { if (playing || starting) stop(); },
     playing: () => playing || starting,
     bpm: () => Number(bpm.value),
+    // Quarter notes in one bar of the chosen meter.
+    bar: () => {
+      const [beats, unit] = meter.value.split("/").map(Number);
+      return beats * 4 / unit;
+    },
   };
 
   document.addEventListener("rusty-preview-start", () => {

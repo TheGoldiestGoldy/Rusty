@@ -207,6 +207,8 @@ with sync_playwright() as pw:
     expect(film).to_be_in_viewport(ratio=0.99)
     page.locator(".menu").tap()
     expect(page.locator("#primary")).to_be_visible()
+    heights = page.locator("#primary a:visible").evaluate_all("links => links.map(a => a.getBoundingClientRect().height)")
+    assert min(heights) >= 43.9, heights  # every one is big enough to tap
     page.keyboard.press("Escape")
     expect(page.locator("#primary")).to_be_hidden()
     page.screenshot(path=str(out / "afterburn-film.png"))

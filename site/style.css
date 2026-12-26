@@ -414,6 +414,7 @@ footer { max-width: var(--max); margin: 120px auto 0; padding: 24px 16px 40px; b
   .menu:not([hidden])[aria-expanded="false"] + nav { display: none; }
   .topbar nav { flex: 1 1 100%; justify-content: flex-start; }
   .topbar nav a:not(.key) { display: inline-flex; min-height: 44px; align-items: center; }
+  .topbar nav .key { min-height: 44px; }
   main > section { padding-top: 88px; }
   .intro, .free-grid { grid-template-columns: minmax(0, 1fr); }
   .intro { margin-top: 32px; }

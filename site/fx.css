@@ -6,7 +6,7 @@
 .fx-name { font: 700 18px var(--label); flex: 1; }
 .fx .key { min-height: 34px; padding: 4px 10px; font: 500 12px var(--mono); color: #fa3c32; background: #000; border: 1.5px solid #42424a; border-radius: 5px; }
 .fx .key[aria-pressed="true"] { background: #3a1407; color: #ff5a1f; border-color: #ff5a1f; }
-.fx .key:hover { background: #0a122c; color: #eeebe4; border-color: #4c7dff; }
+.fx .key:hover:not([aria-pressed="true"]) { background: #0a122c; color: #eeebe4; border-color: #4c7dff; }
 .fx .fx-on { min-width: 56px; font: 700 15px var(--label); }
 .fx-stage { display: block; width: calc(100% - 24px); margin: 12px 12px 4px; background: #000; outline: 1px solid #28282b; aspect-ratio: 288 / 112; }
 [data-fx="utility"] .fx-stage { aspect-ratio: 348 / 112; }

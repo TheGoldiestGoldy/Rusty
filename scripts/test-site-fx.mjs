@@ -10,8 +10,8 @@ import "../site/fx-worklet.js";
 const reference = JSON.parse(await readFile(new URL("fixtures/site-fx-reference.json", import.meta.url)));
 const { rate, frames, step, cases } = reference;
 
-function input(frame) {
-  const t = frame / rate, burst = Math.exp(-(t % 0.125) * 18);
+function input(frame, hz = rate) {
+  const t = frame / hz, burst = Math.exp(-(t % 0.125) * 18);
   const tone = (hz) => Math.sin(2 * Math.PI * hz * t);
   return [(0.7 * tone(110) + 0.2 * tone(3100)) * burst, (0.5 * tone(165) + 0.3 * tone(1900)) * burst];
 }
@@ -27,18 +27,21 @@ const SETTINGS = {
 };
 const RUNS = Object.fromEntries(Object.entries(SETTINGS).map(([id, values]) => [id, { [id]: values }]));
 RUNS["chorus synced"] = { chorus: { ...chorus, sync: 3 } };
-RUNS.all = SETTINGS;
+RUNS["chorus over a 3/4 bar"] = { chorus: { ...chorus, sync: 5 } };
+RUNS.all = RUNS["all at 44100"] = RUNS["all at 96000"] = SETTINGS;
 assert.deepEqual(Object.keys(RUNS).sort(), Object.keys(cases).sort());
 
 const off = Object.fromEntries(Object.keys(SETTINGS).map((id) => [id, SETTINGS[id]]));
 for (const [name, devices] of Object.entries(RUNS)) {
-  const strip = new globalThis.RustyStrip(rate);
-  strip.tempo(112);
+  // A case's name says which sample rate and bar length the engine used.
+  const hz = Number(name.match(/ at (\d+)$/)?.[1] ?? rate);
+  const strip = new globalThis.RustyStrip(hz);
+  strip.tempo(112, name.includes("3/4") ? 3 : 4);
   for (const id of Object.keys(off)) strip.set(id, devices[id] || off[id], id in devices, 0);
   const expected = cases[name];
   let worst = 0, at = 0, signal = 0, error = 0;
   for (let frame = 0; frame < frames; frame++) {
-    const io = input(frame);
+    const io = input(frame, hz);
     strip.process(io);
     if (frame % step) continue;
     for (let side = 0; side < 2; side++) {
@@ -54,17 +57,20 @@ for (const [name, devices] of Object.entries(RUNS)) {
   console.log(`PASS ${name}: ${below.toFixed(0)} dB below the signal, worst sample ${worst.toExponential(1)}`);
 }
 
-// Rough settings and bad input must not break the strip.
-const strip = new globalThis.RustyStrip(rate);
-for (let frame = 0; frame < rate; frame++) {
-  if (frame % 480 === 0) for (const [id, values] of Object.entries(SETTINGS)) {
-    strip.set(id, Object.fromEntries(Object.entries(values).map(([key, v]) => [key, typeof v === "number" ? v * (frame % 960 ? 100 : -100) : !v])), frame % 1440 !== 0);
+// Rough settings and bad input must not break the strip, at any rate a browser may run.
+const rough = [44100, 48000, 88200, 96000, 192000].map((hz) => {
+  const strip = new globalThis.RustyStrip(hz);
+  for (let frame = 0; frame < hz; frame++) {
+    if (frame % 480 === 0) for (const [id, values] of Object.entries(SETTINGS)) {
+      strip.set(id, Object.fromEntries(Object.entries(values).map(([key, v]) => [key, typeof v === "number" ? v * (frame % 960 ? 100 : -100) : !v])), frame % 1440 !== 0);
+    }
+    const io = frame === 9000 ? [NaN, Infinity] : input(frame, hz);
+    strip.process(io);
+    assert.ok(io.every((v) => Number.isFinite(v) && Math.abs(v) < 64), `${hz} Hz, frame ${frame}: ${io}`);
   }
-  const io = frame === 9000 ? [NaN, Infinity] : input(frame);
-  strip.process(io);
-  assert.ok(Number.isFinite(io[0]) && Number.isFinite(io[1]) && Math.abs(io[0]) < 64, `frame ${frame}: ${io}`);
-}
-console.log("PASS extreme settings, fast changes and bad samples stay finite");
+  return strip;
+});
+console.log("PASS extreme settings, fast changes and bad samples stay finite from 44.1 to 192 kHz");
 
 // Neither one bad sample nor those settings may leave the strip silent.
 function peakAfter(strip, spoil) {
@@ -78,5 +84,5 @@ function peakAfter(strip, spoil) {
   return peak;
 }
 assert.ok(peakAfter(new globalThis.RustyStrip(rate), 9000) > 0.05, "one bad sample silenced the strip");
-assert.ok(peakAfter(strip, -1) > 0.05, "the strip stayed silent after rough settings");
+assert.ok(peakAfter(rough[1], -1) > 0.05, "the strip stayed silent after rough settings");
 console.log("PASS the strip keeps sounding after a bad sample and after rough settings");

@@ -248,8 +248,8 @@ class Utility {
   }
 }
 
-// Quarter notes in one turn of the LFO, for FREE, 1/16 ... 4 BARS in 4/4.
-const SYNC_QUARTERS = [0, 0.25, 0.5, 1, 2, 4, 8, 16];
+// One turn of the LFO, for FREE, 1/16 ... 1/2 in quarter notes, then 1, 2 and 4 bars.
+const SYNC_LENGTHS = [0, 0.25, 0.5, 1, 2, 1, 2, 4];
 
 class Chorus {
   constructor(rate) {
@@ -262,6 +262,7 @@ class Chorus {
     this.phase = 0;
     this.sync = 0;
     this.bpm = 120;
+    this.bar = 4; // quarter notes in a bar
     this.hz = new Glide(0.45);
     this.depth = new Glide(0.35);
     this.delay = new Glide(15);
@@ -291,7 +292,7 @@ class Chorus {
     const hz = this.hz.next(), depth = this.depth.next(), delay = this.delay.next();
     const spread = this.spread.next(), feedback = this.feedback.next(), voices = this.voices.next();
     const ensemble = this.ensemble.next(), mix = this.mix.next();
-    const quarters = SYNC_QUARTERS[this.sync];
+    const quarters = SYNC_LENGTHS[this.sync] * (this.sync >= 5 ? this.bar : 1);
     const turn = TAU * this.phase;
     // The free LFO adds up in single precision in the app, so it does here too.
     const next = quarters ? this.phase + this.bpm / 60 / quarters / this.rate : Math.fround(this.phase + Math.fround(hz / this.rate));
@@ -331,7 +332,7 @@ class Strip {
     slot.device.set(values, frames);
     slot.on.set(on ? 1 : 0, frames);
   }
-  tempo(bpm) { this.slots.find((s) => s.id === "chorus").device.bpm = bpm; }
+  tempo(bpm, bar = 4) { Object.assign(this.slots.find((s) => s.id === "chorus").device, { bpm, bar }); }
   process(io) {
     // A bad sample from outside must not reach a delay line or a filter: it
     // would stay there, and the strip would be silent from then on.
@@ -368,7 +369,7 @@ if (typeof registerProcessor === "function") {
       this.strip = new Strip(sampleRate);
       this.blocks = 0;
       this.port.onmessage = ({ data }) => {
-        if (data.bpm) this.strip.tempo(data.bpm);
+        if (data.bpm) this.strip.tempo(data.bpm, data.bar);
         if (data.id) this.strip.set(data.id, data.values, data.on);
       };
     }

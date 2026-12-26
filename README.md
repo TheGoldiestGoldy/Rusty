@@ -35,7 +35,7 @@ A compressor is a press on a spring. A limiter is a bar nobody gets past. Take b
 
 They're cute, and they're also the readout. Each part of a picture shows one setting and has the colour of its knob, so you can see what a sound is doing before you know the word for it. The animation above was captured frame by frame from the app.
 
-**[Turn the knobs yourself.](https://thegoldiestgoldy.github.io/Rusty/#effects)** The website runs the same six effects on a beat, a piano, a synth or a whole song. A [test](scripts/test-site-fx.mjs) compares what you hear there with the app's own engine.
+**[Turn the knobs yourself.](https://thegoldiestgoldy.github.io/Rusty/#effects)** The website runs the same six effects on a beat, a piano, a synth or a whole song. A [test](scripts/test-site-fx.mjs) compares the website's versions with the app's own engine at a fixed set of settings.
 
 <br>
 
@@ -90,7 +90,7 @@ Everything here landed on `main` in December 2026.
 | **Stretch** | Fit an audio clip to the song with Tonal, Texture or Beats, and move its hits with warp markers. |
 | **Mastering** | Seven chains for the master and three for a bus, all made of devices you can open and change. |
 | **Recording** | Hear yourself with **MON**, only when you ask to. A new track takes the next free input. If an interface disappears, Rusty says what it kept. |
-| **Library** | Your folders are indexed. Search by name, tempo and key, keep favourites, and sort sounds into six colours. **REAL** lists recorded instruments once you've [built their sound packs](tools/content/rusty_content.py). Files from the desktop land where you drop them. |
+| **Library** | Your folders are indexed. Search by name, tempo and key, keep favourites, and sort sounds into six colours. **REAL** lists the recorded instruments that passed Rusty's catalogue check, once you've [built their sound packs](tools/content/rusty_content.py). Files from the desktop land where you drop them. |
 | **Safety** | **Recover Session** shows what survived a crash. A shared project can't start a plug-in you haven't allowed, and an optional setting limits what plug-ins can read. |
 | **Flow** | Loading audio, starting plug-ins and choosing files no longer freeze the window. |
 
