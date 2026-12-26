@@ -103,7 +103,7 @@ figure { margin: 0; }
 .rail .where span { font: 400 12px var(--mono); color: var(--ash); }
 .rail ol { list-style: none; margin: 0; padding: 0; position: relative; }
 .rail li a { display: flex; gap: 12px; padding: 7px 0 7px 14px; border-left: var(--w) solid var(--edge); color: var(--ash); text-decoration: none; font: 500 15px/1.3 var(--body); }
-.rail li a i { font: 400 12px var(--mono); font-style: normal; color: var(--smoke); width: 18px; padding-top: 2px; }
+.rail li a i { font: 400 12px var(--mono); font-style: normal; color: var(--ash); width: 18px; padding-top: 2px; }
 .rail li a:hover { color: var(--bone); }
 .rail li a.here { border-left-color: var(--ember); color: var(--bone); }
 .rail li a.here i { color: var(--ember); }
