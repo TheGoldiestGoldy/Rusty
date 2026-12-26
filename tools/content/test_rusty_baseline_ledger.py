@@ -45,7 +45,7 @@ class BaselineLedger(unittest.TestCase):
         expected = ledger.render(ledger.build(catalogue, acceptance))
         self.assertEqual((REPO / "docs/catalogue/recorded-baseline-v1.json").read_text(), expected)
         data = json.loads(expected)
-        self.assertEqual(data["summary"]["candidate_patches"], 290)
+        self.assertEqual(data["summary"]["candidate_patches"], 292)
         self.assertEqual(len(data["packs"]), 37)
 
 

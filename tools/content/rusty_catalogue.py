@@ -35,8 +35,14 @@ RULES = Path(__file__).with_name("catalogue_rules.json")
 SFZ_RS = REPO / "crates/daw-core/src/sfz.rs"
 KNOWN_PREFIXES = ("amp_velcurve_", "label_cc")
 # Numbered opcode families the Rust parser plays; mirrors is_supported_opcode
-# in crates/daw-core/src/sfz.rs (CC conditions, set_cc defaults, amp/pan mod).
-CC_FAMILIES = ("locc", "hicc", "set_cc", "amplitude_oncc", "pan_oncc")
+# in crates/daw-core/src/sfz.rs (CC conditions, starting values, modulation).
+CC_TARGETS = ("amplitude", "pan", "amp_veltrack", "ampeg_release")
+CURVES = tuple(f"{target}_curvecc" for target in CC_TARGETS)
+CC_FAMILIES = ("locc", "hicc", "set_cc", "set_hdcc", *(f"{target}_oncc" for target in CC_TARGETS), *CURVES)
+LAST_BUILT_IN_CURVE = 6
+DIRECTIVE = re.compile(r'(?:(?<=[\s>])|^)#(define|include)(?=[\s"$]|$)')
+MAX_INCLUDE_DEPTH = 16
+COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)|//[^\n]*", re.DOTALL)
 
 
 def known_opcode(name: str, supported: list[str]) -> bool:
@@ -47,6 +53,13 @@ def known_opcode(name: str, supported: list[str]) -> bool:
         if name.startswith(family) and suffix.isdigit() and int(suffix) <= 127:
             return True
     return False
+
+
+def custom_curve(name: str, value: str) -> bool:
+    """A curve the file defines itself, which Rusty reports and plays as a straight line."""
+    return name.startswith(CURVES) and not (value.isdigit() and int(value) <= LAST_BUILT_IN_CURVE)
+
+
 HEADERS = {"control", "global", "master", "group", "region"}
 OPCODE = re.compile(r"(?:(?<=\s)|^)([A-Za-z_][A-Za-z_0-9]*)=")
 HEADER = re.compile(r"<([^>]*)>")
@@ -97,12 +110,44 @@ def tokens(line: str):
             yield "op", (name, line[end:stop].strip())
 
 
+def expand(text: str, folder: Path, defines: dict[str, str], depth: int = 0):
+    """Yield the file's lines with #define and #include carried out where they stand."""
+    if depth > MAX_INCLUDE_DEPTH:
+        raise ValueError("#include nested too deeply")
+
+    def substitute(part: str) -> str:
+        if "$" in part:
+            for name in sorted(defines, key=len, reverse=True):
+                part = part.replace(name, defines[name])
+        return part
+
+    for rest in COMMENT.sub(lambda m: " " if m.group().startswith("/*") else "", text).splitlines():
+        while m := DIRECTIVE.search(rest):
+            yield substitute(rest[:m.start()])
+            rest = rest[m.end():]
+            if m.group(1) == "define":
+                words = rest.split(None, 2)
+                if len(words) > 1:
+                    defines[words[0]] = words[1]
+                rest = words[2] if len(words) > 2 else ""
+                continue
+            quoted = re.match(r'\s*"([^"]*)"', rest)
+            name = quoted.group(1) if quoted else rest.strip().strip('"')
+            rest = rest[quoted.end():] if quoted else ""
+            target = folder / substitute(name)
+            if target.is_file():
+                yield from expand(target.read_text(encoding="utf-8", errors="replace"), folder, defines, depth + 1)
+        yield substitute(rest)
+
+
 def scan_sfz(path: Path) -> dict:
-    """Static facts declared by one SFZ file (no #include, which no installed file uses)."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    """Static facts declared by one SFZ file and the files it includes."""
+    # Like the Rust parser: Karoryfer names this folder in a bank file.
+    lines = list(expand(path.read_text(encoding="utf-8", errors="replace"), path.parent,
+                        {"$sample_dir": "../Samples"}))
     used: dict[str, int] = {}
     bad_headers: dict[str, int] = {}
-    includes = sum(1 for ln in text.splitlines() if ln.lstrip().startswith(("#include", "#define")))
+    curves: set[str] = set()
     control: dict[str, str] = {}
     levels = {"global": {}, "master": {}, "group": {}}
     region: dict[str, str] | None = None
@@ -121,7 +166,7 @@ def scan_sfz(path: Path) -> dict:
             regions.append(merged)
             region = None
 
-    for line in text.splitlines():
+    for line in lines:
         for kind, item in tokens(line):
             if kind == "header":
                 if current == "region":
@@ -142,6 +187,8 @@ def scan_sfz(path: Path) -> dict:
                 continue
             name, value = item
             used[name] = used.get(name, 0) + 1
+            if custom_curve(name, value):
+                curves.add(name)
             if current == "control":
                 control[name] = value
             elif current in levels:
@@ -151,14 +198,14 @@ def scan_sfz(path: Path) -> dict:
     if current == "region":
         close()
     return {"regions": regions, "control": control, "used": used, "bad_headers": bad_headers,
-            "directives": includes}
+            "curves": curves}
 
 
 def wav_info(path: Path):
     try:
         with wave.open(str(path), "rb") as w:
             return w.getnframes(), w.getnchannels(), w.getframerate()
-    except (wave.Error, EOFError, OSError):
+    except (wave.Error, EOFError, OSError, RuntimeError):  # RuntimeError: a chunk larger than the file
         return None
 
 
@@ -231,7 +278,7 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
     if sw_last or "sw_lokey" in scan["used"]:
         arts.add("keyswitches")
     unsupported = sorted(
-        n for n in scan["used"] if not known_opcode(n, supported)
+        n for n in scan["used"] if n in scan["curves"] or not known_opcode(n, supported)
     ) + sorted(scan["bad_headers"])
     lo_all = min((a for a, _ in keys), default=None)
     hi_all = max((b for _, b in keys), default=None)
@@ -263,7 +310,6 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
         "regions_not_on_channel_1": channel_skipped,
         "installed_bytes": installed,
         "decoded_bytes": decoded if decoded_known else None,
-        "directives_unparsed": scan["directives"],
     }
 
 

@@ -161,12 +161,14 @@ class Fixture(unittest.TestCase):
 class RustParity(unittest.TestCase):
     """Behaviours the Rust parser has and the first scan lacked (found against rusty-sfz-check)."""
 
-    def make(self, text):
+    def make(self, text, others=None):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name) / "content"
         pack = make_pack(root, "toy", [{"name": "p", "sfz": "p.sfz"}])
         (pack / "p.sfz").write_text(text)
+        for name, body in (others or {}).items():
+            (pack / name).write_text(body)
         write_wav(pack / "one/a.wav")
         write_wav(pack / "two/b.wav")
         return rc.build(root, RULES, set(rc.supported_opcodes()), {})["patches"][0]
@@ -182,6 +184,17 @@ class RustParity(unittest.TestCase):
         self.assertEqual(patch["regions"], 1)
         self.assertEqual(patch["regions_not_on_channel_1"], 1)
         self.assertEqual(patch["pitch_range"], [61, 61])
+
+    def test_directives_on_one_line_and_the_sample_folder(self):
+        patch = self.make("#define $E wav\n/* #include \"body.txt\"\n<region> sample=no.wav */<control> default_path=one/\n"
+                          "<region> #define $K 60 lokey=59 hikey=61 #include \"body.txt\"\n"
+                          "<control> default_path=two/\n<region> sample=b.$E key=62 pan_curvecc1=4 pan_curvecc2=9\n",
+                          {"body.txt": "sample=a.$E pitch_keycenter=$K\n"})
+        self.assertEqual((patch["distinct_samples"], patch["missing_samples"]), (2, []))
+        self.assertEqual(patch["pitch_range"], [59, 62])
+        self.assertEqual(patch["unsupported_opcodes"], ["pan_curvecc2"])  # its own curve
+        patch = self.make("<control> default_path=$sample_dir/\n<region> sample=gone.wav\n")
+        self.assertEqual(patch["missing_samples"], ["../Samples/gone.wav"])
 
 
 class Parsing(unittest.TestCase):

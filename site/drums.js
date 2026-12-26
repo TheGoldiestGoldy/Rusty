@@ -22,7 +22,9 @@
   const MAIN_ROWS = [0, 2, 3, 6, 10, 14, 1, 12];
   const ROWS = [...new Set([...MAIN_ROWS, ...VOICES.keys()])];
   const HATS = new Set([6, 8, 10]);
-  const MAX_STEPS = 28;
+  // Patterns always use thirty-second-note slots. The grid only chooses
+  // which of those slots you can edit at once.
+  const MAX_TICKS = 56;
   const slug = (s) => s.toLowerCase().replaceAll(" ", "-");
 
   const GROOVES = [
@@ -42,6 +44,11 @@
   const follow = ui("seqFollow");
   const lanes = ui("seqLanes");
   const undoBtn = ui("undoBtn");
+  const resolution = ui("seqResolution");
+  if (matchMedia("(max-width: 719px), (pointer: coarse)").matches) resolution.value = "8";
+  const editorToggle = ui("padEditorToggle");
+  const selectedFills = [ui("padOdd"), ui("padEven")];
+  const resetLevel = ui("padResetLevel");
   const wave = ui("padWave");
   const paint = wave.getContext("2d");
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -54,13 +61,19 @@
     { id: "padTune", key: "tune", format: (n) => (n > 0 ? "+" : "") + n + " st" },
     { id: "padRepeat", key: "repeat", format: (n) => n + "×" },
   ];
-  const settings = VOICES.map(() => ({ level: 100, pan: 0, tune: 0, repeat: 1 }));
-  let pattern = VOICES.map(() => Array(MAX_STEPS).fill(false));
+  const settings = VOICES.map(() => ({ pan: 0, tune: 0, repeat: 1 }));
+  const defaults = Object.fromEntries([...KITS, ...Object.keys(RECORDED_KITS)].map((name) =>
+    [name, VOICES.map((voice) => drumKitLevels[slug(name)][slug(voice)])]));
+  const levels = Object.fromEntries(Object.entries(defaults).map(([name, values]) => [name, values.slice()]));
+  ui("padLevel").max = drumLevelMax;
+  let pattern = VOICES.map(() => Array(MAX_TICKS).fill(false));
   let undo = null;
   let grooveIndex = 0;
   let selected = 0;
-  let division = 4;
-  let accentDivision = 4;
+  let ticksPerBeat = 8;
+  let ticksPerBar = 32;
+  let accentTicks = 8;
+  let stride = 2;
   let steps = 16;
   let kit = KITS[0];
   let activeKit = null;
@@ -83,7 +96,7 @@
   let stepEls = [];
   let gesture = null;
   let mousePainted = false;
-  let step = 0;
+  let tick = 0;
   let shown = -1;
   let nextTime = 0;
   let timer = null;
@@ -99,7 +112,7 @@
     if (!ctx) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
       master = ctx.createGain();
-      master.gain.value = 0.5;
+      master.gain.value = 0.4;
       // Soften the top end and the transient spikes before the limiter:
       // a high shelf and low-pass take the edge off the hats and snares,
       // a gentle compressor glues the kit, the limiter only catches peaks.
@@ -150,7 +163,7 @@
   async function prepareKit() {
     const name = kit;
     const token = kitRequest;
-    kitStatus.textContent = buffers.has(name) ? "" : `loading ${name.toLowerCase()}…`;
+    kitStatus.textContent = buffers.has(name) ? "" : "loading kit…";
     try {
       await audio();
       await loadKit(name);
@@ -177,7 +190,8 @@
     }
     paint.setTransform(dpr, 0, 0, dpr, 0, 0);
     paint.clearRect(0, 0, width, height);
-    const { level, pan, tune, repeat } = settings[selected];
+    const { pan, tune, repeat } = settings[selected];
+    const level = levels[kit][selected];
     const sample = buffers.get(kit)?.[selected];
     const mid = Math.floor(height * 0.46) + 0.5;
     const left = 8;
@@ -235,12 +249,13 @@
   function labelRow(voice) {
     const name = voiceName(voice);
     rowEls[voice].textContent = name.toLowerCase();
+    rowEls[voice].title = name;
     rowEls[voice].setAttribute("aria-label", `Audition ${name}`);
     stepEls[voice].forEach((button, s) => button.setAttribute("aria-label", `${name} step ${s + 1}`));
     volEls[voice]?.setAttribute("aria-label", `${name} volume`);
-    volEls[voice]?.paintKnob(settings[voice].level);
+    volEls[voice]?.paintKnob(levels[kit][voice]);
     halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-label",
-      `${name}: fill half the steps ${offset ? "off" : "on"} the beat`));
+      `${name}: fill ${offset ? "even" : "odd"} steps`));
   }
 
   function selectPad(voice) {
@@ -249,14 +264,16 @@
     padEls.forEach((pad, i) => pad.classList.toggle("sel", i === voice));
     rowEls.forEach((row, i) => row.classList.toggle("sel", i === voice));
     for (const { id, key, format } of controls) {
-      ui(id).value = settings[voice][key];
-      ui(id + "Out").textContent = format(settings[voice][key]);
+      const value = key === "level" ? levels[kit][voice] : settings[voice][key];
+      ui(id).value = value;
+      ui(id + "Out").textContent = format(value);
     }
+    renderHalfFill(voice);
     drawWave();
   }
 
   function setLevel(voice, level) {
-    settings[voice].level = level;
+    levels[kit][voice] = level;
     volEls[voice]?.paintKnob(level);
     if (voice === selected) {
       ui("padLevel").value = level;
@@ -267,12 +284,18 @@
 
   for (const { id, key, format } of controls) {
     ui(id).addEventListener("input", (event) => {
-      if (key === "level") setLevel(selected, Number(event.target.value));
-      settings[selected][key] = Number(event.target.value);
+      const value = Number(event.target.value);
+      if (key === "level") {
+        setLevel(selected, value);
+        return;
+      }
+      settings[selected][key] = value;
       ui(id + "Out").textContent = format(settings[selected][key]);
       drawWave();
     });
   }
+  selectedFills.forEach((button, offset) => button.addEventListener("click", () => halfFill(selected, offset)));
+  resetLevel.addEventListener("click", () => setLevel(selected, defaults[kit][selected]));
   new ResizeObserver(drawWave).observe(wave);
   reduceMotion.addEventListener("change", drawWave);
 
@@ -353,7 +376,8 @@
     const name = activeKit;
     const sample = buffers.get(name)?.[voice];
     if (!sample) return;
-    const { level, pan, tune } = settings[voice];
+    const { pan, tune } = settings[voice];
+    const level = levels[name][voice];
     const src = ctx.createBufferSource();
     src.buffer = sample;
     src.playbackRate.value = 2 ** (tune / 12);
@@ -415,6 +439,7 @@
     button.type = "button";
     button.className = "pad";
     button.setAttribute("aria-label", VOICES[voice] + " pad");
+    button.title = VOICES[voice];
     const keys = document.createElement("span");
     keys.className = "pad-key";
     const column = slot % 4;
@@ -457,6 +482,7 @@
     padEls.forEach((pad, voice) => {
       const name = voiceName(voice);
       pad.lastElementChild.textContent = name.toLowerCase();
+      pad.title = name;
       pad.setAttribute("aria-label", name + " pad");
     });
     rowEls.forEach((_, voice) => labelRow(voice));
@@ -478,49 +504,68 @@
   function renderStep(voice, s) {
     const button = stepEls[voice]?.[s];
     if (!button) return;
-    button.classList.toggle("on", pattern[voice][s]);
-    button.setAttribute("aria-pressed", String(pattern[voice][s]));
+    const start = s * stride;
+    const on = pattern[voice][start];
+    const finerHits = pattern[voice].slice(start + 1, start + stride).some(Boolean);
+    button.classList.toggle("on", on);
+    button.classList.toggle("substeps", finerHits);
+    button.setAttribute("aria-pressed", String(on));
+    if (finerHits) {
+      button.setAttribute("aria-description", "Contains hits on a finer grid");
+      button.title = "Finer hits · choose 1/32 to edit";
+    } else {
+      button.removeAttribute("aria-description");
+      button.removeAttribute("title");
+    }
   }
 
   // Half fill: "on" lights steps 1, 3, 5…; "off" lights steps 2, 4, 6…
   function halfFillMatches(voice, offset) {
-    return pattern[voice].slice(0, steps).every((on, s) => on === (s % 2 === offset));
+    for (let s = 0; s < steps; s++) {
+      if (pattern[voice][s * stride] !== (s % 2 === offset)) return false;
+    }
+    return true;
   }
 
   function renderHalfFill(voice) {
-    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-pressed", String(halfFillMatches(voice, offset))));
+    for (const offset of [0, 1]) {
+      const active = String(halfFillMatches(voice, offset));
+      halfEls[voice]?.[offset].setAttribute("aria-pressed", active);
+      if (voice === selected) selectedFills[offset].setAttribute("aria-pressed", active);
+    }
   }
 
   function renderPattern() {
     stepEls.forEach((row, voice) => row.forEach((_, s) => renderStep(voice, s)));
     halfEls.forEach((_, voice) => renderHalfFill(voice));
+    renderHalfFill(selected);
   }
 
   function halfFill(voice, offset) {
     rememberPattern();
     const clear = halfFillMatches(voice, offset);
-    // Only the visible steps change; steps hidden by a shorter meter keep their state.
-    pattern[voice] = Array.from({ length: MAX_STEPS }, (_, s) => (s < steps ? !clear && s % 2 === offset : Boolean(pattern[voice][s])));
-    stepEls[voice].forEach((_, s) => renderStep(voice, s));
+    // Keep hits on a finer grid and hits beyond the current bar.
+    for (let s = 0; s < steps; s++) pattern[voice][s * stride] = !clear && s % 2 === offset;
+    stepEls[voice]?.forEach((_, s) => renderStep(voice, s));
     renderHalfFill(voice);
     if (!clear && !playing && !starting) audition(voice);
     else selectPad(voice);
   }
 
   function applyGroove(groove) {
-    pattern = VOICES.map((_, voice) => Array.from({ length: MAX_STEPS }, (_, s) => groove[voice]?.[s % 16] === "x"));
+    pattern = VOICES.map((_, voice) => Array.from({ length: MAX_TICKS }, (_, tick) => tick % 2 === 0 && groove[voice]?.[(tick / 2) % 16] === "x"));
     renderPattern();
   }
 
   function setStep(button, on) {
     const voice = Number(button.dataset.voice);
     const s = Number(button.dataset.step);
-    pattern[voice][s] = on;
+    pattern[voice][s * stride] = on;
     renderStep(voice, s);
   }
 
   // Rusty-style rotary knob: 270 degree sweep, ticks, glowing ember arc.
-  // Mouse wheel (shift = finer), vertical drag, arrow keys, double-click resets.
+  // Mouse wheel (shift = finer), vertical drag, arrow keys, double-click or Delete resets.
   const SVG = "http://www.w3.org/2000/svg";
   function makeKnob(voice) {
     const size = 34;
@@ -539,7 +584,7 @@
     el.tabIndex = 0;
     el.setAttribute("role", "slider");
     el.setAttribute("aria-valuemin", "0");
-    el.setAttribute("aria-valuemax", "100");
+    el.setAttribute("aria-valuemax", String(drumLevelMax));
     const svg = document.createElementNS(SVG, "svg");
     svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
     const part = (tag, attrs) => {
@@ -561,7 +606,7 @@
     const pointer = part("line", { class: "knob-pointer" });
     el.appendChild(svg);
     el.paintKnob = (level) => {
-      const a = start + sweep * level / 100;
+      const a = start + sweep * level / drumLevelMax;
       const d = level > 0 ? arc(start, Math.max(a, start + 0.001)) : "";
       glow.setAttribute("d", d);
       fill.setAttribute("d", d);
@@ -574,18 +619,18 @@
       el.setAttribute("aria-valuenow", String(level));
       el.setAttribute("aria-valuetext", `${level}%`);
       el.setAttribute("aria-label", `${voiceName(voice)} volume`);
-      el.title = `${voiceName(voice)} volume ${level}% · scroll, drag or arrow keys · double-click resets`;
+      el.title = `${voiceName(voice)} volume ${level}% · scroll, drag or arrow keys · double-click or Delete resets`;
     };
-    const set = (level) => setLevel(voice, Math.max(0, Math.min(100, Math.round(level))));
+    const set = (level) => setLevel(voice, Math.max(0, Math.min(drumLevelMax, Math.round(level))));
     el.addEventListener("wheel", (event) => {
       event.preventDefault();
       const direction = event.deltaY < 0 ? 1 : -1;
-      set(settings[voice].level + direction * (event.shiftKey ? 1 : 2));
+      set(levels[kit][voice] + direction * (event.shiftKey ? 1 : 2));
     }, { passive: false });
     let drag = null;
     el.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
-      drag = { y: event.clientY, level: settings[voice].level };
+      drag = { y: event.clientY, level: levels[kit][voice] };
       el.setPointerCapture(event.pointerId);
       el.focus({ preventScroll: true });
       event.preventDefault();
@@ -596,29 +641,44 @@
     const end = () => { drag = null; };
     el.addEventListener("pointerup", end);
     el.addEventListener("pointercancel", end);
-    el.addEventListener("dblclick", () => set(100));
+    el.addEventListener("dblclick", () => set(defaults[kit][voice]));
     el.addEventListener("keydown", (event) => {
       const step = event.shiftKey ? 1 : 5;
       const keys = { ArrowUp: step, ArrowRight: step, ArrowDown: -step, ArrowLeft: -step, PageUp: 10, PageDown: -10 };
-      if (event.key in keys) set(settings[voice].level + keys[event.key]);
+      if (event.key in keys) set(levels[kit][voice] + keys[event.key]);
       else if (event.key === "Home") set(0);
-      else if (event.key === "End") set(100);
+      else if (event.key === "End") set(drumLevelMax);
+      else if (event.key === "Delete") set(defaults[kit][voice]);
       else return;
       event.preventDefault();
       event.stopPropagation();
     });
-    el.paintKnob(settings[voice].level);
+    el.paintKnob(levels[kit][voice]);
     return el;
   }
 
+  function updateScrollControls() {
+    const scrollable = scroller.scrollWidth > scroller.clientWidth + 1;
+    for (const id of ["seqFollow", "seqLeft", "seqRight"]) ui(id).hidden = !scrollable;
+  }
+
+  editorToggle.addEventListener("click", () => {
+    const next = editorToggle.getAttribute("aria-expanded") !== "true";
+    editorToggle.setAttribute("aria-expanded", String(next));
+  });
+  new ResizeObserver(updateScrollControls).observe(scroller);
+
   function buildGrid() {
     const [beats, denominator] = meter.value.split("/").map(Number);
-    division = 16 / denominator;
+    ticksPerBeat = 32 / denominator;
+    ticksPerBar = beats * ticksPerBeat;
     const compound = denominator === 8 && beats > 3 && beats % 3 === 0;
-    accentDivision = compound ? 3 * division : division;
-    steps = beats * division;
+    accentTicks = compound ? 3 * ticksPerBeat : ticksPerBeat;
+    stride = 32 / Number(resolution.value);
+    steps = ticksPerBar / stride;
     seq.style.setProperty("--steps", steps);
-    seq.setAttribute("aria-label", `${meter.value} drum sequencer, ${steps} sixteenth-note steps`);
+    seq.dataset.resolution = resolution.value;
+    seq.setAttribute("aria-label", `${meter.value} drum sequencer, ${steps} steps at 1/${resolution.value}`);
     ui("stepCount").textContent = `${steps} steps`;
     seq.replaceChildren();
     countEls = [];
@@ -628,12 +688,12 @@
     stepEls = [];
     const corner = document.createElement("span");
     corner.className = "seq-corner";
-    corner.textContent = "voice / step";
+    corner.textContent = "step";
     seq.appendChild(corner);
     for (let s = 0; s < steps; s++) {
       const count = document.createElement("span");
-      count.className = "seq-count" + (s % division === 0 ? " beat" : "");
-      count.classList.toggle("group", compound && s % accentDivision === 0);
+      count.className = "seq-count" + ((s * stride) % ticksPerBeat === 0 ? " beat" : "");
+      count.classList.toggle("group", compound && (s * stride) % accentTicks === 0);
       count.textContent = String(s + 1);
       seq.appendChild(count);
       countEls.push(count);
@@ -654,12 +714,12 @@
       const half = document.createElement("div");
       half.className = "half-fill";
       half.setAttribute("role", "group");
-      halfEls[voice] = [["on", "on the beat: steps 1, 3, 5…", 0], ["off", "off the beat: steps 2, 4, 6…", 1]].map(([label, hint, offset]) => {
+      halfEls[voice] = [["odd", "1, 3, 5…", 0], ["even", "2, 4, 6…", 1]].map(([label, hint, offset]) => {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "half-key";
         button.textContent = label;
-        button.title = `Fill half the steps ${hint} Press again to clear.`;
+        button.title = `Fill ${label} steps (${hint}). Press again to clear.`;
         button.addEventListener("click", () => halfFill(voice, offset));
         half.appendChild(button);
         return button;
@@ -673,7 +733,7 @@
       stepEls[voice] = [];
       for (let s = 0; s < steps; s++) {
         const button = document.createElement("button");
-        button.className = "step" + (s % division === 0 ? " beat" : "");
+        button.className = "step" + ((s * stride) % ticksPerBeat === 0 ? " beat" : "");
         button.type = "button";
         button.dataset.voice = voice;
         button.dataset.step = s;
@@ -681,7 +741,7 @@
           // A painted mouse stroke already applied the edit on pointerdown.
           if (event.detail && mousePainted) return;
           rememberPattern();
-          const on = !pattern[voice][s];
+          const on = !pattern[voice][s * stride];
           setStep(button, on);
           if (on && !playing && !starting) audition(voice);
           else selectPad(voice);
@@ -692,6 +752,7 @@
       labelRow(voice);
     });
     renderPattern();
+    updateScrollControls();
   }
 
   seq.addEventListener("pointerdown", (event) => {
@@ -704,7 +765,7 @@
     event.preventDefault();
     button.focus({ preventScroll: true });
     const voice = Number(button.dataset.voice);
-    const on = !pattern[voice][Number(button.dataset.step)];
+    const on = !pattern[voice][Number(button.dataset.step) * stride];
     rememberPattern();
     gesture = { id: event.pointerId, on, last: button };
     seq.setPointerCapture(event.pointerId);
@@ -755,17 +816,25 @@
     renderPattern();
   });
   follow.addEventListener("click", () => follow.setAttribute("aria-pressed", String(follow.getAttribute("aria-pressed") !== "true")));
-  lanes.addEventListener("click", () => {
-    lanes.setAttribute("aria-pressed", String(lanes.getAttribute("aria-pressed") !== "true"));
+  function rebuildView() {
     const current = shown;
     buildGrid();
     shown = -1;
-    if (current >= 0) showStep(current);
+    if (current >= 0) showStep(current, false);
+  }
+  lanes.addEventListener("click", () => {
+    lanes.setAttribute("aria-pressed", String(lanes.getAttribute("aria-pressed") !== "true"));
+    rebuildView();
+  });
+  resolution.addEventListener("change", () => {
+    // When stopped, start the new view at the beginning of the bar.
+    if (!playing) scroller.scrollLeft = 0;
+    rebuildView();
   });
   for (const [id, direction] of [["seqLeft", -1], ["seqRight", 1]]) {
     ui(id).addEventListener("click", () => {
       const stepWidth = countEls[1].offsetLeft - countEls[0].offsetLeft;
-      scroller.scrollBy({ left: direction * division * stepWidth, behavior: "auto" });
+      scroller.scrollBy({ left: direction * ticksPerBeat / stride * stepWidth, behavior: "auto" });
     });
   }
   swing.addEventListener("input", () => { ui("swingOut").textContent = swing.value + "%"; });
@@ -774,44 +843,53 @@
   function schedule() {
     if (nextTime < ctx.currentTime) nextTime = ctx.currentTime + 0.025;
     while (nextTime < ctx.currentTime + 0.1) {
-      const length = 60 / Number(bpm.value) / 4;
+      const length = 60 / Number(bpm.value) / 8;
+      // Split the two lengths in each original sixteenth-note swing pair.
+      // Moving the editor to a finer or coarser grid keeps the same timing.
       const swingOffset = length * (2 * Number(swing.value) / 100 - 1);
-      const offset = step % 2 ? swingOffset : 0;
-      const time = nextTime + offset;
-      const interval = length + (step % 2 ? -swingOffset : swingOffset);
+      const phase = tick % 4;
+      const time = nextTime + Math.min(phase, 4 - phase) * swingOffset;
+      const interval = length + (phase < 2 ? swingOffset : -swingOffset);
       pattern.forEach((row, voice) => {
-        if (!row[step]) return;
+        if (!row[tick]) return;
         const repeats = settings[voice].repeat;
+        const span = tick % 2 === 0 ? 2 * interval : interval;
+        const velocity = tick % accentTicks === 0 ? 1 : 0.82;
         for (let i = 0; i < repeats; i++) {
-          const velocity = step % accentDivision === 0 ? 1 : 0.82;
-          trigger(voice, time + interval * i / repeats, i === 0 ? velocity : velocity * 0.72, true);
+          trigger(voice, time + span * i / repeats, i === 0 ? velocity : velocity * 0.72, true);
         }
       });
-      visual.push({ step, time });
+      visual.push({ tick, time });
       nextTime += length;
-      step = (step + 1) % steps;
+      tick = (tick + 1) % ticksPerBar;
     }
   }
 
-  function showStep(index) {
-    if (shown >= 0) {
-      countEls[shown].classList.remove("play");
-      stepEls.forEach((row) => row[shown].classList.remove("play"));
-    }
-    shown = index;
-    ui("rackPosition").textContent = index < 0 ? "step —" : `step ${index + 1} / ${steps}`;
-    const beatScreen = ui("beatScreen");
-    if (beatScreen && index >= 0 && index % division === 0 && !reduceMotion.matches) {
+  function showStep(current, updateBuddy = true) {
+    const index = Math.floor(current / stride);
+    const previous = Math.floor(shown / stride);
+    const beat = Math.floor(current / ticksPerBeat);
+    const changedBeat = beat !== Math.floor(shown / ticksPerBeat);
+    shown = current;
+    if (updateBuddy && beat >= 0 && changedBeat && !reduceMotion.matches) {
+      const beatScreen = ui("beatScreen");
       beatScreen.dataset.pose = beatScreen.dataset.pose === "b" ? "a" : "b";
-      ui("beatCatStep").textContent = String(Math.floor(index / division) + 1).padStart(2, "0");
+      ui("beatCatStep").textContent = String(beat + 1).padStart(2, "0");
     }
+    if (index === previous) return;
+    if (previous >= 0) {
+      countEls[previous].classList.remove("play");
+      stepEls.forEach((row) => row[previous].classList.remove("play"));
+    }
+    ui("rackPosition").textContent = index < 0 ? "step —" : `step ${index + 1} / ${steps}`;
     if (index < 0) return;
     countEls[index].classList.add("play");
     stepEls.forEach((row) => row[index].classList.add("play"));
     if (!gesture && follow.getAttribute("aria-pressed") === "true") {
       const rect = countEls[index].getBoundingClientRect();
       const bounds = scroller.getBoundingClientRect();
-      const labelWidth = seq.firstElementChild.getBoundingClientRect().width + 4;
+      const labelWidth = seq.firstElementChild.getBoundingClientRect().width
+        + parseFloat(getComputedStyle(seq).columnGap);
       if (rect.left < bounds.left + labelWidth || rect.right > bounds.right) {
         scroller.scrollLeft += rect.left - bounds.left - labelWidth;
       }
@@ -826,7 +904,7 @@
     frame = 0;
     let current = null;
     const now = ctx.currentTime;
-    while (visual.length && visual[0].time <= now) current = visual.shift().step;
+    while (visual.length && visual[0].time <= now) current = visual.shift().tick;
     if (current !== null) showStep(current);
     if (scan) {
       if (now >= scan.hit.cutoff || now - scan.time >= scan.duration || reduceMotion.matches) scan = null;
@@ -844,7 +922,7 @@
       choke(hit, ctx.currentTime);
       hatHits.delete(hit);
     }
-    step = 0;
+    tick = 0;
   }
 
   function beginBar() {

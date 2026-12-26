@@ -128,3 +128,18 @@ Implemented at commit `1c953b1174d39d247ecb9863c4de17cb6e0e3ab6` on top of curre
 - **Installed content check (read-only):** 952 SFZ files under the installed content root; `pan_oncc10=200` occurs 30 times (for example Karoryfer bear-sax, war-tuba, bigcat-cello, weresax, pastabass, meatbass and shinyguitar mappings). No installed `amplitude_onccN` exceeds 100, so the upstream Salamander 200 case rests on sfizz's permissive bounds, not on installed packs.
 - **Reference semantics:** sfizz `develop` at `ae2138d53500e072855a2bc2f8de385f8f204ccd` (retrieved 19 December 2026) defines `amplitudeMod` {0, 10000} and `panMod` {-200, 200} with permissive bounds, a multiplicative `Amplitude` target, an additive `Pan` target, and same-CC same-target replacement in `processGenericCc`; `resetAllControllers` restores `set_ccN` defaults.
 - **Limits:** controller modulation remains block-rate without smoothing; no patch was listened to, and D-RI6 qualification remains open.
+
+## Slice 8 - the eight silent patches (26 December 2026)
+
+Checker built at `1b755b8f19a3d5aa4c10cd8eda3503e8ccfc1174`; all 379 catalogued patches were rerun with the same fixed phrase.
+
+- **`rusty-sfz-check`:** 371 ok / 8 failed -> **379 ok / 0 failed**. No patch lost regions, samples or sound.
+- **Headroom Piano (4 patches):** `#define` and `#include` now take effect where they stand, so `<region> #define $KEY 21 lokey=21 #include "Data/sample.txt"` maps a key.
+- **Ixox Flute:** the same, plus `set_hdccN` starting values.
+- **Shinyguitar:** `$sample_dir` is defined in `Shinyguitar.bank.xml`, which the pack does not install. Its upstream value at the pinned commit, `../Samples`, is now built in. A `#define` in the SFZ replaces it.
+- **Pastabass `combo_platter` and `spaghetti_combo`:** every layer waits for a controller no `set_ccN` gives a value. When nothing in a file can play, its first layer's controllers now start open (CC91 and CC95), and the load notes say so. A controller the file sets, volume, expression and the sustain pedal are never touched.
+- **New opcodes:** `set_hdccN`, `global_volume`/`master_volume`/`group_volume`, `amp_veltrack_onccN`, `ampeg_release_onccN`, and curves 0-6 for amplitude, pan, velocity tracking and release. A curve the file defines itself is reported and played as a straight line. Release and velocity tracking are read when a note starts.
+- **Other patches that change:** eight MTG saxophones play 2 dB louder. They draw their own CC7 curve, and Rusty turned them down by its own law as well; a built-in curve 1-6 in any region now replaces that law for the whole instrument, as in sfizz. Files that follow CC7 without one are still turned down twice, so saved projects keep their level. Karoryfer patches with a release knob ring out as long as that knob asks.
+- **Catalogue:** the static scan follows `#include` and `#define`. Its sample counts differ from the checker's in 13 patches (81 before).
+- **Acceptance:** 290 candidate / 58 needs_review / 31 rejected -> **292 / 62 / 25**. The two Pastabass combos became candidates. `07-cithara_barbarica_strum_chromatic` and `weresax/Sax` moved from needs_review to rejected because the scan now sees their one generated region; they play as before.
+- **Limits:** the pianos and the flute still miss filters, EQ and width. Nobody has listened to any patch.

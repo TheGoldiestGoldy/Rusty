@@ -56,7 +56,7 @@ Write the test first and see it fail. Don't delete, weaken or ignore a test to m
 
 ## Deliver
 
-- Open one draft pull request per branch. Get an independent read-only review of the exact commit, fix what it finds, and have the new commit rechecked. Merge only with an approval, green CI and authority to merge. Never force push.
+- Review before GitHub: get an independent read-only review of the exact local commit, fix what it finds, and have the new commit rechecked until it is approved. Then push and open one draft pull request per branch. Hosted checks start again after every push to a pull request, so send fixes together. You may push a branch without a pull request to save unfinished work. Merge only with an approval, green CI and authority to merge. Never force push.
 - Install only from merged `main`, in a clean worktree, with `scripts/install-rusty-local.sh`. Then check `rusty --version` and open the app once.
 - Don't change the computer's sound settings, spend money, publish, or touch user projects without the owner's permission.
 - Never copy another product's artwork, sounds, code or trade dress. Check files and reports for private details and secrets before you push them.
