@@ -66,8 +66,11 @@ def build(arguments):
 def run(program, *arguments):
     """Run one test program. Returns its own exit code and what it printed."""
     executable, folder = program
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
         status = Path(scratch, "status")
+        # The tests leave files behind. Here they go when the program ends.
+        temporary = Path(scratch, "tmp")
+        temporary.mkdir()
         # xvfb-run can fail while it stops its X server, after the tests have
         # passed, so a shell inside it notes how the program itself ended.
         record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
@@ -84,7 +87,8 @@ def run(program, *arguments):
         command = [*QUIET, "xvfb-run", display_option, *record, executable, *arguments]
         with nullcontext() if reserves_display else AUTO_SERVER_LOCK:
             code = subprocess.run(
-                command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder}, stdout=output, stderr=output
+                command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder, "TMPDIR": str(temporary)},
+                stdout=output, stderr=output
             ).returncode
         # With nothing noted the program never ran to an end: always a failure.
         code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1

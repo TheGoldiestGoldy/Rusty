@@ -202,7 +202,20 @@ fn damaged_sfz_files_never_panic() {
 <global> ampeg_release=0.4 volume=-3 <group> lokey=c3 hikey=b4 seq_length=2\n\
 <region> sample=a b.wav key=$KEY pitch_keycenter=60 lovel=1 hivel=127 loop_mode=loop_continuous \
 loop_start=10 loop_end=2000 offset=5 end=9000 tune=-20 transpose=12 pan=-100 amplitude_oncc7=80\n\
-<region> sample=*sine sw_lokey=24 sw_hikey=26 sw_last=25 polyphony=4 // note\n";
+<region> sample=*sine sw_lokey=24 sw_hikey=26 sw_last=25 polyphony=4 // note\n\
+<region> #define $V 9 set_hdcc80=0.5 group_volume=6 locc80=1 pan_oncc80=100 pan_curvecc80=1 \
+ampeg_release_oncc80=2 amp_veltrack_oncc80=-50 #include \"part.sfz\" sample=$V.wav\n";
+    // Undamaged, it reaches the opcodes it is here to exercise.
+    let whole = parse_sfz(std::str::from_utf8(sfz).unwrap(), &mut |_| {
+        Some(String::new())
+    })
+    .unwrap();
+    let last = whole.regions.last().unwrap();
+    assert_eq!((last.sample.as_str(), last.volume), ("samples/9.wav", 3.0));
+    assert_eq!(
+        (last.pan_oncc[0].curve, last.release_oncc[0].amount),
+        (1, 2.0)
+    );
     survive(
         "sfz",
         |rng| {
@@ -212,6 +225,7 @@ loop_start=10 loop_end=2000 offset=5 end=9000 tune=-20 transpose=12 pan=-100 amp
         },
         |bytes| {
             let text = String::from_utf8_lossy(bytes);
+            let _ = parse_sfz(&text, &mut |_| Some("pitch_keycenter=$KEY\n".into()));
             // The include names itself, so a file cannot recurse for ever.
             let _ = parse_sfz(&text, &mut |_| Some("#include \"part.sfz\"\n".into()));
         },

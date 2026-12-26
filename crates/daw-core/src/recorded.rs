@@ -277,7 +277,7 @@ mod tests {
     fn embedded_catalogue_matches_the_400a_audit() {
         let catalogue = RecordedCatalogue::embedded();
         assert_eq!(catalogue.patches().len(), 379);
-        assert_eq!(catalogue.accepted().count(), 290);
+        assert_eq!(catalogue.accepted().count(), 292);
         let ganjo = catalogue
             .get("ganjo", "ganjo.sfz")
             .expect("ganjo is catalogued");

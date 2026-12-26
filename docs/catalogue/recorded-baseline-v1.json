@@ -34,25 +34,25 @@
     {
       "kind": "rejected",
       "pack_id": "bengtnilsson-headroompiano",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:<curve>,ampeg_release_curvecc67,curve_index,note_polyphony,off_time,v000,v001,v127",
       "sfz_path": "Headroom Piano (NoFX).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "bengtnilsson-headroompiano",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:<curve>,ampeg_release_curvecc67,curve_index,eq1_bw,eq1_bw_oncc92,eq1_bw_oncc95,eq1_freq,eq1_freq_oncc80,eq1_freq_oncc83,eq1_gain_curvecc86,eq1_gain_curvecc89,eq1_gain_oncc86,eq1_gain_oncc89,eq2_bw,eq2_bw_oncc93,eq2_bw_oncc96,eq2_freq,eq2_freq_oncc81,eq2_freq_oncc84,eq2_gain_curvecc87,eq2_gain_curvecc90,eq2_gain_oncc87,eq2_gain_oncc90,eq3_bw,eq3_bw_oncc94,eq3_bw_oncc97,eq3_freq,eq3_freq_oncc82,eq3_freq_oncc85,eq3_gain_curvecc88,eq3_gain_curvecc91,eq3_gain_oncc88,eq3_gain_oncc91,note_polyphony,off_time,v000,v001,v063,v064,v127,width_curvecc76,width_curvecc79,width_oncc76,width_oncc79",
       "sfz_path": "Headroom Piano.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "bengtnilsson-headroompiano",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:<curve>,ampeg_release_curvecc67,curve_index,cutoff,fil_veltrack,note_polyphony,off_time,v000,v001,v127",
       "sfz_path": "Intimate Piano (NoFX).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "bengtnilsson-headroompiano",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:<curve>,ampeg_release_curvecc67,curve_index,cutoff,fil_veltrack,note_polyphony,off_time,v000,v001,v063,v064,v127,width_curvecc76,width_curvecc79,width_oncc76,width_oncc79",
       "sfz_path": "Intimate Piano.sfz"
     },
     {
@@ -100,7 +100,7 @@
     {
       "kind": "rejected",
       "pack_id": "cithara-barbarica",
-      "reason": "unsupported_opcodes:<curve>,amplitude_cc33,curve_index,delay_cc1,off_time,sw_down,tune_curvecc34,tune_oncc34,v000,v042,v043,v063,v064,v084,v085,v095,v127",
+      "reason": "generator_samples:1; unsupported_opcodes:<curve>,amplitude_cc33,curve_index,delay_cc1,off_time,sw_down,tune_curvecc34,tune_oncc34,v000,v042,v043,v063,v064,v084,v085,v095,v127",
       "sfz_path": "Programs/07-cithara_barbarica_strum_chromatic.sfz"
     },
     {
@@ -112,157 +112,157 @@
     {
       "kind": "rejected",
       "pack_id": "hungarian-zither",
-      "reason": "unsupported_opcodes:ampeg_release_oncc107,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,width,width_oncc31",
+      "reason": "unsupported_opcodes:lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,width,width_oncc31",
       "sfz_path": "Programs/hungarian_zither_mel_strings_poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "ixox-flute",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc83,ampeg_attack_oncc89,cutoff,cutoff_oncc91,delay_oncc91,fil_type,off_shape,off_time,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq,sostenuto_sw,sustain_sw,tune_curvecc81,tune_curvecc87,tune_oncc81,tune_oncc87,volume_oncc91",
       "sfz_path": "Ixox Flute.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bear-sax",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_attackcc101,ampeg_release_oncc104,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc123,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo04_freq,lfo04_freq_lfo2_oncc117,lfo04_freq_oncc117,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,offset_random,pitcheg_delay_oncc116,pitcheg_depth_oncc111,xfin_hicc1,xfin_hicc121,xfin_locc1,xfout_locc1",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_attackcc101,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc123,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo04_freq,lfo04_freq_lfo2_oncc117,lfo04_freq_oncc117,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,offset_random,pitcheg_delay_oncc116,pitcheg_depth_oncc111,xfin_hicc1,xfin_hicc121,xfin_locc1,xfout_locc1",
       "sfz_path": "Programs/1-solo-mono.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bear-sax",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_release_oncc104,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo04_freq,lfo04_freq_lfo2_oncc117,lfo04_freq_oncc117,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,xfin_hicc1,xfin_hicc121,xfin_locc1,xfout_locc1",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo04_freq,lfo04_freq_lfo2_oncc117,lfo04_freq_oncc117,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,xfin_hicc1,xfin_hicc121,xfin_locc1,xfout_locc1",
       "sfz_path": "Programs/2-solo-poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bear-sax",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_attackcc101,ampeg_release_oncc104,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc123,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_oncc117,lfo03_phase_oncc135,lfo3_freq_lfo1_oncc117,lfo3_freq_lfo2_oncc117,lfo3_pitch_oncc117,offset_random,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_oncc106,xfin_hicc1,xfin_locc1,xfout_locc1",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_attackcc101,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc123,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_oncc117,lfo03_phase_oncc135,lfo3_freq_lfo1_oncc117,lfo3_freq_lfo2_oncc117,lfo3_pitch_oncc117,offset_random,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_oncc106,xfin_hicc1,xfin_locc1,xfout_locc1",
       "sfz_path": "Programs/3-duo-mono.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bear-sax",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,ampeg_release_oncc104,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_oncc117,lfo03_phase_oncc135,lfo3_freq_lfo1_oncc117,lfo3_freq_lfo2_oncc117,lfo3_pitch_oncc117,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_oncc106,xfin_hicc1,xfin_locc1,xfout_locc1",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attackcc100,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc113,lfo03_freq,lfo03_freq_oncc117,lfo03_phase_oncc135,lfo3_freq_lfo1_oncc117,lfo3_freq_lfo2_oncc117,lfo3_pitch_oncc117,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_oncc106,xfin_hicc1,xfin_locc1,xfout_locc1",
       "sfz_path": "Programs/4-duo-poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-big-little-bass",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc100,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keycenter,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_curvecc25,offset_oncc25,pan_cc101,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc100,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keycenter,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_curvecc25,offset_oncc25,pan_cc101,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/01-big_little_pluck.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-big-little-bass",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc100,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keycenter,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_curvecc25,offset_oncc25,pan_cc101,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc100,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keycenter,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_curvecc25,offset_oncc25,pan_cc101,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/02-big_little_soft_pluck.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bigcat-cello",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
       "sfz_path": "Programs/01- Bowed (velocity layer).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bigcat-cello",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain,eq3_gain_oncc1,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain,eq3_gain_oncc1,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
       "sfz_path": "Programs/02- Bowed (mod wheel).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-bigcat-cello",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,offset_oncc106,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,offset_oncc106,tune_oncc123",
       "sfz_path": "Programs/03- Plucked.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/01-darkblack_keysw.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/02-darkblack_keysw_warm.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/03-babyblue_all.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/04-babyblue_warm.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/05-darkblack_pluck.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,amplitude_cc107,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,note_polyphony,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/06-darkblack_pluck_warm.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/07-darkblack_ghost.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/08-darkblack_ghost_warm.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/09-darkblack_stac.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/10-darkblack_btb.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-blue-basses",
-      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,ampeg_release_oncc107,ampeg_release_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_oncc24,curve_index,cutoff,cutoff2,cutoff_cc92,fil2_type,fil_keytrack,fileg_attack,fileg_attackcc94,fileg_decay,fileg_decaycc95,fileg_depth,fileg_depthcc93,fileg_sustain,lfo01_cutoff,lfo01_cutoff_oncc113,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc21,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc112,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,off_time,offset_curvecc25,offset_oncc25,resonance,resonance_cc91,v000,v004,v035,v127,v77,var01_cutoff,var01_mod,var01_oncc131,var01_oncc92,var02_curvecc133,var02_curvecc90,var02_cutoff,var02_mod,var02_oncc133,var02_oncc90,volume_curvecc24,volume_oncc24",
       "sfz_path": "Programs/11-darkblack_btb_open.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:93; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:84; sfz_check_missing:93; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/01-green_keyswitch.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:28; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:64; sfz_check_missing:28; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/02-black_keyswitch.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:117; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:84; sfz_check_missing:117; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/03-combo_keyswitch.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:90; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:42; sfz_check_missing:90; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/04-green_twang.sfz"
     },
     {
@@ -274,13 +274,13 @@
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:8; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:42; sfz_check_missing:8; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_lfo03_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/06-green_hammer-on.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:25; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:42; sfz_check_missing:25; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/07-black_twang.sfz"
     },
     {
@@ -292,13 +292,13 @@
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:1; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:22; sfz_check_missing:1; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/09-black_behind_the_bridge.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-black-and-green-guitars",
-      "reason": "sfz_check_missing:115; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
+      "reason": "generator_samples:84; sfz_check_missing:115; unsupported_opcodes:<curve>,ampeg_attack_shape,ampeg_attackcc29,ampeg_decay_curvecc70,ampeg_decay_oncc70,ampeg_hold_curvecc70,ampeg_hold_oncc70,ampeg_releasecc29,ampeg_sustain_curvecc70,ampeg_sustain_oncc70,amplitude_cc27,amplitude_cc29,amplitude_curvecc29,amplitude_smoothcc29,bend_smooth,curve_index,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc114,lfo01_pitch_oncc112,lfo02_delay_oncc116,lfo02_freq,lfo02_freq_oncc114,lfo02_phase,lfo02_pitch_oncc111,lfo02_pitch_oncc113,lfo03_freq,lfo03_freq_lfo01_oncc117,lfo03_freq_lfo02_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,lfo04_freq,lfo04_freq_lfo3_oncc117,lfo04_freq_oncc117,lfo04_freq_oncc136,lfo04_phase,lfo04_phase_oncc131,lfo04_pitch_oncc117,lfo04_wave,pitcheg_delay_oncc116,pitcheg_depth_oncc111,tune_cc102,v000,v095,v100,v127,v31,v80",
       "sfz_path": "Programs/10-combo_twang.sfz"
     },
     {
@@ -322,55 +322,43 @@
     {
       "kind": "rejected",
       "pack_id": "karoryfer-meatbass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain,eq3_gain_oncc1,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain,eq3_gain_oncc1,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
       "sfz_path": "Programs/01_arco_modwheel.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-meatbass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
       "sfz_path": "Programs/02_arco_3vel.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-meatbass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,eq1_bw,eq1_freq,eq1_gain,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume,lfo01_volume_oncc113,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,tune_oncc123",
       "sfz_path": "Programs/03_arco_5vel.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-meatbass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,offset_oncc106,tune_oncc123",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc109,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_wave,lfo2_freq_lfo1_oncc119,lfo2_pitch_oncc118,offset_oncc106,tune_oncc123",
       "sfz_path": "Programs/04_pizz.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-pastabass",
-      "reason": "sfz_check:failed",
-      "sfz_path": "combo_platter.sfz"
-    },
-    {
-      "kind": "rejected",
-      "pack_id": "karoryfer-pastabass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,cutoff,cutoff2,cutoff2_cc115,cutoff_cc117,fil2_type,fil_keytrack,fil_type,fileg_attack,fileg_attackcc120,fileg_decay,fileg_decaycc121,fileg_depth,fileg_depthcc119,fileg_sustain,lfo01_delay_oncc111,lfo01_fade_oncc112,lfo01_freq_oncc110,lfo01_pitch_oncc109,resonance,resonance2,resonance2_cc116,resonance_cc118",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,cutoff,cutoff2,cutoff2_cc115,cutoff_cc117,fil2_type,fil_keytrack,fil_type,fileg_attack,fileg_attackcc120,fileg_decay,fileg_decaycc121,fileg_depth,fileg_depthcc119,fileg_sustain,lfo01_delay_oncc111,lfo01_fade_oncc112,lfo01_freq_oncc110,lfo01_pitch_oncc109,resonance,resonance2,resonance2_cc116,resonance_cc118",
       "sfz_path": "combo_platter_enhanced.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-pastabass",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,cutoff,cutoff2,cutoff2_cc115,cutoff_cc117,fil2_type,fil_keytrack,fil_type,fileg_attack,fileg_attackcc120,fileg_decay,fileg_decaycc121,fileg_depth,fileg_depthcc119,fileg_sustain,lfo01_delay_oncc111,lfo01_fade_oncc112,lfo01_freq_oncc110,lfo01_pitch_oncc109,resonance,resonance2,resonance2_cc116,resonance_cc118",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,cutoff,cutoff2,cutoff2_cc115,cutoff_cc117,fil2_type,fil_keytrack,fil_type,fileg_attack,fileg_attackcc120,fileg_decay,fileg_decaycc121,fileg_depth,fileg_depthcc119,fileg_sustain,lfo01_delay_oncc111,lfo01_fade_oncc112,lfo01_freq_oncc110,lfo01_pitch_oncc109,resonance,resonance2,resonance2_cc116,resonance_cc118",
       "sfz_path": "combo_platter_full.sfz"
     },
     {
       "kind": "rejected",
-      "pack_id": "karoryfer-pastabass",
-      "reason": "sfz_check:failed",
-      "sfz_path": "spaghetti_combo.sfz"
-    },
-    {
-      "kind": "rejected",
       "pack_id": "karoryfer-shinyguitar",
-      "reason": "sfz_check:failed",
+      "reason": "unsupported_opcodes:<curve>,ampeg_decay_curvecc110,ampeg_decay_oncc110,ampeg_hold_curvecc110,ampeg_hold_oncc110,ampeg_releasecc106,ampeg_sustain_curvecc110,ampeg_sustain_oncc110,curve_index,cutoff,cutoff_oncc101,fil_type,lfo01_delay_oncc104,lfo01_fade_oncc105,lfo01_freq,lfo01_freq_oncc103,lfo01_pitch_oncc1,offset_oncc112,resonance,v000,v032,v064,v096,v127,xfin_hicc100,xfout_locc100",
       "sfz_path": "Programs/main.sfz"
     },
     {
@@ -400,97 +388,97 @@
     {
       "kind": "rejected",
       "pack_id": "karoryfer-squidpipes",
-      "reason": "generator_samples:1; unsupported_opcodes:ampeg_attack_oncc100,ampeg_attack_oncc125,ampeg_release_oncc104,cutoff,cutoff_oncc120,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc124,fil_type,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc135,lfo03_pitch_oncc117,lfo03_wave,offset_random,tune_cc15,xfin_locc1,xfout_locc1",
+      "reason": "generator_samples:1; unsupported_opcodes:ampeg_attack_oncc100,ampeg_attack_oncc125,cutoff,cutoff_oncc120,eg06_level0,eg06_level1,eg06_pitch_oncc140,eg06_sustain,eg06_time0,eg06_time1,eg06_time1_oncc124,fil_type,lfo01_delay_oncc115,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo01_volume_oncc114,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc135,lfo03_pitch_oncc117,lfo03_wave,offset_random,tune_cc15,xfin_locc1,xfout_locc1",
       "sfz_path": "Programs/01-squidpipes.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc131,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_oncc75",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc131,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_oncc75",
       "sfz_path": "Programs/1-solo-legato.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc131,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_oncc75",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc131,lfo02_pitch_oncc117,lfo02_wave,lfo03_freq,lfo03_freq_lfo2_oncc117,lfo03_freq_oncc117,lfo03_phase,lfo03_phase_oncc131,lfo03_pitch_oncc117,lfo03_wave,offset_oncc75",
       "sfz_path": "Programs/2-solo-poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
       "sfz_path": "Programs/3-duo-legato.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_bw,eq2_freq,eq2_gain_oncc1,eq3_bw,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
       "sfz_path": "Programs/4-duo-poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_attackcc70,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
       "sfz_path": "Programs/5-trio-legato.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-war-tuba",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc69,ampeg_release_oncc71,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
+      "reason": "unsupported_opcodes:ampeg_attack_oncc69,amplitude_cc73,cutoff,cutoff_cc74,eq1_bw,eq1_freq,eq1_freq_oncc1,eq1_gain_oncc1,eq2_freq,eq2_gain_oncc1,eq3_freq,eq3_gain_oncc1,fil_keytrack,gain_cc74,lfo01_delay_oncc115,lfo01_eq1freq_oncc114,lfo01_eq1gain_oncc114,lfo01_fade_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_pitch_oncc111,lfo02_freq,lfo02_freq_lfo01_oncc117,lfo02_freq_oncc117,lfo02_phase,lfo02_phase_oncc135,lfo02_pitch_oncc117,lfo02_wave,offset_oncc75,tune_oncc80",
       "sfz_path": "Programs/6-trio-poly.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "karoryfer-weresax",
-      "reason": "unsupported_opcodes:ampeg_attack_oncc100,ampeg_attack_oncc141,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_release_oncc104,ampeg_sustain_oncc103,cutoff,eq1_bw,eq1_freq,eq1_gain,eq1_gain_oncc121,fil_keytrack,fil_type,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_delay_oncc116,lfo03_freq,lfo03_freq_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo3_freq_lfo1_oncc118,lfo3_freq_lfo2_oncc118,lfo3_pitch_oncc119,pitcheg_delay_oncc116,pitcheg_depth_oncc111,var01_eq1freq,var01_eq1gain,var01_mod,var01_oncc121,var01_oncc131,xfin_hicc120,xfout_locc120",
+      "reason": "generator_samples:1; unsupported_opcodes:ampeg_attack_oncc100,ampeg_attack_oncc141,ampeg_decay_oncc102,ampeg_hold_oncc101,ampeg_sustain_oncc103,cutoff,eq1_bw,eq1_freq,eq1_gain,eq1_gain_oncc121,fil_keytrack,fil_type,lfo01_delay_oncc116,lfo01_freq,lfo01_freq_oncc112,lfo01_phase,lfo01_pitch_oncc111,lfo02_delay_oncc116,lfo02_eq1freq_oncc115,lfo02_eq1gain_oncc115,lfo02_freq,lfo02_freq_oncc112,lfo02_phase,lfo02_pitch_oncc114,lfo02_volume,lfo02_volume_oncc110,lfo02_volume_oncc113,lfo03_delay_oncc116,lfo03_freq,lfo03_freq_oncc117,lfo03_volume_oncc122,lfo03_wave,lfo3_freq_lfo1_oncc118,lfo3_freq_lfo2_oncc118,lfo3_pitch_oncc119,pitcheg_delay_oncc116,pitcheg_depth_oncc111,var01_eq1freq,var01_eq1gain,var01_mod,var01_oncc121,var01_oncc131,xfin_hicc120,xfout_locc120",
       "sfz_path": "Programs/Sax.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Alto Sax (NL).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Alto Sax.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v085,v086,v106,v107,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v085,v086,v106,v107,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Baritone Sax (NL).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v085,v086,v106,v107,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v085,v086,v106,v107,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Baritone Sax.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Soprano Sax (NL).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Soprano Sax.sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Tenor Sax (NL).sfz"
     },
     {
       "kind": "rejected",
       "pack_id": "mtg-solosax",
-      "reason": "unsupported_opcodes:<curve>,amp_veltrack_curvecc99,amp_veltrack_oncc99,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,ampeg_release_oncc72,amplitude_curvecc11,amplitude_curvecc7,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pan_curvecc10,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,set_hdcc10,set_hdcc11,set_hdcc3,set_hdcc72,set_hdcc80,set_hdcc99,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
+      "reason": "unsupported_opcodes:<curve>,ampeg_attack_curvecc131,ampeg_attack_oncc131,ampeg_attack_oncc71,ampeg_attack_oncc98,curve_index,cutoff,cutoff_curvecc131,cutoff_oncc131,fil_type,fileg_decay,fileg_depth,fileg_hold,fileg_release,fileg_sustain,off_shape,off_time,offset_curvecc64,offset_oncc64,offset_oncc98,offset_random,pitchlfo_depth_oncc1,pitchlfo_fade,pitchlfo_freq_oncc3,sostenuto_sw,sustain_sw,v000,v001,v100,v101,v127",
       "sfz_path": "MTG Solo Saxophones/MTG Tenor Sax.sfz"
     },
     {
@@ -784,14 +772,14 @@
       "source_url": "https://github.com/sfzinstruments/karoryfer.meatbass"
     },
     {
-      "candidate_patches": 4,
+      "candidate_patches": 6,
       "index_json_sha256": "8bf2b4954b9fb72ad8f9fb86427763805e1e1fabb38afc71dfb2a395474603d6",
       "installed_bytes": 487225575,
       "license_spdx": "CC0-1.0",
       "name": "Pastabass",
       "pack_id": "karoryfer-pastabass",
       "pack_json_sha256": "fd91c553d494e1960bd3efccea059401804ee619eb830f36f4f4979608977801",
-      "rejected_patches": 4,
+      "rejected_patches": 2,
       "revision": "90135cd026db5d4fa0fe538240b4203f085f5244",
       "revision_kind": "git_commit",
       "source_url": "https://github.com/sfzinstruments/karoryfer.pastabass"
@@ -1046,10 +1034,10 @@
   ],
   "schema_version": 1,
   "summary": {
-    "candidate_patches": 290,
-    "excluded_rows": 93,
+    "candidate_patches": 292,
+    "excluded_rows": 91,
     "expansion": "batch 1 done: 22 licence-checked sources added; count is what rusty-sfz-check and the acceptance rules admit",
-    "gap_to_target_low": 110,
+    "gap_to_target_low": 108,
     "packs_with_candidate_patches": 14,
     "target_range": [
       400,
