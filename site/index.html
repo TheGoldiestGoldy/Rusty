@@ -109,7 +109,7 @@
   <h2>write a beat.</h2>
   <p class="section-lede">Eleven kits, sixteen pads, and the same drums as the app: nine kits synthesized from scratch and two recorded from real drums. Each kit loads with a starting mix. Tap the pads or paint steps, then send the beat through the effects above.</p>
 
-  <div id="play" class="device" tabindex="-1" aria-label="Drum rack">
+  <div id="play" class="device" tabindex="-1" role="group" aria-label="Drum rack">
     <div class="device-head">
       <span class="device-name">drum rack</span>
       <div class="beat-screen" id="beatScreen" aria-hidden="true" data-pose="a">
@@ -162,6 +162,11 @@
             <label class="knob-label"><span>pan</span><output id="padPanOut">center</output><input type="range" id="padPan" aria-label="Pad pan" min="-100" max="100" value="0"></label>
             <label class="knob-label"><span>tune</span><output id="padTuneOut">0 st</output><input type="range" id="padTune" aria-label="Pad tune" min="-12" max="12" value="0"></label>
             <label class="knob-label"><span>repeat</span><output id="padRepeatOut">1×</output><input type="range" id="padRepeat" aria-label="Hits per active step" min="1" max="4" value="1" title="Hits per active step for this pad"></label>
+          </div>
+          <div class="pad-actions" role="group" aria-label="Selected pad actions">
+            <button type="button" class="key" id="padOdd" aria-pressed="false">odd steps</button>
+            <button type="button" class="key" id="padEven" aria-pressed="false">even steps</button>
+            <button type="button" class="key" id="padResetLevel">reset level</button>
           </div>
         </div>
       </div>

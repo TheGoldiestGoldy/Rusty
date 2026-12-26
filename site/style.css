@@ -244,8 +244,13 @@ main > .hero { padding-top: 16px; }
   gap: 2px;
   user-select: none;
 }
+.pad-actions { display: none; flex-wrap: wrap; gap: 4px; }
 @media (pointer: coarse) {
   .seq[data-resolution="16"], .seq[data-resolution="32"] { --step-min: 24px; }
+  .seq .knob, .seq .half-fill { display: none; }
+  .seq .row-name { min-height: 24px; }
+  .pad-actions { display: flex; }
+  .device .pad-actions .key { min-height: 32px; }
 }
 .seq-resolution { display: inline-flex; gap: 4px; align-items: center; }
 .seq-resolution select { min-height: 30px; padding: 2px 4px; }

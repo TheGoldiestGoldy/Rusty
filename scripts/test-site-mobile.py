@@ -206,14 +206,17 @@ with sync_playwright() as pw:
     page.close()
 
     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"{url}/#play")
     page.evaluate("""() => {
+        window.drumGains = [];
         const create = AudioContext.prototype.createBufferSource;
         AudioContext.prototype.createBufferSource = function() {
             const node = create.call(this);
             const connect = node.connect.bind(node);
             node.connect = target => {
-                if (target instanceof GainNode) window.lastDrumGain = target.gain.value;
+                if (target instanceof GainNode) window.drumGains.push(target.gain.value);
                 return connect(target);
             };
             return node;
@@ -238,34 +241,41 @@ with sync_playwright() as pw:
     editor.tap()
     expect(editor).to_have_attribute("aria-expanded", "true")
     expect(page.locator("#padEditor")).to_be_visible()
-    kick_knob = page.get_by_role("slider", name="Kick volume")
     kick_pad = page.get_by_role("button", name="Kick pad", exact=True)
-    page.locator("#seqLanes").tap()
+    level = page.locator("#padLevel")
+    # Match the visible pad's physical position to the shipped sample.
+    pad_order = ("conga", "crash", "shaker", "ride", "pedal-hat", "high-tom", "open-hat", "cowbell",
+                 "snare-b", "low-tom", "closed-hat", "mid-tom", "kick", "rim", "snare", "clap")
     for kit in kits:
-        # The shipped defaults should reach the audible source gain and both
-        # volume controls. An edit belongs to one kit and survives a round trip.
         defaults = page.evaluate("kit => drumKitLevels[kit.toLowerCase().replaceAll(' ', '-')]", kit)
         selectors.select_option(kit)
-        sliders = page.locator("#seq .knob")
-        gain_values = sliders.evaluate_all("nodes => nodes.map(n => Number(n.getAttribute('aria-valuenow')))")
-        assert sorted(gain_values) == sorted(defaults.values()), (kit, gain_values)
-        expect(kick_knob).to_have_attribute("aria-valuenow", str(defaults["kick"]))
-        page.evaluate("window.lastDrumGain = null")
-        kick_pad.tap()
-        page.wait_for_function("gain => Math.abs((window.lastDrumGain ?? -1) - gain) < 0.00001",
-                               arg=defaults["kick"] / 100)
-        expect(page.locator("#padLevelOut")).to_have_text(f"{defaults['kick']}%")
+        expect(page.locator("#kitStatus")).to_have_text("")
+        gains = page.locator("#pads .pad").evaluate_all("""pads => {
+            window.drumGains.length = 0;
+            pads.forEach(pad => pad.click());
+            return window.drumGains.slice();
+        }""")
+        assert [round(gain * 100) for gain in gains] == [defaults[voice] for voice in pad_order], (kit, gains)
+        expect(page.locator("#padLevelOut")).to_have_text(f"{defaults['clap']}%")
     edited_kit = kits[-1]
-    kick_knob.press("Home")
+    kick_pad.tap()
+    level.press("Home")
     expect(page.locator("#padLevelOut")).to_have_text("0%")
     selectors.select_option("Boom")
-    expect(kick_knob).not_to_have_attribute("aria-valuenow", "0")
+    expect(level).not_to_have_value("0")
     selectors.select_option(edited_kit)
-    expect(kick_knob).to_have_attribute("aria-valuenow", "0")
-    kick_knob.press("Delete")
-    expect(kick_knob).to_have_attribute("aria-valuenow", str(defaults["kick"]))
+    expect(level).to_have_value("0")
+    page.locator("#padResetLevel").tap()
+    expect(level).to_have_value(str(defaults["kick"]))
+    page.locator("#clearBtn").tap()
+    page.locator("#padEven").tap()
+    expect(page.locator("#padEven")).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("button", name="Kick step 2", exact=True)).to_have_attribute("aria-pressed", "true")
+    page.locator("#padEven").tap()
+    expect(page.get_by_role("button", name="Kick step 2", exact=True)).to_have_attribute("aria-pressed", "false")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-    print("PASS all 11 starting mixes, actual audition gain, kit changes, and reset")
+    assert not errors, errors
+    print("PASS all 176 audition gains, kit changes, and touch pad actions")
     page.close()
 
     # The two videos, instrument previews and drum sequencer share one audio lane.

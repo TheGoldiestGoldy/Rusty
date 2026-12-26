@@ -47,6 +47,8 @@
   const resolution = ui("seqResolution");
   if (matchMedia("(max-width: 719px), (pointer: coarse)").matches) resolution.value = "8";
   const editorToggle = ui("padEditorToggle");
+  const selectedFills = [ui("padOdd"), ui("padEven")];
+  const resetLevel = ui("padResetLevel");
   const wave = ui("padWave");
   const paint = wave.getContext("2d");
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -266,6 +268,7 @@
       ui(id).value = value;
       ui(id + "Out").textContent = format(value);
     }
+    renderHalfFill(voice);
     drawWave();
   }
 
@@ -291,6 +294,8 @@
       drawWave();
     });
   }
+  selectedFills.forEach((button, offset) => button.addEventListener("click", () => halfFill(selected, offset)));
+  resetLevel.addEventListener("click", () => setLevel(selected, defaults[kit][selected]));
   new ResizeObserver(drawWave).observe(wave);
   reduceMotion.addEventListener("change", drawWave);
 
@@ -523,12 +528,17 @@
   }
 
   function renderHalfFill(voice) {
-    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-pressed", String(halfFillMatches(voice, offset))));
+    for (const offset of [0, 1]) {
+      const active = String(halfFillMatches(voice, offset));
+      halfEls[voice]?.[offset].setAttribute("aria-pressed", active);
+      if (voice === selected) selectedFills[offset].setAttribute("aria-pressed", active);
+    }
   }
 
   function renderPattern() {
     stepEls.forEach((row, voice) => row.forEach((_, s) => renderStep(voice, s)));
     halfEls.forEach((_, voice) => renderHalfFill(voice));
+    renderHalfFill(selected);
   }
 
   function halfFill(voice, offset) {
