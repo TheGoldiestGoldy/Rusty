@@ -28,20 +28,6 @@ use daw_engine::preview_render::{
 };
 use serde::{Deserialize, Serialize};
 
-#[path = "render_previews/files.rs"]
-mod files;
-#[path = "render_previews/recovery.rs"]
-mod recovery;
-#[cfg(test)]
-#[path = "render_previews/tests.rs"]
-mod tests;
-#[path = "render_previews/transaction.rs"]
-mod transaction;
-
-use files::*;
-use recovery::*;
-use transaction::*;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
     Fixtures,
@@ -367,30 +353,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let recovery_plan = match preflight_recovery_locked(&root_fd, &library) {
-        Ok(plan) => plan,
-        Err(error) => {
-            eprintln!("FAILED recovering preview transaction (evidence preserved): {error}");
-            std::process::exit(1);
-        }
-    };
-    if let Some(plan) = recovery_plan {
-        if let Err(error) = validate_render_projection_before_recovery(
-            &args,
-            &library,
-            &candidates,
-            exact_allowed.as_ref(),
-            &plan,
-        ) {
-            eprintln!(
-                "PENDING transaction preserved; FAILED refusing preview operation before recovery: {error}"
-            );
-            std::process::exit(1);
-        }
-        if let Err(error) = execute_recovery_locked(&root_fd, plan) {
-            eprintln!("FAILED recovering preview transaction (evidence preserved): {error}");
-            std::process::exit(1);
-        }
+    if let Err(error) = recover_preview_transaction_locked(&root_fd, &library) {
+        eprintln!("FAILED recovering preview transaction (evidence preserved): {error}");
+        std::process::exit(1);
     }
     render(
         &args,
@@ -1132,6 +1097,1523 @@ fn print_render_summary(root: &Path, counts: &RenderCounts, failed_ids: &[String
     }
 }
 
+const PREVIEW_TXN_JOURNAL: &str = ".rusty-preview-transaction.json";
+const PREVIEW_TXN_DIR_PREFIX: &str = ".rusty-preview-txn-";
+const PREVIEW_TXN_VERSION: u32 = 2;
+const MAX_TXN_JOURNAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TXN_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_journal_temp_name(name: &str) -> bool {
+    name.starts_with(&format!("{PREVIEW_TXN_JOURNAL}.tmp-"))
+}
+
+fn is_transaction_artifact_name(name: &str) -> bool {
+    name == PREVIEW_TXN_JOURNAL
+        || name.starts_with(PREVIEW_TXN_DIR_PREFIX)
+        || is_journal_temp_name(name)
+        || (name.starts_with(".rusty-preview-manifest-") && name.ends_with(".tmp"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryStat {
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+/// Small Linux descriptor-relative directory helper. Recovery and
+/// installation only mutate files through a directory descriptor opened with
+/// O_NOFOLLOW, so a symlink swapped into a parent or leaf path cannot redirect
+/// a read, rename, unlink or recursive removal outside the content tree.
+struct DirFd {
+    file: std::fs::File,
+}
+
+impl DirFd {
+    fn open_path(path: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| format!("open directory {}: {error}", path.display()))?;
+        Ok(Self { file })
+    }
+
+    fn raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd as _;
+        self.file.as_raw_fd()
+    }
+
+    fn check_component(name: &str) -> Result<CString, String> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(format!("invalid transaction path component {name:?}"));
+        }
+        CString::new(name).map_err(|_| format!("invalid transaction path component {name:?}"))
+    }
+
+    fn open_dir_optional(&self, name: &str) -> Result<Option<Self>, String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: self.file is an open directory owned by this DirFd, so its descriptor
+        // is valid for the call. c_name is NUL-terminated and lives past it.
+        let fd = unsafe {
+            libc::openat(
+                self.raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            return Ok(Some(Self {
+                // SAFETY: openat returned a new descriptor (fd >= 0) that nothing else owns,
+                // so this File becomes its only owner.
+                file: unsafe { std::fs::File::from_raw_fd(fd) },
+            }));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(format!(
+                "open directory {name:?} without following links: {error}"
+            ))
+        }
+    }
+
+    fn open_dir(&self, name: &str) -> Result<Self, String> {
+        self.open_dir_optional(name)?
+            .ok_or_else(|| format!("missing directory {name:?}"))
+    }
+
+    fn open_file(&self, name: &str) -> Result<std::fs::File, String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: same invariant as open_dir_optional: a valid directory descriptor
+        // and a NUL-terminated name that outlives the call.
+        let fd = unsafe {
+            libc::openat(
+                self.raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "open regular file {name:?} without following links: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: fd >= 0 was checked above, so openat returned a new descriptor
+        // that this File now owns alone.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn create_file(&self, name: &str) -> Result<std::fs::File, String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor from self.file and a NUL-terminated name.
+        // O_EXCL with O_NOFOLLOW makes the create fail rather than follow a link.
+        let fd = unsafe {
+            libc::openat(
+                self.raw_fd(),
+                c_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "create private file {name:?}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: fd >= 0 was checked above, so this File is the sole owner.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn stat(&self, name: &str) -> Result<Option<EntryStat>, String> {
+        use std::mem::MaybeUninit;
+        let c_name = Self::check_component(name)?;
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: valid directory descriptor and NUL-terminated name. stat is only read
+        // after the call returns 0, which means the kernel wrote it.
+        let result = unsafe {
+            libc::fstatat(
+                self.raw_fd(),
+                c_name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(format!("inspect {name:?}: {error}"));
+        }
+        // SAFETY: result == 0 returned above, so fstatat has initialized the struct.
+        let stat = unsafe { stat.assume_init() };
+        let kind = stat.st_mode & libc::S_IFMT;
+        Ok(Some(EntryStat {
+            is_file: kind == libc::S_IFREG,
+            is_dir: kind == libc::S_IFDIR,
+            is_symlink: kind == libc::S_IFLNK,
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+            len: u64::try_from(stat.st_size).unwrap_or(0),
+        }))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        let c_from = Self::check_component(from)?;
+        let c_to = Self::check_component(to)?;
+        let result =
+            // SAFETY: both calls use this DirFd's valid descriptor and NUL-terminated names
+            // that stay alive for the call.
+            unsafe { libc::renameat(self.raw_fd(), c_from.as_ptr(), self.raw_fd(), c_to.as_ptr()) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "rename {from:?} to {to:?}: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    fn hard_link(&self, from: &str, to: &str) -> Result<(), String> {
+        let c_from = Self::check_component(from)?;
+        let c_to = Self::check_component(to)?;
+        // SAFETY: both calls use this DirFd's valid descriptor and NUL-terminated names
+        // that stay alive for the call. Flags 0 means no symlink following.
+        let result = unsafe {
+            libc::linkat(
+                self.raw_fd(),
+                c_from.as_ptr(),
+                self.raw_fd(),
+                c_to.as_ptr(),
+                0,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "link {from:?} to {to:?}: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    fn unlink(&self, name: &str) -> Result<(), String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. Flags 0 removes files only.
+        let result = unsafe { libc::unlinkat(self.raw_fd(), c_name.as_ptr(), 0) };
+        if result == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(format!("remove {name:?}: {error}"))
+            }
+        }
+    }
+
+    fn remove_dir(&self, name: &str) -> Result<(), String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. The kernel refuses
+        // AT_REMOVEDIR unless the directory is empty, so it cannot remove a tree.
+        let result = unsafe { libc::unlinkat(self.raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
+        if result == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(format!("remove directory {name:?}: {error}"))
+            }
+        }
+    }
+
+    fn mkdir(&self, name: &str) -> Result<(), String> {
+        let c_name = Self::check_component(name)?;
+        // SAFETY: valid directory descriptor and NUL-terminated name. EEXIST is handled below.
+        let result = unsafe { libc::mkdirat(self.raw_fd(), c_name.as_ptr(), 0o755) };
+        if result == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(format!("create directory {name:?}: {error}"))
+            }
+        }
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        self.file
+            .sync_all()
+            .map_err(|error| format!("sync directory: {error}"))
+    }
+
+    fn entries(&self) -> Result<Vec<String>, String> {
+        let path = PathBuf::from(format!("/proc/self/fd/{}", self.raw_fd()));
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(|error| format!("list directory: {error}"))? {
+            let entry = entry.map_err(|error| format!("list directory entry: {error}"))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn lock_exclusive(&self) -> Result<(), String> {
+        loop {
+            // SAFETY: self.file keeps the descriptor open for the lock call. EINTR is retried below.
+            let result = unsafe { libc::flock(self.raw_fd(), libc::LOCK_EX) };
+            if result == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("lock content root for writing: {error}"));
+        }
+    }
+
+    fn try_lock_shared(&self) -> Result<bool, String> {
+        loop {
+            // SAFETY: self.file keeps the descriptor open for the lock call. EINTR is retried below.
+            let result = unsafe { libc::flock(self.raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if result == 0 {
+                return Ok(true);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(format!("lock content root for reading: {error}"));
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PreviewTxnFileState {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PreviewTxnManifest {
+    old: Option<PreviewTxnFileState>,
+    new_digest: Option<String>,
+    temp: Option<PreviewTxnArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PreviewTxnArtifact {
+    relative: String,
+    len: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct PreviewTxnTarget {
+    relative: String,
+    record: PreviewItem,
+    previous_record: Option<PreviewItem>,
+    old: Option<PreviewTxnFileState>,
+    new_len: u64,
+    new_sha256: String,
+    staged_relative: String,
+    backup_relative: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct PreviewTxnPendingRemoval {
+    relative: String,
+    records: Vec<PreviewItem>,
+    state: PreviewTxnFileState,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct PreviewTxnJournal {
+    version: u32,
+    transaction_id: String,
+    staging_dir_relative: String,
+    manifest: PreviewTxnManifest,
+    targets: Vec<PreviewTxnTarget>,
+    artifacts: Vec<PreviewTxnArtifact>,
+    created_dirs: Vec<String>,
+    pending_removals: Vec<PreviewTxnPendingRemoval>,
+}
+
+struct ValidatedJournal {
+    dir_name: String,
+    artifacts: BTreeMap<String, PreviewTxnArtifact>,
+    manifest_temp_name: Option<String>,
+}
+
+struct ArtifactInspection {
+    dir: Option<DirFd>,
+    present: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestCommitState {
+    Uncommitted,
+    Committed,
+}
+
+fn sha256_is_valid(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_transaction_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn preview_parent_parts(relative: &str) -> Result<(Vec<String>, String), String> {
+    let Some(normalized) = normalized_preview_relative(relative) else {
+        return Err(format!("unsafe preview member path {relative:?}"));
+    };
+    if normalized != relative {
+        return Err(format!("non-normal preview member path {relative:?}"));
+    }
+    let parts: Vec<String> = Path::new(relative)
+        .components()
+        .map(|component| match component {
+            Component::Normal(part) => part.to_string_lossy().into_owned(),
+            _ => unreachable!("normalized preview path has only normal components"),
+        })
+        .collect();
+    let file = parts
+        .last()
+        .cloned()
+        .ok_or_else(|| format!("preview path has no file component: {relative}"))?;
+    Ok((parts[..parts.len() - 1].to_vec(), file))
+}
+
+fn open_dir_chain(root: &DirFd, parts: &[String]) -> Result<Option<DirFd>, String> {
+    let mut current: Option<DirFd> = None;
+    for part in parts {
+        let next = match &current {
+            Some(dir) => dir.open_dir_optional(part)?,
+            None => root.open_dir_optional(part)?,
+        };
+        match next {
+            Some(dir) => current = Some(dir),
+            None => return Ok(None),
+        }
+    }
+    Ok(current)
+}
+
+fn open_preview_parent(root: &DirFd, relative: &str) -> Result<Option<(DirFd, String)>, String> {
+    let (dirs, file) = preview_parent_parts(relative)?;
+    let Some(dir) = open_dir_chain(root, &dirs)? else {
+        return Ok(None);
+    };
+    Ok(Some((dir, file)))
+}
+
+fn plan_missing_preview_dirs(root: &DirFd, relative: &str) -> Result<Vec<String>, String> {
+    let (dirs, _file) = preview_parent_parts(relative)?;
+    let mut current: Option<DirFd> = None;
+    for (index, part) in dirs.iter().enumerate() {
+        let next = match &current {
+            Some(dir) => dir.open_dir_optional(part)?,
+            None => root.open_dir_optional(part)?,
+        };
+        match next {
+            Some(dir) => current = Some(dir),
+            None => {
+                let mut missing = Vec::new();
+                for offset in index..dirs.len() {
+                    missing.push(dirs[..=offset].join("/"));
+                }
+                return Ok(missing);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn ensure_relative_dir(root: &DirFd, relative: &str) -> Result<DirFd, String> {
+    if relative.is_empty() || relative.starts_with('/') {
+        return Err(format!("unsafe transaction directory {relative:?}"));
+    }
+    let mut current: Option<DirFd> = None;
+    for part in relative.split('/') {
+        let existing = match &current {
+            Some(dir) => dir.open_dir_optional(part)?,
+            None => root.open_dir_optional(part)?,
+        };
+        let next = match existing {
+            Some(dir) => dir,
+            None => match &current {
+                Some(dir) => {
+                    dir.mkdir(part)?;
+                    dir.sync()?;
+                    dir.open_dir(part)?
+                }
+                None => {
+                    root.mkdir(part)?;
+                    root.sync()?;
+                    root.open_dir(part)?
+                }
+            },
+        };
+        current = Some(next);
+    }
+    current.ok_or_else(|| format!("empty transaction directory {relative:?}"))
+}
+
+fn read_file_state(file: &mut std::fs::File, label: &str) -> Result<PreviewTxnFileState, String> {
+    use std::io::Read as _;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("metadata {label}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{label} is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_TXN_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {label}: {error}"))?;
+    if bytes.len() > MAX_TXN_PREVIEW_BYTES {
+        return Err(format!("{label} exceeds preview size limit"));
+    }
+    Ok(PreviewTxnFileState {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+    })
+}
+
+fn file_state_from_parent(
+    parent: &DirFd,
+    name: &str,
+    label: &str,
+) -> Result<Option<PreviewTxnFileState>, String> {
+    let Some(stat) = parent.stat(name)? else {
+        return Ok(None);
+    };
+    if stat.is_symlink || !stat.is_file {
+        return Err(format!("{label} is not a regular file"));
+    }
+    let mut file = parent.open_file(name)?;
+    read_file_state(&mut file, label).map(Some)
+}
+
+fn preview_file_state(root: &DirFd, relative: &str) -> Result<Option<PreviewTxnFileState>, String> {
+    let Some((parent, file)) = open_preview_parent(root, relative)? else {
+        return Ok(None);
+    };
+    file_state_from_parent(&parent, &file, relative)
+}
+
+fn manifest_file_state(root: &DirFd) -> Result<Option<PreviewTxnFileState>, String> {
+    let Some(previews) = root.open_dir_optional(PREVIEW_DIR)? else {
+        return Ok(None);
+    };
+    file_state_from_parent(&previews, "manifest.json", "previews/manifest.json")
+}
+
+fn valid_file_state(state: &PreviewTxnFileState) -> bool {
+    state.len > 0 && sha256_is_valid(&state.sha256)
+}
+
+fn artifact_member_name(relative: &str, dir_name: &str) -> Result<String, String> {
+    let prefix = format!("{dir_name}/");
+    let Some(rest) = relative.strip_prefix(&prefix) else {
+        return Err(format!(
+            "artifact {relative:?} is outside transaction directory {dir_name}"
+        ));
+    };
+    if rest.is_empty() || rest.contains('/') || rest == "." || rest == ".." {
+        return Err(format!("invalid transaction artifact path {relative:?}"));
+    }
+    Ok(rest.to_string())
+}
+
+fn validate_journal_structure(
+    journal: &PreviewTxnJournal,
+    library: &ContentLibrary,
+) -> Result<ValidatedJournal, String> {
+    if journal.version != PREVIEW_TXN_VERSION {
+        return Err(format!(
+            "unsupported preview transaction version {} (preserved)",
+            journal.version
+        ));
+    }
+    if !valid_transaction_id(&journal.transaction_id) {
+        return Err("invalid preview transaction identifier".into());
+    }
+    let expected_dir = format!("{PREVIEW_TXN_DIR_PREFIX}{}", journal.transaction_id);
+    if journal.staging_dir_relative != expected_dir {
+        return Err(format!(
+            "transaction staging directory {:?} does not match transaction identity",
+            journal.staging_dir_relative
+        ));
+    }
+    let mut artifacts = BTreeMap::new();
+    for artifact in &journal.artifacts {
+        artifact_member_name(&artifact.relative, &expected_dir)?;
+        if artifact.len == 0 || !sha256_is_valid(&artifact.sha256) {
+            return Err(format!(
+                "invalid transaction artifact metadata for {}",
+                artifact.relative
+            ));
+        }
+        if artifacts
+            .insert(artifact.relative.clone(), artifact.clone())
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate transaction artifact {}",
+                artifact.relative
+            ));
+        }
+    }
+
+    let mut expected_artifacts = BTreeMap::new();
+    let mut seen_targets = BTreeSet::new();
+    let mut seen_target_ids = BTreeSet::new();
+    for target in &journal.targets {
+        preview_parent_parts(&target.relative)?;
+        if !seen_targets.insert(target.relative.clone()) {
+            return Err(format!("duplicate transaction target {}", target.relative));
+        }
+        if !seen_target_ids.insert(target.record.id.clone()) {
+            return Err(format!(
+                "duplicate transaction target record {}",
+                target.record.id
+            ));
+        }
+        let generated = validated_generated_path(&target.record, library).ok_or_else(|| {
+            format!(
+                "transaction target {} is not an independently validated generated preview record",
+                target.relative
+            )
+        })?;
+        if generated != target.relative || target.record.path != target.relative {
+            return Err(format!(
+                "transaction target record path does not match {}",
+                target.relative
+            ));
+        }
+        if target.record.silent
+            || target.new_len == 0
+            || !sha256_is_valid(&target.new_sha256)
+            || target.record.bytes != target.new_len
+            || !target.record.duration_s.is_finite()
+            || target.record.duration_s <= 0.0
+        {
+            return Err(format!(
+                "transaction target {} has invalid new file metadata",
+                target.relative
+            ));
+        }
+        artifact_member_name(&target.staged_relative, &expected_dir)?;
+        if expected_artifacts
+            .insert(
+                target.staged_relative.clone(),
+                PreviewTxnArtifact {
+                    relative: target.staged_relative.clone(),
+                    len: target.new_len,
+                    sha256: target.new_sha256.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate staged artifact {}",
+                target.staged_relative
+            ));
+        }
+        match (
+            &target.old,
+            &target.previous_record,
+            &target.backup_relative,
+        ) {
+            (Some(old), Some(previous), Some(backup_relative)) => {
+                if !valid_file_state(old) {
+                    return Err(format!(
+                        "transaction target {} has invalid previous file metadata",
+                        target.relative
+                    ));
+                }
+                if validated_generated_path(previous, library).as_deref()
+                    != Some(target.relative.as_str())
+                    || previous.path != target.relative
+                {
+                    return Err(format!(
+                        "transaction target {} previous record is not independently valid",
+                        target.relative
+                    ));
+                }
+                artifact_member_name(backup_relative, &expected_dir)?;
+                if expected_artifacts
+                    .insert(
+                        backup_relative.clone(),
+                        PreviewTxnArtifact {
+                            relative: backup_relative.clone(),
+                            len: old.len,
+                            sha256: old.sha256.clone(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(format!("duplicate backup artifact {backup_relative}"));
+                }
+            }
+            (None, None, None) => {}
+            _ => {
+                return Err(format!(
+                    "transaction target {} has inconsistent previous-record/backup metadata",
+                    target.relative
+                ));
+            }
+        }
+    }
+    if artifacts != expected_artifacts {
+        return Err("transaction artifact list does not match target membership".into());
+    }
+
+    let mut seen_dirs = BTreeSet::new();
+    for relative in &journal.created_dirs {
+        if relative.is_empty() || relative.starts_with('/') || !seen_dirs.insert(relative.clone()) {
+            return Err(format!(
+                "invalid transaction created directory {relative:?}"
+            ));
+        }
+        let parts: Vec<_> = relative.split('/').collect();
+        if parts.first().copied() != Some(PREVIEW_DIR)
+            || parts
+                .iter()
+                .any(|part| part.is_empty() || *part == "." || *part == "..")
+            || parts
+                .iter()
+                .any(|part| part.starts_with(PREVIEW_TXN_DIR_PREFIX))
+        {
+            return Err(format!("unsafe transaction created directory {relative:?}"));
+        }
+    }
+
+    let mut seen_removals = BTreeSet::new();
+    for removal in &journal.pending_removals {
+        preview_parent_parts(&removal.relative)?;
+        if !seen_removals.insert(removal.relative.clone())
+            || seen_targets.contains(&removal.relative)
+            || removal.records.is_empty()
+            || !valid_file_state(&removal.state)
+        {
+            return Err(format!(
+                "invalid transaction pending removal {}",
+                removal.relative
+            ));
+        }
+        for record in &removal.records {
+            if validated_generated_path(record, library).as_deref()
+                != Some(removal.relative.as_str())
+                || record.path != removal.relative
+            {
+                return Err(format!(
+                    "transaction pending removal {} has an unvalidated record",
+                    removal.relative
+                ));
+            }
+        }
+    }
+
+    let manifest_temp_name = match (
+        &journal.manifest.old,
+        &journal.manifest.new_digest,
+        &journal.manifest.temp,
+    ) {
+        (Some(old), Some(new_digest), Some(temp)) => {
+            if !valid_file_state(old) || !sha256_is_valid(new_digest) {
+                return Err("invalid transaction manifest state metadata".into());
+            }
+            let expected = format!(
+                "{PREVIEW_DIR}/.rusty-preview-manifest-{}.tmp",
+                journal.transaction_id
+            );
+            if temp.relative != expected || temp.len == 0 || temp.sha256 != *new_digest {
+                return Err("transaction manifest temporary artifact is inconsistent".into());
+            }
+            Some(format!(
+                ".rusty-preview-manifest-{}.tmp",
+                journal.transaction_id
+            ))
+        }
+        (None, Some(new_digest), Some(temp)) => {
+            if !sha256_is_valid(new_digest) {
+                return Err("invalid transaction manifest digest".into());
+            }
+            let expected = format!(
+                "{PREVIEW_DIR}/.rusty-preview-manifest-{}.tmp",
+                journal.transaction_id
+            );
+            if temp.relative != expected || temp.len == 0 || temp.sha256 != *new_digest {
+                return Err("transaction manifest temporary artifact is inconsistent".into());
+            }
+            Some(format!(
+                ".rusty-preview-manifest-{}.tmp",
+                journal.transaction_id
+            ))
+        }
+        (None, None, None) => None,
+        _ => return Err("inconsistent transaction manifest journal metadata".into()),
+    };
+
+    Ok(ValidatedJournal {
+        dir_name: expected_dir,
+        artifacts,
+        manifest_temp_name,
+    })
+}
+
+fn write_transaction_journal(root: &DirFd, journal: &PreviewTxnJournal) -> Result<(), String> {
+    if root.stat(PREVIEW_TXN_JOURNAL)?.is_some() {
+        return Err(format!(
+            "transaction journal {PREVIEW_TXN_JOURNAL} already exists (preserved)"
+        ));
+    }
+    let json = serde_json::to_string_pretty(journal)
+        .map_err(|error| format!("Serialise preview transaction: {error}"))?;
+    for sequence in 0..1024_u32 {
+        let temporary = format!(
+            "{PREVIEW_TXN_JOURNAL}.tmp-{}-{sequence}",
+            std::process::id()
+        );
+        if root.stat(&temporary)?.is_some() {
+            continue;
+        }
+        let mut file = root.create_file(&temporary)?;
+        if let Err(error) = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = root.unlink(&temporary);
+            return Err(format!("Write {}: {error}", temporary));
+        }
+        drop(file);
+        match root.hard_link(&temporary, PREVIEW_TXN_JOURNAL) {
+            Ok(()) => {
+                let _ = root.unlink(&temporary);
+                root.sync()?;
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = root.unlink(&temporary);
+                return Err(format!(
+                    "Acquire journal {PREVIEW_TXN_JOURNAL} without overwriting: {error}"
+                ));
+            }
+        }
+    }
+    Err("could not create a temporary transaction journal".into())
+}
+
+fn read_transaction_journal(root: &DirFd) -> Result<Option<PreviewTxnJournal>, String> {
+    use std::io::Read as _;
+    let Some(stat) = root.stat(PREVIEW_TXN_JOURNAL)? else {
+        return Ok(None);
+    };
+    if stat.is_symlink || !stat.is_file {
+        return Err(format!(
+            "transaction journal {PREVIEW_TXN_JOURNAL} is not a regular file (preserved)"
+        ));
+    }
+    let file = root.open_file(PREVIEW_TXN_JOURNAL)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_TXN_JOURNAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Read {PREVIEW_TXN_JOURNAL}: {error}"))?;
+    if bytes.len() > MAX_TXN_JOURNAL_BYTES {
+        return Err(format!(
+            "transaction journal exceeds {MAX_TXN_JOURNAL_BYTES} byte limit (preserved)"
+        ));
+    }
+    let journal: PreviewTxnJournal = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Parse {PREVIEW_TXN_JOURNAL}: {error} (preserved)"))?;
+    Ok(Some(journal))
+}
+
+fn manifest_commit_state(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+) -> Result<ManifestCommitState, String> {
+    let actual = manifest_file_state(root)?;
+    match (&journal.manifest.old, &journal.manifest.new_digest, &actual) {
+        (Some(old), Some(new_digest), Some(actual)) => {
+            if actual.sha256 == old.sha256
+                && actual.len == old.len
+                && actual.dev == old.dev
+                && actual.ino == old.ino
+            {
+                Ok(ManifestCommitState::Uncommitted)
+            } else if actual.sha256 == *new_digest
+                && (actual.dev != old.dev || actual.ino != old.ino)
+            {
+                Ok(ManifestCommitState::Committed)
+            } else {
+                Err("manifest changed outside the journaled transaction (preserved)".into())
+            }
+        }
+        (None, Some(new_digest), Some(actual)) => {
+            if actual.sha256 == *new_digest {
+                Ok(ManifestCommitState::Committed)
+            } else {
+                Err("manifest appeared with unexpected contents (preserved)".into())
+            }
+        }
+        (None, Some(_), None) => Ok(ManifestCommitState::Uncommitted),
+        (Some(_), Some(_), None) => {
+            Err("journaled previous manifest is missing (preserved)".into())
+        }
+        (Some(old), None, Some(actual))
+            if actual.sha256 == old.sha256
+                && actual.len == old.len
+                && actual.dev == old.dev
+                && actual.ino == old.ino =>
+        {
+            Ok(ManifestCommitState::Uncommitted)
+        }
+        (None, None, None) => Ok(ManifestCommitState::Uncommitted),
+        _ => Err("manifest state does not match the transaction journal (preserved)".into()),
+    }
+}
+
+fn load_manifest_strict(root: &DirFd) -> Result<PreviewManifest, String> {
+    let previews = root
+        .open_dir_optional(PREVIEW_DIR)?
+        .ok_or("missing preview directory")?;
+    let mut file = previews.open_file("manifest.json")?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("Read previews/manifest.json: {error}"))?;
+    if bytes.len() > MAX_TXN_PREVIEW_BYTES {
+        return Err("preview manifest exceeds recovery size limit".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("Parse previews/manifest.json: {error}"))
+}
+
+fn inspect_transaction_artifacts(
+    root: &DirFd,
+    _journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+) -> Result<ArtifactInspection, String> {
+    let Some(stat) = root.stat(&validated.dir_name)? else {
+        return Ok(ArtifactInspection {
+            dir: None,
+            present: BTreeSet::new(),
+        });
+    };
+    if stat.is_symlink || !stat.is_dir {
+        return Err(format!(
+            "transaction staging {} is not a real directory",
+            validated.dir_name
+        ));
+    }
+    let dir = root.open_dir(&validated.dir_name)?;
+    let mut present = BTreeSet::new();
+    for name in dir.entries()? {
+        let relative = format!("{}/{}", validated.dir_name, name);
+        let Some(artifact) = validated.artifacts.get(&relative) else {
+            return Err(format!(
+                "unexpected entry {relative} in transaction staging directory (preserved)"
+            ));
+        };
+        let state = file_state_from_parent(&dir, &name, &relative)?
+            .ok_or_else(|| format!("transaction artifact {relative} disappeared"))?;
+        if state.len != artifact.len || state.sha256 != artifact.sha256 {
+            return Err(format!(
+                "transaction artifact {relative} changed (preserved)"
+            ));
+        }
+        present.insert(relative);
+    }
+    Ok(ArtifactInspection {
+        dir: Some(dir),
+        present,
+    })
+}
+
+fn inspect_manifest_temp(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+) -> Result<(), String> {
+    let (Some(temp), Some(name)) = (&journal.manifest.temp, &validated.manifest_temp_name) else {
+        return Ok(());
+    };
+    let Some(previews) = root.open_dir_optional(PREVIEW_DIR)? else {
+        return Ok(());
+    };
+    let Some(stat) = previews.stat(name)? else {
+        return Ok(());
+    };
+    if stat.is_symlink || !stat.is_file {
+        return Err(format!(
+            "transaction manifest temporary {} is not a regular file",
+            temp.relative
+        ));
+    }
+    let state = file_state_from_parent(&previews, name, &temp.relative)?
+        .ok_or_else(|| format!("manifest temporary {} disappeared", temp.relative))?;
+    if state.len != temp.len || state.sha256 != temp.sha256 {
+        return Err(format!(
+            "transaction manifest temporary {} changed (preserved)",
+            temp.relative
+        ));
+    }
+    Ok(())
+}
+
+fn preflight_targets(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    _library: &ContentLibrary,
+    committed: bool,
+    artifacts: &ArtifactInspection,
+) -> Result<Vec<TargetRollbackAction>, String> {
+    let mut actions = Vec::new();
+    let mut committed_manifest = if committed {
+        Some(load_manifest_strict(root)?)
+    } else {
+        None
+    };
+    for target in &journal.targets {
+        let parent = open_preview_parent(root, &target.relative)?;
+        let state = match &parent {
+            Some((dir, file)) => file_state_from_parent(dir, file, &target.relative)?,
+            None => None,
+        };
+        if committed {
+            let expected_manifest = committed_manifest.as_mut().ok_or("missing manifest")?;
+            let item = expected_manifest.item(&target.record.id).ok_or_else(|| {
+                format!(
+                    "committed manifest lacks transaction target {}",
+                    target.record.id
+                )
+            })?;
+            if item.path != target.relative || item.bytes != target.new_len {
+                return Err(format!(
+                    "committed manifest target {} differs from journal",
+                    target.record.id
+                ));
+            }
+            let state = state.ok_or_else(|| {
+                format!(
+                    "installed target {} is missing (preserved)",
+                    target.relative
+                )
+            })?;
+            if state.len != target.new_len || state.sha256 != target.new_sha256 {
+                return Err(format!(
+                    "installed target {} changed (preserved)",
+                    target.relative
+                ));
+            }
+            actions.push(TargetRollbackAction::Committed);
+            continue;
+        }
+        if let Some(old) = &target.old {
+            let Some(state) = state else {
+                return Err(format!(
+                    "expected previous target {} is missing (preserved)",
+                    target.relative
+                ));
+            };
+            if state.len == old.len && state.sha256 == old.sha256 {
+                actions.push(TargetRollbackAction::AlreadyOld);
+            } else if state.len == target.new_len && state.sha256 == target.new_sha256 {
+                let backup = target
+                    .backup_relative
+                    .as_ref()
+                    .ok_or_else(|| format!("missing backup path for {}", target.relative))?;
+                if !artifacts.present.contains(backup) {
+                    return Err(format!(
+                        "backup {backup} is missing; cannot restore {} (preserved)",
+                        target.relative
+                    ));
+                }
+                actions.push(TargetRollbackAction::Restore);
+            } else {
+                return Err(format!(
+                    "target {} matches neither previous nor installed bytes (preserved)",
+                    target.relative
+                ));
+            }
+        } else if let Some(state) = state {
+            if state.len == target.new_len && state.sha256 == target.new_sha256 {
+                actions.push(TargetRollbackAction::Remove);
+            } else {
+                return Err(format!(
+                    "target {} changed after journal creation (preserved)",
+                    target.relative
+                ));
+            }
+        } else {
+            actions.push(TargetRollbackAction::AlreadyAbsent);
+        }
+    }
+    Ok(actions)
+}
+
+fn preflight_pending_removals(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    committed: bool,
+) -> Result<(), String> {
+    let committed_manifest = if committed {
+        Some(load_manifest_strict(root)?)
+    } else {
+        None
+    };
+    for removal in &journal.pending_removals {
+        let state = preview_file_state(root, &removal.relative)?;
+        if committed {
+            if let Some(manifest) = &committed_manifest
+                && manifest.items.iter().any(|item| {
+                    normalized_preview_relative(&item.path).as_deref()
+                        == Some(removal.relative.as_str())
+                })
+            {
+                return Err(format!(
+                    "refusing cleanup of retained manifest path {}",
+                    removal.relative
+                ));
+            }
+            if let Some(state) = state
+                && (state.len != removal.state.len || state.sha256 != removal.state.sha256)
+            {
+                return Err(format!(
+                    "pending removal {} changed (preserved)",
+                    removal.relative
+                ));
+            }
+        } else {
+            let state = state.ok_or_else(|| {
+                format!(
+                    "pending removal {} disappeared before commit (preserved)",
+                    removal.relative
+                )
+            })?;
+            if state.len != removal.state.len || state.sha256 != removal.state.sha256 {
+                return Err(format!(
+                    "pending removal {} changed before commit (preserved)",
+                    removal.relative
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inspect_created_dirs(root: &DirFd, journal: &PreviewTxnJournal) -> Result<(), String> {
+    for relative in &journal.created_dirs {
+        let mut parts: Vec<_> = relative.split('/').collect();
+        let Some(leaf) = parts.pop() else {
+            continue;
+        };
+        let dirs: Vec<String> = parts.into_iter().map(str::to_string).collect();
+        if dirs.is_empty() {
+            if let Some(stat) = root.stat(leaf)?
+                && (stat.is_symlink || !stat.is_dir)
+            {
+                return Err(format!(
+                    "journal-created directory {relative} is not a real directory"
+                ));
+            }
+            continue;
+        }
+        let Some(parent) = open_dir_chain(root, &dirs)? else {
+            continue;
+        };
+        if let Some(stat) = parent.stat(leaf)?
+            && (stat.is_symlink || !stat.is_dir)
+        {
+            return Err(format!(
+                "journal-created directory {relative} is not a real directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetRollbackAction {
+    Committed,
+    AlreadyOld,
+    Restore,
+    Remove,
+    AlreadyAbsent,
+}
+
+fn copy_between(
+    source: &mut std::fs::File,
+    destination: &mut std::fs::File,
+    label: &str,
+) -> Result<(), String> {
+    std::io::copy(source, destination).map_err(|error| format!("copy {label}: {error}"))?;
+    destination
+        .sync_all()
+        .map_err(|error| format!("sync {label}: {error}"))
+}
+
+fn restore_target(
+    root: &DirFd,
+    txn_dir: &DirFd,
+    journal: &PreviewTxnJournal,
+    target: &PreviewTxnTarget,
+    index: usize,
+) -> Result<(), String> {
+    let backup_relative = target
+        .backup_relative
+        .as_ref()
+        .ok_or_else(|| format!("missing backup for {}", target.relative))?;
+    let backup_name = artifact_member_name(backup_relative, &journal.staging_dir_relative)?;
+    let Some((parent, file)) = open_preview_parent(root, &target.relative)? else {
+        return Err(format!(
+            "target directory missing while restoring {}",
+            target.relative
+        ));
+    };
+    let mut backup = txn_dir.open_file(&backup_name)?;
+    let temp = format!(
+        ".rusty-preview-restore-{}-{index}.tmp",
+        journal.transaction_id
+    );
+    let result = (|| -> Result<(), String> {
+        let mut file_handle = parent.create_file(&temp)?;
+        copy_between(&mut backup, &mut file_handle, &target.relative)?;
+        drop(file_handle);
+        parent.rename(&temp, &file)?;
+        parent.sync()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = parent.unlink(&temp);
+    }
+    result
+}
+
+fn remove_target(root: &DirFd, target: &PreviewTxnTarget) -> Result<(), String> {
+    let Some((parent, file)) = open_preview_parent(root, &target.relative)? else {
+        return Ok(());
+    };
+    let Some(stat) = parent.stat(&file)? else {
+        return Ok(());
+    };
+    if stat.is_symlink || !stat.is_file {
+        return Err(format!(
+            "rollback target {} is not a regular file",
+            target.relative
+        ));
+    }
+    let state = file_state_from_parent(&parent, &file, &target.relative)?
+        .ok_or_else(|| format!("rollback target {} disappeared", target.relative))?;
+    if state.len != target.new_len || state.sha256 != target.new_sha256 {
+        return Err(format!(
+            "rollback target {} changed (preserved)",
+            target.relative
+        ));
+    }
+    parent.unlink(&file)?;
+    parent.sync()?;
+    Ok(())
+}
+
+fn remove_manifest_temp(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+) -> Result<(), String> {
+    let (Some(temp), Some(name)) = (&journal.manifest.temp, &validated.manifest_temp_name) else {
+        return Ok(());
+    };
+    let Some(previews) = root.open_dir_optional(PREVIEW_DIR)? else {
+        return Ok(());
+    };
+    let Some(stat) = previews.stat(name)? else {
+        return Ok(());
+    };
+    if stat.is_symlink || !stat.is_file {
+        return Err(format!(
+            "transaction manifest temporary {} is not a regular file",
+            temp.relative
+        ));
+    }
+    let state = file_state_from_parent(&previews, name, &temp.relative)?
+        .ok_or_else(|| format!("manifest temporary {} disappeared", temp.relative))?;
+    if state.len != temp.len || state.sha256 != temp.sha256 {
+        return Err(format!(
+            "transaction manifest temporary {} changed (preserved)",
+            temp.relative
+        ));
+    }
+    previews.unlink(name)?;
+    previews.sync()?;
+    Ok(())
+}
+
+fn remove_transaction_artifacts(
+    root: &DirFd,
+    _journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+    inspection: &ArtifactInspection,
+) -> Result<(), String> {
+    if let Some(dir) = &inspection.dir {
+        for (relative, artifact) in &validated.artifacts {
+            if !inspection.present.contains(relative) {
+                continue;
+            }
+            let name = artifact_member_name(relative, &validated.dir_name)?;
+            let state = file_state_from_parent(dir, &name, relative)?
+                .ok_or_else(|| format!("transaction artifact {relative} disappeared"))?;
+            if state.len != artifact.len || state.sha256 != artifact.sha256 {
+                return Err(format!(
+                    "transaction artifact {relative} changed (preserved)"
+                ));
+            }
+            dir.unlink(&name)?;
+        }
+        dir.sync()?;
+        let remaining = dir.entries()?;
+        if !remaining.is_empty() {
+            return Err(format!(
+                "transaction staging {} still contains unexpected entries: {}",
+                validated.dir_name,
+                remaining.join(", ")
+            ));
+        }
+        root.remove_dir(&validated.dir_name)?;
+        root.sync()?;
+    }
+    Ok(())
+}
+
+fn remove_created_dirs(root: &DirFd, journal: &PreviewTxnJournal) -> Result<(), String> {
+    for relative in journal.created_dirs.iter().rev() {
+        let mut parts: Vec<_> = relative.split('/').collect();
+        let Some(leaf) = parts.pop() else {
+            continue;
+        };
+        let dirs: Vec<String> = parts.into_iter().map(str::to_string).collect();
+        let parent = if dirs.is_empty() {
+            None
+        } else {
+            match open_dir_chain(root, &dirs)? {
+                Some(parent) => Some(parent),
+                None => continue,
+            }
+        };
+        let dir_for = |leaf: &str| -> Result<Option<DirFd>, String> {
+            match &parent {
+                Some(parent) => parent.open_dir_optional(leaf),
+                None => root.open_dir_optional(leaf),
+            }
+        };
+        let stat = match &parent {
+            Some(parent) => parent.stat(leaf)?,
+            None => root.stat(leaf)?,
+        };
+        let Some(stat) = stat else {
+            continue;
+        };
+        if stat.is_symlink || !stat.is_dir {
+            return Err(format!(
+                "journal-created directory {relative} is not a real directory"
+            ));
+        }
+        let dir = dir_for(leaf)?.ok_or_else(|| format!("missing created directory {relative}"))?;
+        if !dir.entries()?.is_empty() {
+            continue;
+        }
+        drop(dir);
+        match &parent {
+            Some(parent) => {
+                parent.remove_dir(leaf)?;
+                parent.sync()?;
+            }
+            None => {
+                root.remove_dir(leaf)?;
+                root.sync()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_journal(root: &DirFd) -> Result<(), String> {
+    root.unlink(PREVIEW_TXN_JOURNAL)?;
+    root.sync()?;
+    Ok(())
+}
+
+fn rollback_transaction_locked(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+    inspection: &ArtifactInspection,
+    actions: &[TargetRollbackAction],
+) -> Result<(), String> {
+    let txn_dir = inspection.dir.as_ref();
+    for (index, (target, action)) in journal.targets.iter().zip(actions).enumerate() {
+        match action {
+            TargetRollbackAction::Restore => {
+                let Some(txn_dir) = txn_dir else {
+                    return Err(format!(
+                        "transaction staging directory is missing before restoring {} (preserved)",
+                        target.relative
+                    ));
+                };
+                restore_target(root, txn_dir, journal, target, index)?;
+            }
+            TargetRollbackAction::Remove => {
+                remove_target(root, target)?;
+            }
+            TargetRollbackAction::AlreadyOld | TargetRollbackAction::AlreadyAbsent => {}
+            TargetRollbackAction::Committed => {
+                return Err("internal error: committed target in rollback".into());
+            }
+        }
+    }
+    for target in &journal.targets {
+        let state = preview_file_state(root, &target.relative)?;
+        match (&target.old, state) {
+            (Some(old), Some(state)) => {
+                if state.len != old.len || state.sha256 != old.sha256 {
+                    return Err(format!(
+                        "restored target {} failed verification (preserved)",
+                        target.relative
+                    ));
+                }
+            }
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(format!(
+                    "restored target {} is missing (preserved)",
+                    target.relative
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "newly installed target {} survived rollback (preserved)",
+                    target.relative
+                ));
+            }
+        }
+    }
+    if manifest_commit_state(root, journal)? != ManifestCommitState::Uncommitted {
+        return Err("manifest changed during rollback (preserved)".into());
+    }
+    remove_manifest_temp(root, journal, validated)?;
+    remove_transaction_artifacts(root, journal, validated, inspection)?;
+    remove_created_dirs(root, journal)?;
+    remove_journal(root)?;
+    Ok(())
+}
+
+fn finalize_committed_transaction_locked(
+    root: &DirFd,
+    journal: &PreviewTxnJournal,
+    validated: &ValidatedJournal,
+    inspection: &ArtifactInspection,
+) -> Result<(), String> {
+    if manifest_commit_state(root, journal)? != ManifestCommitState::Committed {
+        return Err("manifest no longer matches committed transaction (preserved)".into());
+    }
+    for removal in &journal.pending_removals {
+        let Some((parent, file)) = open_preview_parent(root, &removal.relative)? else {
+            continue;
+        };
+        let Some(stat) = parent.stat(&file)? else {
+            continue;
+        };
+        if stat.is_symlink || !stat.is_file {
+            return Err(format!(
+                "pending removal {} is not a regular file",
+                removal.relative
+            ));
+        }
+        let state = file_state_from_parent(&parent, &file, &removal.relative)?
+            .ok_or_else(|| format!("pending removal {} disappeared", removal.relative))?;
+        if state.len != removal.state.len || state.sha256 != removal.state.sha256 {
+            return Err(format!(
+                "pending removal {} changed (preserved)",
+                removal.relative
+            ));
+        }
+        parent.unlink(&file)?;
+        parent.sync()?;
+    }
+    remove_manifest_temp(root, journal, validated)?;
+    remove_transaction_artifacts(root, journal, validated, inspection)?;
+    if manifest_commit_state(root, journal)? != ManifestCommitState::Committed {
+        return Err("manifest no longer matches committed transaction (preserved)".into());
+    }
+    remove_journal(root)?;
+    Ok(())
+}
+
+/// Recover a journaled transaction for an authorized writer holding the
+/// content-root lock. The complete journal, artifact membership, manifest
+/// identity and all target states are preflighted before any mutation.
+fn recover_preview_transaction_locked(
+    root: &DirFd,
+    library: &ContentLibrary,
+) -> Result<bool, String> {
+    let Some(journal) = read_transaction_journal(root)? else {
+        let mut unexpected = Vec::new();
+        for name in root.entries()? {
+            if is_transaction_artifact_name(&name) {
+                unexpected.push(format!("unexpected preview transaction entry {name}"));
+            }
+        }
+        scan_preview_transaction_dirs(root, &mut unexpected)?;
+        if !unexpected.is_empty() {
+            return Err(format!("{} (preserved)", unexpected.join("; ")));
+        }
+        return Ok(false);
+    };
+    let validated = validate_journal_structure(&journal, library)?;
+    let commit_state = manifest_commit_state(root, &journal)?;
+    let inspection = inspect_transaction_artifacts(root, &journal, &validated)?;
+    inspect_manifest_temp(root, &journal, &validated)?;
+    inspect_created_dirs(root, &journal)?;
+    let committed = commit_state == ManifestCommitState::Committed;
+    preflight_pending_removals(root, &journal, committed)?;
+    let actions = preflight_targets(root, &journal, library, committed, &inspection)?;
+    if committed {
+        finalize_committed_transaction_locked(root, &journal, &validated, &inspection)?;
+    } else {
+        rollback_transaction_locked(root, &journal, &validated, &inspection, &actions)?;
+    }
+    Ok(true)
+}
+
 /// The exact path a record's generated preview would occupy, verified from
 /// its own kind/pack/name/fingerprint. Cleanup refuses anything else.
 fn owned_generated_path(item: &PreviewItem) -> Option<String> {
@@ -1292,14 +2774,15 @@ fn read_bounded_bytes(file: &mut std::fs::File, label: &str) -> Result<Vec<u8>, 
 }
 
 fn write_owned_file(dir: &DirFd, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut guard = OwnedTempFile::create(dir, name)?;
-    guard
-        .file
+    let mut file = dir.create_file(name)?;
+    let result = file
         .write_all(bytes)
-        .map_err(|error| format!("write {name:?}: {error}"))?;
-    guard.sync_all()?;
-    guard.keep();
-    Ok(())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("write {name:?}: {error}"));
+    if result.is_err() {
+        let _ = dir.unlink(name);
+    }
+    result
 }
 
 fn unique_transaction_id(root: &DirFd) -> Result<String, String> {
@@ -1368,7 +2851,7 @@ fn install_staged_target(
 ) -> Result<(), String> {
     let current = preview_file_state(root, &target.relative)?;
     match (&target.old, &current) {
-        (Some(old), Some(current)) if state_matches_old(old, current) => {}
+        (Some(old), Some(current)) if current.len == old.len && current.sha256 == old.sha256 => {}
         (None, None) => {}
         _ => {
             return Err(format!(
@@ -1384,21 +2867,19 @@ fn install_staged_target(
         ));
     };
     let mut staged = txn_dir.open_file(staged_name)?;
-    let temp = install_temp_name(transaction_id, index);
-    let mut guard = OwnedTempFile::create(&parent, &temp)?;
-    copy_between(&mut staged, &mut guard.file, &target.relative)?;
-    let copy = file_state_from_parent(&parent, &temp, &temp)?.ok_or("installation copy missing")?;
-    if copy.len != target.new_len || copy.sha256 != target.new_sha256 {
-        return Err("installation copy changed".into());
+    let temp = format!(".rusty-preview-install-{transaction_id}-{index}.tmp");
+    let result = (|| -> Result<(), String> {
+        let mut output = parent.create_file(&temp)?;
+        copy_between(&mut staged, &mut output, &target.relative)?;
+        drop(output);
+        parent.rename(&temp, &file)?;
+        parent.sync()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = parent.unlink(&temp);
     }
-    record_event(
-        root,
-        transaction_id,
-        WriterEvent::Install(index, (guard.dev, guard.ino)),
-    )?;
-    guard.rename_to(&parent, &file)?;
-    parent.sync()?;
-    Ok(())
+    result
 }
 
 fn abort_transaction(root: &DirFd, library: &ContentLibrary, message: String) -> ! {
@@ -1411,60 +2892,7 @@ fn abort_transaction(root: &DirFd, library: &ContentLibrary, message: String) ->
     std::process::exit(1);
 }
 
-#[cfg(test)]
-thread_local! {
-    static FAILURE: std::cell::Cell<Option<(&'static str,usize)>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn inject_failure(operation: &'static str, n: usize) {
-    FAILURE.set(Some((operation, n)));
-}
-
-#[cfg(test)]
-fn test_failpoint(operation: &str) -> Result<(), String> {
-    if let Some((name, n)) = FAILURE.get()
-        && name == operation
-    {
-        if n == 1 {
-            FAILURE.set(None);
-            return Err(format!("injected {operation}"));
-        }
-        FAILURE.set(Some((name, n - 1)));
-    }
-    Ok(())
-}
-
-#[cfg(all(feature = "test-gates", not(test)))]
-fn test_failpoint(operation: &str) -> Result<(), String> {
-    use std::sync::OnceLock;
-    static SPEC: OnceLock<String> = OnceLock::new();
-    let spec =
-        SPEC.get_or_init(|| std::env::var("RUSTY_PREVIEW_TEST_FAILPOINT").unwrap_or_default());
-    for entry in spec.split(',') {
-        let (name, n) = entry.split_once('@').unwrap_or((entry, "1"));
-        if name != operation {
-            continue;
-        }
-        static COUNTS: OnceLock<std::sync::Mutex<BTreeMap<String, usize>>> = OnceLock::new();
-        let mut counts = COUNTS.get_or_init(Default::default).lock().unwrap();
-        let count = counts.entry(name.into()).or_default();
-        *count += 1;
-        if n.parse::<usize>() == Ok(*count) {
-            return Err(format!(
-                "injected preview failpoint {operation} occurrence {count}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(feature = "test-gates", test)))]
-fn test_failpoint(_operation: &str) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(feature = "test-gates")]
+#[cfg(debug_assertions)]
 fn test_gate(stage: &str) {
     let Some(directory) = std::env::var_os("RUSTY_PREVIEW_TEST_GATE") else {
         return;
@@ -1489,25 +2917,8 @@ fn test_gate(stage: &str) {
     }
 }
 
-#[cfg(not(feature = "test-gates"))]
+#[cfg(not(debug_assertions))]
 fn test_gate(_stage: &str) {}
-
-enum TransactionFailure {
-    Rollback(String),
-    PublicationUncertain(String),
-}
-
-impl From<String> for TransactionFailure {
-    fn from(value: String) -> Self {
-        Self::Rollback(value)
-    }
-}
-
-impl From<&str> for TransactionFailure {
-    fn from(value: &str) -> Self {
-        Self::Rollback(value.to_string())
-    }
-}
 
 fn render_item_bytes(
     candidate: &PreviewCandidate,
@@ -1568,29 +2979,6 @@ fn render(
         }
     };
     let manifest_existed = old_manifest_state.is_some();
-    let old_manifest_bytes = match &old_manifest_state {
-        Some(state) => {
-            let bytes = match read_manifest_bytes_raw(root_fd) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
-                    eprintln!(
-                        "FAILED reading previous preview manifest bytes: manifest disappeared"
-                    );
-                    std::process::exit(1);
-                }
-                Err(error) => {
-                    eprintln!("FAILED reading previous preview manifest bytes: {error}");
-                    std::process::exit(1);
-                }
-            };
-            if bytes.len() as u64 != state.len || sha256_hex(&bytes) != state.sha256 {
-                eprintln!("FAILED reading previous preview manifest bytes: manifest changed");
-                std::process::exit(1);
-            }
-            Some(bytes)
-        }
-        None => None,
-    };
     if let Some(allowed) = exact_allowed {
         if let Err(error) = check_exact_manifest_files(
             &args.root,
@@ -1861,31 +3249,33 @@ fn render(
         }
     };
     let txn_dir_name = format!("{PREVIEW_TXN_DIR_PREFIX}{transaction_id}");
-    let transaction_nonce = random_transaction_nonce();
     let journal_result = (|| -> Result<PreviewTxnJournal, String> {
         let mut targets = Vec::new();
         let mut artifacts = Vec::new();
-        if let Some(old) = &old_manifest_state {
-            artifacts.push(PreviewTxnArtifact {
-                relative: old_manifest_artifact_relative(&txn_dir_name),
-                len: old.len,
-                sha256: old.sha256.clone(),
-            });
-        }
         for (index, prepared_item) in prepared.iter().enumerate() {
             let old_state = preview_file_state(root_fd, &prepared_item.relative)?;
-            let previous_record = all_previous_items
-                .iter()
-                .find(|item| {
-                    item.id == prepared_item.record.id && item.path == prepared_item.relative
-                })
-                .cloned();
-            if old_state.is_some() && previous_record.is_none() {
-                return Err(format!(
-                    "existing target {} has no previous manifest record",
-                    prepared_item.relative
-                ));
-            }
+            let previous_record = if old_state.is_some() {
+                let record = all_previous_items
+                    .iter()
+                    .find(|item| {
+                        item.id == prepared_item.record.id && item.path == prepared_item.relative
+                    })
+                    .or_else(|| {
+                        all_previous_items
+                            .iter()
+                            .find(|item| item.path == prepared_item.relative)
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "existing target {} has no previous manifest record",
+                            prepared_item.relative
+                        )
+                    })?;
+                Some(record)
+            } else {
+                None
+            };
             let new_len = prepared_item.bytes.len() as u64;
             let new_sha256 = sha256_hex(&prepared_item.bytes);
             let staged_relative = format!("{txn_dir_name}/new-{index}.ogg");
@@ -1965,8 +3355,6 @@ fn render(
         let journal = PreviewTxnJournal {
             version: PREVIEW_TXN_VERSION,
             transaction_id: transaction_id.clone(),
-            nonce: transaction_nonce,
-            phase: PreviewTxnPhase::Prepared,
             staging_dir_relative: txn_dir_name.clone(),
             manifest: PreviewTxnManifest {
                 old: old_manifest_state.clone(),
@@ -1996,26 +3384,17 @@ fn render(
         return;
     }
     test_gate("before-journal");
-    if let Err(error) = acquire_transaction_journal(root_fd, &journal) {
+    if let Err(error) = write_transaction_journal(root_fd, &journal) {
         eprintln!("FAILED writing preview transaction journal: {error}");
         std::process::exit(1);
     }
-    let transaction_result = (|| -> Result<(), TransactionFailure> {
+    let transaction_result = (|| -> Result<(), String> {
         for directory in &journal.created_dirs {
             ensure_relative_dir(root_fd, directory)?;
-        }
-        if root_fd.stat(&journal.staging_dir_relative)?.is_some() {
-            return Err("staging directory appeared (preserved)".into());
         }
         root_fd.mkdir(&journal.staging_dir_relative)?;
         root_fd.sync()?;
         let txn_dir = root_fd.open_dir(&journal.staging_dir_relative)?;
-        let meta = txn_dir.file.metadata().map_err(|e| e.to_string())?;
-        record_event(
-            root_fd,
-            &journal.transaction_id,
-            WriterEvent::Staging((meta.dev(), meta.ino())),
-        )?;
         for (index, prepared_item) in prepared.iter().enumerate() {
             let target = &journal.targets[index];
             let staged_name =
@@ -2024,11 +3403,11 @@ fn render(
             let state = file_state_from_parent(&txn_dir, &staged_name, &target.staged_relative)?
                 .ok_or_else(|| format!("staged artifact {} missing", target.staged_relative))?;
             if state.len != target.new_len || state.sha256 != target.new_sha256 {
+                let _ = txn_dir.unlink(&staged_name);
                 return Err(format!(
                     "staged artifact {} failed verification",
                     target.staged_relative
-                )
-                .into());
+                ));
             }
             if target.old.is_some() {
                 let backup_name = artifact_member_name(
@@ -2041,52 +3420,18 @@ fn render(
                 write_backup_file(root_fd, &txn_dir, target, &backup_name)?;
             }
         }
-        if let (Some(old), Some(bytes)) = (&journal.manifest.old, &old_manifest_bytes) {
-            let relative = old_manifest_artifact_relative(&journal.staging_dir_relative);
-            let name = artifact_member_name(&relative, &journal.staging_dir_relative)?;
-            write_owned_file(&txn_dir, &name, bytes)?;
-            let state = file_state_from_parent(&txn_dir, &name, &relative)?
-                .ok_or_else(|| "previous manifest snapshot missing".to_string())?;
-            if state.len != old.len || state.sha256 != old.sha256 {
-                return Err("previous manifest snapshot failed verification".into());
-            }
-        }
-        if should_save {
-            let temp = journal
-                .manifest
-                .temp
-                .as_ref()
-                .ok_or("missing manifest temporary")?;
+        if let Some(temp) = &journal.manifest.temp {
             let json = manifest_json.as_ref().ok_or("missing manifest bytes")?;
             let previews = root_fd
                 .open_dir(PREVIEW_DIR)
                 .map_err(|error| format!("FAILED writing manifest: {error}"))?;
             let temp_name = artifact_member_name(&temp.relative, PREVIEW_DIR)?;
-            let mut guard = OwnedTempFile::create(&previews, &temp_name)
-                .map_err(|e| format!("FAILED writing manifest: {e}"))?;
-            guard
-                .file
-                .write_all(json.as_bytes())
-                .map_err(|e| e.to_string())?;
-            guard.sync_all()?;
-            record_event(
-                root_fd,
-                &journal.transaction_id,
-                WriterEvent::Manifest((guard.dev, guard.ino)),
-            )?;
-            guard.keep();
-            previews
-                .sync()
+            write_owned_file(&previews, &temp_name, json.as_bytes())
                 .map_err(|error| format!("FAILED writing manifest: {error}"))?;
         }
-        // Stage membership is durable before installation begins.
-        test_failpoint("staging-sync")?;
-        txn_dir.sync()?;
-        update_transaction_journal_phase(root_fd, &journal, PreviewTxnPhase::Installing)?;
         for (index, target) in journal.targets.iter().enumerate() {
             let staged_name =
                 artifact_member_name(&target.staged_relative, &journal.staging_dir_relative)?;
-            test_failpoint("install-target")?;
             install_staged_target(
                 root_fd,
                 &txn_dir,
@@ -2140,72 +3485,41 @@ fn render(
                 }
             }
             if let Some(error) = validation_error {
-                return Err(format!("FAILED --set accepted {error}").into());
+                return Err(format!("FAILED --set accepted {error}"));
             }
         }
-        test_failpoint("before-publication")?;
-        update_transaction_journal_phase(root_fd, &journal, PreviewTxnPhase::PublicationUncertain)?;
         test_gate("before-manifest");
-        if !should_save {
-            return Err("cannot publish a transaction without a manifest".into());
+        if should_save {
+            let previews = root_fd
+                .open_dir(PREVIEW_DIR)
+                .map_err(|error| format!("FAILED writing manifest: {error}"))?;
+            let temp = journal
+                .manifest
+                .temp
+                .as_ref()
+                .ok_or("missing manifest temporary")?;
+            let temp_name = artifact_member_name(&temp.relative, PREVIEW_DIR)?;
+            let temp_state = file_state_from_parent(&previews, &temp_name, &temp.relative)
+                .map_err(|error| format!("FAILED writing manifest: {error}"))?
+                .ok_or_else(|| "FAILED writing manifest: temporary disappeared".to_string())?;
+            if temp_state.len != temp.len || temp_state.sha256 != temp.sha256 {
+                return Err("FAILED writing manifest: temporary changed".into());
+            }
+            previews
+                .rename(&temp_name, "manifest.json")
+                .map_err(|error| format!("FAILED writing manifest: {error}"))?;
+            previews
+                .sync()
+                .map_err(|error| format!("FAILED writing manifest: {error}"))?;
         }
-        let previews = root_fd
-            .open_dir(PREVIEW_DIR)
-            .map_err(|error| format!("FAILED writing manifest: {error}"))?;
-        let temp = journal
-            .manifest
-            .temp
-            .as_ref()
-            .ok_or("missing manifest temporary")?;
-        let temp_name = artifact_member_name(&temp.relative, PREVIEW_DIR)?;
-        let temp_state = file_state_from_parent(&previews, &temp_name, &temp.relative)
-            .map_err(|error| format!("FAILED writing manifest: {error}"))?
-            .ok_or_else(|| "FAILED writing manifest: temporary disappeared".to_string())?;
-        if temp_state.len != temp.len || temp_state.sha256 != temp.sha256 {
-            return Err("FAILED writing manifest: temporary changed".into());
-        }
-        let mut prepared_journal = journal.clone();
-        let proof = verify_transaction_trust(root_fd, &mut prepared_journal)?;
-        check_manifest_temp(&previews, &temp_name, temp, &proof)?;
-        test_failpoint("manifest-rename")?;
-        previews
-            .rename(&temp_name, "manifest.json")
-            .map_err(|error| {
-                TransactionFailure::Rollback(format!("FAILED writing manifest: {error}"))
-            })?;
-        if let Err(error) = test_failpoint("manifest-sync") {
-            return Err(TransactionFailure::PublicationUncertain(format!(
-                "FAILED synchronising published manifest: {error}"
-            )));
-        }
-        previews.sync().map_err(|error| {
-            TransactionFailure::PublicationUncertain(format!(
-                "FAILED synchronising published manifest: {error}"
-            ))
-        })?;
         Ok(())
     })();
-    match transaction_result {
-        Ok(()) => {}
-        Err(TransactionFailure::Rollback(error)) => abort_transaction(
+    if let Err(error) = transaction_result {
+        abort_transaction(
             root_fd,
             library,
             format!("FAILED preview transaction: {error}"),
-        ),
-        Err(TransactionFailure::PublicationUncertain(error)) => {
-            eprintln!(
-                "FAILED preview publication durability uncertain (evidence preserved): {error}"
-            );
-            print_render_summary(&args.root, &counts, &failed_ids);
-            std::process::exit(1);
-        }
-    }
-    if let Err(error) =
-        update_transaction_journal_phase(root_fd, &journal, PreviewTxnPhase::DurablyCommitted)
-    {
-        eprintln!("FAILED finalizing preview publication (evidence preserved): {error}");
-        print_render_summary(&args.root, &counts, &failed_ids);
-        std::process::exit(1);
+        );
     }
     match recover_preview_transaction_locked(root_fd, library) {
         Ok(true) => {}
@@ -2283,5 +3597,620 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / 1.0e6)
     } else {
         format!("{:.0} KB", bytes as f64 / 1.0e3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn transaction_root(label: &str) -> (PathBuf, DirFd, ContentLibrary) {
+        let root = std::env::temp_dir().join(format!(
+            "rusty-preview-transaction-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(PREVIEW_DIR).join("ganjo")).unwrap();
+        std::fs::create_dir_all(root.join(PREVIEW_DIR).join("other")).unwrap();
+        let library = ContentLibrary {
+            root: root.clone(),
+            packs: vec![
+                daw_core::content::InstalledPack {
+                    dir: root.join("ganjo"),
+                    manifest: daw_core::content::PackManifest {
+                        id: "ganjo".into(),
+                        name: "Ganjo".into(),
+                        instruments: vec![
+                            daw_core::content::InstrumentDef {
+                                name: "ganjo".into(),
+                                sfz: "ganjo.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                            daw_core::content::InstrumentDef {
+                                name: "ganjo-extra".into(),
+                                sfz: "ganjo-extra.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+                daw_core::content::InstalledPack {
+                    dir: root.join("other"),
+                    manifest: daw_core::content::PackManifest {
+                        id: "other".into(),
+                        name: "Other".into(),
+                        instruments: vec![daw_core::content::InstrumentDef {
+                            name: "other".into(),
+                            sfz: "other.sfz".into(),
+                            family: "Keys".into(),
+                            preview_role: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+            ],
+            errors: Vec::new(),
+        };
+        let dir = DirFd::open_path(&root).unwrap();
+        (root, dir, library)
+    }
+
+    fn record(
+        pack: &str,
+        pack_name: &str,
+        sfz: &str,
+        instrument: &str,
+        digit: char,
+    ) -> PreviewItem {
+        let name = format!("{pack_name} · {instrument}");
+        let fingerprint = std::iter::repeat_n(digit, 64).collect::<String>();
+        PreviewItem {
+            id: instrument_id(pack, sfz),
+            name,
+            kind: "instrument".into(),
+            pack: pack.into(),
+            source: sfz.into(),
+            fingerprint,
+            path: daw_core::preview::preview_rel_path(
+                "instrument",
+                pack,
+                &format!("{pack_name} · {instrument}"),
+                &std::iter::repeat_n(digit, 64).collect::<String>(),
+            ),
+            duration_s: 4.8,
+            silent: false,
+            ..Default::default()
+        }
+    }
+
+    fn write_preview(root: &Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        dir: DirFd,
+        library: ContentLibrary,
+        journal: PreviewTxnJournal,
+        rec_a: PreviewItem,
+        rec_b: PreviewItem,
+        rec_c: PreviewItem,
+        old_a: Vec<u8>,
+        new_a: Vec<u8>,
+        old_b: Vec<u8>,
+        new_b: Vec<u8>,
+        new_c: Vec<u8>,
+    }
+
+    fn rollback_fixture(label: &str) -> Fixture {
+        let (root, dir, library) = transaction_root(label);
+        let manifest_bytes = b"old manifest bytes";
+        std::fs::write(root.join(PREVIEW_DIR).join("manifest.json"), manifest_bytes).unwrap();
+        let mut rec_a = record("ganjo", "Ganjo", "ganjo.sfz", "ganjo", 'a');
+        let mut rec_b = record("other", "Other", "other.sfz", "other", 'b');
+        let mut rec_c = record("ganjo", "Ganjo", "ganjo-extra.sfz", "ganjo-extra", 'c');
+        let old_a = b"old preview A bytes".to_vec();
+        let new_a = b"new preview A bytes".to_vec();
+        let old_b = b"old preview B bytes".to_vec();
+        let new_b = b"new preview B bytes".to_vec();
+        let new_c = b"new preview C bytes".to_vec();
+        rec_a.bytes = new_a.len() as u64;
+        rec_b.bytes = new_b.len() as u64;
+        rec_c.bytes = new_c.len() as u64;
+        write_preview(&root, &rec_a.path, &old_a);
+        write_preview(&root, &rec_b.path, &old_b);
+        let state_a = preview_file_state(&dir, &rec_a.path).unwrap().unwrap();
+        let state_b = preview_file_state(&dir, &rec_b.path).unwrap().unwrap();
+        write_preview(&root, &rec_a.path, &new_a);
+        write_preview(&root, &rec_b.path, &new_b);
+        write_preview(&root, &rec_c.path, &new_c);
+        let old_manifest = manifest_file_state(&dir).unwrap().unwrap();
+        let txid = "fixture".to_string();
+        let dir_name = format!("{PREVIEW_TXN_DIR_PREFIX}{txid}");
+        std::fs::create_dir_all(root.join(&dir_name)).unwrap();
+        std::fs::write(root.join(&dir_name).join("new-0.ogg"), &new_a).unwrap();
+        std::fs::write(root.join(&dir_name).join("backup-0.ogg"), &old_a).unwrap();
+        std::fs::write(root.join(&dir_name).join("new-1.ogg"), &new_b).unwrap();
+        std::fs::write(root.join(&dir_name).join("backup-1.ogg"), &old_b).unwrap();
+        std::fs::write(root.join(&dir_name).join("new-2.ogg"), &new_c).unwrap();
+        let new_manifest_digest = sha256_hex(b"new manifest bytes");
+        let target = |record: &PreviewItem,
+                      previous_record: Option<&PreviewItem>,
+                      old: Option<&PreviewTxnFileState>,
+                      new_bytes: &[u8],
+                      index: usize| PreviewTxnTarget {
+            relative: record.path.clone(),
+            record: record.clone(),
+            previous_record: previous_record.cloned(),
+            old: old.cloned(),
+            new_len: new_bytes.len() as u64,
+            new_sha256: sha256_hex(new_bytes),
+            staged_relative: format!("{dir_name}/new-{index}.ogg"),
+            backup_relative: old.map(|_| format!("{dir_name}/backup-{index}.ogg")),
+        };
+        let artifacts = vec![
+            PreviewTxnArtifact {
+                relative: format!("{dir_name}/new-0.ogg"),
+                len: new_a.len() as u64,
+                sha256: sha256_hex(&new_a),
+            },
+            PreviewTxnArtifact {
+                relative: format!("{dir_name}/backup-0.ogg"),
+                len: old_a.len() as u64,
+                sha256: sha256_hex(&old_a),
+            },
+            PreviewTxnArtifact {
+                relative: format!("{dir_name}/new-1.ogg"),
+                len: new_b.len() as u64,
+                sha256: sha256_hex(&new_b),
+            },
+            PreviewTxnArtifact {
+                relative: format!("{dir_name}/backup-1.ogg"),
+                len: old_b.len() as u64,
+                sha256: sha256_hex(&old_b),
+            },
+            PreviewTxnArtifact {
+                relative: format!("{dir_name}/new-2.ogg"),
+                len: new_c.len() as u64,
+                sha256: sha256_hex(&new_c),
+            },
+        ];
+        let journal = PreviewTxnJournal {
+            version: PREVIEW_TXN_VERSION,
+            transaction_id: txid.clone(),
+            staging_dir_relative: dir_name.clone(),
+            manifest: PreviewTxnManifest {
+                old: Some(old_manifest),
+                new_digest: Some(new_manifest_digest.clone()),
+                temp: Some(PreviewTxnArtifact {
+                    relative: format!("{PREVIEW_DIR}/.rusty-preview-manifest-{txid}.tmp"),
+                    len: 18,
+                    sha256: new_manifest_digest,
+                }),
+            },
+            targets: vec![
+                target(&rec_a, Some(&rec_a), Some(&state_a), &new_a, 0),
+                target(&rec_b, Some(&rec_b), Some(&state_b), &new_b, 1),
+                target(&rec_c, None, None, &new_c, 2),
+            ],
+            artifacts,
+            created_dirs: Vec::new(),
+            pending_removals: Vec::new(),
+        };
+        Fixture {
+            root,
+            dir,
+            library,
+            journal,
+            rec_a,
+            rec_b,
+            rec_c,
+            old_a,
+            new_a,
+            old_b,
+            new_b,
+            new_c,
+        }
+    }
+
+    #[test]
+    fn failed_rollback_retains_evidence_and_restarts_idempotently() {
+        let fixture = rollback_fixture("restartable-rollback");
+        write_transaction_journal(&fixture.dir, &fixture.journal).unwrap();
+        let other_parent = fixture.root.join(PREVIEW_DIR).join("other");
+        std::fs::set_permissions(&other_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = recover_preview_transaction_locked(&fixture.dir, &fixture.library);
+        std::fs::set_permissions(&other_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            failed.is_err(),
+            "failed restoration must leave a retryable journal"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_a.path)).unwrap(),
+            fixture.old_a,
+            "first replacement was restored before the failure"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_b.path)).unwrap(),
+            fixture.new_b,
+            "second replacement still needs restoration"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_c.path)).unwrap(),
+            fixture.new_c,
+            "new file still awaits rollback removal"
+        );
+        let txn = fixture.root.join(&fixture.journal.staging_dir_relative);
+        assert!(txn.join("backup-0.ogg").is_file());
+        assert!(txn.join("backup-1.ogg").is_file());
+        assert!(fixture.root.join(PREVIEW_TXN_JOURNAL).is_file());
+        assert!(
+            recover_preview_transaction_locked(&fixture.dir, &fixture.library).unwrap(),
+            "retry recovers the unfinished rollback"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_a.path)).unwrap(),
+            fixture.old_a
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_b.path)).unwrap(),
+            fixture.old_b
+        );
+        assert!(
+            !fixture.root.join(&fixture.rec_c.path).exists(),
+            "new file is removed after retry"
+        );
+        assert!(!txn.exists());
+        assert!(!fixture.root.join(PREVIEW_TXN_JOURNAL).exists());
+        assert_eq!(
+            std::fs::read(fixture.root.join(PREVIEW_DIR).join("manifest.json")).unwrap(),
+            b"old manifest bytes"
+        );
+        assert!(
+            !recover_preview_transaction_locked(&fixture.dir, &fixture.library).unwrap(),
+            "repeated recovery is harmless"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn rollback_preflight_rejects_changed_target_before_mutating_any_file() {
+        let fixture = rollback_fixture("changed-target");
+        write_transaction_journal(&fixture.dir, &fixture.journal).unwrap();
+        std::fs::write(
+            fixture.root.join(&fixture.rec_b.path),
+            b"changed target bytes",
+        )
+        .unwrap();
+        let error = recover_preview_transaction_locked(&fixture.dir, &fixture.library).unwrap_err();
+        assert!(error.contains("neither previous nor installed"), "{error}");
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_a.path)).unwrap(),
+            fixture.new_a,
+            "a later forged entry must prevent earlier target mutations"
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_b.path)).unwrap(),
+            b"changed target bytes"
+        );
+        assert!(fixture.root.join(PREVIEW_TXN_JOURNAL).is_file());
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn rollback_preflight_rejects_foreign_artifacts_and_unvalidated_records() {
+        let fixture = rollback_fixture("foreign-artifact");
+        write_transaction_journal(&fixture.dir, &fixture.journal).unwrap();
+        let foreign = fixture
+            .root
+            .join(&fixture.journal.staging_dir_relative)
+            .join("foreign-backup");
+        std::fs::write(&foreign, b"foreign sentinel").unwrap();
+        let error = recover_preview_transaction_locked(&fixture.dir, &fixture.library).unwrap_err();
+        assert!(error.contains("unexpected entry"), "{error}");
+        assert_eq!(
+            std::fs::read(fixture.root.join(&fixture.rec_a.path)).unwrap(),
+            fixture.new_a
+        );
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign sentinel");
+        assert!(fixture.root.join(PREVIEW_TXN_JOURNAL).is_file());
+        let _ = std::fs::remove_dir_all(&fixture.root);
+
+        let mut forged = rollback_fixture("forged-record");
+        forged.journal.targets[1].previous_record =
+            Some(record("ganjo", "Ganjo", "ganjo.sfz", "ganjo", 'c'));
+        write_transaction_journal(&forged.dir, &forged.journal).unwrap();
+        let error = recover_preview_transaction_locked(&forged.dir, &forged.library).unwrap_err();
+        assert!(
+            error.contains("previous record is not independently valid"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(forged.root.join(&forged.rec_a.path)).unwrap(),
+            forged.new_a
+        );
+        assert!(forged.root.join(PREVIEW_TXN_JOURNAL).is_file());
+        let _ = std::fs::remove_dir_all(&forged.root);
+    }
+
+    #[test]
+    fn rollback_preflight_refuses_redirected_parent_and_preserves_external_file() {
+        let fixture = rollback_fixture("redirected-parent");
+        write_transaction_journal(&fixture.dir, &fixture.journal).unwrap();
+        let pack_parent = fixture.root.join(PREVIEW_DIR).join("ganjo");
+        std::fs::remove_dir_all(&pack_parent).unwrap();
+        let external = fixture.root.join("external-ganjo");
+        std::fs::create_dir_all(&external).unwrap();
+        let file_name = Path::new(&fixture.rec_a.path)
+            .file_name()
+            .unwrap()
+            .to_owned();
+        let sentinel = external.join(&file_name);
+        std::fs::write(&sentinel, &fixture.new_a).unwrap();
+        std::os::unix::fs::symlink(&external, &pack_parent).unwrap();
+        let error = recover_preview_transaction_locked(&fixture.dir, &fixture.library).unwrap_err();
+        assert!(
+            error.contains("without following links") || error.contains("not a real directory"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), fixture.new_a);
+        assert!(fixture.root.join(PREVIEW_TXN_JOURNAL).is_file());
+        std::fs::remove_file(&pack_parent).unwrap();
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    fn equal_digest_fixture(
+        label: &str,
+    ) -> (
+        PathBuf,
+        DirFd,
+        ContentLibrary,
+        PreviewItem,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let (root, dir, library) = transaction_root(label);
+        let mut rec = record("ganjo", "Ganjo", "ganjo.sfz", "ganjo", 'd');
+        let new_bytes = b"new bytes for equal manifest".to_vec();
+        rec.bytes = new_bytes.len() as u64;
+        write_preview(&root, &rec.path, &new_bytes);
+        let manifest = PreviewManifest {
+            format: 1,
+            renderer: RENDERER_VERSION.into(),
+            phrase: PHRASE_VERSION.into(),
+            codec: CODEC_ID.into(),
+            items: vec![rec.clone()],
+        };
+        let manifest_bytes = manifest.serialized().unwrap().into_bytes();
+        std::fs::write(
+            root.join(PREVIEW_DIR).join("manifest.json"),
+            &manifest_bytes,
+        )
+        .unwrap();
+        let old_manifest = manifest_file_state(&dir).unwrap().unwrap();
+        let digest = sha256_hex(&manifest_bytes);
+        let txid = "equal-digest".to_string();
+        let dir_name = format!("{PREVIEW_TXN_DIR_PREFIX}{txid}");
+        std::fs::create_dir_all(root.join(&dir_name)).unwrap();
+        std::fs::write(root.join(&dir_name).join("new-0.ogg"), &new_bytes).unwrap();
+        let journal = PreviewTxnJournal {
+            version: PREVIEW_TXN_VERSION,
+            transaction_id: txid.clone(),
+            staging_dir_relative: dir_name.clone(),
+            manifest: PreviewTxnManifest {
+                old: Some(old_manifest),
+                new_digest: Some(digest.clone()),
+                temp: Some(PreviewTxnArtifact {
+                    relative: format!("{PREVIEW_DIR}/.rusty-preview-manifest-{txid}.tmp"),
+                    len: manifest_bytes.len() as u64,
+                    sha256: digest,
+                }),
+            },
+            targets: vec![PreviewTxnTarget {
+                relative: rec.path.clone(),
+                record: rec.clone(),
+                previous_record: None,
+                old: None,
+                new_len: new_bytes.len() as u64,
+                new_sha256: sha256_hex(&new_bytes),
+                staged_relative: format!("{dir_name}/new-0.ogg"),
+                backup_relative: None,
+            }],
+            artifacts: vec![PreviewTxnArtifact {
+                relative: format!("{dir_name}/new-0.ogg"),
+                len: new_bytes.len() as u64,
+                sha256: sha256_hex(&new_bytes),
+            }],
+            created_dirs: Vec::new(),
+            pending_removals: Vec::new(),
+        };
+        write_transaction_journal(&dir, &journal).unwrap();
+        (root, dir, library, rec, new_bytes, manifest_bytes)
+    }
+
+    #[test]
+    fn equal_manifest_bytes_use_replacement_identity_to_classify_commit() {
+        let (root, dir, library, rec, _new_bytes, manifest_bytes) =
+            equal_digest_fixture("equal-uncommitted");
+        assert!(recover_preview_transaction_locked(&dir, &library).unwrap());
+        assert!(
+            !root.join(&rec.path).exists(),
+            "old manifest inode with equal bytes is uncommitted"
+        );
+        assert_eq!(
+            std::fs::read(root.join(PREVIEW_DIR).join("manifest.json")).unwrap(),
+            manifest_bytes
+        );
+        assert!(!root.join(PREVIEW_TXN_JOURNAL).exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (root, dir, library, rec, new_bytes, manifest_bytes) =
+            equal_digest_fixture("equal-committed");
+        let temp = root.join(PREVIEW_DIR).join("manifest.replacement.tmp");
+        std::fs::write(&temp, &manifest_bytes).unwrap();
+        std::fs::rename(&temp, root.join(PREVIEW_DIR).join("manifest.json")).unwrap();
+        assert!(recover_preview_transaction_locked(&dir, &library).unwrap());
+        assert_eq!(
+            std::fs::read(root.join(&rec.path)).unwrap(),
+            new_bytes,
+            "replaced manifest inode with equal bytes is committed"
+        );
+        assert!(!root.join(PREVIEW_TXN_JOURNAL).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_journal_acquisition_preserves_foreign_journal_and_artifacts() {
+        let (root, dir, _library) = transaction_root("journal-acquisition");
+        let foreign_journal = b"foreign existing journal";
+        std::fs::write(root.join(PREVIEW_TXN_JOURNAL), foreign_journal).unwrap();
+        let foreign_dir = root.join(".rusty-preview-txn-existing");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        std::fs::write(foreign_dir.join("sentinel"), b"preserve").unwrap();
+        let journal = PreviewTxnJournal {
+            version: PREVIEW_TXN_VERSION,
+            transaction_id: "attempt".into(),
+            staging_dir_relative: ".rusty-preview-txn-attempt".into(),
+            manifest: PreviewTxnManifest {
+                old: None,
+                new_digest: None,
+                temp: None,
+            },
+            targets: Vec::new(),
+            artifacts: Vec::new(),
+            created_dirs: Vec::new(),
+            pending_removals: Vec::new(),
+        };
+        assert!(write_transaction_journal(&dir, &journal).is_err());
+        assert_eq!(
+            std::fs::read(root.join(PREVIEW_TXN_JOURNAL)).unwrap(),
+            foreign_journal
+        );
+        assert_eq!(
+            std::fs::read(foreign_dir.join("sentinel")).unwrap(),
+            b"preserve"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn committed_cleanup_retries_after_permission_failure_and_refuses_retained_paths() {
+        let (root, dir, library) = transaction_root("committed-retry");
+        let rec = record("ganjo", "Ganjo", "ganjo.sfz", "ganjo", 'e');
+        let old_bytes = b"previous preview to clean".to_vec();
+        write_preview(&root, &rec.path, &old_bytes);
+        let old_state = preview_file_state(&dir, &rec.path).unwrap().unwrap();
+        let manifest = PreviewManifest::default();
+        let manifest_bytes = manifest.serialized().unwrap();
+        std::fs::write(
+            root.join(PREVIEW_DIR).join("manifest.json"),
+            manifest_bytes.as_bytes(),
+        )
+        .unwrap();
+        let digest = sha256_hex(manifest_bytes.as_bytes());
+        let txid = "committed-retry".to_string();
+        let dir_name = format!("{PREVIEW_TXN_DIR_PREFIX}{txid}");
+        let journal = PreviewTxnJournal {
+            version: PREVIEW_TXN_VERSION,
+            transaction_id: txid.clone(),
+            staging_dir_relative: dir_name,
+            manifest: PreviewTxnManifest {
+                old: None,
+                new_digest: Some(digest.clone()),
+                temp: Some(PreviewTxnArtifact {
+                    relative: format!("{PREVIEW_DIR}/.rusty-preview-manifest-{txid}.tmp"),
+                    len: manifest_bytes.len() as u64,
+                    sha256: digest,
+                }),
+            },
+            targets: Vec::new(),
+            artifacts: Vec::new(),
+            created_dirs: Vec::new(),
+            pending_removals: vec![PreviewTxnPendingRemoval {
+                relative: rec.path.clone(),
+                records: vec![rec.clone()],
+                state: old_state,
+            }],
+        };
+        write_transaction_journal(&dir, &journal).unwrap();
+        let parent = root.join(PREVIEW_DIR).join("ganjo");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = recover_preview_transaction_locked(&dir, &library);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err(), "failed cleanup keeps the journal");
+        assert!(root.join(&rec.path).is_file());
+        assert!(root.join(PREVIEW_TXN_JOURNAL).is_file());
+        assert!(recover_preview_transaction_locked(&dir, &library).unwrap());
+        assert!(!root.join(&rec.path).exists());
+        assert!(!root.join(PREVIEW_TXN_JOURNAL).exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A retained manifest reference must never be treated as removable.
+        let (root, dir, library) = transaction_root("retained-removal");
+        let mut rec = record("ganjo", "Ganjo", "ganjo.sfz", "ganjo", 'f');
+        let bytes = b"still retained preview".to_vec();
+        write_preview(&root, &rec.path, &bytes);
+        let state = preview_file_state(&dir, &rec.path).unwrap().unwrap();
+        rec.bytes = bytes.len() as u64;
+        let manifest = PreviewManifest {
+            items: vec![rec.clone()],
+            ..Default::default()
+        };
+        let manifest_bytes = manifest.serialized().unwrap();
+        std::fs::write(
+            root.join(PREVIEW_DIR).join("manifest.json"),
+            manifest_bytes.as_bytes(),
+        )
+        .unwrap();
+        let digest = sha256_hex(manifest_bytes.as_bytes());
+        let txid = "retained-removal".to_string();
+        let journal = PreviewTxnJournal {
+            version: PREVIEW_TXN_VERSION,
+            transaction_id: txid.clone(),
+            staging_dir_relative: format!("{PREVIEW_TXN_DIR_PREFIX}{txid}"),
+            manifest: PreviewTxnManifest {
+                old: None,
+                new_digest: Some(digest.clone()),
+                temp: Some(PreviewTxnArtifact {
+                    relative: format!("{PREVIEW_DIR}/.rusty-preview-manifest-{txid}.tmp"),
+                    len: manifest_bytes.len() as u64,
+                    sha256: digest,
+                }),
+            },
+            targets: Vec::new(),
+            artifacts: Vec::new(),
+            created_dirs: Vec::new(),
+            pending_removals: vec![PreviewTxnPendingRemoval {
+                relative: rec.path.clone(),
+                records: vec![rec.clone()],
+                state,
+            }],
+        };
+        write_transaction_journal(&dir, &journal).unwrap();
+        let error = recover_preview_transaction_locked(&dir, &library).unwrap_err();
+        assert!(error.contains("retained manifest path"), "{error}");
+        assert_eq!(std::fs::read(root.join(&rec.path)).unwrap(), bytes);
+        assert!(root.join(PREVIEW_TXN_JOURNAL).is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -23,9 +23,9 @@ const MAX_SFZ_TOKENS: usize = 262_144;
 /// on the audio thread at note-on, and indexes each zone under up to 128 keys.
 const MAX_SFZ_REGIONS: usize = 10_240;
 const MAX_SFZ_RETAINED_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
-const MAX_SFZ_DIAGNOSTIC_SAMPLE_BYTES: usize = 160;
-const MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
+/// Messages about zones that can never play. The rest are only counted.
+const MAX_SFZ_ZONE_MESSAGES: usize = 1_000;
+const MAX_SFZ_MESSAGE_SAMPLE_BYTES: usize = 160;
 const MAX_SFZ_WORK_UNITS: usize = 64 * 1024 * 1024;
 
 struct ExpansionBudget {
@@ -36,7 +36,7 @@ struct ExpansionBudget {
     tokens: usize,
     regions: usize,
     retained_sample_bytes: usize,
-    retained_diagnostic_bytes: usize,
+    unnamed_zones: usize,
     work: usize,
 }
 
@@ -55,7 +55,7 @@ impl ExpansionBudget {
             tokens: 0,
             regions: 0,
             retained_sample_bytes: 0,
-            retained_diagnostic_bytes: 0,
+            unnamed_zones: 0,
             work: 0,
         })
     }
@@ -714,11 +714,12 @@ pub fn parse_note(value: &str) -> Option<u8> {
         .filter(|n| *n <= 127)
 }
 
-fn bounded_diagnostic_sample(default_path: &str, sample: &str) -> String {
+/// The start of a sample path, short enough to keep in a message.
+fn shortened_sample(default_path: &str, sample: &str) -> String {
     let mut prefix = String::new();
     let mut truncated = false;
     for ch in default_path.chars().chain(sample.chars()) {
-        if prefix.len() + ch.len_utf8() > MAX_SFZ_DIAGNOSTIC_SAMPLE_BYTES {
+        if prefix.len() + ch.len_utf8() > MAX_SFZ_MESSAGE_SAMPLE_BYTES {
             truncated = true;
             break;
         }
@@ -748,11 +749,6 @@ fn finish_region(
             "SFZ region count exceeds {MAX_SFZ_REGIONS} limit"
         )));
     }
-    // Charge every attempted region, including invalid/unsupported ones, so
-    // malformed repeated regions cannot bypass the region, work and memory
-    // budgets.
-    budget.regions += 1;
-    budget.charge_work(default_path.len())?;
     let mut r = SfzRegion::default();
     let mut key_set = false;
     let mut center_set = false;
@@ -778,32 +774,26 @@ fn finish_region(
             "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
         )));
     }
-    // Charge joined-path work and the retained sample budget before allocating
-    // or retaining either a joined path or an invalid-region diagnostic.
-    budget.charge_work(joined_len)?;
-    budget.retained_sample_bytes += joined_len;
     // A reversed range can never match a key or velocity, so the region would
-    // silently never play. Validate it before joining the full path and store
-    // only a bounded, independently budgeted diagnostic.
+    // silently never play. Drop it and say so instead. The rest still plays,
+    // so past the limit only the number of such zones is kept.
     if r.lokey > r.hikey || r.lovel > r.hivel {
-        if MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES
-            > MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES.saturating_sub(budget.retained_diagnostic_bytes)
-        {
-            return Err(SfzError(format!(
-                "SFZ retained diagnostic bytes exceed {MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES} byte limit"
-            )));
+        if inst.approximations.len() >= MAX_SFZ_ZONE_MESSAGES {
+            budget.unnamed_zones += 1;
+            return Ok(());
         }
-        budget.charge_work(MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES)?;
-        budget.retained_diagnostic_bytes += MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES;
-        let sample = bounded_diagnostic_sample(default_path, &r.sample);
-        let diagnostic = format!(
+        inst.approximations.push(format!(
             "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
-            sample, r.lokey, r.hikey, r.lovel, r.hivel
-        );
-        debug_assert!(diagnostic.len() <= MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES);
-        inst.approximations.push(diagnostic);
+            shortened_sample(default_path, &r.sample),
+            r.lokey,
+            r.hikey,
+            r.lovel,
+            r.hivel
+        ));
         return Ok(());
     }
+    budget.regions += 1;
+    budget.retained_sample_bytes += joined_len;
     let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
     r.sample = joined;
     inst.regions.push(r);
@@ -927,6 +917,12 @@ fn parse_expanded(
         if !is_supported_opcode(&name) && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
+    }
+    if budget.unnamed_zones > 0 {
+        inst.approximations.push(format!(
+            "{} more zones with an invalid range skipped",
+            budget.unnamed_zones
+        ));
     }
     Ok(inst)
 }
@@ -1221,46 +1217,28 @@ mod tests {
     }
 
     #[test]
-    fn invalid_region_diagnostics_have_independent_bounds() {
-        let huge_sample = format!("{}.wav", "p".repeat(1024 * 1024));
-        let text = format!("<region> sample={huge_sample} key=60 hikey=59\n");
+    fn impossible_zones_cost_little_and_never_refuse_the_instrument() {
+        let huge = "p".repeat(1024 * 1024);
+        let text = format!("<control> default_path={huge}\n")
+            + &"<region> sample=a.wav key=60 hikey=59\n".repeat(8)
+            + "<control> default_path=\n<region> sample=good.wav key=60\n";
         let inst = parse_sfz(&text, &mut |_| None).unwrap();
-        assert!(inst.regions.is_empty());
-        assert_eq!(inst.approximations.len(), 1);
-        assert!(
-            inst.approximations[0].len() < 512,
-            "diagnostic path must be bounded: {}",
-            inst.approximations[0].len()
-        );
+        assert_eq!(inst.regions.len(), 1);
+        assert_eq!(inst.approximations.len(), 8);
+        assert!(inst.approximations.iter().all(|note| note.len() < 512));
         assert!(inst.approximations[0].contains('…'));
 
-        let default_path = "p".repeat(1024 * 1024);
-        let mut reversed = format!("<control> default_path={default_path}\n");
-        for _ in 0..8 {
-            reversed.push_str("<region> sample=a.wav key=60 hikey=59\n");
-        }
-        assert!(reversed.len() < 2 * 1024 * 1024);
-        let error = parse_sfz(&reversed, &mut |_| None).unwrap_err();
-        assert!(
-            error.to_string().contains("retained sample paths"),
-            "{error}"
+        // More of them than an instrument may have zones, then one that plays.
+        let text = "<region> sample=a.wav lovel=100 hivel=1\n".repeat(MAX_SFZ_REGIONS)
+            + &"<region> sample=*noise\n".repeat(MAX_SFZ_REGIONS)
+            + "<region> sample=good.wav\n";
+        let inst = parse_sfz(&text, &mut |_| None).unwrap();
+        assert_eq!(inst.regions.len(), 1);
+        assert_eq!(inst.approximations.len(), MAX_SFZ_ZONE_MESSAGES + 1);
+        assert_eq!(
+            inst.approximations.last().unwrap(),
+            "9240 more zones with an invalid range skipped"
         );
-
-        let repeated = format!("<region> sample={} key=60 hikey=59\n", "x".repeat(160))
-            .repeat(MAX_SFZ_REGIONS);
-        let error = parse_sfz(&repeated, &mut |_| None).unwrap_err();
-        assert!(
-            error.to_string().contains("retained diagnostic bytes"),
-            "{error}"
-        );
-
-        let mut attempted = "<region> sample=*noise\n".repeat(MAX_SFZ_REGIONS - 1);
-        attempted.push_str("<region> sample=a.wav lovel=100 hivel=1\n");
-        let inst = parse_sfz(&attempted, &mut |_| None).unwrap();
-        assert_eq!(inst.approximations.len(), 1);
-        attempted.push_str("<region> sample=valid.wav\n");
-        let error = parse_sfz(&attempted, &mut |_| None).unwrap_err();
-        assert!(error.to_string().contains("region count"), "{error}");
     }
 
     #[test]

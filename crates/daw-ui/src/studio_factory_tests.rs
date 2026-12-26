@@ -785,7 +785,7 @@ fn raw_fallback_rejects_escapes_unreadable_mappings_and_missing_includes() {
     let never = PreviewAtomicBool::new(false);
     let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
     assert!(
-        matches!(&result, RawFallbackResult::Error(message) if message.contains("escapes the content pack")),
+        matches!(&result, RawFallbackResult::Error(message) if message.contains("is outside its pack")),
         "{result:?}"
     );
     fs::write(pack_dir.join("ganjo.sfz"), [0xff_u8, 0xfe, 0xfd]).unwrap();
@@ -815,7 +815,7 @@ fn raw_fallback_rejects_escapes_unreadable_mappings_and_missing_includes() {
     .unwrap();
     let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
     assert!(
-        matches!(&result, RawFallbackResult::Error(message) if message.contains("include escapes the content pack")),
+        matches!(&result, RawFallbackResult::Error(message) if message.contains("include is outside its pack")),
         "{result:?}"
     );
     let kit_dir = root.join("octal-house-core");
@@ -844,7 +844,7 @@ fn raw_fallback_rejects_escapes_unreadable_mappings_and_missing_includes() {
     };
     let result = resolve_kit_raw_fallback(&kit_pack, &kit, &never);
     assert!(
-        matches!(&result, RawFallbackResult::Error(message) if message.contains("kit pad escapes the content pack")),
+        matches!(&result, RawFallbackResult::Error(message) if message.contains("kit pad is outside its pack")),
         "{result:?}"
     );
     // In-pack symlink is validated and delivered as its canonical path.
@@ -1105,7 +1105,7 @@ fn mapping_and_include_open_validate_the_actual_descriptor_boundary() {
         &never,
     )
     .unwrap_err();
-    assert!(error.contains("escapes the content pack"), "{error}");
+    assert!(error.contains("is outside its pack"), "{error}");
 
     let outside_dir = root.join("outside-dir");
     fs::create_dir_all(&outside_dir).unwrap();
@@ -1125,7 +1125,7 @@ fn mapping_and_include_open_validate_the_actual_descriptor_boundary() {
         &never,
     )
     .unwrap_err();
-    assert!(error.contains("escapes the content pack"), "{error}");
+    assert!(error.contains("is outside its pack"), "{error}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1190,8 +1190,7 @@ fn raw_fallback_replay_revalidates_pack_boundary_off_ui_thread() {
         Ok(_) => panic!("external symlink must be rejected"),
     };
     assert!(
-        error.contains("raw preview source is not a regular file")
-            || error.contains("escapes the content pack"),
+        error.contains("sound file is not a regular file") || error.contains("is outside its pack"),
         "{error}"
     );
     assert!(outside.is_file(), "external source remains untouched");
@@ -1209,7 +1208,7 @@ fn raw_fallback_replay_revalidates_pack_boundary_off_ui_thread() {
         Err(error) => error,
         Ok(_) => panic!("escaping parent symlink must be rejected"),
     };
-    assert!(error.contains("escapes the content pack"), "{error}");
+    assert!(error.contains("is outside its pack"), "{error}");
     fs::remove_file(&pack).unwrap();
     let _ = fs::remove_dir_all(&root);
 }
@@ -1725,7 +1724,7 @@ fn ordinary_raw_factory_audio_uses_verified_nonblocking_open() {
     );
     let error = escaped.factory.previewer.error.clone().unwrap_or_default();
     assert!(
-        error.contains("not a regular file") || error.contains("escapes the content pack"),
+        error.contains("not a regular file") || error.contains("is outside its pack"),
         "{error}"
     );
     drop(escaped);

@@ -4,9 +4,8 @@
 
 - The Library no longer waits forever on something that only looks like a sound file, and it says why it can't play it.
 - When the sound device drops out, the message belongs to the sound that stopped. A late one from an earlier sound no longer stops the next.
-- A sound from a factory pack can't be replaced by a link to a file outside the pack. Links to your own samples still play.
-- A damaged or hostile SFZ file can't fill the memory with error messages.
-- Building the factory previews can be interrupted at any point. The next run finishes or undoes it, and leaves alone anything it can't prove it wrote.
+- Sounds in a factory pack must be real files, not links, so a pack can't play a file from elsewhere. Links to your own samples still play.
+- A damaged SFZ file with thousands of impossible zones no longer fills the memory with messages. Its other zones still play.
 
 ## 26 December 2026 · Afterburn and the illustrated manuals
 

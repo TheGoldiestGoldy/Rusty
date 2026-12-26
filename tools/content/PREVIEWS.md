@@ -52,25 +52,6 @@ temporary file in the destination directory and atomically renamed, so staging
 can be on another filesystem and a previously published path stays available
 until replacement; old paths are removed only after publication succeeds.
 
-The immutable v3 package journal is limited to 4 MiB before acquisition.
-The writer keeps its own synced ownership log under
-`$XDG_CACHE_HOME/rusty/preview-transactions/` (default `~/.cache/rusty/preview-transactions/`),
-keyed by content-root path, device and inode. It binds the journal digest and
-nonce to the staging directory and the inodes used for installation and
-manifest publication. Keep the root and this private cache together until
-cleanup finishes. A missing, redirected, shared or incomplete ownership log
-blocks automatic recovery. Do not copy a log from another root or include it
-in a distributed package.
-
-Only the writer log advances the phase. Preparation syncs the staged files,
-backups, previous manifest snapshot and staging directory before installation.
-Before renaming the manifest the writer records uncertain publication. If the
-rename fails it can restore the old files. If the rename succeeds but the
-directory sync fails, the writer stops with the evidence intact. On retry it
-verifies the published inode and contents and syncs the directory before
-committing and removing old files. Rollback retries sync the affected
-directories even when an earlier restoration is already visible.
-
 Authorized renders hold an exclusive flock on the content-root directory
 descriptor across recovery, staging, installation, validation, publication and
 cleanup. `--check` takes a nonblocking shared lock and reports a busy active
@@ -80,8 +61,7 @@ pending journals and unexpected `.rusty-preview-txn-*` entries without
 repairing or sweeping them by prefix. Legacy or unverifiable journals are
 preserved for manual resolution.
 
-Recovery preflights the projected package inventory and selected destinations
-alongside the entire journal, exact artifact membership, manifest
+Recovery preflights the entire journal, exact artifact membership, manifest
 replacement identity, parent/leaf containment and every target/pending-removal
 state through descriptor-relative no-follow operations before any mutation.
 Already-restored targets are idempotent, backups are copied rather than
@@ -91,14 +71,7 @@ can be retried safely. Changed targets, forged records, foreign backups,
 redirected parents and retained-file removals fail closed without touching any
 file. Equal old/new manifest bytes are classified by the manifest file's
 replacement identity, not bytes alone; journal acquisition failure never
-triggers rollback or removes another writer's artifacts. Empty destination
-directories may remain after rollback. An unexpected install or restore
-temporary, even with matching bytes, blocks recovery for manual inspection.
-An interrupted copy without a live ownership guard is preserved.
-
-Run the failure and lock regressions with `cargo test -p daw-engine --features
-test-gates --bin render-previews --test preview_cli` in debug and with
-`--release`. Production builds omit the environment-controlled gates.
+triggers rollback or removes another writer's artifacts.
 
 ## Generate
 
@@ -219,8 +192,8 @@ directory and an atomic rename. The manifest is written to an exclusively
 created fresh temporary file, synced and renamed, with the previews directory
 synced before the transaction is treated as committed. Pre-existing temporary
 hard links or symlinks are never opened or truncated. A crash cannot expose a
-partial Ogg or a half-written manifest. Automatic restart requires a
-verifiable journal, writer log and phase-appropriate physical evidence.
+partial Ogg or a half-written manifest; an in-flight transaction is rolled
+forward or back on restart from its durable journal after full preflight.
 
 ## Storage
 
@@ -282,9 +255,9 @@ enforce per-file and cumulative read budgets and cancellation checkpoints, and
 propagate include errors immediately. SFZ expansion is a bounded, cancellable
 parser: cumulative input (16 MiB), definitions, tokens, substitution
 intermediates (checked before allocation), expansion/output (8 MiB), includes
-(2,048), attempted regions (10,240), inherited/opcode work and sample-path bytes
-(4 MiB) all have limits. Invalid ranges are checked before joining paths;
-their diagnostics use bounded prefixes and a separate 1 MiB budget.
+(2,048), playable regions (10,240), inherited/opcode work and sample-path bytes
+(4 MiB) all have limits. Zones with an impossible range are
+skipped: the first 1,000 are named with a shortened path, the rest are counted.
 These limits and descriptor checks mean a named pipe, substitution amplification or
 oversized includes cannot monopolize the sole fallback worker. WAV variants
 rejected by the Symphonia parser but known in the installed catalogue (such as

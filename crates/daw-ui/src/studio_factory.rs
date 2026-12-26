@@ -408,26 +408,23 @@ fn open_preview_source_before(
     use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(pack_root) = &job.source_pack_root {
         let metadata = std::fs::symlink_metadata(&job.path).map_err(|error| {
-            format!(
-                "raw preview source is unavailable {}: {error}",
-                job.path.display()
-            )
+            format!("sound file is unavailable {}: {error}", job.path.display())
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(format!(
-                "raw preview source is not a regular file: {}",
+                "sound file is not a regular file: {}",
                 job.path.display()
             ));
         }
         let canonical = job.path.canonicalize().map_err(|error| {
             format!(
-                "raw preview source cannot be resolved {}: {error}",
+                "sound file cannot be resolved {}: {error}",
                 job.path.display()
             )
         })?;
         if !canonical.starts_with(pack_root) {
             return Err(format!(
-                "raw preview source escapes the content pack: {}",
+                "sound file is outside its pack: {}",
                 job.path.display()
             ));
         }
@@ -443,21 +440,13 @@ fn open_preview_source_before(
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | links)
         .open(&job.path)
-        .map_err(|error| {
-            format!(
-                "raw preview source is unavailable {}: {error}",
-                job.path.display()
-            )
-        })?;
-    let opened_metadata = file.metadata().map_err(|error| {
-        format!(
-            "raw preview source metadata {}: {error}",
-            job.path.display()
-        )
-    })?;
+        .map_err(|error| format!("sound file is unavailable {}: {error}", job.path.display()))?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|error| format!("sound file metadata {}: {error}", job.path.display()))?;
     if !opened_metadata.is_file() {
         return Err(format!(
-            "raw preview source is not a regular file: {}",
+            "sound file is not a regular file: {}",
             job.path.display()
         ));
     }
@@ -465,7 +454,7 @@ fn open_preview_source_before(
         let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
         let opened_path = std::fs::read_link(&fd_link).map_err(|error| {
             format!(
-                "raw preview source cannot be verified {}: {error}",
+                "sound file cannot be verified {}: {error}",
                 job.path.display()
             )
         })?;
@@ -475,7 +464,7 @@ fn open_preview_source_before(
             .unwrap_or(&opened_text);
         if !Path::new(normalized).starts_with(pack_root) {
             return Err(format!(
-                "raw preview source escapes the content pack: {}",
+                "sound file is outside its pack: {}",
                 job.path.display()
             ));
         }
@@ -786,7 +775,7 @@ fn read_regular_text_bounded(
         .strip_suffix(" (deleted)")
         .unwrap_or(&opened_text);
     if !Path::new(normalized).starts_with(pack_root) {
-        return Err("opened file escapes the content pack".into());
+        return Err("opened file is outside its pack".into());
     }
     if metadata.len() > max_bytes as u64 {
         return Err(format!("file exceeds {max_bytes} byte limit"));
@@ -862,7 +851,7 @@ fn resolve_instrument_raw_fallback(
     };
     if !sfz_canonical.starts_with(&pack_root) {
         return RawFallbackResult::Error(format!(
-            "instrument mapping escapes the content pack: {}",
+            "instrument mapping is outside its pack: {}",
             sfz_path.display()
         ));
     }
@@ -909,7 +898,7 @@ fn resolve_instrument_raw_fallback(
             }
         };
         if !canonical.starts_with(&pack_root) {
-            return Err(format!("include escapes the content pack: {name}"));
+            return Err(format!("include is outside its pack: {name}"));
         }
         read_regular_text_bounded(
             &candidate,
@@ -962,7 +951,7 @@ fn resolve_instrument_raw_fallback(
             Ok(canonical) => {
                 if !canonical.starts_with(&pack_root) {
                     return RawFallbackResult::Error(format!(
-                        "sample path escapes the content pack: {}",
+                        "sample path is outside its pack: {}",
                         path.display()
                     ));
                 }
@@ -1030,7 +1019,7 @@ fn resolve_kit_raw_fallback(
             Ok(canonical) => {
                 if !canonical.starts_with(&pack_root) {
                     return RawFallbackResult::Error(format!(
-                        "kit pad escapes the content pack: {}",
+                        "kit pad is outside its pack: {}",
                         path.display()
                     ));
                 }
