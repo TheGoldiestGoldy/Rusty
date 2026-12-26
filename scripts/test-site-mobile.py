@@ -64,6 +64,16 @@ with sync_playwright() as pw:
         expect(page.locator("#seq .seq-count")).to_have_count(16)
         snapped = page.get_by_role("button", name="Kick step 16", exact=True)
         expect(snapped).to_have_attribute("aria-description", "Contains hits on a finer grid")
+        if mobile:
+            assert scroller.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1"), (width, height)
+            expect(page.locator("#seqRight")).to_be_hidden()
+            # Hit the last step without Playwright scrolling it into view.
+            cell = snapped.bounding_box()
+            assert cell["x"] + cell["width"] <= width + 1, (width, cell)
+            page.touchscreen.tap(cell["x"] + cell["width"] / 2, cell["y"] + cell["height"] / 2)
+            expect(snapped).to_have_attribute("aria-pressed", "true")
+            page.touchscreen.tap(cell["x"] + cell["width"] / 2, cell["y"] + cell["height"] / 2)
+            expect(snapped).to_have_attribute("aria-pressed", "false")
         grid.select_option(str(default_steps))
         expect(first).to_have_attribute("aria-pressed", "true")
         expect(last).to_have_attribute("aria-pressed", "true")
