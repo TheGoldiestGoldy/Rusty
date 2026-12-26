@@ -1603,6 +1603,61 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
     }
 }
 
+/// Nothing in the killed program can tidy up, so the next run has to.
+#[test]
+fn a_killed_build_does_not_block_the_next_one() {
+    for stage in ["before-journal", "before-manifest"] {
+        let root = preview_root(&format!("killed-{stage}"));
+        write_ganjo_pack(&root, false);
+        assert!(
+            run_previews(&root, &["--set", "accepted", "--yes"])
+                .status
+                .success()
+        );
+        let manifest_path = root.join("previews/manifest.json");
+        let before = fs::read(&manifest_path).unwrap();
+        let gate = root.with_extension("gate");
+        let mut writer = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+            .arg("--root")
+            .arg(&root)
+            .args(["--set", "accepted", "--yes", "--force"])
+            .env("RUSTY_PREVIEW_TEST_GATE", &gate)
+            .env("RUSTY_PREVIEW_TEST_GATE_STAGE", stage)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = gate.join(format!("{stage}.ready"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reached = ready.exists();
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        assert!(reached, "the writer did not reach {stage}");
+        assert_eq!(fs::read(&manifest_path).unwrap(), before);
+
+        for arguments in [
+            ["--set", "accepted", "--yes"],
+            ["--set", "accepted", "--check"],
+        ] {
+            let output = run_previews(&root, &arguments);
+            assert!(
+                output.status.success(),
+                "{stage} {arguments:?}\nstdout {}\nstderr {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        for item in &PreviewManifest::load(&root).unwrap().items {
+            assert!(root.join(&item.path).is_file(), "{} missing", item.id);
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&gate);
+    }
+}
+
 #[test]
 fn retained_audio_validation_rejects_short_and_truncated_oggs() {
     let root = preview_root("short-truncated-retained");

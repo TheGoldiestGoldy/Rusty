@@ -7,6 +7,13 @@
 - When a CLAP plug-in closes its own window, Rusty confirms it as the standard asks, so the plug-in can clean up and open the window again.
 - After a plug-in crash, the plug-in manager says how the plug-in ended. Before, it could say that the plug-in had stopped responding.
 
+## 26 December 2026 · Steadier Library previews
+
+- The Library no longer waits forever on something that only looks like a sound file, and it says why it can't play it.
+- When the sound device drops out, the message belongs to the sound that stopped. A late one from an earlier sound no longer stops the next.
+- A preview can't play a file from outside its factory pack, also not through a link. Links to your own samples still play.
+- A damaged SFZ file with thousands of impossible zones no longer fills the memory with messages. Its other zones still play.
+
 ## 26 December 2026 · Afterburn and the illustrated manuals
 
 - At 38 seconds in the Afterburn film, hear the mix follow the Utility pan knob, then dip and recover as the compressor threshold moves.
@@ -19,6 +26,7 @@
 - The drum sequencer on the website can play through the effects.
 - The website, manual and README show the app with its effect pictures and cover what landed in December. They also say what isn't finished.
 - The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
+- The manual's chapter numbers are easier to read, and you can scroll wide command examples and keyboard tables with the keyboard. Effect power buttons have names that include the text shown on them.
 - The PDF supplement and the roadmap are up to date.
 
 ## 26 December 2026 · Scroll the Channel devices with the arrows
