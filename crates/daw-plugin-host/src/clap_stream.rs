@@ -1228,10 +1228,13 @@ fn audio_loop(
         };
     }
 
-    let _ = daw_engine::realtime::request_realtime_for_tid(
-        daw_engine::realtime::current_kernel_tid(),
-        daw_engine::realtime::DEFAULT_RT_PRIORITY,
-    );
+    // Shared memory carries playback only. On pipes the bridge says which it is.
+    if shm.is_some() || std::env::var_os(daw_engine::live_plugin::LIVE_WORKER_ENV).is_some() {
+        let _ = daw_engine::realtime::request_realtime_for_tid(
+            daw_engine::realtime::current_kernel_tid(),
+            daw_engine::realtime::DEFAULT_RT_PRIORITY,
+        );
+    }
     if let Some(mut shm) = shm.take() {
         loop {
             match shm.wait_ready_with_control(input.as_fd()) {

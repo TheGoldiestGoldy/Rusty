@@ -11,7 +11,7 @@
 | LV2 dry audio under load | `studio_live_plugins.rs` | A live bridge and its LV2 worker both ask for real-time priority. The bridge of an export doesn't. | Working |
 | Errors in a plug-in's window code | `editor_window.rs`, `main.rs` | The worker reports an X11 error. Xlib's own handler ended the worker, and the sound with it. | Working |
 | A CLAP plug-in closes its own window | `clap_host.rs` | `closed(true)` gets exactly one `gui.destroy`, also when Rusty closes the window at the same moment. | Working |
-| CLAP dry audio under load on the pipe fallback | `clap_stream.rs` | The CLAP worker's audio thread asks for real-time priority on pipes too, as it did on shared memory and as the VST3 worker does. | Working |
+| CLAP dry audio under load on the pipe fallback | `clap_stream.rs` | The CLAP worker's audio thread asks for real-time priority on live pipes too, as on shared memory. An export's worker doesn't. | Working |
 | Crash message | `studio_live_plugins.rs` | Rusty waits up to 50 ms for the exit status, so it can say how the worker ended. | Working |
 | Test CLAP | `rusty-test-clap` | It can close its own window, make an X11 error, turn a mouse press into a gesture and save a state of any size. | Test only |
 | Tests | `editor_window.rs` tests, `studio_plugin_lifecycle_tests.rs`, `ci.yml` | See section 3. | Test only |
@@ -79,14 +79,14 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 
 - The X11 error test uses the test CLAP. VST3 workers install the same handler, but no VST3 test makes such an error.
 - A plug-in that sets its own X11 error handler keeps it.
-- A CLAP worker asks for real-time priority on both transports, so during an export too, as the VST3 worker already did.
+- A VST3 worker asks for real-time priority during an export too. This was so before this change and is left as it is. It goes against the rule that an export never competes with playback.
 - The bridge allocates memory for saved states and parameter reports between audio blocks. Inside a test program with many busy threads, one such allocation waited 64 ms and the audio went dry. That did not happen in a process of its own. The lifecycle tests therefore wait for each reply, and late blocks are counted only at the device's pace.
 - The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
 - A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
 - Without permission for real-time priority, LV2 effects behave as before. The real-time test returns early, without failing, when the account may not use real-time priority. On a computer where Rusty gets real-time priority only through RTKit, the LV2 worker probably is not raised (`realtime.rs` falls back to `MakeThreadRealtime`, which may not accept another process's thread). Not tested.
 - The LV2 half of the real-time test now fails in CI when its fixture can't be built (`RUSTY_REQUIRE_LV2_TEST`). The whole test still returns early where the account may not use real-time priority, which may be so on the CI machines. It ran in full on this computer.
 - Two editor tests (20 cycles and the press test) return early, without failing, when no private X server is available. Their editor claims are untested in that case.
-- Before the last fix, the editor timing tests failed in every one of 5 runs with 16 busy processes on 7 CPUs. The worker's audio thread on pipes had normal priority, and so did the test thread that timed it. With both raised, as the app does it, 10 of 10 runs passed all 7 tests.
+- With 16 busy processes on 7 CPUs and every thread at normal priority, the editor timing tests failed in all of 5 runs. Raising only the worker's audio thread, 3 of 5 runs passed all 7 tests; the other two had one late reply and one failed X server connection. With the test thread raised as well, as the app's bridge is, 10 of 10 runs passed all 7.
 - The editor tests share one X server in CI. In one of five earlier loaded runs a connection to it failed. The load runs after the fix did not show this.
 - Advisory, not fixed: `studio_live_plugins.rs` sets SCHED_FIFO on the LV2 worker's process. Threads the plug-in creates later from its main thread inherit that priority, because `realtime.rs` does not set `SCHED_RESET_ON_FORK`. A follow-up should add it when raising another process's thread.
 - Exports that mix plug-in formats have their own gate and were left out.

@@ -173,6 +173,7 @@ fn spawn_from(mut command: Command, display: &str) -> Worker {
         .arg(RATE.to_string())
         .arg(&*WET_STATE)
         .env("DISPLAY", display)
+        .env(daw_engine::live_plugin::LIVE_WORKER_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

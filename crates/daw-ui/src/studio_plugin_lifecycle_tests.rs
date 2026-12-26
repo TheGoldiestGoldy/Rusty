@@ -567,14 +567,14 @@ fn live_plugin_threads_have_real_time_priority_and_exports_do_not() {
         let pid = runtime.pid.load(Ordering::Relaxed);
         let what = format!("{:?} offline={offline} pipe={force_pipe}", insert.bundle);
         assert_eq!(is_real_time(bridge_of(pid)), !offline, "bridge of {what}");
-        // CLAP and VST3 workers have a separate audio thread and see to it
-        // themselves, whatever carries the audio. An LV2 worker plays on its
-        // main thread.
-        if insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
-            assert_eq!(is_real_time(pid as i32), !offline, "worker of {what}");
+        // A CLAP worker has a separate audio thread and sees to it itself. An
+        // LV2 worker plays on its main thread.
+        let audio = if insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
+            pid as i32
         } else {
-            assert!(is_real_time(clap_audio_thread_of(pid)), "worker of {what}");
-        }
+            clap_audio_thread_of(pid)
+        };
+        assert_eq!(is_real_time(audio), !offline, "worker of {what}");
         drop(effect);
         runtime.bridge.join().unwrap();
     };

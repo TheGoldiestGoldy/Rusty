@@ -178,11 +178,12 @@ corresponding process context, including bar, loop, and record state.
 
 Playback waits for the bridge thread and for the worker's audio thread, so
 both need real-time priority. Every live bridge asks for it, on shared memory
-and on pipes. A CLAP or VST3 worker asks for its own audio thread, on either
-transport and so also during an export. An LV2 worker plays on its main thread
-and can't tell playback from an export, so the live bridge asks for that
-thread. Raising only one of the two doesn't help. The bridge of an export keeps
-normal priority.
+and on pipes. A CLAP worker asks for its own audio thread when it serves
+playback. On pipes, which also carry exports, the bridge says so with
+`RUSTY_LIVE_WORKER`. A VST3 worker asks on either transport, so also during an
+export. An LV2 worker plays on its main thread and can't tell playback from an
+export, so the live bridge asks for that thread. Raising only one of the two
+doesn't help. The bridge of an export keeps normal priority.
 
 A worker can report changed latency and tail with its audio reply. The
 engine takes latency from the reply it actually plays and adjusts preallocated
