@@ -4,7 +4,9 @@
 //! The worker owns this window on its main thread. It speaks X11 directly
 //! (pure-Rust `x11rb`, no libxcb) so a native Wayland session runs it under
 //! XWayland: most Linux plug-in editors are X11-only.
+use std::ffi::{c_int, c_ulong, c_void};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU32, Ordering};
 use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
@@ -24,6 +26,57 @@ pub enum WindowEvent {
     Mapped,
     /// The window's client area is now this size.
     Resized(u32, u32),
+}
+
+/// Xlib's `XErrorEvent`.
+#[repr(C)]
+struct XErrorEvent {
+    kind: c_int,
+    display: *mut c_void,
+    resource: c_ulong,
+    serial: c_ulong,
+    error: u8,
+    request: u8,
+    minor: u8,
+}
+
+type XErrorHandler = unsafe extern "C" fn(*mut c_void, *mut XErrorEvent) -> c_int;
+
+unsafe extern "C" fn report_x_error(_: *mut c_void, event: *mut XErrorEvent) -> c_int {
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    // A window that keeps making errors must not fill the log.
+    if REPORTED.fetch_add(1, Ordering::Relaxed) < 8 {
+        // SAFETY: Xlib passes an event that is valid for this call.
+        let event = unsafe { &*event };
+        crate::write_worker_error_best_effort(&format!(
+            "Plugin window: X11 refused request {}.{} with error {}\n",
+            event.request, event.minor, event.error
+        ));
+    }
+    0
+}
+
+/// Keep the worker alive when the plug-in's window code makes a bad request.
+///
+/// Many editors use Xlib, which by default ends the whole process as soon as
+/// the X server refuses one request, and the plug-in's audio goes with it.
+/// Call this before a plug-in loads: one with its own handler then keeps it.
+pub fn outlive_x_errors() {
+    // SAFETY: loading Xlib runs no plug-in code. The symbol has this signature
+    // in every Xlib, and the library is never unloaded, so the handler and the
+    // function stay valid.
+    unsafe {
+        let library = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY);
+        if library.is_null() {
+            // Without Xlib no plug-in can use it either.
+            return;
+        }
+        let set = libc::dlsym(library, c"XSetErrorHandler".as_ptr());
+        if !set.is_null() {
+            let set: unsafe extern "C" fn(XErrorHandler) -> *mut c_void = std::mem::transmute(set);
+            set(report_x_error);
+        }
+    }
 }
 
 /// Open an X11 connection. On a Wayland session without `DISPLAY`, try the

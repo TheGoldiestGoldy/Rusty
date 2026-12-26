@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 26 December 2026 · Steadier LV2 effects and plug-in windows
+
+- LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. CLAP and VST3 effects were already protected from this.
+- A mistake in a plug-in's own window code no longer stops the plug-in's sound. Before, closing and reopening the window of some CLAP and VST3 effects could end the plug-in, and the track played on without it.
+- When a CLAP plug-in closes its own window, Rusty confirms it as the standard asks, so the plug-in can clean up and open the window again.
+- After a plug-in crash, the plug-in manager says how the plug-in ended. Before, it could say that the plug-in had stopped responding.
+
 ## 26 December 2026 · A new website, manual and README
 
 - The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.
