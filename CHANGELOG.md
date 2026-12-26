@@ -7,6 +7,7 @@
 - A sound from a factory pack can't be replaced by a link to a file outside the pack. Links to your own samples still play.
 - A damaged or hostile SFZ file can't fill the memory with error messages.
 - Building the factory previews can be interrupted at any point. The next run finishes or undoes it, and leaves alone anything it can't prove it wrote.
+
 ## 26 December 2026 · Afterburn and the illustrated manuals
 
 - Watch the Grand clip slide into place, turn two master controls and launch a scene in Afterburn. The film brings the piano forward with a longer hall reverb. The session replay and project retain the original mix. Both videos have English captions.
