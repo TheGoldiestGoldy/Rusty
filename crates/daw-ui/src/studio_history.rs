@@ -138,6 +138,15 @@ impl ProjectHistory {
         }
     }
 
+    /// Take changes that are no edit of the user into the state that the next
+    /// undo step goes back to.
+    pub(super) fn absorb(&mut self, project: &mut Project) {
+        if let Some(next) = self.last.next(project) {
+            self.last = next;
+            self.revision += 1;
+        }
+    }
+
     /// Per-frame entry point: checks only when a check could find something.
     pub(super) fn observe_frame(
         &mut self,

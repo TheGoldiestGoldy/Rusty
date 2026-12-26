@@ -4,7 +4,7 @@
 
 use super::*;
 
-const FX_CARD_WIDTH: f32 = 312.0;
+const FX_CARD_WIDTH: f32 = 332.0;
 /// The box with the controls of a mastering or bus chain.
 pub(super) const RECIPE_BOX_WIDTH: f32 = 480.0;
 

@@ -1,5 +1,15 @@
 # Rusty changelog
 
+## 26 December 2026 · Remove devices with an X or the Delete key
+
+- Every device box has an X at its top right: instruments, MIDI effects, effects, plug-ins, racks and the master's effects. Before, instruments and racks could not be removed, and the others had a small "remove" key inside the box. The input, the master fader and the default sine belong to their channel and stay.
+- Click a box beside its controls to select it. It turns orange, and Delete or Backspace removes it. Hold shift to select several effects in a row. Ctrl+Z brings back what you removed, with its settings.
+- With a channel selected, Delete asks whether to remove that channel, or all selected channels. Enter confirms and Escape cancels. Undo restores the channel with its clips.
+- A mixer strip is selected by a click anywhere beside its controls, not only on its name.
+- While you record, devices and channels can't be removed. Before, a channel could be removed during a MIDI recording, and the take was lost.
+- Undo brings a removed plug-in back with the sound it had, also one set in its own window.
+- After a recording, Delete means the new clip.
+
 ## 26 December 2026 · Piano roll editing
 
 - Notes resize from either end. The pointer and a line at the end show which one you have. With several notes selected, dragging one end changes all of them by the same amount, in one undo step.

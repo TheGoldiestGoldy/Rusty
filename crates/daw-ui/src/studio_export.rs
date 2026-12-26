@@ -540,7 +540,7 @@ fn drum_pad_output_survives_editor_assignment_save_and_reopen() {
         before,
         "the assigned strip controls the pad"
     );
-    studio.remove_track_confirmed(id);
+    studio.remove_tracks(&[id]);
     let rack = studio.project.tracks[0]
         .instrument
         .as_ref()

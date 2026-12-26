@@ -160,6 +160,10 @@ use studio_device_racks::*;
 mod studio_device_strip;
 use studio_device_strip::*;
 
+#[path = "studio_device_remove.rs"]
+mod studio_device_remove;
+use studio_device_remove::*;
+
 #[path = "studio_rack_editor.rs"]
 mod studio_rack_editor;
 use studio_rack_editor::*;
@@ -1132,7 +1136,7 @@ pub struct Studio {
     /// Last rendered horizontal viewport of the Arrangement lane content:
     /// (scroll offset, visible width). The overview strip reads it next frame.
     arrangement_viewport: Option<(f32, f32)>,
-    track_delete: Option<u64>,
+    track_delete: Vec<u64>,
     clip_delete: Option<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
     slice_dialog: Option<SliceDialog>,
@@ -2057,7 +2061,7 @@ impl Studio {
             time_selection: None,
             follow_playhead: false,
             arrangement_viewport: None,
-            track_delete: None,
+            track_delete: Vec::new(),
             clip_delete: None,
             slice_dialog: None,
             fold: false,
@@ -4282,7 +4286,7 @@ impl Studio {
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;
         self.pending_empty_lane_seek = None;
-        self.track_delete = None;
+        self.track_delete.clear();
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
         // A finished plug-in render would call add_audio on whatever project
@@ -4380,6 +4384,7 @@ impl Studio {
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
         self.selected_tracks.clear();
+        self.edit_focus = EditFocus::Clips;
         // Multi-clip destinations refer to tracks in the previous project.
         if self.clip_clipboard.len() > 1 {
             self.clip_clipboard.clear();
@@ -4500,6 +4505,12 @@ impl Studio {
         match self.detail {
             Detail::Channel | Detail::Mixer => {
                 self.edit_focus = EditFocus::Channel;
+                // Using the panel chooses the channel that it shows.
+                if let Some(id) = self.selected_track
+                    && !self.selected_tracks.contains(&id)
+                {
+                    self.selected_tracks = vec![id];
+                }
                 self.piano_note_owned = false;
                 self.piano_keyboard_focus = false;
                 self.automation_selected.clear();
@@ -4761,7 +4772,7 @@ impl Studio {
                 }
                 ui.separator();
                 ui.small("F1 / ctrl+/ search settings · F3 devices · tab switches view")
-                    .help("SHORTCUTS", "space plays or stops. shift+tab switches the editor. ctrl+c and ctrl+v copy and paste clips. s splits and del removes the selected clip. q toggles snap; right-click the timeline for grid spacing. arrows move the selected clip on the grid (shift: a bar; up/down: next track), or seek by bar with nothing selected. ctrl+z and ctrl+y undo and redo.");
+                    .help("SHORTCUTS", "space plays or stops. shift+tab switches the editor. ctrl+c and ctrl+v copy and paste clips. s splits the selected clip. del removes what is selected: clips, notes, points, a device or a channel. q toggles snap; right-click the timeline for grid spacing. arrows move the selected clip on the grid (shift: a bar; up/down: next track), or seek by bar with nothing selected. ctrl+z and ctrl+y undo and redo.");
             });
         });
     }
@@ -4852,6 +4863,9 @@ impl Studio {
         if !tool_modal && !ctx.wants_keyboard_input() {
             self.handle_midi_capture_shortcut(ctx);
         }
+        if keys.5 && !keys.0 && !tool_modal {
+            self.delete_device_key(ctx);
+        }
         if !piano_shortcut && !clipboard && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
@@ -4904,7 +4918,7 @@ impl Studio {
                 }
             } else {
                 if key_delete && !midi_owns_keys {
-                    self.delete_edit_selection();
+                    self.delete_edit_selection(ctx);
                 }
                 if key_s
                     && !steps_own_keys

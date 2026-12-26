@@ -2455,7 +2455,7 @@ fn edit_menu_delete_follows_the_owner_even_on_an_empty_roll() {
     observe_frame(&mut studio);
     for _ in 0..2 {
         press_outside_editor(&mut studio, &ctx);
-        studio.menu_action(Some("delete_selection"));
+        studio.delete_edit_selection(&ctx);
         assert!(
             studio.piano_clip(clip).is_some(),
             "menu deleted the parent clip"
@@ -2464,10 +2464,10 @@ fn edit_menu_delete_follows_the_owner_even_on_an_empty_roll() {
     }
     verify_one_undo(&mut studio, &before);
     studio.edit_focus = EditFocus::Channel;
-    studio.menu_action(Some("delete_selection"));
+    studio.delete_edit_selection(&ctx);
     assert!(studio.piano_clip(clip).is_some());
     studio.select_arrangement_clip(studio.project.tracks[0].id, clip, false, false);
-    studio.menu_action(Some("delete_selection"));
+    studio.delete_edit_selection(&ctx);
     assert!(studio.piano_clip(clip).is_none());
 }
 
@@ -2539,9 +2539,9 @@ fn native_clipboard_and_menu_delete_respect_channel_and_automation_focus() {
     });
     let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
     assert!(studio.automation_clipboard.is_some());
-    studio.menu_action(Some("delete_selection"));
+    studio.delete_edit_selection(&ctx);
     assert!(studio.project.tracks[0].automation[0].points.is_empty());
-    studio.menu_action(Some("delete_selection"));
+    studio.delete_edit_selection(&ctx);
     assert_eq!(starts(&studio, clip), [240, 960, 2880, 4800]);
 }
 

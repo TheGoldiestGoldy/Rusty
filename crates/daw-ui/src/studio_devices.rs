@@ -650,7 +650,13 @@ impl Studio {
             .filter_map(|&index| effects.get(index).map(|effect| (index, effect.uid)))
             .collect();
         let mut changed = false;
-        let mut operation: Option<(usize, Option<usize>)> = None;
+        let mut operation: Option<(usize, usize)> = None;
+        // Only the master draws its boxes here. The channel strip draws the
+        // box of a track's effect, and selects and removes it.
+        let (_, selected) = self.selected_devices(ui.ctx());
+        let remove_lock = self.device_lock(id);
+        let mut picked = None;
+        let mut removed = None;
         let mut master_move = None;
         let mut swap = None;
         let armed_effect = self.armed_effect(id);
@@ -673,9 +679,7 @@ impl Studio {
             .then(|| self.project.tracks.iter().find(|track| track.id == id))
             .flatten();
         let signal_order = channel.map(|track| track.resolved_device_chain().effects);
-        let group_order = signal_order
-            .as_ref()
-            .filter(|_| channel.is_some_and(track_accepts_native_rack_groups));
+        let groupable = channel.is_some_and(track_accepts_native_rack_groups);
         let lock = self.insert_lock_reason();
         let editing = lock.is_none();
         // Preset strip state per card, read before the chain is borrowed.
@@ -720,7 +724,7 @@ impl Studio {
                         .map(|recipe| recipe.def())
                         .filter(|def| def.modules.iter().any(|module| module.kind == card_kind));
                     let mut card = |ui: &mut egui::Ui| {
-                        device_header(ui, in_channel, |ui| {
+                        device_header(ui, in_channel, true, |ui| {
                             if !in_channel && indices.len() > 1 {
                                 let sense = if editing {
                                     Sense::drag()
@@ -788,21 +792,13 @@ impl Studio {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let title = device_title(card_kind.label());
                                 let about = format!("{role}: {}", effect_description(card_kind));
-                                if let Some(order) = group_order {
-                                    let key = TrackEffectRef::Builtin(card_uid);
-                                    let mut selection = RackCardSelection::read(ui.ctx(), id);
-                                    let chosen = selection.devices.contains(&key);
-                                    if ui.add(egui::Button::selectable(chosen, title).truncate())
-                                        .help(card_kind.label(), format!("{about} click to select this device for a group, and hold shift to select a range."))
-                                        .clicked()
-                                    {
-                                        selection.select(key, order, ui.input(|input| input.modifiers.shift));
-                                        selection.write(ui.ctx(), id);
-                                    }
+                                let hint = if groupable {
+                                    " select it to group it, and hold shift to select a range."
                                 } else {
-                                    ui.add(egui::Label::new(title).truncate())
-                                        .help(card_kind.label(), about);
-                                }
+                                    ""
+                                };
+                                ui.add(egui::Label::new(title).truncate())
+                                    .help(card_kind.label(), format!("{about}{hint}"));
                             });
                         });
                         });
@@ -887,13 +883,6 @@ impl Studio {
                                 "DEVICE AUTOMATION",
                                 "choose another parameter to show its arrangement lane.",
                             );
-                            if ui
-                                .small_button("remove")
-                                .help("REMOVE", "remove this device. undo restores it.")
-                                .clicked()
-                            {
-                                operation = Some((index, None));
-                            }
                             if !in_channel {
                                 for (delta, glyph, hint) in [
                                     (-1, "◀", "move earlier in the chain."),
@@ -911,7 +900,7 @@ impl Studio {
                                         .help("DEVICE ORDER", hint)
                                         .clicked()
                                     {
-                                        operation = Some((index, to));
+                                        operation = to.map(|to| (index, to));
                                     }
                                 }
                             }
@@ -1170,7 +1159,16 @@ impl Studio {
                         ui.push_id(("insert", id, card_uid), |ui| card(ui));
                     } else {
                         let size = Vec2::new(effect_box_width(card_kind), height);
-                        device_box(ui, ("insert", id, card_uid), size, false, card);
+                        let device = StripDevice::Insert(TrackEffectRef::Builtin(card_uid));
+                        let chosen = Some(selected.contains(&device));
+                        let (frame, ()) =
+                            device_box(ui, ("insert", id, card_uid), size, chosen, card);
+                        if frame.clicked() {
+                            picked = Some(device);
+                        }
+                        if device_close(ui, device, frame.rect, remove_lock) {
+                            removed = Some(device);
+                        }
                     }
                     // Report the knobs this card moved to the automation gesture
                     // recorder, in the lane's normalized (0..=1) domain. Every
@@ -1251,15 +1249,11 @@ impl Studio {
         if let Some(uid) = swap {
             self.toggle_effect_swap(id, uid);
         }
-        if let Some((index, swap_with)) = operation {
+        if let Some((index, to)) = operation {
             let refs = self.effect_chain_mut(id).map(|chain| {
                 let moved = TrackEffectRef::Builtin(chain[index].uid);
-                let other = swap_with.map(|to| TrackEffectRef::Builtin(chain[to].uid));
-                if let Some(to) = swap_with {
-                    chain.swap(index, to);
-                } else {
-                    chain.remove(index);
-                }
+                let other = TrackEffectRef::Builtin(chain[to].uid);
+                chain.swap(index, to);
                 (moved, other)
             });
             if let Some((moved, other)) = refs
@@ -1268,16 +1262,12 @@ impl Studio {
                     .track_mut(id)
                     .and_then(|track| track.device_chain.as_mut())
             {
-                if let Some(other) = other {
-                    for entry in &mut order.effects {
-                        if *entry == moved {
-                            *entry = other;
-                        } else if *entry == other {
-                            *entry = moved;
-                        }
+                for entry in &mut order.effects {
+                    if *entry == moved {
+                        *entry = other;
+                    } else if *entry == other {
+                        *entry = moved;
                     }
-                } else {
-                    order.effects.retain(|entry| *entry != moved);
                 }
             }
             changed = true;
@@ -1316,6 +1306,19 @@ impl Studio {
         }
         if let Some((uid, param)) = native_lane {
             self.show_native_effect_lane_index(ui.ctx(), id, uid, param);
+        }
+        if let Some(device) = picked {
+            let order: Vec<_> = self
+                .effect_chain(id)
+                .into_iter()
+                .flatten()
+                .map(|effect| TrackEffectRef::Builtin(effect.uid))
+                .collect();
+            let range = ui.input(|input| input.modifiers.shift);
+            self.select_device(ui.ctx(), id, device, &order, range);
+        }
+        if let Some(device) = removed {
+            self.remove_devices(id, &[device]);
         }
     }
 

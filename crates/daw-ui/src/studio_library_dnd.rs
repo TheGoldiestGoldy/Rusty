@@ -3855,6 +3855,7 @@ impl Studio {
                 editor.selection.track = Some(track);
             }
         }
+        self.note_hovered_channel(ctx, track);
         self.selected_track = Some(track);
     }
 

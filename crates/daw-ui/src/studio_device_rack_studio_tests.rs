@@ -81,6 +81,12 @@ fn native_channel_groups_a_selected_range_as_one_undo_step() {
     selection.select(order[2], &order, true);
     assert_eq!(selection.devices, order);
     selection.write(&ctx, 1);
+    // Only devices that are shown as selected are grouped.
+    studio.detail = Detail::Channel;
+    studio.edit_focus = EditFocus::Device {
+        owner: 1,
+        device: StripDevice::Insert(order[2]),
+    };
     let modifiers = egui::Modifiers {
         ctrl: true,
         command: true,
