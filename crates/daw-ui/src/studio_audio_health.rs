@@ -1227,6 +1227,16 @@ impl Studio {
             self.status = "audio output stalled".into();
             self.audio_health.engine_failed = true;
         }
+        let explained =
+            health.panicked.load(Ordering::Acquire) || health.device_lost.load(Ordering::Acquire);
+        if stalled && !explained && !self.playing && self.session_performance.is_some() {
+            // The transport watchdog only covers playback. After Stop, a dead
+            // stream never confirms the end of the take, and the open take
+            // would refuse an audio restart, a new take and undo. A panic or a
+            // lost device is reported below and ends the take there.
+            self.drop_all_drivers();
+            return;
+        }
         let dropped = dropped_commands(&telemetry);
         if dropped > self.audio_health.logged_dropped {
             eprintln!(

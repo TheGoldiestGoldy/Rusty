@@ -9,6 +9,7 @@
 - The knobs of the chorus, delay and filter all have their name above and their value below.
 - The bottom of the SAMPLER is no longer cut off by two pixels.
 - Undo, redo and the history list now wait while you record a Session performance into the arrangement, as they already did for audio and MIDI recordings. Before, an undo could change tracks and clips that the recording still needed.
+- If the sound device stops working just as you press Stop during such a performance, the recording ends by itself. Before, it stayed open until you restarted Rusty.
 
 ## 25 December 2026 · Devices side by side in equal boxes
 

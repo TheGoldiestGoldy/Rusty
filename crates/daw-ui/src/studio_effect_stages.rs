@@ -62,9 +62,9 @@ pub(super) fn paint_bitcrusher(
         smooth.map(|x| stage.at(x - 140.0, wave(x))).collect(),
         EG_LINE2,
     );
-    // From 32 steps at 1x to 2 at 50x, evenly along the knob's ear-scale.
+    // From 32 steps at 1x to 3 at 50x, one for each bend of the wave.
     let hold = fx.beat.downsample.clamp(1.0, 50.0).ln() / 50.0_f32.ln();
-    let tread = 96.0 / (32.0 * (2.0_f32 / 32.0).powf(hold));
+    let tread = 96.0 / (32.0 * (3.0_f32 / 32.0).powf(hold));
     let mut steps = Vec::new();
     let mut x = 0.0;
     while x < 95.9 {
@@ -97,6 +97,18 @@ pub(super) fn paint_bitcrusher(
             let width = (0..cells).filter(inside).count() as f32 * cell;
             stage.block(middle + Vec2::new(0.0, y), width, cell + 0.2, blue);
         }
+        // Seams show how big the blocks are while they are big.
+        if cell > 8.0 {
+            for seam in 1..cells {
+                let along = seam as f32 * cell - RADIUS;
+                let (across, end) = (Vec2::new(along, 0.0), Vec2::new(0.0, RADIUS));
+                stage.line(middle + across - end, middle + across + end, EG_VOID);
+                let (down, end) = (across.rot90(), end.rot90());
+                stage.line(middle + down - end, middle + down + end, EG_VOID);
+            }
+        }
+        // A plain face, so no seam runs through the eyes.
+        stage.block(middle - Vec2::new(0.0, 6.0), 36.0, 18.0, blue);
         let eye = (cell * 0.5).clamp(4.0, 10.0);
         for dx in [-9.0, 9.0] {
             stage.block(middle + Vec2::new(dx, -6.0), eye, eye, EG_VOID);
