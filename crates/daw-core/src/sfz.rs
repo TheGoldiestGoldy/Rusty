@@ -23,6 +23,9 @@ const MAX_SFZ_TOKENS: usize = 262_144;
 /// on the audio thread at note-on, and indexes each zone under up to 128 keys.
 const MAX_SFZ_REGIONS: usize = 10_240;
 const MAX_SFZ_RETAINED_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+/// Messages about zones that can never play. The rest are only counted.
+const MAX_SFZ_ZONE_MESSAGES: usize = 1_000;
+const MAX_SFZ_MESSAGE_SAMPLE_BYTES: usize = 160;
 const MAX_SFZ_WORK_UNITS: usize = 64 * 1024 * 1024;
 
 struct ExpansionBudget {
@@ -33,6 +36,7 @@ struct ExpansionBudget {
     tokens: usize,
     regions: usize,
     retained_sample_bytes: usize,
+    unnamed_zones: usize,
     work: usize,
 }
 
@@ -51,6 +55,7 @@ impl ExpansionBudget {
             tokens: 0,
             regions: 0,
             retained_sample_bytes: 0,
+            unnamed_zones: 0,
             work: 0,
         })
     }
@@ -709,6 +714,23 @@ pub fn parse_note(value: &str) -> Option<u8> {
         .filter(|n| *n <= 127)
 }
 
+/// The start of a sample path, short enough to keep in a message.
+fn shortened_sample(default_path: &str, sample: &str) -> String {
+    let mut prefix = String::new();
+    let mut truncated = false;
+    for ch in default_path.chars().chain(sample.chars()) {
+        if prefix.len() + ch.len_utf8() > MAX_SFZ_MESSAGE_SAMPLE_BYTES {
+            truncated = true;
+            break;
+        }
+        prefix.push(if ch == '\\' { '/' } else { ch });
+    }
+    if truncated {
+        prefix.push('…');
+    }
+    prefix
+}
+
 fn finish_region(
     region: Option<Vec<(String, String)>>,
     levels: &[Vec<(String, String)>; 4],
@@ -752,19 +774,28 @@ fn finish_region(
             "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
         )));
     }
-    let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
-    r.sample = joined;
-    // A reversed range can never match a key or velocity, so the region
-    // would silently never play. Drop it and say so instead.
+    // A reversed range can never match a key or velocity, so the region would
+    // silently never play. Drop it and say so instead. The rest still plays,
+    // so past the limit only the number of such zones is kept.
     if r.lokey > r.hikey || r.lovel > r.hivel {
+        if inst.approximations.len() >= MAX_SFZ_ZONE_MESSAGES {
+            budget.unnamed_zones += 1;
+            return Ok(());
+        }
         inst.approximations.push(format!(
             "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
-            r.sample, r.lokey, r.hikey, r.lovel, r.hivel
+            shortened_sample(default_path, &r.sample),
+            r.lokey,
+            r.hikey,
+            r.lovel,
+            r.hivel
         ));
         return Ok(());
     }
     budget.regions += 1;
     budget.retained_sample_bytes += joined_len;
+    let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
+    r.sample = joined;
     inst.regions.push(r);
     Ok(())
 }
@@ -886,6 +917,12 @@ fn parse_expanded(
         if !is_supported_opcode(&name) && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
+    }
+    if budget.unnamed_zones > 0 {
+        inst.approximations.push(format!(
+            "{} more zones with an invalid range skipped",
+            budget.unnamed_zones
+        ));
     }
     Ok(inst)
 }
@@ -1177,6 +1214,92 @@ mod tests {
             error.to_string().contains("retained sample paths"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn impossible_zones_cost_little_and_never_refuse_the_instrument() {
+        let huge = "p".repeat(1024 * 1024);
+        let text = format!("<control> default_path={huge}\n")
+            + &"<region> sample=a.wav key=60 hikey=59\n".repeat(8)
+            + "<control> default_path=\n<region> sample=good.wav key=60\n";
+        let inst = parse_sfz(&text, &mut |_| None).unwrap();
+        assert_eq!(inst.regions.len(), 1);
+        assert_eq!(inst.approximations.len(), 8);
+        assert!(inst.approximations.iter().all(|note| note.len() < 512));
+        assert!(inst.approximations[0].contains('…'));
+
+        // More of them than an instrument may have zones, then one that plays.
+        let text = "<region> sample=a.wav lovel=100 hivel=1\n".repeat(MAX_SFZ_REGIONS)
+            + &"<region> sample=*noise\n".repeat(MAX_SFZ_REGIONS)
+            + "<region> sample=good.wav\n";
+        let inst = parse_sfz(&text, &mut |_| None).unwrap();
+        assert_eq!(inst.regions.len(), 1);
+        assert_eq!(inst.approximations.len(), MAX_SFZ_ZONE_MESSAGES + 1);
+        assert_eq!(
+            inst.approximations.last().unwrap(),
+            "9240 more zones with an invalid range skipped"
+        );
+    }
+
+    #[test]
+    fn cancellation_checks_substitution_and_region_finalization() {
+        use std::cell::Cell;
+        let mut defines = HashMap::new();
+        defines.insert("$B".to_string(), "x".repeat(100));
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let calls = Cell::new(0_usize);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        };
+        let line = "$B".repeat(100);
+        let error = substitute(&line, &defines, 100_000, &mut budget, &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(calls.get() >= 3);
+
+        // Cancellation is observed inside region finalization before the
+        // region is retained.
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let mut inst = SfzInstrument::default();
+        let error = finish_region(
+            Some(vec![("sample".into(), "a.wav".into())]),
+            &Default::default(),
+            "",
+            (0, 0),
+            &mut budget,
+            &|| true,
+            &mut inst,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(inst.regions.is_empty());
+        assert!(inst.approximations.is_empty());
+
+        // A cancellation that flips during inherited/own opcode application
+        // also stops before path joining.
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let calls = Cell::new(0_usize);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let mut levels: [Vec<(String, String)>; 4] = Default::default();
+        levels[1].push(("tune".into(), "3".into()));
+        let error = finish_region(
+            Some(vec![
+                ("sample".into(), "a.wav".into()),
+                ("key".into(), "60".into()),
+            ]),
+            &levels,
+            "",
+            (0, 0),
+            &mut budget,
+            &cancel,
+            &mut inst,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(inst.regions.is_empty());
     }
 
     #[test]
