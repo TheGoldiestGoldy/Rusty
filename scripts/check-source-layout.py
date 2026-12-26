@@ -65,7 +65,7 @@ STUDIO_DIRTY = 163
 SAFETY_WINDOW = 5
 UNSAFE_UNDOCUMENTED = {
     "crates/daw-engine/tests/pipewire_duplex.rs": 4,
-    "crates/daw-plugin-host/tests/fixtures/rusty-test-clap/src/lib.rs": 33,
+    "crates/daw-plugin-host/tests/fixtures/rusty-test-clap/src/lib.rs": 32,
     "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs": 14,
     "crates/daw-ui/src/studio_factory_tests.rs": 1,
 }

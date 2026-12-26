@@ -14,9 +14,12 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, MapState};
+use x11rb::protocol::xproto::{
+    BUTTON_PRESS_EVENT, ButtonPressEvent, ConnectionExt, EventMask, MapState,
+};
 
 const BLOCK: usize = 128;
 const AUDIO_BYTES: usize = BLOCK * 2 * 4;
@@ -25,6 +28,9 @@ const RATE: u32 = 48_000;
 /// than this is a missed block (dry fallback) in Rusty.
 const BLOCK_DEADLINE: Duration = Duration::from_micros(512 * 1_000_000 / RATE as u64);
 const TITLE: &str = "Bass · Rusty DC Param";
+/// What the fixture plays: its saved Level. The tests send silence, so
+/// neither a dry block nor an empty one can pass for the plug-in's audio.
+const WET: f32 = 0.25;
 
 fn fixture_clap() -> PathBuf {
     if let Some(path) = std::env::var_os("RUSTY_TEST_CLAP") {
@@ -147,12 +153,21 @@ fn spawn(display: &str) -> Worker {
     spawn_from(Command::new(env!("CARGO_BIN_EXE_daw-plugin-host")), display)
 }
 
+/// A saved state in which the fixture's Level is [`WET`].
+static WET_STATE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let level = f64::from(WET);
+    let path = std::env::temp_dir().join(format!("rusty-editor-wet-{}", std::process::id()));
+    std::fs::write(&path, [level, -level, 0.0].map(f64::to_le_bytes).concat()).unwrap();
+    path
+});
+
 fn spawn_from(mut command: Command, display: &str) -> Worker {
     let mut child = command
         .arg("stream-clap-effect")
         .arg(fixture_clap())
         .arg(rusty_test_clap::PLUGIN_ID)
         .arg(RATE.to_string())
+        .arg(&*WET_STATE)
         .env("DISPLAY", display)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -226,10 +241,15 @@ fn audio_exchange(
 /// Is a top-level window titled `title` mapped, with the plug-in's child
 /// window inside it?
 fn editor_window_mapped(display: &str, title: &str) -> bool {
+    plugin_window(display, title).is_some()
+}
+
+/// The plug-in's window inside the mapped top-level window titled `title`.
+fn plugin_window(display: &str, title: &str) -> Option<u32> {
     let (conn, screen) = x11rb::connect(Some(display)).unwrap();
     let root = conn.setup().roots[screen].root;
     let tree = conn.query_tree(root).unwrap().reply().unwrap();
-    tree.children.iter().any(|window| {
+    tree.children.iter().find_map(|window| {
         let name = conn
             .get_property(
                 false,
@@ -243,18 +263,42 @@ fn editor_window_mapped(display: &str, title: &str) -> bool {
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.value)
             .unwrap_or_default();
-        name == title.as_bytes()
+        let mapped = name == title.as_bytes()
             && conn
                 .get_window_attributes(*window)
                 .ok()
                 .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
-            && conn
-                .query_tree(*window)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|inner| !inner.children.is_empty())
+                .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+        if !mapped {
+            return None;
+        }
+        let inner = conn.query_tree(*window).ok()?.reply().ok()?;
+        inner.children.first().copied()
     })
+}
+
+/// Press the mouse in `window`. The event goes to the plug-in, which owns it.
+fn press(display: &str, window: u32) {
+    let (conn, screen) = x11rb::connect(Some(display)).unwrap();
+    let event = ButtonPressEvent {
+        response_type: BUTTON_PRESS_EVENT,
+        detail: 1,
+        sequence: 0,
+        time: 0,
+        root: conn.setup().roots[screen].root,
+        event: window,
+        child: 0,
+        root_x: 1,
+        root_y: 1,
+        event_x: 1,
+        event_y: 1,
+        state: 0_u16.into(),
+        same_screen: true,
+    };
+    conn.send_event(false, window, EventMask::NO_EVENT, event)
+        .unwrap()
+        .check()
+        .unwrap();
 }
 
 fn x_server() -> Option<Xvfb> {
@@ -285,9 +329,13 @@ fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
     let Some(x) = x_server() else { return };
     let mut worker = spawn(&x.display);
     let mut slowest = Duration::ZERO;
+    let (mut blocks, mut late, mut substituted) = (0, 0, 0);
     let block_time = Duration::from_micros(BLOCK as u64 * 1_000_000 / u64::from(RATE));
     let mut play = |worker: &mut Worker, command: Option<EditorCommand>| {
-        let (notices, took) = exchange(worker, command, false);
+        let (notices, took, pcm) = audio_exchange(worker, command, false);
+        blocks += 1;
+        late += u32::from(took >= BLOCK_DEADLINE);
+        substituted += u32::from(!is_wet(&pcm));
         slowest = slowest.max(took);
         std::thread::sleep(block_time.saturating_sub(took));
         notices
@@ -320,10 +368,100 @@ fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
         }
         assert!(!editor_window_mapped(&x.display, TITLE), "cycle {cycle}");
     }
-    assert!(
-        slowest < BLOCK_DEADLINE,
-        "slowest block reply {slowest:?} would have missed the bridge deadline {BLOCK_DEADLINE:?}"
+    eprintln!(
+        "20 editor cycles: {blocks} blocks, {late} late, {substituted} substituted, slowest {slowest:?}"
     );
+    assert_eq!(
+        (late, substituted),
+        (0, 0),
+        "slowest block reply {slowest:?}, bridge deadline {BLOCK_DEADLINE:?}"
+    );
+}
+
+/// Whether every sample is the plug-in's own.
+fn is_wet(pcm: &[u8; AUDIO_BYTES]) -> bool {
+    pcm.chunks_exact(4).all(|s| s == WET.to_le_bytes())
+}
+
+/// Closing a real editor (LSP under software OpenGL) can leave Xlib with a
+/// request that the server refuses, and Xlib then ends the process.
+#[test]
+fn an_x_error_in_the_plugins_window_does_not_end_its_audio() {
+    const X_ERROR_TITLE: &str = "X error · Rusty DC Param";
+    let Some(x) = x_server() else { return };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+    command.env("RUSTY_TEST_CLAP_GUI_X_ERROR", "1");
+    let mut worker = spawn_from(command, &x.display);
+    for (command, kind) in [
+        (Some(X_ERROR_TITLE), notice::EDITOR_OPEN),
+        (None, notice::EDITOR_CLOSED),
+        (Some(X_ERROR_TITLE), notice::EDITOR_OPEN),
+        (None, notice::EDITOR_CLOSED),
+    ] {
+        let mut command = Some(
+            command.map_or(EditorCommand::Close, |title| EditorCommand::Open {
+                title: title.into(),
+            }),
+        );
+        let asked = Instant::now();
+        loop {
+            let (notices, _, pcm) = audio_exchange(&mut worker, command.take(), false);
+            assert!(is_wet(&pcm));
+            if notices.iter().any(|n| n.kind == kind) {
+                break;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(2), "{notices:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(worker.child.try_wait().unwrap().is_none());
+}
+
+/// The plug-in's editor is destroyed and has told the host so, while a close
+/// command from Rusty waits for the same busy main thread. The host may then
+/// only acknowledge: the fixture ends its worker on any other editor call.
+#[test]
+fn a_host_close_that_crosses_the_plugins_own_only_acknowledges_it() {
+    const CROSSED_TITLE: &str = "Crossed · Rusty DC Param";
+    let Some(x) = x_server() else { return };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+    command.env("RUSTY_TEST_CLAP_GUI_SELF_CLOSE", "while-host-closes");
+    let mut worker = spawn_from(command, &x.display);
+    let mut play_until = |command: Option<EditorCommand>, done: &dyn Fn(&[Notice]) -> bool| {
+        let asked = Instant::now();
+        let mut notices = Vec::new();
+        let mut command = command;
+        loop {
+            let (new, took, pcm) = audio_exchange(&mut worker, command.take(), false);
+            assert!(is_wet(&pcm) && took < BLOCK_DEADLINE, "{took:?}");
+            notices.extend(new);
+            if done(&notices) {
+                return notices;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(2), "{notices:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let saw = |kind: u8| move |notices: &[Notice]| notices.iter().any(|n| n.kind == kind);
+    let open = || {
+        Some(EditorCommand::Open {
+            title: CROSSED_TITLE.into(),
+        })
+    };
+    play_until(open(), &saw(notice::EDITOR_OPEN));
+    press(
+        &x.display,
+        plugin_window(&x.display, CROSSED_TITLE).expect("an open editor"),
+    );
+    // The plug-in's window goes first; its main thread is busy after that.
+    play_until(None, &|_| {
+        plugin_window(&x.display, CROSSED_TITLE).is_none()
+    });
+    let notices = play_until(Some(EditorCommand::Close), &saw(notice::EDITOR_CLOSED));
+    assert_eq!(notices.len(), 1, "one close, reported once: {notices:?}");
+    play_until(open(), &saw(notice::EDITOR_OPEN));
+    assert!(editor_window_mapped(&x.display, CROSSED_TITLE));
+    assert!(worker.child.try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -341,10 +479,7 @@ fn clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker() {
         let mut play = |command| {
             let (notices, elapsed, pcm) = audio_exchange(&mut worker, command, false);
             assert!(elapsed < BLOCK_DEADLINE, "{mode}: {elapsed:?}");
-            assert!(
-                pcm.chunks_exact(4).all(|s| s == 0.25_f32.to_le_bytes()),
-                "{mode}: expected wet fixture PCM"
-            );
+            assert!(is_wet(&pcm), "{mode}: expected wet fixture PCM");
             std::thread::sleep(block_time.saturating_sub(elapsed));
             notices
         };

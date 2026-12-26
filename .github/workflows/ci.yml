@@ -117,6 +117,7 @@ jobs:
           ln -s "$PWD/target/debug/librusty_slow_view_fixture.so" "$fixture/Contents/x86_64-linux/fixture.so"
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
+          RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_FEEDBACK=1 RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" RUSTY_EDITOR_TEST_USE_DISPLAY=1 xvfb-run -a -e /dev/stderr cargo test -p daw-ui --locked a_vst3_editors_edit_picks_its_parameter_for_automation -- --ignored --nocapture
       - name: Audio thread allocation guard (release build)
         run: cargo test -p daw-engine --release --locked --test rt_no_alloc
       - name: Opt-in PipeWire app and private audio graph

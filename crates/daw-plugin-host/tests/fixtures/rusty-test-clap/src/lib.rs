@@ -9,11 +9,15 @@
 //! - `Hidden` (id 20) and `Mode` (id 21, stepped 0..3, not automatable)
 //!   exercise the list flags and plug-in value text.
 //!
-//! State (save/load) holds Level, Follower and Mode.
+//! State (save/load) holds Level, Follower and Mode. Bytes after those come
+//! back unchanged in the next save, so a test can move a state of any size
+//! through a worker. Mode 3 saves one byte more than it loaded.
 //!
 //! Editor (launch 03): an embedded X11 GUI that is one 320x200 child window.
 //! `create` deliberately takes 50 ms, like a heavy real editor, so a test
-//! can prove that opening a window never delays audio.
+//! can prove that opening a window never delays audio. A host timer polls the
+//! window, and a mouse press in it is a gesture on Level. The editor asserts
+//! CLAP's rules for its calls, so a host that breaks one loses its worker.
 #![allow(clippy::missing_safety_doc)]
 
 use clap_sys::{
@@ -40,6 +44,9 @@ use clap_sys::{
             CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
         },
         state::{CLAP_EXT_STATE, clap_plugin_state},
+        timer_support::{
+            CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support,
+        },
     },
     factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory},
     host::clap_host,
@@ -51,6 +58,7 @@ use clap_sys::{
 };
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PLUGIN_ID: &str = "org.rusty.test.dc-param";
 pub const LATENCY_ID: &str = "org.rusty.test.dynamic-latency";
@@ -233,13 +241,58 @@ impl State {
     }
 }
 
+/// How the editor closes itself, once, when a test asks for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelfClose {
+    /// `closed(false)` when shown: the host still destroys the GUI.
+    HostDestroys,
+    /// `closed(true)` when shown: the GUI is gone and the host only answers.
+    AlreadyDestroyed,
+    /// `closed(true)` on a mouse press, then a busy main thread, so that a
+    /// close command from the host waits behind it.
+    WhileHostCloses,
+}
+
 /// The editor: an X11 connection and the child window in Rusty's window.
 #[derive(Default)]
 struct Gui {
-    self_close: Option<bool>,
-    check_lifecycle: bool,
+    self_close: Option<SelfClose>,
+    /// `closed(true)` was sent, and the host owes exactly one `destroy`.
+    awaiting_destroy_ack: bool,
+    owner: Option<std::thread::ThreadId>,
+    timer: Option<clap_id>,
     conn: Option<x11rb::rust_connection::RustConnection>,
     child: Option<u32>,
+}
+
+impl Gui {
+    fn release_window(&mut self, host: *const clap_host) {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt;
+
+        if let Some(timer) = self.timer.take() {
+            // SAFETY: the host that registered this timer is alive, and this is its main thread.
+            unsafe {
+                let timers: *const clap_host_timer_support =
+                    host_extension(host, CLAP_EXT_TIMER_SUPPORT);
+                assert!((*timers).unregister_timer.unwrap()(host, timer));
+            }
+        }
+        if let (Some(conn), Some(child)) = (self.conn.as_ref(), self.child.take()) {
+            let _ = conn.destroy_window(child);
+            let _ = conn.flush();
+        }
+        self.conn = None;
+    }
+}
+
+/// The host's table for `id`, null when the host has none.
+///
+/// # Safety
+/// `host` is the live host and `T` is the table that `id` names.
+unsafe fn host_extension<T>(host: *const clap_host, id: &CStr) -> *const T {
+    // SAFETY: the caller keeps the contract above.
+    unsafe { (*host).get_extension.unwrap()(host, id.as_ptr()).cast() }
 }
 
 struct Plugin {
@@ -253,7 +306,10 @@ struct Plugin {
     midi_log: Vec<(u32, u16, [u8; 3])>,
     note_log: Vec<NoteLogRecord>,
     host: *const clap_host,
-    flush_pending: bool,
+    /// Whether a gesture on Level is due. The GUI sets it on the main thread.
+    gesture_due: AtomicBool,
+    /// What the loaded state held after its three values.
+    extra_state: Vec<u8>,
     tail: u32,
     /// True for the sidechain test class: output is main + 2 x key.
     sidechain: bool,
@@ -447,7 +503,7 @@ unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
             (*state).mark_dirty.unwrap()(host);
             (*params).rescan.unwrap()(host, clap_sys::ext::params::CLAP_PARAM_RESCAN_INFO);
             (*params).request_flush.unwrap()(host);
-            plugin.flush_pending = true;
+            plugin.gesture_due.store(true, Ordering::Release);
         }
     }
     true
@@ -482,23 +538,30 @@ unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
 unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(_: *const clap_plugin) {}
 unsafe extern "C" fn on_main_thread(plugin: *const clap_plugin) {
-    // SAFETY: the live plug-in and its host are valid for this main-thread callback.
+    // SAFETY: the instance is live. Only the main thread accesses the GUI;
+    // process borrows the separate audio fields. The host pointer is immutable.
     let (host, was_destroyed) = unsafe {
-        let instance = this(plugin);
-        (instance.host, instance.gui.self_close.take())
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        let host = (*instance).host;
+        let gui = &mut (*instance).gui;
+        let was_destroyed = match gui.self_close {
+            Some(SelfClose::HostDestroys) => false,
+            Some(SelfClose::AlreadyDestroyed) => true,
+            Some(SelfClose::WhileHostCloses) | None => return,
+        };
+        gui.self_close = None;
+        if was_destroyed {
+            gui.release_window(host);
+            gui.awaiting_destroy_ack = true;
+        }
+        (host, was_destroyed)
     };
-    let Some(was_destroyed) = was_destroyed else {
-        return;
-    };
-    // SAFETY: this is a main-thread request. The extension pointer, when present,
-    // remains live for the callback. End the instance borrow before invoking GUI APIs.
+    // SAFETY: the extension remains valid for the live host and the GUI borrow
+    // has ended before the call into the host.
     unsafe {
         let ext =
             (*host).get_extension.unwrap()(host, CLAP_EXT_GUI.as_ptr()).cast::<clap_host_gui>();
         assert!(!ext.is_null());
-        if was_destroyed {
-            gui_destroy(plugin);
-        }
         (*ext).closed.unwrap()(host, was_destroyed);
     }
 }
@@ -507,14 +570,46 @@ unsafe extern "C" fn process(
     plugin: *const clap_plugin,
     process: *const clap_process,
 ) -> clap_process_status {
-    // SAFETY: valid plugin and process for the call.
-    let plugin = unsafe { this(plugin) };
-    let process = unsafe { &*process };
-    if let Some(delay) = &mut plugin.delay {
+    // SAFETY: the host supplies a live instance and process. The audio
+    // callback borrows only its own mutable fields, leaving GUI state to
+    // the main thread. The copied mode flags and host pointer are immutable.
+    let fields = unsafe {
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        (
+            &mut (*instance).delay,
+            (*instance).sidechain,
+            (*instance).transport_and_callbacks,
+            &mut (*instance).tail,
+            (*instance).host,
+            (*instance).raw_midi,
+            &mut (*instance).midi_log,
+            (*instance).note_events,
+            &mut (*instance).note_log,
+            &mut (*instance).state,
+            &(*instance).gesture_due,
+            &*process,
+        )
+    };
+    let (
+        delay,
+        sidechain,
+        transport,
+        tail,
+        host,
+        raw_midi,
+        midi_log,
+        has_notes,
+        note_log,
+        state,
+        gesture_due,
+        process,
+    ) = fields;
+    if let Some(delay) = delay {
+        // SAFETY: this fixture mode supplies stereo f32 input and output buffers.
         unsafe { delay.process(process) };
         return CLAP_PROCESS_CONTINUE;
     }
-    if plugin.sidechain {
+    if sidechain {
         // Two separately tagged inputs: main and key. The output is a
         // distinguishable sum so a test can prove which port carried which
         // signal (and that feedback was rejected before it got here).
@@ -545,7 +640,7 @@ unsafe extern "C" fn process(
         }
         return CLAP_PROCESS_CONTINUE;
     }
-    if plugin.transport_and_callbacks {
+    if transport {
         use clap_sys::events::*;
         // SAFETY: the live worker provides the transport and both output buffers.
         unsafe {
@@ -574,10 +669,9 @@ unsafe extern "C" fn process(
                 samples.fill(0.0);
                 samples[..values.len()].copy_from_slice(&values);
             }
-            if plugin.tail == 0 {
+            if *tail == 0 {
                 use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_host_tail};
-                plugin.tail = 256;
-                let host = plugin.host;
+                *tail = 256;
                 let ext = (*host).get_extension.unwrap()(host, CLAP_EXT_TAIL.as_ptr())
                     .cast::<clap_host_tail>();
                 assert!(!ext.is_null());
@@ -586,13 +680,14 @@ unsafe extern "C" fn process(
         }
         return CLAP_PROCESS_CONTINUE;
     }
+    push_due_gesture(process.out_events, gesture_due);
     let mut events = Vec::new();
     unsafe { param_events(process.in_events, |event| events.push(*event)) };
-    if plugin.raw_midi {
-        unsafe { raw_midi_events(process.in_events, &mut plugin.midi_log) };
+    if raw_midi {
+        unsafe { raw_midi_events(process.in_events, midi_log) };
     }
-    if plugin.note_events {
-        unsafe { note_events(process.in_events, &mut plugin.note_log) };
+    if has_notes {
+        unsafe { note_events(process.in_events, note_log) };
     }
     let mut next = 0;
     let frames = process.frames_count as usize;
@@ -603,7 +698,7 @@ unsafe extern "C" fn process(
     };
     for frame in 0..frames {
         while next < events.len() && events[next].header.time as usize <= frame {
-            if let Some(follower) = plugin.state.apply(&events[next]) {
+            if let Some(follower) = state.apply(&events[next]) {
                 unsafe { push_follower(process.out_events, events[next].header.time, follower) };
             }
             next += 1;
@@ -615,13 +710,13 @@ unsafe extern "C" fn process(
                 // SAFETY: the host provides `channel_count` buffers of `frames`.
                 let samples = unsafe { *buffer.data32.add(channel) };
                 if !samples.is_null() {
-                    unsafe { *samples.add(frame) = plugin.state.level as f32 };
+                    unsafe { *samples.add(frame) = state.level as f32 };
                 }
             }
         }
     }
     while next < events.len() {
-        if let Some(follower) = plugin.state.apply(&events[next]) {
+        if let Some(follower) = state.apply(&events[next]) {
             unsafe { push_follower(process.out_events, events[next].header.time, follower) };
         }
         next += 1;
@@ -717,35 +812,47 @@ unsafe extern "C" fn params_from_text(
     false
 }
 
+/// Report a waiting gesture on Level. The host takes it from `process` while
+/// audio runs and from `flush` otherwise.
+fn push_due_gesture(output: *const clap_output_events, due: &AtomicBool) {
+    use clap_sys::events::*;
+    if !due.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for type_ in [CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END] {
+        let event = clap_event_param_gesture {
+            header: clap_event_header {
+                size: std::mem::size_of::<clap_event_param_gesture>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_,
+                flags: 0,
+            },
+            param_id: LEVEL,
+        };
+        // SAFETY: the host's list is valid for this call, and its callback
+        // consumes the event before returning.
+        unsafe {
+            (*output).try_push.unwrap()(output, &event.header);
+        }
+    }
+}
+
 unsafe extern "C" fn params_flush(
     plugin: *const clap_plugin,
     input: *const clap_input_events,
     output: *const clap_output_events,
 ) {
-    // SAFETY: valid plugin and event lists for the call.
-    let plugin = unsafe { this(plugin) };
-    if std::mem::take(&mut plugin.flush_pending) {
-        use clap_sys::events::*;
-        for type_ in [CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END] {
-            let event = clap_event_param_gesture {
-                header: clap_event_header {
-                    size: std::mem::size_of::<clap_event_param_gesture>() as u32,
-                    time: 0,
-                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                    type_,
-                    flags: 0,
-                },
-                param_id: LEVEL,
-            };
-            // SAFETY: the host's output callback consumes the event before returning.
-            unsafe {
-                (*output).try_push.unwrap()(output, &event.header);
-            }
-        }
-    }
+    // SAFETY: the instance and event lists are valid for the call. The audio
+    // thread may be the caller, so this borrows no field of the GUI.
+    let (state, gesture_due) = unsafe {
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        (&mut (*instance).state, &(*instance).gesture_due)
+    };
+    push_due_gesture(output, gesture_due);
     unsafe {
         param_events(input, |event| {
-            if let Some(follower) = plugin.state.apply(event) {
+            if let Some(follower) = state.apply(event) {
                 push_follower(output, 0, follower);
             }
         })
@@ -807,6 +914,12 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
             bytes.extend_from_slice(&record.value.to_le_bytes());
         }
     }
+    if !plugin.raw_midi && !plugin.note_events {
+        bytes.extend_from_slice(&plugin.extra_state);
+        if state.mode == 3.0 {
+            bytes.push(0);
+        }
+    }
     if std::env::var_os("RUSTY_TEST_CLAP_LARGE_STATE").is_some() && !plugin.raw_midi {
         bytes.resize(128 * 1024, 0);
     }
@@ -837,26 +950,28 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
     let Some(read) = stream.read else {
         return false;
     };
-    let mut bytes = [0_u8; 24];
-    let mut got = 0;
-    while got < bytes.len() {
-        let count = unsafe {
-            read(
-                stream,
-                bytes[got..].as_mut_ptr() as *mut c_void,
-                (bytes.len() - got) as u64,
-            )
-        };
-        if count <= 0 {
-            return false;
+    let mut bytes = Vec::new();
+    let mut part = [0_u8; 4096];
+    loop {
+        // SAFETY: `part` is writable for its whole length during the call.
+        let count = unsafe { read(stream, part.as_mut_ptr() as *mut c_void, part.len() as u64) };
+        match usize::try_from(count) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&part[..count]),
+            Err(_) => return false,
         }
-        got += count as usize;
+    }
+    // Refuse a cut-off state before changing anything.
+    if bytes.len() < 24 {
+        return false;
     }
     let value = |at: usize| f64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
-    let state = &mut unsafe { this(plugin) }.state;
-    state.level = value(0);
-    state.follower = value(8);
-    state.mode = value(16);
+    // SAFETY: state is loaded on the main thread before audio starts.
+    let plugin = unsafe { this(plugin) };
+    plugin.state.level = value(0);
+    plugin.state.follower = value(8);
+    plugin.state.mode = value(16);
+    plugin.extra_state = bytes.split_off(24);
     true
 }
 
@@ -903,28 +1018,130 @@ unsafe extern "C" fn gui_create(
     let Ok((conn, _)) = x11rb::connect(None) else {
         return false;
     };
-    // SAFETY: valid plugin for the call.
-    let gui = &mut unsafe { this(plugin) }.gui;
-    if gui.check_lifecycle {
-        assert!(gui.conn.is_none(), "previous editor was not destroyed");
-    }
+    // SAFETY: this live instance's GUI state is main-thread only.
+    let (gui, host) = unsafe {
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        (&mut (*instance).gui, (*instance).host)
+    };
+    assert!(
+        gui.conn.is_none() && !gui.awaiting_destroy_ack,
+        "previous editor destruction was not acknowledged"
+    );
     gui.conn = Some(conn);
+    gui.owner = Some(std::thread::current().id());
+    // SAFETY: the host is alive, and `timer` is writable for the call.
+    unsafe {
+        let timers: *const clap_host_timer_support = host_extension(host, CLAP_EXT_TIMER_SUPPORT);
+        let mut timer = 0;
+        if !timers.is_null() && (*timers).register_timer.unwrap()(host, 10, &mut timer) {
+            gui.timer = Some(timer);
+        }
+    }
     true
 }
 
-unsafe extern "C" fn gui_destroy(plugin: *const clap_plugin) {
+static TIMER_EXT: clap_plugin_timer_support = clap_plugin_timer_support {
+    on_timer: Some(on_timer),
+};
+
+unsafe extern "C" fn on_timer(plugin: *const clap_plugin, timer: clap_id) {
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt;
-    // SAFETY: valid plugin for the call.
-    let gui = &mut unsafe { this(plugin) }.gui;
-    if gui.check_lifecycle {
-        assert!(gui.conn.is_some(), "editor was destroyed twice");
+    // SAFETY: the instance is live and only the main thread, which this
+    // asserts, touches the GUI. The host pointer never changes.
+    let (gui, gesture_due, host) = unsafe {
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        (
+            &mut (*instance).gui,
+            &(*instance).gesture_due,
+            (*instance).host,
+        )
+    };
+    assert_eq!(gui.owner, Some(std::thread::current().id()));
+    assert_eq!(
+        gui.timer,
+        Some(timer),
+        "a timer fired after its editor closed"
+    );
+    let mut pressed = false;
+    if let Some(conn) = gui.conn.as_ref() {
+        while let Ok(Some(event)) = conn.poll_for_event() {
+            pressed |= matches!(event, x11rb::protocol::Event::ButtonPress(_));
+        }
     }
-    if let (Some(conn), Some(child)) = (gui.conn.as_ref(), gui.child.take()) {
-        let _ = conn.destroy_window(child);
-        let _ = conn.flush();
+    if !pressed {
+        return;
     }
-    gui.conn = None;
+    if gui.self_close == Some(SelfClose::WhileHostCloses) {
+        gui.self_close = None;
+        gui.release_window(host);
+        gui.awaiting_destroy_ack = true;
+        // SAFETY: the host is alive, and `closed` may be called on any thread.
+        unsafe {
+            let ext: *const clap_host_gui = host_extension(host, CLAP_EXT_GUI);
+            (*ext).closed.unwrap()(host, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        return;
+    }
+    gesture_due.store(true, Ordering::Release);
+    // SAFETY: the host is alive, and a flush may be requested on any thread
+    // but the audio thread.
+    unsafe {
+        let params: *const clap_sys::ext::params::clap_host_params =
+            host_extension(host, CLAP_EXT_PARAMS);
+        (*params).request_flush.unwrap()(host);
+    }
+}
+
+unsafe extern "C" fn gui_destroy(plugin: *const clap_plugin) {
+    // SAFETY: this live instance's GUI state is main-thread only.
+    let (gui, host) = unsafe {
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        (&mut (*instance).gui, (*instance).host)
+    };
+    assert_eq!(gui.owner, Some(std::thread::current().id()));
+    assert!(
+        gui.conn.is_some() || gui.awaiting_destroy_ack,
+        "the editor was destroyed twice"
+    );
+    gui.awaiting_destroy_ack = false;
+    gui.release_window(host);
+    if std::env::var_os("RUSTY_TEST_CLAP_GUI_X_ERROR").is_some() {
+        make_an_x_error();
+    }
+}
+
+/// Ask the X server for something it refuses, through Xlib as most real
+/// editors do. Xlib's own error handler ends the process.
+fn make_an_x_error() {
+    use std::ffi::{c_int, c_ulong};
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // SAFETY: the symbols have these signatures in Xlib, the display stays
+    // open until the last call, and nothing here is used after it.
+    unsafe {
+        const RTLD_LAZY: c_int = 1;
+        let xlib = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+        assert!(!xlib.is_null(), "this test needs libX11.so.6");
+        let symbol = |name: &CStr| {
+            let symbol = dlsym(xlib, name.as_ptr());
+            assert!(!symbol.is_null(), "{name:?}");
+            symbol
+        };
+        let open: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+            std::mem::transmute(symbol(c"XOpenDisplay"));
+        let destroy: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int =
+            std::mem::transmute(symbol(c"XDestroyWindow"));
+        let close: unsafe extern "C" fn(*mut c_void) -> c_int =
+            std::mem::transmute(symbol(c"XCloseDisplay"));
+        let display = open(null());
+        assert!(!display.is_null());
+        // No window has this id. Closing waits for the server's answer.
+        destroy(display, 1);
+        close(display);
+    }
 }
 
 unsafe extern "C" fn gui_set_scale(_: *const clap_plugin, _: f64) -> bool {
@@ -969,8 +1186,9 @@ unsafe extern "C" fn gui_set_parent(
 ) -> bool {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
-    // SAFETY: valid plugin and window for the call; the API is X11.
-    let gui = &mut unsafe { this(plugin) }.gui;
+    // SAFETY: this live instance's GUI state is main-thread only.
+    let gui = unsafe { &mut (*(*plugin).plugin_data.cast::<Plugin>()).gui };
+    // SAFETY: the host supplies a live X11 window for this call.
     let parent = unsafe { (*window).specific.x11 } as u32;
     let Some(conn) = gui.conn.as_ref() else {
         return false;
@@ -1010,16 +1228,22 @@ unsafe extern "C" fn gui_suggest_title(_: *const clap_plugin, _: *const c_char) 
 unsafe extern "C" fn gui_show(plugin: *const clap_plugin) -> bool {
     // SAFETY: the live plug-in and host are valid during gui.show on the main thread.
     unsafe {
-        let instance = this(plugin);
-        if instance.gui.self_close.is_some() {
-            let host = instance.host;
+        let instance = (*plugin).plugin_data.cast::<Plugin>();
+        if (*instance).gui.self_close.is_some() {
+            let host = (*instance).host;
             (*host).request_callback.unwrap()(host);
         }
     }
     true
 }
 
-unsafe extern "C" fn gui_hide(_: *const clap_plugin) -> bool {
+unsafe extern "C" fn gui_hide(plugin: *const clap_plugin) -> bool {
+    // SAFETY: this live instance's GUI state is main-thread only.
+    let gui = unsafe { &(*(*plugin).plugin_data.cast::<Plugin>()).gui };
+    assert!(
+        !gui.awaiting_destroy_ack,
+        "a destroyed editor was hidden instead of acknowledged"
+    );
     true
 }
 
@@ -1059,6 +1283,8 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         &STATE_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI {
         &GUI_EXT as *const _ as *const c_void
+    } else if id == CLAP_EXT_TIMER_SUPPORT {
+        &TIMER_EXT as *const _ as *const c_void
     } else if id == clap_sys::ext::tail::CLAP_EXT_TAIL {
         (&TAIL_EXT as *const clap_sys::ext::tail::clap_plugin_tail).cast()
     } else if id == CLAP_EXT_LATENCY && unsafe { (*plugin).desc } == &LATENCY_DESCRIPTOR.0 {
@@ -1117,8 +1343,9 @@ unsafe extern "C" fn factory_create(
         _ => return null(),
     };
     let self_close = match std::env::var("RUSTY_TEST_CLAP_GUI_SELF_CLOSE").as_deref() {
-        Ok("already-destroyed") => Some(true),
-        Ok("host-destroys") => Some(false),
+        Ok("host-destroys") => Some(SelfClose::HostDestroys),
+        Ok("already-destroyed") => Some(SelfClose::AlreadyDestroyed),
+        Ok("while-host-closes") => Some(SelfClose::WhileHostCloses),
         _ => None,
     };
     let plugin = Box::into_raw(Box::new(Plugin {
@@ -1136,12 +1363,8 @@ unsafe extern "C" fn factory_create(
             get_extension: Some(get_extension),
             on_main_thread: Some(on_main_thread),
         },
-        state: State {
-            level: if self_close.is_some() { 0.25 } else { 0.0 },
-            ..State::default()
-        },
+        state: State::default(),
         gui: Gui {
-            check_lifecycle: self_close.is_some(),
             self_close,
             ..Gui::default()
         },
@@ -1152,7 +1375,8 @@ unsafe extern "C" fn factory_create(
         midi_log: Vec::with_capacity(16 * 1024),
         note_log: Vec::with_capacity(1024),
         host,
-        flush_pending: false,
+        gesture_due: AtomicBool::new(false),
+        extra_state: Vec::new(),
         tail: 0,
         sidechain,
     }));
