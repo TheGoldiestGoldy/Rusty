@@ -1734,6 +1734,7 @@ fn ordinary_raw_factory_audio_uses_verified_nonblocking_open() {
     // sole decode worker.
     fs::remove_file(&raw).unwrap();
     let c_path = CString::new(raw.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a NUL-terminated path that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     let (sender, receiver) = mpsc::channel();
     let job = PreviewJob {
@@ -1773,6 +1774,7 @@ fn ordinary_raw_factory_audio_uses_verified_nonblocking_open() {
     let error = open_preview_source_before(&job, || {
         fs::remove_file(&raw).unwrap();
         let c_path = CString::new(raw.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     })
     .unwrap_err();
@@ -1799,6 +1801,31 @@ fn ordinary_raw_factory_audio_uses_verified_nonblocking_open() {
         replay.status
     );
     drop(replay);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// People keep samples elsewhere and link them in. Only packs refuse links.
+#[test]
+fn a_linked_sample_of_the_user_still_previews() {
+    let root = q18_temp_dir("linked-sample");
+    let real = root.join("real.wav");
+    q18_test_wav(&real);
+    let linked = root.join("linked.wav");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let play = |source_pack_root| {
+        let (sender, receiver) = mpsc::channel();
+        execute_preview_job(&PreviewJob {
+            path: linked.clone(),
+            source_pack_root,
+            rate: 48_000,
+            tempo_match: None,
+            cancel: Arc::new(PreviewAtomicBool::new(false)),
+            result: sender,
+        });
+        receiver.try_recv().unwrap().map(|sound| sound.frames.len())
+    };
+    assert_eq!(play(None), Ok(4_800));
+    assert!(play(Some(root.canonicalize().unwrap())).is_err());
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -433,9 +433,15 @@ fn open_preview_source_before(
         }
     }
     before_open();
+    // A pack must not reach outside itself, but people link their own samples.
+    let links = if job.source_pack_root.is_some() {
+        libc::O_NOFOLLOW
+    } else {
+        0
+    };
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | links)
         .open(&job.path)
         .map_err(|error| {
             format!(

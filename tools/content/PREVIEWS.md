@@ -282,7 +282,7 @@ enforce per-file and cumulative read budgets and cancellation checkpoints, and
 propagate include errors immediately. SFZ expansion is a bounded, cancellable
 parser: cumulative input (16 MiB), definitions, tokens, substitution
 intermediates (checked before allocation), expansion/output (8 MiB), includes
-(2,048), attempted regions (8,192), inherited/opcode work and sample-path bytes
+(2,048), attempted regions (10,240), inherited/opcode work and sample-path bytes
 (4 MiB) all have limits. Invalid ranges are checked before joining paths;
 their diagnostics use bounded prefixes and a separate 1 MiB budget.
 These limits and descriptor checks mean a named pipe, substitution amplification or
