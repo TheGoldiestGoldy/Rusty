@@ -245,33 +245,40 @@ without reading or parsing the SFZ; raw mapping resolution runs on a single
 cancellable worker with latest-request-wins stale protection. Raw mapping and
 kit pad paths are resolved against the canonical content-pack boundary,
 including includes, and validated audio results are delivered as canonical
-paths without UI-side re-probing; missing-source outcomes stay terminal until a
-new request even if the file later appears. Raw mapping/include readers use one
+paths without UI-side re-probing. When raw audio or a missing-source result
+arrives, a now-ready generated preview for the same item takes precedence.
+A missing raw path is never retried as audio if it appears before delivery.
+Raw mapping/include readers use one
 pack-bound nonblocking regular-file opener, verify the actually opened
 descriptor resolves inside the canonical content pack before consuming bytes,
 enforce per-file and cumulative read budgets and cancellation checkpoints, and
 propagate include errors immediately. SFZ expansion is a bounded, cancellable
 parser: cumulative input (16 MiB), definitions, tokens, substitution
 intermediates (checked before allocation), expansion/output (8 MiB), includes
-(2,048), regions (8,192), inherited/opcode work and retained sample-path bytes
-(4 MiB) all have limits, so a named pipe, substitution amplification or
+(2,048), playable regions (10,240), inherited/opcode work and sample-path bytes
+(4 MiB) all have limits. Zones with an impossible range are
+skipped: the first 1,000 are named with a shortened path, the rest are counted.
+These limits and descriptor checks mean a named pipe, substitution amplification or
 oversized includes cannot monopolize the sole fallback worker. WAV variants
 rejected by the Symphonia parser but known in the installed catalogue (such as
 VCSL's 20-byte PCM `fmt ` chunk) are decoded by the same bounded, cancellable
 preview path; both decoder attempts use the same opened file descriptor, so
 pathname replacement between attempts cannot redirect audio. The fallback
 rejects premature EOF of declared audio data and partial frames while
-preserving intentional 60-second prefix completion, validates supported
+reading only the input frames required for the 60-second prefix, validates supported
 channel counts/sample formats before allocating, uses the shared resampler
 workspace guard, and checks cancellation during streaming conversion. Raw
-fallback sources remember their canonical pack boundary and the decode worker
-verifies the actually opened descriptor remains inside that boundary for
+instrument, kit, one-shot and loop sources retain their canonical pack boundary.
+The decode worker opens nonblocking and verifies the regular file descriptor
+remains inside that boundary for
 initial playback and replay. Every factory audition path (generated preview,
 native preset, instrument/kit raw fallback and ordinary raw one-shot/loop)
 starts in a loading state, promotes to playing only after successful worker
 completion, and reports terminal decode or output-stream failures in
 `Studio.status` while retaining generated-preview diagnostics; superseding a
-request clears obsolete completion state. Unreadable or missing mappings
+request clears obsolete completion state. Stream failures carry the stream
+generation; an old callback cannot cancel a pending raw mapping. A source
+worker startup failure is reported immediately. Unreadable or missing mappings
 report source errors rather than becoming decoder input. A manifest whose Ogg
 is missing reports a broken preview install (`preview file missing`), a
 missing raw fallback reports the missing source file, and an unreadable

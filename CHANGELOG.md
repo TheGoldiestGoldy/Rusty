@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 26 December 2026 · Steadier Library previews
+
+- The Library no longer waits forever on something that only looks like a sound file, and it says why it can't play it.
+- When the sound device drops out, the message belongs to the sound that stopped. A late one from an earlier sound no longer stops the next.
+- A preview can't play a file from outside its factory pack, also not through a link. Links to your own samples still play.
+- A damaged SFZ file with thousands of impossible zones no longer fills the memory with messages. Its other zones still play.
+
 ## 26 December 2026 · Afterburn and the illustrated manuals
 
 - At 38 seconds in the Afterburn film, hear the mix follow the Utility pan knob, then dip and recover as the compressor threshold moves.
