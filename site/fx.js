@@ -596,8 +596,9 @@
         await playMedia(key);
       }
     } catch (error) {
-      // A later key took over before this one began. The mark is the later key's now.
-      if (error.name === "AbortError") return;
+      // A later key took over before this one began, so the mark is the later key's now.
+      // Without a strip nothing can have begun: the browser failed to load it.
+      if (error.name === "AbortError" && strip) return;
       mark(null);
       sorry();
     }

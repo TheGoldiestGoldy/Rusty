@@ -201,6 +201,17 @@ with sync_playwright() as pw:
     page.close()
     print("PASS four sources, one at a time, with live meters and waveform")
 
+    # A strip that cannot load says so, from either kind of source.
+    page = browser.new_page()
+    page.add_init_script("AudioWorklet.prototype.addModule = () => Promise.reject(new DOMException('no module', 'AbortError'))")
+    for name in ("piano", "beat"):
+        page.goto(url + "/#effects")
+        page.locator(f'[data-source="{name}"]').click()
+        expect(page.locator("#fxStatus")).to_contain_text("run the sound")
+        expect(page.locator('[data-source][aria-pressed="true"]')).to_have_count(0)
+    page.close()
+    print("PASS a sound strip that cannot load says so")
+
     page = browser.new_page(java_script_enabled=False)
     for path in ("/", "/manual/"):
         page.goto(url + path)

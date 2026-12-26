@@ -18,7 +18,9 @@
 
 The DAW itself is unchanged. The only Rust change is the new test.
 
-An independent review asked for changes, all made: claims that said more than the app does (every effect, the date range, what stretch works on), a browser test that only passed with loud audio, one bad sample silencing the web effects, the bass mono knob sticking under the arrow keys, the synced chorus rate, the gain readout at its floor, and a still scope under reduced motion. `main` moved during the work and is merged in, with its removal of devices added to the pages.\n\nThe pull request's review bot then found more, all fixed except two points answered in their threads: the source keys losing their mark after two quick clicks, a pressed key looking unpressed under the pointer, a synced chorus counting every bar as 4/4, a 34 px navigation key on phones, manual pictures without a size, and tests that did not check the file's header, the right channel or other sample rates. The chorus is now also compared at 44.1 and 96 kHz and over a 3/4 bar.
+An independent review asked for changes, all made: claims that said more than the app does (every effect, the date range, what stretch works on), a browser test that only passed with loud audio, one bad sample silencing the web effects, the bass mono knob sticking under the arrow keys, the synced chorus rate, the gain readout at its floor, and a still scope under reduced motion. `main` moved during the work and is merged in, with its removal of devices added to the pages.
+
+The pull request's review bot then found more, all fixed except two points answered in their threads: the source keys losing their mark after two quick clicks, a pressed key looking unpressed under the pointer, a synced chorus counting every bar as 4/4, a 34 px navigation key on phones, a source key that stayed silent without a message when the sound strip could not load, manual pictures without a size, and tests that did not check the file's header, the right channel or other sample rates. The chorus is now also compared at 44.1 and 96 kHz and over a 3/4 bar.
 
 ## 2. Current state and real screenshots
 
@@ -48,7 +50,8 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 
 ## 4. Known issues and limitations
 
-- The web effects are a port, not the app. The reference test covers the settings in the fixture, not every setting.\n- On the web, a synced chorus starts its sweep when the strip starts. The app locks it to the song position.
+- The web effects are a port, not the app. The reference test covers the settings in the fixture, not every setting.
+- On the web, a synced chorus starts its sweep when the strip starts. The app locks it to the song position.
 - The web knobs ignore the mouse wheel, unlike the app's, so the page still scrolls.
 - Nobody has listened to the web effects.
 - The app pictures were taken before the device boxes got their X (they show a small remove key). The pages say so.
@@ -64,7 +67,7 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `claude/site-refresh`, with `main` at `6bc7276` merged in.
+- Branch and HEAD: `claude/site-refresh`, with `main` merged in up to `b7680cd`.
 - Committed and pushed: with this report, in one draft pull request.
 - Changed files: the pull request lists them all. Section 1 summarises the changed areas.
 - Secret and privacy checks: the diff was searched for home paths, addresses and key patterns before the commit.
