@@ -75,7 +75,8 @@ Each of them, and x42 Balance (LV2, no editor), also played without a dry block 
 
 - The X11 error test uses the test CLAP. VST3 workers install the same handler, but no VST3 test makes such an error.
 - A plug-in that sets its own X11 error handler keeps it.
-- A CLAP worker on the pipe fallback keeps normal priority. Live playback uses it only when shared memory can't be created.
+- A CLAP worker on the pipe fallback keeps normal priority. Live playback uses it only when shared memory can't be created. With two whole test programs running beside it, its replies came up to 70 ms late, and 13 of 29 runs had dry blocks. Shared memory had none in the same 29 runs.
+- The bridge allocates memory for saved states and parameter reports between audio blocks. Inside a test program with many busy threads, one such allocation waited 64 ms and the audio went dry. That did not happen in a process of its own. The lifecycle tests therefore wait for each reply, and late blocks are counted only at the device's pace.
 - The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
 - A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
 - Without permission for real-time priority, LV2 effects behave as before.

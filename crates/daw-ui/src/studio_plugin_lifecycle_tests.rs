@@ -74,9 +74,15 @@ struct Rig {
 impl Rig {
     /// Start a worker and play until its audio arrives without a break.
     fn start(insert: &ClapLiveInsert, force_pipe: bool) -> Self {
-        let (effect, control, runtime) =
+        let (mut effect, control, runtime) =
             prepare_live_plugin_with_transport(insert, RATE, false, false, force_pipe, false)
                 .unwrap();
+        // The bridge is the live one, but each block waits for its reply. A
+        // dry block then means a lost reply or a dead worker. How late replies
+        // are can't be judged here: the bridge shares its memory allocator with
+        // every other test of this process and has waited 60 ms for it.
+        // `measure_a_lifecycle_at_the_devices_pace` counts late blocks.
+        effect.enable_offline_wait();
         let mut rig = Self {
             effect,
             control,
@@ -90,12 +96,11 @@ impl Rig {
         rig
     }
 
-    /// One block, then several times as long as it lasts, so that a late
-    /// reply means a stuck bridge and not a busy test computer.
-    /// `measure_a_lifecycle_at_the_devices_pace` runs at the real pace.
+    /// One block, then about as long as it lasts. The bridge then also runs
+    /// dry between blocks and carries its control messages there.
     fn play(&mut self) -> Heard {
         let heard = play_block(&mut self.effect, |out| out.left == WET && out.right == WET);
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(3));
         heard
     }
 
@@ -166,7 +171,7 @@ fn insert_with(clap: PathBuf, state: &[u8]) -> ClapLiveInsert {
     insert
 }
 
-/// Nothing but the plug-in's own audio, on time.
+/// Nothing but the plug-in's own audio, without a lost block.
 #[track_caller]
 fn assert_only_wet(heard: Heard, what: &str) {
     assert!(heard.wet > 0, "{what}: {heard:?}");
