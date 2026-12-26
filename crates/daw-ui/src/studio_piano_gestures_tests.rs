@@ -764,32 +764,6 @@ fn a_box_selection_grows_with_the_notes_it_holds() {
 }
 
 #[test]
-fn a_longer_note_keeps_the_tail_the_clip_trimmed_away() {
-    let (mut studio, clip, ctx) = gesture_studio(&[(60, 480, 3840), (64, 480, 240)]);
-    studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(960);
-    studio.history = ProjectHistory::new(&studio.project);
-    select(&mut studio, clip, &[0, 1]);
-    let before = studio.project.clone();
-    let rest = frame_bodies(&mut studio, &ctx);
-    let press = rest[0].right_center() - Vec2::new(4.0, 0.0);
-    let end = press + Vec2::new(120.0, 0.0);
-    let _ = editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(press)]);
-    let _ = editor_frame(&mut studio, &ctx, vec![button(press, true)]);
-    let shown = bodies(
-        &editor_frame(&mut studio, &ctx, vec![Event::PointerMoved(end)]),
-        PIANO_ROW_H,
-    );
-    for index in 0..2 {
-        let grown = shown[index].right() - rest[index].right();
-        assert!((grown - 120.0).abs() < 0.1, "note {index} grew {grown}");
-    }
-    let _ = editor_frame(&mut studio, &ctx, vec![button(end, false)]);
-    assert_eq!(timing(&studio, clip), [(480, 4080), (480, 480)]);
-    assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(), 1200);
-    verify_one_undo(&mut studio, &before);
-}
-
-#[test]
 fn a_length_chord_stays_with_a_roll_that_cannot_edit() {
     let (mut studio, clip, ctx) = gesture_studio(&PHRASE);
     select(&mut studio, clip, &[0, 1]);

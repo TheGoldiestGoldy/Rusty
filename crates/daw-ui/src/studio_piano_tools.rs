@@ -160,15 +160,10 @@ impl PianoNotePatch {
             return clip.duration.ticks();
         };
         let before = self.indices.iter().map(|&index| &midi.notes[index]);
-        if resizing == Some(ClipTrimEdge::Right) {
-            // The clip grows to hold the longest note as far as it is seen.
-            let length = clip.duration.ticks();
-            return before.zip(&self.output).fold(length, |held, (old, new)| {
-                let end = note_end(old);
-                held.max(resized_end(end, note_end(new), end.min(length)))
-            });
-        }
-        let edited_end = if resizing == Some(ClipTrimEdge::Left) {
+        let edited_end = if resizing == Some(ClipTrimEdge::Right) {
+            // Lengths count from the visible end, so the clip holds the longest.
+            self.output.iter().max_by_key(|note| note_end(note))
+        } else if resizing == Some(ClipTrimEdge::Left) {
             // Every end stays where it was.
             None
         } else if self.indices.len() == self.output.len() {
@@ -465,20 +460,17 @@ impl Studio {
                     .into_iter()
                     .filter(|(id, _)| roll.notes.contains_key(id))
                 {
-                    if let Some(clip) = self.piano_clip(id.clip)
-                        && let Some(mut note) = self.piano_note(id)
-                    {
+                    if let Some(mut note) = self.piano_note(id) {
                         let offset = roll.clip_offset(id.clip);
                         let (start, end) = (note.start.ticks(), note_end(&note));
-                        let seen = end.min(clip.duration.ticks());
                         resize_note(&mut note, edge, length);
                         if note.start.ticks() < start {
                             let from = offset.saturating_add(note.start.ticks());
                             reached_from = reached_from.min(from);
                         }
                         if note_end(&note) > end {
-                            let to = resized_end(end, note_end(&note), seen);
-                            reached_to = reached_to.max(offset.saturating_add(to));
+                            let to = offset.saturating_add(note_end(&note));
+                            reached_to = reached_to.max(to);
                         }
                         let patch = patches.entry(id.clip).or_default();
                         patch.indices.push(id.index);

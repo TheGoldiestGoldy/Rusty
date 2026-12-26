@@ -155,9 +155,6 @@ impl PianoResize {
             .map(|target| {
                 let length = match self.edge {
                     ClipTrimEdge::Left => target.stored.saturating_sub(delta),
-                    // A longer note keeps any tail the clip trimmed away. A
-                    // shorter one ends where it is seen to end.
-                    ClipTrimEdge::Right if delta > 0 => target.stored.saturating_add(delta),
                     ClipTrimEdge::Right => target.visible.saturating_add(delta),
                 };
                 (target.id, length)
@@ -201,17 +198,6 @@ impl PianoResize {
                     }
                 }
             })
-    }
-}
-
-/// Where the visible end of a note lands when its right end moves from
-/// `old_end` to `new_end`. A longer note grows from the end that was seen, so
-/// a tail the clip trimmed away stays trimmed.
-pub(super) fn resized_end(old_end: i64, new_end: i64, visible_end: i64) -> i64 {
-    if new_end > old_end {
-        visible_end.saturating_add(new_end - old_end)
-    } else {
-        new_end
     }
 }
 
