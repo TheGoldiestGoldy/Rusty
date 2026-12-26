@@ -68,6 +68,8 @@
   let ctx = null;
   let master = null;
   let analyser = null;
+  let output = null; // the last node of the sequencer
+  let insert = null; // the effects strip, when the beat goes through it
   const buffers = new Map();
   const loading = new Map();
   const envelopes = new WeakMap();
@@ -122,8 +124,10 @@
       limiter.attack.value = 0.002;
       analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
-      master.connect(shelf).connect(rolloff).connect(glue).connect(limiter).connect(ctx.destination);
+      master.connect(shelf).connect(rolloff).connect(glue).connect(limiter);
+      limiter.connect(insert || ctx.destination);
       limiter.connect(analyser);
+      output = limiter;
     }
     return ctx.state === "running" ? Promise.resolve() : ctx.resume();
   }
@@ -881,6 +885,7 @@
     requestDraw();
     playBtn.textContent = "■ stop";
     playBtn.classList.add("down");
+    document.dispatchEvent(new Event("rusty-transport"));
   }
 
   function stop(includeAuditions = false) {
@@ -891,7 +896,25 @@
     resetClock(includeAuditions);
     playBtn.textContent = "▶ play";
     playBtn.classList.remove("down");
+    document.dispatchEvent(new Event("rusty-transport"));
   }
+
+  // fx.js plays the pattern through the effects with these.
+  window.rustyDrums = {
+    audio: async () => { await audio(); return { context: ctx }; },
+    route(node) {
+      if (node === insert) return;
+      if (output) {
+        output.disconnect(insert || ctx.destination);
+        output.connect(node || ctx.destination);
+      }
+      insert = node;
+    },
+    play: () => { if (!playing && !starting) start(); },
+    stop: () => { if (playing || starting) stop(); },
+    playing: () => playing || starting,
+    bpm: () => Number(bpm.value),
+  };
 
   document.addEventListener("rusty-preview-start", () => {
     // Invalidate all pending pad hits together, even with the transport idle.

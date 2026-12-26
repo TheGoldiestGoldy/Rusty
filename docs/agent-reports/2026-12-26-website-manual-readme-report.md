@@ -1,0 +1,79 @@
+# Rustie Agent Report: 2026-12-26 / website, manual and README
+
+> **Status:** Implemented. Owner listening and look acceptance are not done. Rusty is still a development preview.
+> **Workspace:** `~/Projects/Rusty-wt/site-refresh`
+> **Agent and date:** Claude Code, 26 December 2026 (UTC)
+
+## 1. What I implemented
+
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| Website home page | `site/index.html`, `site/style.css`, `site/fx.css` | New order: film, effect pictures, drum sequencer, sounds, the app, what landed since 13 December, what is open, free. `site/tour.js` was unused and is removed. | Working |
+| Effect pictures on the web | `site/fx.js`, `site/fx-worklet.js`, `site/drums.js` | Six live pictures (EQ3, COMP, LIMITER, BITCRUSH, UTILITY, CHORUS) with a JavaScript port of the six processors. Beat, piano, synth or a song can play through them. | Working in Brave |
+| Port accuracy | `crates/daw-engine/examples/site_fx_reference.rs`, `scripts/fixtures/site-fx-reference.json`, `scripts/test-site-fx.mjs` | The engine writes reference audio and the test compares the port with it. | Working |
+| Website tests | `scripts/test-site-effects.py`, `.github/workflows/site-checks.yml` | Local links, knobs, sources, layout at three widths, and pictures without JavaScript. | Working |
+| Manual | `site/manual/index.html`, `site/manual/manual.css`, `site/manual/img/` | New captures, live effect pictures, and Library, Channel, stretch, mastering, plug-in permission, monitoring and Recover Session text. | Working |
+| README and docs | `README.md`, `docs/ROADMAP.md`, `docs/ARCHITECTURE_EXPLAINER.md`, `docs/SCREENSHOTS.md`, `docs/explainer/rusty.html`, `CHANGELOG.md` | README rebuilt. PDF supplement pages 49–50 rewritten. | Working |
+| Capture helper | `scripts/showcase/env.sh` | The virtual screen keeps its full size, so the pointer can reach the whole window. | Working |
+
+The DAW itself is unchanged. The only Rust change is the new example.
+
+## 2. Current state and real screenshots
+
+Pictures of the app are captures of the running installed build `1c2f1ed0b79f` on a virtual screen:
+
+- `site/media/app/` (arrangement, session, mixer, mastering, piano roll, beats, kits and four instruments)
+- `site/manual/img/channel.webp`, `drumrack.webp`, `library.webp`, `topbar.webp`
+- `site/media/faces.gif` and `site/media/og-faces.png`
+
+The older pictures in `site/media/` stay, because outside links may use them. The manual still uses `closeup-automation.png`.
+
+## 3. Verification
+
+| Check | Exact command or procedure | Observed result |
+| --- | --- | --- |
+| Rust format | `cargo fmt --all -- --check` | Passed |
+| Rust tests | workspace tests | Not run locally (only an example was added); CI runs them |
+| Clippy | `rusty-cargo clippy -p daw-engine --example site_fx_reference --locked` | No warning in the new file. The local 1.100 toolchain reports 9 warnings in unchanged `daw-engine` files. CI pins 1.97.0. |
+| Effect port | `node scripts/test-site-fx.mjs` | Passed, every difference at -93 dB or lower |
+| Website | `scripts/test-site-mobile.py`, `scripts/test-site-effects.py` (Brave) | Passed |
+| Scripts | `python3 -m unittest discover -s scripts/tests` | 85 passed |
+| Layout and licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
+| Look | Screenshots of the home page at 1440 and 390 px, manual chapters at 1280 and 390 px, PDF pages 49–50 | Looked at; no broken images or console errors seen |
+| Release build | `cargo build --release -p daw-ui` | Not run (no app change) |
+| Audio output | Effects and drums on the web page | Meters and waveforms move in the test; listening by ear is not tested |
+| Regression | Other browsers than Brave | Not tested |
+
+## 4. Known issues and limitations
+
+- The web effects are a port, not the app. The reference test covers the settings in the fixture, not every setting.
+- Nobody has listened to the web effects.
+- `scripts/showcase/capture.sh` still has click positions for the older layout.
+- `rusty --help` opens the app instead of printing help.
+- The website says what is unfinished; Beta 1 is not ready.
+
+## 5. What remains: next priorities
+
+- P1: the owner listens to the six web effects and compares them with the app. Accept if each knob sounds like its app knob.
+- P1: check the site in Firefox and on a phone. Accept if pictures move, sound starts after a tap and nothing overflows.
+- P2: update `capture.sh` for the current layout, so the older pictures can be retaken or removed.
+
+## 6. Git state and deliverables
+
+- Branch and HEAD: `claude/site-refresh`, on top of `985c697`.
+- Committed and pushed: with this report, in one draft pull request.
+- Changed files: as listed in section 1.
+- Secret and privacy checks: the diff was searched for home paths, addresses and key patterns before the commit.
+
+## 7. Next-agent handoff
+
+If a processor in `daw-engine` changes, write the reference again and run the test:
+
+```bash
+cargo run --locked -p daw-engine --example site_fx_reference -- "$PWD/scripts/fixtures/site-fx-reference.json"
+node scripts/test-site-fx.mjs
+```
+
+On the owner's computer, run cargo through `rusty-cargo`. Start captures with a temporary home folder, and do not call `rusty --help`.
+
+Merging `site/**` to `main` publishes the website.

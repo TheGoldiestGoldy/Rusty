@@ -8,19 +8,18 @@ The roadmap has acceptance gates, not a promised v1 date. Rusty does not need co
 | Beta 2 — make it dependable | Repeatable creator workflows across supported environments | Device/rate recovery, measured latency and underruns, long audio streaming, long Session/plugin runs, clean install/upgrade and at least two Linux hardware/distro combinations |
 | v1 — usable production release | A documented, supportable workflow for real music projects | Automation, practical warp/time stretch, sends/returns and usable PDC, MIDI/stem interchange, migrations/recovery, versioned packages and compatibility evidence |
 
-## Development update — 12 December 2026
+## Development update — 26 December 2026
 
-Rusty is a Linux development preview. Disk streaming, recording calibration and recovery, physical routing, plug-in management and delay compensation, Arrangement bounce and stems, tempo and meter maps, loop takes, project media collection, device presets, LV2 hosting and export, Session slot recording, and clip envelopes have merged. The [development update](../README.md#development-update--12-december-2026) links the implementation and test evidence.
+Rusty is a Linux development preview. Since the 12 December update, audio stretch and pitch for Arrangement clips, Session performance capture, MIDI clock, one-drop mastering chains, Library indexing and search, Recover Session, optional plug-in limits, the opt-in PipeWire build, drum kits in the sequencer and effect pictures have merged. [New this December](../README.md#new-this-december) gives the short version, and the [changelog](../CHANGELOG.md) has every change.
 
 ## Immediate priorities
 
 1. **Qualify physical recording and playback.** Verify ALSA/JACK routing, analogue loopback, click-free tracking, interrupted-take recovery, long-session streaming and low-buffer operation with production plug-ins.
-2. **Finish audio stretch and pitch.** The processing foundation has merged. Review the [playback engine](https://github.com/TheGoldiestGoldy/Rusty/pull/134), then add project persistence and clip controls.
-3. **Finish Session performance capture.** Verify [playback parity](https://github.com/TheGoldiestGoldy/Rusty/pull/132) when capture starts mid-clip or during a crossfade before merging.
-4. **Qualify native PipeWire.** Review the [opt-in stereo backend and fallback](https://github.com/TheGoldiestGoldy/Rusty/pull/81).
-5. **Validate the Beta 1 workflow and packages.** Record, edit, mix, save, reopen and export on hardware. Check paired app and worker packages and their licence notices. [Release decision](BETA1_RELEASE_DECISION.md)
+2. **Validate the Beta 1 workflow and packages.** Record, edit, mix, save, reopen and export on hardware. Check paired app and worker packages and their licence notices. [Release decision](BETA1_RELEASE_DECISION.md)
+3. **Extend audio stretch.** Warp works on resident Arrangement clips. Streamed and Session clips, pitch accuracy and listening checks remain. [Known limitations](KNOWN_LIMITATIONS.md)
+4. **Qualify native PipeWire.** The opt-in build needs hardware and long-session testing.
 
-Later work includes device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility. Beta 2 also calls for long-session and cross-distribution testing.
+Later work includes accessibility and wider plug-in testing. Beta 2 also calls for long-session and cross-distribution testing.
 
 ## Follow-ups noted by the maturity plan
 

@@ -7,7 +7,8 @@
 <meta name="description" content="The Rusty manual: install, record, play, mix and export in a free native Linux DAW. Short chapters, real screenshots, nothing padded.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="img/icon.png">
-<link rel="stylesheet" href="manual.css">
+<link rel="stylesheet" href="manual.css?v=faces-1">
+<link rel="stylesheet" href="../fx.css?v=faces-1">
 </head>
 <body>
 
@@ -15,10 +16,10 @@
   <div class="bar-in">
     <a class="wordmark" href="../">rusty<span>.</span></a>
     <nav aria-label="Site">
-      <a href="../">tour</a>
+      <a href="../">home</a>
       <a href="./" aria-current="page">manual</a>
       <a class="opt" href="rusty-architecture-explainer.pdf">under the hood (pdf)</a>
-      <a href="https://github.com/TheGoldiestGoldy/Rustie">github</a>
+      <a href="https://github.com/TheGoldiestGoldy/Rusty">github</a>
     </nav>
   </div>
 </header>
@@ -30,15 +31,16 @@
     <div class="readout"><span>licence</span><b>gpl-3.0+</b></div>
     <div class="readout"><span>road</span><b>to beta 1</b></div>
   </div>
-  <h1>make something you're <em>proud of.</em></h1>
-  <p class="sub">The Rusty manual. Fourteen short chapters from first launch to a finished mix, written for people who would rather be playing.</p>
+  <h1>make something you're proud of.</h1>
+  <p class="sub">The Rusty manual. Fourteen short chapters from first launch to a finished mix, with knobs you can turn along the way. Updated 26 December 2026.</p>
   <div class="go">
     <a class="key ember" href="#start">start here</a>
-    <a class="key" href="#beats">jump to your first beat</a>
+    <a class="key" href="#beats">make a beat</a>
+    <a class="key" href="#sound">meet the effects</a>
   </div>
   <figure>
-    <div class="frame"><img src="../media/afterburn-session.jpg" width="1920" height="1176" alt="The eight tracks of Afterburn in Rusty’s Arrangement view"></div>
-    <figcaption><a href="../#listen">Watch Afterburn play in Rusty</a> and download the project to follow along.</figcaption>
+    <a class="frame" href="../media/app/arrangement.webp"><img src="../media/app/arrangement.webp" srcset="../media/app/arrangement-half.webp 1200w, ../media/app/arrangement.webp 2400w" sizes="(max-width: 1132px) 95vw, 1084px" alt="Afterburn playing in Rusty: eight colourful tracks in the arrangement with the mixer underneath"></a>
+    <figcaption>Afterburn, playing in Rusty. <a href="../#listen">Hear it and download the project</a> to follow along.</figcaption>
   </figure>
 </section>
 
@@ -68,7 +70,7 @@
 <!-- 01 -->
 <section class="chap" id="start">
   <header class="chap-head"><span class="chap-no">01</span><h2>start here</h2></header>
-  <p class="lede">Rusty is a music workstation built for Linux. Start with a blank project or open the built-in starter song to hear it play.</p>
+  <p class="lede">Rusty is a free music workstation built for Linux. Start with an empty project, or open the demo song and hear it play.</p>
 
   <h3>install it</h3>
   <p>On Debian or Ubuntu, or on an Arch-based system, the bootstrap script installs the build dependencies and Rust, builds Rusty, and adds it to your app menu. It uses <code>apt-get</code> or <code>pacman</code>.</p>
@@ -81,9 +83,9 @@ cd Rusty
 
   <div class="try">
     <p class="try-title">your first minute</p>
-    <p>Rusty opens an empty project unless you’ve chosen a default template.</p>
+    <p>Rusty is a development preview, so keep copies of songs you care about. It opens an empty project unless you’ve chosen a default template.</p>
     <ol>
-      <li><strong>Choose File → open demo song, then press <kbd>Space</kbd>.</strong> The starter song plays through Rusty's own synths.</li>
+      <li><strong>Choose File → open demo song, then press <kbd>Space</kbd>.</strong> It plays through Rusty's own synths.</li>
       <li><strong>Press <kbd>Space</kbd> again</strong> to stop, and <kbd>Home</kbd> to jump back to the start.</li>
       <li><strong>Hover over anything.</strong> A readout in the top bar tells you what the control does. You will rarely need this manual to find out.</li>
       <li><strong>Press <kbd>F1</kbd>.</strong> Settings search finds a setting, an explanation, a shortcut or a line of this manual from one box.</li>
@@ -92,12 +94,12 @@ cd Rusty
   <p>From the repository directory, you can also run <code>./target/release/daw-ui --demo</code> to open the built-in song. <a href="../#listen">Afterburn</a> is a separate downloadable project. Unzip it and open <code>Afterburn.rusty</code> in Rusty.</p>
 
   <h3>choose your audio</h3>
-  <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer.</p>
+  <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer. If a new size doesn’t work on your device, Rusty puts the previous one back and tells you why.</p>
   <figure class="wide">
     <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" alt="Rusty settings, audio page: driver, sample rate and buffer size"></div>
     <figcaption>Settings, audio. Driver, sample rate and buffer size live together.</figcaption>
   </figure>
-  <p>Plug in a MIDI keyboard or an audio interface and open <kbd>F3</kbd> for the devices page. Rusty lists every input it can see and lets you say which one feeds the selected track.</p>
+  <p>Plug in a MIDI keyboard or an audio interface and open <kbd>F3</kbd> for the devices page. Rusty lists every input it can see and lets you say which one feeds the selected track. The settings also show the buffer your device really uses beside the one you asked for.</p>
 </section>
 
 <!-- 02 -->
@@ -106,24 +108,38 @@ cd Rusty
   <p class="lede">Four areas, one rule: colour means something. True black everywhere. Text is bone white, anything you can press is a bold lamp-red box, ember orange marks what is live, and cobalt blue is where your pointer is.</p>
 
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-dashboard.png" width="3080" height="200" alt="The top bar: transport keys, segmented readouts for position, time, tempo and meter, and a live output scope"></div>
+    <div class="frame"><img loading="lazy" src="img/topbar.webp" width="2400" height="145" alt="The top bar: transport keys, readouts for position, time, tempo and meter, and a live output scope"></div>
     <figcaption>The top bar, read like hardware.</figcaption>
   </figure>
 
   <h3>the top bar</h3>
-  <p>The dot-matrix RUSTY. logo, transport keys, segmented readouts for position, time, tempo and meter, and a live output scope beside a peak meter. The view keys switch between Arrangement, Session and Mixer, and the add keys create audio, MIDI and group tracks. Whatever your pointer rests on is explained in the readout beside the transport.</p>
+  <p>The dot-matrix RUSTY. logo, transport keys, segmented readouts for position, time, tempo and meter, and a live output scope beside a peak meter. The view keys switch between Arrangement, Session and Mixer, and the add keys create audio, MIDI and group tracks. Whatever your pointer rests on is explained in the readout beside the transport. Scroll over the tempo to change it by one beat per minute, or by a tenth with <kbd>Shift</kbd>.</p>
 
   <h3>the library</h3>
-  <p>Instruments, effects, plug-ins, samples, presets and MIDI tools, sorted into categories, with a search box on <kbd>Ctrl</kbd> <kbd>F</kbd>. Click to audition; drag onto a track to use. Dropping a sample on a drum pad loads it. Dropping an effect on a track puts it in the chain.</p>
+  <div class="beside">
+    <div>
+      <p>Instruments, effects, mixing and mastering chains, plug-ins, samples, presets and MIDI tools, each behind its own key, with a search box on <kbd>Ctrl</kbd> <kbd>F</kbd>. Click a sound to hear it. Drag it onto a track to use it.</p>
+      <p>Add your own sample folders under places. Rusty indexes them in the background and notices when files come and go. Search by name, or filter by loop, one-shot, tempo and key. Tempo and key come from the file names.</p>
+      <p>Right-click a row to favourite it, tag it or put it in one of six colours. With the song stopped, <kbd>Space</kbd> plays the selected sample while your pointer is over the Library.</p>
+      <p>Files from your desktop land on whatever is under the pointer: a drum pad, a sampler, a track, a mixer strip or a Session slot. The target lights up before you let go.</p>
+    </div>
+    <figure>
+      <div class="frame"><img loading="lazy" src="img/library.webp" width="506" height="1390" alt="The Library with its category keys, six colour dots and seven master chains"></div>
+      <figcaption>The Library, open at mastering.</figcaption>
+    </figure>
+  </div>
 
   <h3>the timeline</h3>
   <p>Arrangement is your song, left to right. Clips sit on a grid you can set from four bars down to a thirty-second note, or turn off. Click an empty lane or the ruler to move the playhead. Drag the top of the ruler to bracket a loop.</p>
 
   <h3>the editor</h3>
-  <p>The panel underneath switches between the piano roll, the Channel (the selected track's instrument and effects in signal order) and the Mixer. <kbd>Tab</kbd> flips between Arrangement and Session; <kbd>Shift</kbd> <kbd>Tab</kbd> cycles the editor.</p>
+  <p>The panel underneath switches between the piano roll, the drum sequencer, the Channel and the Mixer. <kbd>Tab</kbd> flips between Arrangement and Session; <kbd>Shift</kbd> <kbd>Tab</kbd> cycles the editor.</p>
+
+  <h3>the channel</h3>
+  <p>The Channel shows the selected track’s instrument and effects in the order the sound passes through them, one box each, all the same height. Drag the panel up and every box grows with it. Press <em class="k">swap</em> on a device, then click a sound in the Library to replace it in place. Undo brings the old one back.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/channel-tall-detail.jpg" alt="The Channel: an FM-1 synth with its preset display, followed by a Guitar Reverb and a Delay, each with knobs"></div>
-    <figcaption>The Channel for a track called Bells: FM-1, then Guitar Reverb, then Delay.</figcaption>
+    <div class="frame"><img loading="lazy" src="img/channel.webp" width="1800" height="741" alt="The Channel with EQ3, COMP and LIMITER side by side, each with a picture and knobs in matching colours"></div>
+    <figcaption>EQ3, COMP and LIMITER side by side. Each picture shows what the knobs below it are doing.</figcaption>
   </figure>
 
   <h3>how knobs behave</h3>
@@ -143,21 +159,27 @@ cd Rusty
 <!-- 03 -->
 <section class="chap" id="beats">
   <header class="chap-head"><span class="chap-no">03</span><h2>beats</h2></header>
-  <p class="lede">Sixteen pads, five drum kits that ship inside Rusty, and a step sequencer you can paint with the mouse. Beats are the fastest way to a song.</p>
+  <p class="lede">Sixteen pads, eleven drum kits that ship inside Rusty, and a step sequencer you can paint with the mouse. Beats are the fastest way to a song.</p>
 
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-drumrack.png" width="1400" height="570" alt="The drum rack: sixteen pads with lights that flash on every hit"></div>
-    <figcaption>The drum rack. Each pad lights when it plays.</figcaption>
+    <a class="frame" href="../media/app/beats.webp"><img loading="lazy" src="../media/app/beats.webp" srcset="../media/app/beats-half.webp 1200w, ../media/app/beats.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The drum sequencer playing a pattern on Big Rusty Drums, with the kit menu above the steps"></a>
+    <figcaption>The drum sequencer, playing Big Rusty Drums. The kit and bank menus sit above the steps.</figcaption>
   </figure>
 
   <h3>the drum rack</h3>
-  <p>Add a drum rack from the Library and it fills with a factory kit. All five kits were synthesised by Rusty's own engine, so there are no sample packs to hunt for. Every pad has tune, decay, gain, pan and mute, plus a choke group so an open hat can be shut by a closed one. Drop your own sample on any pad to replace it. The pads answer to MIDI notes 36 to 51.</p>
+  <p>Add a drum rack from the Library and it fills with a factory kit. Nine kits are synthesized by Rusty’s own engine. Two are recordings of real drums, Big Rusty Drums and Virtuosity Drums, both free to use in anything you make (CC0). Every pad has tune, decay, gain, pan and mute, plus a choke group so a closed hat can shut an open one. Drop your own sample on any pad to replace it. The pads answer to MIDI notes 36 to 51.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/drumrack.webp" width="1800" height="741" alt="The drum rack: sixteen pads, the selected pad’s waveform, and knobs for tune, decay, gain and pan"></div>
+    <figcaption>The drum rack in the Channel, with a custom kit of brushes and a felt kick.</figcaption>
+  </figure>
+  <p>Kits load already mixed. Each drum starts near the level it would have on a miked kit, so the hats sit below the kick and snare. Double-click a pad’s gain to return to that level.</p>
 
   <h3>the step sequencer</h3>
-  <p>Open the step sequencer from the drum rack to program a pattern row by row. One row per pad, sixteen steps a bar, with a velocity strip under the steps.</p>
+  <p>Open the drum sequencer from the panel tabs to program a pattern row by row, sixteen steps a bar, with a velocity strip underneath. It starts with the eight drums of a classic kit and shows 4 to 16 at a time. A drum that has steps always stays in view.</p>
+  <p>Change the kit while the beat loops. Your steps stay where they are, so one pattern can try on all eleven.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/steps-detail3.jpg" alt="The step sequencer: rows for kick, snare, hats and more, ember steps across two bars, and velocity bars underneath"></div>
-    <figcaption>Two bars of a pattern, with the kick's velocities underneath.</figcaption>
+    <a class="frame" href="../media/app/kits.webp"><img loading="lazy" src="../media/app/kits.webp" srcset="../media/app/kits-half.webp 1200w, ../media/app/kits.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The kit menu open beside the step grid, listing eleven drum kits"></a>
+    <figcaption>The kit menu. Kits from installed content packs join the same list.</figcaption>
   </figure>
 
   <div class="try">
@@ -169,7 +191,7 @@ cd Rusty
       <li><strong>Choose a groove</strong> (swing, shuffle, push, lazy or humanize) and set its amount. The notes stay straight until you press <em style="font-style:normal;color:var(--bone)">commit groove</em>, so you can change your mind.</li>
     </ol>
   </div>
-  <p>No install needed to get a feel for it: the <a href="../#play">drum sequencer on the tour page</a> runs in your browser with the same factory voices.</p>
+  <p>No install needed to get a feel for it: the <a href="../#play">drum sequencer on the home page</a> runs in your browser with the same eleven kits, and you can send it through the effects.</p>
 </section>
 
 <!-- 04 -->
@@ -187,8 +209,8 @@ cd Rusty
   </div>
   <p>PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10, credited in the repository. SoundFont (.sf2) banks load into a 16-channel engine; Rusty does not ship a bank, so point it at one you already own.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-syn1.png" width="2570" height="880" alt="The SYN-1 synth panel with a dot-matrix preset display and rows of knobs ringed in cobalt, amber, bone and ember"></div>
-    <figcaption>SYN-1: preset display, paged knobs and a keyboard strip you can play with the mouse.</figcaption>
+    <div class="frame"><img loading="lazy" src="../media/app/syn-1.webp" alt="The SYN-1 synth panel with its preset display and rows of knobs in four colours"></div>
+    <figcaption>SYN-1, with its preset display and every control in view.</figcaption>
   </figure>
 
   <h3>playing them</h3>
@@ -204,12 +226,25 @@ cd Rusty
   <p class="lede">The piano roll is built for writing music that sounds right: it knows your key, shows your velocities and keeps every move on the grid you chose.</p>
 
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/piano.jpg" alt="The piano roll with scale controls, notes on a grid and a velocity lane underneath"></div>
-    <figcaption>Piano roll with scale controls, notes, and the velocity lane.</figcaption>
+    <a class="frame" href="../media/app/notes.webp"><img loading="lazy" src="../media/app/notes.webp" srcset="../media/app/notes-half.webp 1200w, ../media/app/notes.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The piano roll with a scale highlighted, notes on the grid and velocities underneath"></a>
+    <figcaption>The piano roll, with F minor highlighted and velocities underneath.</figcaption>
   </figure>
 
+  <div class="try">
+    <p class="try-title">draw a melody</p>
+    <ol>
+      <li><strong>Double-click empty space</strong> on a MIDI track to make a one-bar clip. It opens in the piano roll.</li>
+      <li><strong>Double-click the grid</strong> to add a note.</li>
+      <li><strong>Drag either end</strong> to make it longer or shorter. Select several notes first and they all change by the same amount.</li>
+      <li><strong>Hold <kbd>Alt</kbd> and scroll</strong> to make the rows taller, so small notes are easier to hit.</li>
+    </ol>
+  </div>
+
   <h3>write in key</h3>
-  <p>Pick a root and a mode and the roll highlights the scale. Fold the keyboard to show only notes in the key, and turn on the in-key guard to make wrong notes hard to place. Draw notes, drag their edges to resize, and move, duplicate or delete them with the keys in the shortcuts chapter.</p>
+  <p>Pick a root and a mode and the roll highlights the scale. Fold the keyboard to show only notes in the key, and turn on <em class="k">in key</em> to make wrong notes hard to place. Move, duplicate or delete notes with the keys in the <a href="#keys">keyboard chapter</a>.</p>
+
+  <h3>stamp a chord</h3>
+  <p>Pick a chord under tools, <em class="k">chord stamp</em>, and double-click the grid to place it. Rusty names the chord you’ve selected, or the one playing under the playhead.</p>
 
   <h3>shape the feel</h3>
   <p>The velocity editor sits under the notes. Draw velocities by hand, ramp across a selection, randomise or compress them. More lanes handle pitch bend, mod wheel, sustain and any controller number. Each clip can carry its own groove: straight, swing 8, swing 16, shuffle, push, lazy or a seeded humanize that repeats exactly the same way every time you play.</p>
@@ -224,14 +259,15 @@ cd Rusty
 <!-- 06 -->
 <section class="chap" id="record">
   <header class="chap-head"><span class="chap-no">06</span><h2>record</h2></header>
-  <p class="lede">Rusty treats a take as precious. Pick an input, watch the meter move before you press record, and hear yourself through the track's own effects.</p>
+  <p class="lede">Rusty treats a take as precious. Pick an input, watch the meter move before you press record, and switch on monitoring when you want to hear yourself.</p>
 
   <div class="try">
     <p class="try-title">record your first take</p>
     <ol>
       <li><strong>Add an audio track</strong> with the <em style="font-style:normal;color:var(--bone)">+ audio</em> key in the top bar.</li>
-      <li><strong>Choose its input</strong> from the small drop-down on the track header. It is also on the Mixer strip and the Session header. Pick mono 1, mono 2 or stereo, and Rusty remembers it with the project.</li>
-      <li><strong>Arm the track.</strong> The input meter moves right away, and you hear your input through the track's effects, fader and pan. Arming never interrupts playback.</li>
+      <li><strong>Check its input.</strong> A new track takes the first free one: input 1, then input 2. Change it in the small menu on the track header.</li>
+      <li><strong>Arm the track.</strong> The input meter moves right away, and nothing you’re playing is interrupted.</li>
+      <li><strong>Press <em class="k">mon</em></strong> if you want to hear yourself through the track’s effects. It’s off until you ask, so an open microphone can’t surprise you. Use headphones to avoid feedback.</li>
       <li><strong>Press record,</strong> then play. The timer follows the capture clock and the waveform grows as you go.</li>
     </ol>
   </div>
@@ -243,7 +279,7 @@ cd Rusty
   <p>In Settings, audio, Rusty can measure a loopback through your interface and save a per-route offset so recorded takes line up with the grid. If you want direct hardware routes, choose physical channels through ALSA or JACK: mono inputs, stereo pairs and a verified output pair for the master.</p>
 
   <h3>long sessions</h3>
-  <p>Long audio streams from disk instead of filling memory, and there is a media budget you can set. A recording that gets interrupted, say by unplugging an interface, is finalised to its WAV and can be reopened in the project instead of being lost.</p>
+  <p>Long audio streams from disk instead of filling memory, and you can set how much memory loaded audio may use. If an interface disappears in the middle of a take, Rusty says which device it was, how many seconds it kept on which tracks, and what to do next. When the device comes back, nothing plays or records until you ask.</p>
   <p>MIDI works the same way: record a keyboard into an editable clip with its controller lanes, or capture into a Session slot and overdub.</p>
 </section>
 
@@ -253,42 +289,49 @@ cd Rusty
   <p class="lede">Arrangement is a song. Session is a playground: a grid of clips you launch live, in time, in any order.</p>
 
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/session.png" width="3080" height="1880" alt="The Session grid: tracks as columns, scenes as rows, clips looping in ember"></div>
+    <a class="frame" href="../media/app/session.webp"><img loading="lazy" src="../media/app/session.webp" srcset="../media/app/session-half.webp 1200w, ../media/app/session.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The Session grid playing a scene: tracks as columns, scenes as rows"></a>
     <figcaption>The Session grid. Tracks run down the columns and scenes across the rows.</figcaption>
   </figure>
   <p>Click a slot to launch a clip, or a scene button to launch the whole row. Launches wait for the next bar, quarter note or sixteenth note, whichever you chose, and swap with a short fade so there are no clicks. Stop a single track or everything at once.</p>
   <p>Record audio or MIDI straight into a slot, overdub MIDI, draw envelopes on a clip, and choose how each clip and scene launches and what plays next. Arrangement clips and Session slots are separate, so moving one never disturbs the other.</p>
+
+  <h3>turn a jam into a song</h3>
+  <p>In Session, press record in the top bar, then launch clips and move the mixer. When you stop, the performance is in the Arrangement as clips. Undo waits until the recording ends, so nothing it needs can change underneath it.</p>
+  <p>A few edits, such as cutting time through them, don’t work on recorded Session clips yet. Rusty tells you when you meet one.</p>
 </section>
 
 <!-- 08 -->
 <section class="chap" id="sound">
   <header class="chap-head"><span class="chap-no">08</span><h2>shape the sound</h2></header>
-  <p class="lede">Effects show their work. Every needle, curve and meter reads the real signal, so what you see is what you are hearing.</p>
+  <p class="lede">Rusty has 24 built-in effects. Six of them have a picture that shows what every knob does, and each part of the picture has the colour of its knob. Turn these and watch.</p>
 
-  <div class="cells">
-    <div><b>EQ3 · EQ8</b><p>Three bands or eight, with a graph that draws the true filter response as you drag.</p></div>
-    <div><b>COMP</b><p>Stereo compressor with a gain-reduction needle and a sidechain key from any track.</p></div>
-    <div><b>reverbs</b><p>Vocal Reverb and Guitar Reverb, each with decay, damping and mix.</p></div>
-    <div><b>DELAY</b><p>Tempo-synced or free, with feedback, ping-pong and filtering.</p></div>
-    <div><b>FILTER</b><p>Low, high, band and notch, at 12 or 24 dB, with drive and a song-synced LFO.</p></div>
-    <div><b>SATURATOR</b><p>Soft, hard and tape curves with tone control, oversampled to stay clean.</p></div>
-    <div><b>LIMITER</b><p>Lookahead brickwall with ceiling and release.</p></div>
-    <div><b>BITCRUSH</b><p>One to sixteen bits and sample-and-hold for lo-fi grit.</p></div>
-    <div><b>UTILITY</b><p>Gain, balance, width, mono, bass mono, phase and L/R swap.</p></div>
+  <div class="faces">
+    <div data-fx="eq3"></div>
+    <div data-fx="comp"></div>
+    <div data-fx="limiter"></div>
+    <div data-fx="bitcrush"></div>
+    <div data-fx="utility" class="whole"></div>
+    <div data-fx="chorus" class="whole"></div>
   </div>
-  <p>Rusty also has a chorus, a spectrum display and a tuner for checking your instruments.</p>
+  <noscript><figure class="wide"><div class="frame"><img src="../media/faces.gif" width="1204" height="656" alt="The six effect pictures in the app, changing as their knobs turn"></div></figure></noscript>
+  <p>These are pictures only. To hear them, <a href="../#effects">send a beat, a piano or a whole song through them</a> on the home page.</p>
 
-  <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-effects.png" width="1220" height="540" alt="The effects chain with the COMP device and its gain-reduction needle"></div>
-    <figcaption>A COMP keyed from the drums, so the pad ducks under every kick.</figcaption>
-  </figure>
+  <h3>the whole box</h3>
+  <div class="cells">
+    <div><b>tone</b><p>EQ3 and EQ8, which draws the true filter response. FILTER, with drive and an LFO that can follow the song.</p></div>
+    <div><b>level</b><p>COMP, LIMITER, GATE, GLUE, MULTIBAND, DE-ESS and TRANSIENT.</p></div>
+    <div><b>dirt</b><p>SATURATOR, with soft, hard and tape curves, and BITCRUSH.</p></div>
+    <div><b>movement</b><p>CHORUS, FLANGER, PHASER, AUTO PAN and DELAY, in time with the song or free.</p></div>
+    <div><b>space</b><p>Vocal Reverb, Guitar Reverb, PLATE/HALL, and CONVOLUTION with your own impulse responses.</p></div>
+    <div><b>tools</b><p>UTILITY for gain, width, mono and phase, plus SPECTRUM and TUNER, which only look and never touch the sound.</p></div>
+  </div>
+
+  <h3>stretch audio to fit</h3>
+  <p>Select an audio clip in the Arrangement and turn on warp to fit it to the song’s tempo. Tonal suits melodies, Texture suits pads and noise, and Beats cuts the clip at its hits and moves them whole. Drag warp markers to put a moment on the grid. With Tonal and Texture you can also change the pitch and keep the length.</p>
+  <p>Warp works on Arrangement clips that fit in memory. Long streamed clips and Session clips don’t use it yet, and Rusty labels them when that’s the case.</p>
 
   <h3>sidechain in two clicks</h3>
   <p>Put a COMP on the track you want to duck and choose another track as its key. The key is that track's signal after its effects and before its fader, so even a muted ghost kick can still make the pad breathe. Key and detector filter options are right on the device.</p>
-  <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/beatfx2.jpg" alt="A Delay device card with tempo sync, time, feedback and wet knobs"></div>
-    <figcaption>A Delay card: sync, time, feedback and wet.</figcaption>
-  </figure>
 </section>
 
 <!-- 09 -->
@@ -310,7 +353,12 @@ cd Rusty
   <header class="chap-head"><span class="chap-no">10</span><h2>plug-ins</h2></header>
   <p class="lede">Bring the instruments and effects you already love. Rusty hosts CLAP, VST3 and LV2, and keeps each one at arm's length.</p>
   <p>Open the plug-in manager to scan your folders and see what Rusty found. Drag an instrument onto a MIDI track or an effect onto any track, and its state saves with the project. Effects can take a sidechain key from another track. LV2 plug-ins use Rusty's parameter card in place of their own window.</p>
-  <p>Each plug-in runs in its own process. If one misbehaves, that insert falls back to the dry signal and your song keeps playing. Rusty also follows a plug-in's reported latency, adjusting compensation while the music runs.</p>
+  <p>Each plug-in runs in its own process. If one misbehaves, that insert falls back to the dry signal and your song keeps playing. Plug-ins start in the background, so a slow one doesn’t freeze the window. Rusty also follows a plug-in's reported latency, adjusting compensation while the music runs.</p>
+
+  <h3>who gets to run</h3>
+  <p>A project somebody sends you can name a plug-in anywhere on your computer. Rusty starts only the ones in folders you scan. Anything else stays off, and Rusty tells you its name. If you trust it, press <em class="k">allow</em> in the plug-in manager.</p>
+  <p>The manager also has <em class="k">limit plug-ins</em>. Turned on, it keeps plug-ins away from common places for passwords, keys and browser data, stops them changing your projects and documents, and blocks ordinary network connections. It needs Linux 6.7 or newer and is off by default, because online activation can’t work through it. It contains mistakes and nosy plug-ins, not a determined attacker.</p>
+  <div class="note"><p>Plug-in support is tested with a list of named combinations, not with everything out there. The <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/KNOWN_LIMITATIONS.md">known limitations</a> say what still needs work.</p></div>
 </section>
 
 <!-- 11 -->
@@ -318,10 +366,18 @@ cd Rusty
   <header class="chap-head"><span class="chap-no">11</span><h2>mix and export</h2></header>
   <p class="lede">Rusty's mixer meters are honest, and when the mix is right, one dialog turns it into files you can share.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/mixer.png" width="3080" height="1880" alt="The mixer with segmented meters beside each fader"></div>
+    <a class="frame" href="../media/app/mixer.webp"><img loading="lazy" src="../media/app/mixer.webp" srcset="../media/app/mixer-half.webp 1200w, ../media/app/mixer.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The mixer with segmented meters beside each fader"></a>
     <figcaption>The mixer. Segmented meters follow every fader.</figcaption>
   </figure>
-  <p>Each strip shows peak and RMS, a clip light that stays lit until you click it, an inserts summary, sends and a record-arm key. Groups and returns sit alongside the tracks. Pick one of five colours per track and it carries to its clips, strip and lane. The master reads momentary, short-term and integrated loudness in the EBU R128 standard, with 4× true peak.</p>
+  <p>Each strip shows peak and RMS, a clip light that stays lit until you click it, an inserts summary, sends and a record-arm key. Groups and returns sit alongside the tracks. Every new track gets its own colour, thirty of them before one repeats, and it carries to the track’s clips, strip and lane. The master reads momentary, short-term and integrated loudness in the EBU R128 standard, with 4× true peak.</p>
+
+  <h3>master in one drop</h3>
+  <p>Open mastering in the Library and drag a chain onto the master. There are seven: Clean Finish, Punch, Acoustic, Warm Finish, Bass Control, Smooth Top and Stereo Check. Three more, Drum Glue, Even Level and Clear Centre, are for groups. Each one is a row of ordinary Rusty effects, so you can open any of them and change it.</p>
+  <figure class="wide">
+    <a class="frame" href="../media/app/master.webp"><img loading="lazy" src="../media/app/master.webp" srcset="../media/app/master-half.webp 1200w, ../media/app/master.webp 2400w" sizes="(max-width: 980px) 92vw, 800px" alt="The master chain open in the Channel, with pictures for UTILITY, COMP and LIMITER"></a>
+    <figcaption>A master chain, open. Every step is a device you can change.</figcaption>
+  </figure>
+  <p>Switch between <em class="k">before</em> and <em class="k">after</em> to hear what the chain does, and turn on <em class="k">match</em> so the louder one can’t win just by being louder. <em class="k">Mono</em> checks how the mix holds up on one speaker. These only change what you hear, never the export.</p>
 
   <h3>bounce, freeze, share</h3>
   <p>Mix down to WAV or FLAC, or to MP3 when LAME is installed on your system. Export stems aligned to the start of the song, or the MIDI itself. Bounce or freeze an Arrangement track when you want a heavy instrument off the processor.</p>
@@ -333,14 +389,17 @@ cd Rusty
   <p class="lede">Your work should survive almost anything. Rusty saves in the background, remembers every step and can find your files again.</p>
   <ul>
     <li><strong>Undo history</strong> keeps labelled steps you can jump back through, and it stays light even on big projects.</li>
+    <li><strong>Recover Session</strong> lists what was open when something went wrong, with its age and path. If the newest autosave is damaged, Rusty finds the earlier copy that works. Recovering always saves to a new place.</li>
     <li><strong>Save As</strong> creates a project folder with a media folder inside it, and offers to copy your audio in. Every file is verified byte for byte, and your originals are never touched.</li>
+    <li><strong>A save that would break is stopped.</strong> Rusty won’t write a project it couldn’t open again, so the last good file stays as it was.</li>
     <li><strong>Missing media</strong> opens a list: search a folder, locate a file or skip it. Matching checks size and checksums, so Rusty relinks only the right file.</li>
     <li><strong>Backups</strong> let you restore a newer autosave. <strong>Templates</strong> start new songs from a setup you like.</li>
     <li><strong>Old projects</strong> still open. Projects made in earlier versions load unchanged.</li>
   </ul>
+  <p>After an internal failure, <code>~/.cache/rusty/crash.log</code> holds the version, time and message. It stays on your computer unless you choose to attach it to a bug report.</p>
   <h3>changes while it plays</h3>
   <p>Edit while the song is running and Rusty swaps the audio graph live. Equal state keys let a live graph swap keep voices, cursors and tails, so a held note or a reverb tail carries on instead of cutting off.</p>
-  <p>If audio dropouts happen, Rusty counts them and shows them in the status bar so you can adjust the buffer instead of guessing. The audio thread never waits for the screen, which is why the interface can stay busy without the sound stuttering.</p>
+  <p>If audio dropouts happen, Rusty counts them and shows them in the status bar so you can adjust the buffer instead of guessing. The audio thread never waits for the screen, which is why the interface can stay busy without the sound stuttering. Loading audio, starting plug-ins and choosing files happen in the background too.</p>
 </section>
 
 <!-- 13 -->
@@ -355,18 +414,24 @@ cd Rusty
       <tr><td><kbd>Home</kbd></td><td>return to the start</td></tr>
       <tr><td><kbd>Tab</kbd> · <kbd>Shift</kbd> <kbd>Tab</kbd></td><td>switch Arrangement and Session · cycle the lower editor</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>S</kbd> · <kbd>Ctrl</kbd> <kbd>O</kbd></td><td>save · open a project</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>N</kbd></td><td>start a new, empty project</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>Z</kbd> · <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Z</kbd></td><td>undo · redo</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>X</kbd> <kbd>D</kbd></td><td>copy, paste, cut or duplicate the selected clips</td></tr>
       <tr><td><kbd>S</kbd></td><td>split the selected clip at the playhead</td></tr>
+      <tr><td><kbd>Q</kbd> · <kbd>L</kbd> · <kbd>R</kbd></td><td>snap · loop · reverse the selected audio clips</td></tr>
       <tr><td><kbd>Delete</kbd></td><td>delete the selected clip or notes</td></tr>
       <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>nudge a selected clip on the grid (with Shift, a bar); with nothing selected, move the playhead</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>repitch selected audio by a semitone (with Shift, an octave)</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></td><td>zoom in, out and reset in the editor under the pointer</td></tr>
       <tr><td><kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>move selected piano-roll notes one grid step (with Shift, one tick)</td></tr>
+      <tr><td><kbd>Shift</kbd> <kbd>←</kbd> <kbd>→</kbd> in the roll</td><td>shorten or lengthen selected notes by one grid step</td></tr>
+      <tr><td><kbd>Alt</kbd> and scroll in the roll</td><td>make the pitch rows taller or shorter</td></tr>
+      <tr><td><kbd>1</kbd> to <kbd>9</kbd> in the roll</td><td>set the velocity of selected notes, from 10 to 90%</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>↑</kbd> <kbd>↓</kbd> in the roll</td><td>move selected notes by an octave</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd></td><td>capture recent hardware MIDI into a clip</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>F</kbd></td><td>search the Library</td></tr>
       <tr><td><kbd>F1</kbd> or <kbd>Ctrl</kbd> <kbd>/</kbd></td><td>search settings, help and shortcuts</td></tr>
+      <tr><td><kbd>K</kbd></td><td>turn your computer keyboard into a MIDI keyboard</td></tr>
       <tr><td><kbd>Ctrl</kbd> <kbd>,</kbd> · <kbd>F3</kbd></td><td>settings · the devices page</td></tr>
     </tbody>
   </table>
@@ -379,7 +444,7 @@ cd Rusty
   <div class="gate">
     <p class="lede">Beta 1 goes out when Rusty has earned it: when its maker has finished real projects with it and is proud of every one.</p>
   </div>
-  <p>That is the whole release rule, and it is deliberately hard. There is no date to hit. Rusty is used every day to make music, and what that turns up is what gets fixed, in this order: sound that is never late, takes that are never lost, and an interface that never gets in the way of an idea.</p>
+  <p>That is the whole release rule, and it is deliberately hard. There is no date to hit. What turns up while making music with Rusty is what gets fixed, in this order: sound that is never late, takes that are never lost, and an interface that never gets in the way of an idea.</p>
 
   <h3>how it is held to that</h3>
   <ul>
@@ -393,9 +458,9 @@ cd Rusty
   <p>The architecture explainer is a 51-page illustrated book on how Rusty is built, layer by layer, from the audio callback to the road to launch.</p>
   <div class="links">
     <a class="key ember" href="rusty-architecture-explainer.pdf">download the explainer (pdf)</a>
-    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie/blob/main/docs/BETA1_RELEASE_DECISION.md">beta 1 gates</a>
-    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie/issues">report a bug</a>
-    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie">star on github</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">beta 1 gates</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rusty/issues">report a bug</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rusty">star on github</a>
   </div>
 </section>
 
@@ -407,5 +472,6 @@ cd Rusty
 </footer>
 
 <script src="manual.js"></script>
+<script src="../fx.js?v=faces-1"></script>
 </body>
 </html>

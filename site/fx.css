@@ -1,0 +1,38 @@
+/* One effect box, drawn by fx.js on the home page and in the manual: the same
+   box, picture and dials as the CHANNEL panel. Colours are the app's tokens. */
+.fx { display: flex; flex-direction: column; min-width: 0; border: 1.5px solid #42424a; border-radius: 6px; background: #09090a; overflow: hidden; }
+.fx-head { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; background: #131314; border-bottom: 1.5px solid #28282b; }
+.fx-slot { font: 500 13px var(--mono); color: #aaa6a0; }
+.fx-name { font: 700 18px var(--label); flex: 1; }
+.fx .key { min-height: 34px; padding: 4px 10px; font: 500 12px var(--mono); color: #fa3c32; background: #000; border: 1.5px solid #42424a; border-radius: 5px; }
+.fx .key[aria-pressed="true"] { background: #3a1407; color: #ff5a1f; border-color: #ff5a1f; }
+.fx .key:hover { background: #0a122c; color: #eeebe4; border-color: #4c7dff; }
+.fx .fx-on { min-width: 56px; font: 700 15px var(--label); }
+.fx-stage { display: block; width: calc(100% - 24px); margin: 12px 12px 4px; background: #000; outline: 1px solid #28282b; aspect-ratio: 288 / 112; }
+[data-fx="utility"] .fx-stage { aspect-ratio: 348 / 112; }
+[data-fx="chorus"] .fx-stage { aspect-ratio: 548 / 112; min-height: 112px; }
+.dials { display: flex; flex-wrap: wrap; justify-content: space-evenly; padding: 8px 8px 4px; }
+.dial-cell { display: flex; flex-direction: column; align-items: center; flex: 0 0 auto; width: 68px; padding: 4px 0; }
+.dial-name { font: 500 14px var(--label); white-space: nowrap; }
+.dial { width: 60px; height: 60px; cursor: ns-resize; touch-action: none; border-radius: 50%; }
+.dial svg { display: block; width: 100%; height: 100%; }
+.dial-tick { stroke: #4f4d49; }
+.dial-track { fill: none; stroke: #28282b; stroke-width: 3; }
+.dial-fill { fill: none; stroke: var(--ink); stroke-width: 3; }
+.dial-body { fill: #000; stroke: #42424a; stroke-width: 1.5; }
+.dial-hand { stroke: #eeebe4; stroke-width: 2; stroke-linecap: round; }
+.dial:hover .dial-body { stroke: #4c7dff; }
+.dial-value { font: 500 12px var(--mono); color: var(--ink); white-space: nowrap; }
+.fx-panel { display: flex; flex-wrap: wrap; justify-content: space-evenly; align-items: center; }
+.fx-panel .dials { flex: 1 1 290px; }
+.fx-keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; padding: 6px 12px; }
+.fx-panel .fx-keys { flex-direction: column; }
+.fx-meter { display: grid; grid-template-columns: auto minmax(0, 1fr) 8ch; gap: 10px; align-items: center; padding: 8px 12px 0; font: 500 12px var(--mono); color: #aaa6a0; }
+.fx-meter output { text-align: right; color: #eeebe4; }
+.fx-lamps { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 2px; }
+.fx-lamps i { height: 8px; background: #1a1a1b; }
+.fx-lamps i.lit { background: #ff5a1f; }
+.fx-about { margin: auto 0 0; padding: 10px 12px 12px; font-size: 15px; line-height: 1.35; color: #aaa6a0; }
+.fx.off .dial-cell { --ink: #aaa6a0 !important; }
+.fx.off .fx-name { color: #aaa6a0; }
+@media (max-width: 640px) { .fx-panel .fx-keys { flex-direction: row; } }

@@ -16,8 +16,14 @@ mkdir -p "$SHOWCASE_DIR" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 
 stage_up() {
   if ! xdpyinfo >/dev/null 2>&1; then
-    setsid nohup Xvfb "$DISPLAY" -screen 0 $((WIN_W * SCALE))x$((WIN_H * SCALE))x24 -nolisten tcp >"$SHOWCASE_DIR/xvfb.log" 2>&1 &
+    setsid nohup Xvfb "$DISPLAY" -screen 0 $((WIN_W * SCALE))x$((WIN_H * SCALE))x24 -nolisten tcp -noreset >"$SHOWCASE_DIR/xvfb.log" 2>&1 &
     for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
+    # Newer Xvfb reports one 1280x1024 monitor on a larger screen, and the
+    # pointer can't leave it. Give the screen a mode of its full size.
+    local w=$((WIN_W * SCALE)) h=$((WIN_H * SCALE))
+    if xrandr --newmode full 100 "$w" "$w" "$w" "$w" "$h" "$h" "$h" "$h" 2>/dev/null; then
+      xrandr --addmode screen full && xrandr --output screen --mode full
+    fi
   fi
   if ! pactl info >/dev/null 2>&1; then
     # A private sound server in its own home, never the desktop's.

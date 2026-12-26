@@ -2,9 +2,25 @@
 
 > The sets below are dated records of the build on the day each was captured. Anything dated before 13 December 2026 shows an earlier design (orange text throughout, sliders, grey panels) and is kept as evidence, not as the current look. The newest set is first.
 
+## 26 December 2026 — effect pictures, equal device boxes and Afterburn
+
+Release build of `main` at `1c2f1ed`, captured on a private X11 display with a private null audio sink and a disposable home folder. The projects are *Afterburn* (the download on the website) and a small project with the six pictured effects in one chain. These are the pictures the website, manual and README now use. They show appearance and visible state, not audio quality or measured latency. Crops leave out the status row, because a loaded capture machine counts dropouts into it.
+
+- [Arrangement with the mixer, playing](../site/media/app/arrangement.webp)
+- [Session, scene 3 playing](../site/media/app/session.webp)
+- [Mixer, playing](../site/media/app/mixer.webp)
+- [Drum sequencer on Big Rusty Drums, playing](../site/media/app/beats.webp) and [its kit menu](../site/media/app/kits.webp)
+- [Piano roll with velocity](../site/media/app/notes.webp)
+- [Master chain in the Channel](../site/media/app/master.webp)
+- [PNO-1](../site/media/app/pno-1.webp), [EPN-1](../site/media/app/epn-1.webp), [SYN-1](../site/media/app/syn-1.webp) and [FM-1](../site/media/app/fm-1.webp)
+- [Top bar](../site/manual/img/topbar.webp), [effects in the Channel](../site/manual/img/channel.webp), [drum rack](../site/manual/img/drumrack.webp) and [Library mastering chains](../site/manual/img/library.webp)
+- [The six effect pictures moving](../site/media/faces.gif). Each frame is a capture of the app while a knob was dragged. The frames were assembled into a loop that plays forwards and then backwards, so its speed isn't the app's.
+
+`site/media/og-faces.png`, the picture shown when somebody shares the website, is not an app capture. It is rendered from the website's own drawings in `site/fx.js`.
+
 ## 13 December 2026 — final UI retouch (launch 310)
 
-Release build of the readability-pass head (`be5cb5e`, merged as `c355e82`), captured with `scripts/showcase/capture.sh` on a private X11 display with a null audio sink and a disposable home folder. The project is the generated *Ember Night* showcase. These are the pictures the website, manual, README and explainer now use. They show appearance and visible state, not audio quality or measured latency.
+Release build of the readability-pass head (`be5cb5e`, merged as `c355e82`), captured with `scripts/showcase/capture.sh` on a private X11 display with a null audio sink and a disposable home folder. The project is the generated *Ember Night* showcase. The explainer still uses these pictures. They show appearance and visible state, not audio quality or measured latency.
 
 - [Arrangement, playing, 1540×940 at 2×](screenshots/2026-12-13-final-retouch/arrangement.jpg)
 - [Session grid, scene 1 launched](screenshots/2026-12-13-final-retouch/session.jpg)
