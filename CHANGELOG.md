@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 26 December 2026 · Use sampler gain from the first note
+
+- A newly loaded multisampler starts at its saved gain and controller levels, so the first note no longer starts at unity before the gain settles.
+
 ## 26 December 2026 · Headroom for recorded factory instruments
 
 - Newly loaded factory patches that exceeded full scale in the qualification phrase start with measured instrument gain to leave headroom. The gain remains editable.

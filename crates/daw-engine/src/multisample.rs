@@ -756,6 +756,9 @@ impl MultiSamplerInstrument {
         for (controller, value) in cc.iter_mut().enumerate() {
             *value = set.default_cc(controller as u8);
         }
+        let volume = cc_gain(cc[7]);
+        let expression = cc_gain(cc[11]);
+        let level = MultiSamplerShared::get(&shared.gain) * volume * expression;
         Self {
             rate,
             set,
@@ -772,11 +775,12 @@ impl MultiSamplerInstrument {
             cc,
             initial_cc: cc,
             bend: 0.0,
-            volume: cc_gain(cc[7]),
-            expression: cc_gain(cc[11]),
+            volume,
+            expression,
             rng: RNG_SEED,
             smooth: smoothing(rate, 0.005),
-            level: 1.0,
+            // A cold instrument can receive a note before rendering silence.
+            level,
             frames_rendered: 0,
         }
     }
@@ -1410,6 +1414,24 @@ mod tests {
         samples
             .iter()
             .fold(0.0_f32, |maximum, sample| maximum.max(sample.abs()))
+    }
+
+    #[test]
+    fn first_note_uses_saved_gain_without_silent_preroll() {
+        let set = Arc::new(MultiSampleSet::from_parts(
+            "cold gain control",
+            vec![(region("key=60 amp_veltrack=0"), 0)],
+            vec![tone(2048, 48_000, 16_384)],
+        ));
+        let state = daw_core::MultiSamplerState {
+            gain: 0.072,
+            ..Default::default()
+        };
+        let mut inst = MultiSamplerInstrument::new(48_000, set, MultiSamplerShared::new(&state));
+
+        inst.note_on(60, 100);
+        let first = render(&mut inst, 128);
+        assert!((first - 0.036).abs() < 0.002, "first block peak {first}");
     }
 
     #[test]
