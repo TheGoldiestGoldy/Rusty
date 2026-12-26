@@ -44,6 +44,14 @@ class ExitCodeTests(unittest.TestCase):
         self.assertIn("[one two][three]", output)
         self.assertIn("No such process", output)
 
+    def test_files_a_program_leaves_behind_are_removed(self):
+        program = 'mkdir "$TMPDIR/left"; echo x > "$TMPDIR/left/file"; echo "in $TMPDIR"; echo "test result: ok."'
+        code, output = self.run_program(program, self.WORKS)
+        self.assertEqual(code, 0, output)
+        folder = Path(output.split("in ", 1)[1].splitlines()[0])
+        self.assertNotEqual(folder, Path(tempfile.gettempdir()))
+        self.assertFalse(folder.exists())
+
     def test_a_failing_program_keeps_its_code(self):
         for wrapper in (self.WORKS, self.CLEANUP_FAILS, 'shift; "$@"; exit 0'):
             self.assertEqual(self.run_program("exit 101", wrapper)[0], 101, wrapper)

@@ -4,8 +4,8 @@
 //! It understands the headers `<control>`, `<global>`, `<master>`, `<group>`
 //! and `<region>`, `#define` and `#include`, and the opcodes listed in
 //! [`SUPPORTED_OPCODES`] plus the numbered families [`is_supported_opcode`]
-//! accepts (`loccN`/`hiccN` conditions, `set_ccN` defaults and
-//! `amplitude_onccN`/`pan_onccN` modulation). Every other opcode is counted
+//! accepts (`loccN`/`hiccN` conditions, `set_ccN`/`set_hdccN` defaults and the
+//! `_onccN`/`_curveccN` modulation of [`CcTarget`]). Every other opcode is counted
 //! in [`SfzInstrument::unsupported`] so the UI can say what a file uses that
 //! Rusty ignores, instead of pretending to play it faithfully.
 
@@ -108,6 +108,9 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "transpose",
     "volume",
     "gain",
+    "global_volume",
+    "master_volume",
+    "group_volume",
     "amplitude",
     "pan",
     "amp_veltrack",
@@ -174,16 +177,59 @@ fn cc_opcode(name: &str, family: &str) -> Option<u8> {
 }
 
 /// Whether Rusty plays `name`: an exact entry in [`SUPPORTED_OPCODES`] or a
-/// numbered family it implements (`loccN`, `hiccN`, `set_ccN`,
-/// `amplitude_onccN`, `pan_onccN`, `amp_velcurve_N`, `label_ccN`).
+/// numbered family it implements (`loccN`, `hiccN`, `set_ccN`, `set_hdccN`,
+/// `amp_velcurve_N`, `label_ccN` and the `_onccN`/`_curveccN` pairs of
+/// [`CcTarget`]).
 /// `tools/content/rusty_catalogue.py` mirrors the families for its static scan.
 pub fn is_supported_opcode(name: &str) -> bool {
     SUPPORTED_OPCODES.contains(&name)
         || name.starts_with("amp_velcurve_")
         || name.starts_with("label_cc")
-        || ["locc", "hicc", "set_cc", "amplitude_oncc", "pan_oncc"]
+        || ["locc", "hicc", "set_cc", "set_hdcc"]
             .iter()
             .any(|family| cc_opcode(name, family).is_some())
+        || cc_modulation(name).is_some()
+}
+
+/// What a controller can change while an instrument plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CcTarget {
+    Amplitude,
+    Pan,
+    VelTrack,
+    Release,
+}
+
+/// Curves 0 to 6 are built into the format. A file can define more with
+/// `<curve>`; Rusty reports those and uses a straight line.
+const LAST_BUILT_IN_CURVE: u8 = 6;
+
+/// Split a modulation opcode into its target, whether it names the curve
+/// (`_curveccN`) rather than the amount (`_onccN`), and the controller.
+fn cc_modulation(name: &str) -> Option<(CcTarget, bool, u8)> {
+    [
+        ("amplitude_", CcTarget::Amplitude),
+        ("pan_", CcTarget::Pan),
+        ("amp_veltrack_", CcTarget::VelTrack),
+        ("ampeg_release_", CcTarget::Release),
+    ]
+    .iter()
+    .find_map(|&(prefix, target)| {
+        let rest = name.strip_prefix(prefix)?;
+        cc_opcode(rest, "oncc")
+            .map(|cc| (target, false, cc))
+            .or_else(|| cc_opcode(rest, "curvecc").map(|cc| (target, true, cc)))
+    })
+}
+
+/// A controller's value before any MIDI arrives, when the file sets none:
+/// volume and expression full, pan centred, the rest 0.
+pub fn conventional_cc(controller: u8) -> u8 {
+    match controller {
+        7 | 11 => 127,
+        10 => 64,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,6 +319,13 @@ pub struct SfzRegion {
     /// than 100 are kept so a region at `pan=-100` plus `pan_oncc10=200` can
     /// sweep the full range.
     pub pan_oncc: Vec<(u8, f32)>,
+    /// `amp_veltrack_onccN`: (controller, percent), added to `amp_veltrack`.
+    pub amp_veltrack_oncc: Vec<(u8, f32)>,
+    /// `ampeg_release_onccN`: (controller, seconds), added to `release`.
+    pub release_oncc: Vec<(u8, f32)>,
+    /// `*_curveccN`: how a controller's travel maps to its amount. Read it
+    /// with [`SfzRegion::cc_value`].
+    pub cc_curves: Vec<(CcTarget, u8, u8)>,
     /// MIDI channel range, 1..=16.
     /// Pitch-bend range in cents up and down (`bend_down` is negative).
     pub bend_up: f32,
@@ -332,6 +385,9 @@ impl Default for SfzRegion {
             cc_conditions: Vec::new(),
             amplitude_oncc: Vec::new(),
             pan_oncc: Vec::new(),
+            amp_veltrack_oncc: Vec::new(),
+            release_oncc: Vec::new(),
+            cc_curves: Vec::new(),
             bend_up: 200.0,
             bend_down: -200.0,
             lochan: 1,
@@ -343,6 +399,26 @@ impl Default for SfzRegion {
 }
 
 impl SfzRegion {
+    /// How far controller `cc` at `value` drives `target`: 0..=1, or -1..=1
+    /// for the bipolar curves. Runs on the audio thread.
+    pub fn cc_value(&self, target: CcTarget, cc: u8, value: u8) -> f32 {
+        let x = f32::from(value) / 127.0;
+        let curve = self
+            .cc_curves
+            .iter()
+            .find(|entry| entry.0 == target && entry.1 == cc)
+            .map_or(0, |entry| entry.2);
+        match curve {
+            1 => 2.0 * x - 1.0,
+            2 => 1.0 - x,
+            3 => 1.0 - 2.0 * x,
+            4 => x * x,
+            5 => x.sqrt(),
+            6 => (1.0 - x).sqrt(),
+            _ => x,
+        }
+    }
+
     /// Level for `vel` from the `amp_velcurve_N` points, if the region has any.
     /// Unset ends default to 0 at velocity 0 and 1 at velocity 127.
     pub fn velcurve_gain(&self, vel: u8) -> Option<f32> {
@@ -438,7 +514,9 @@ pub fn parse_sfz_cancellable(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SfzInstrument, SfzError> {
     let mut budget = ExpansionBudget::new(text.len())?;
-    let mut defines = HashMap::new();
+    // Karoryfer's instruments name their sample folder in an ARIA bank file,
+    // which Rusty does not read. A `#define` in the SFZ replaces this.
+    let mut defines = HashMap::from([("$sample_dir".to_string(), "../Samples".to_string())]);
     let mut expanded = String::new();
     expand(
         text,
@@ -476,6 +554,30 @@ fn strip_comments(
     Ok(out)
 }
 
+/// Where the next `#define` or `#include` starts. A `#` inside a word, such as
+/// a sample called `C#4.wav`, is not a directive.
+fn next_directive(line: &str) -> Option<usize> {
+    line.match_indices('#').map(|(at, _)| at).find(|&at| {
+        let word = &line[at..];
+        let after = word
+            .strip_prefix("#define")
+            .or_else(|| word.strip_prefix("#include"));
+        after.is_some_and(|after| {
+            after.is_empty()
+                || after.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '$')
+        }) && line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || before == '>')
+    })
+}
+
+/// The first word of `text`, and what follows it.
+fn split_word(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand(
     text: &str,
@@ -493,16 +595,28 @@ fn expand(
     let cleaned = strip_comments(text, budget, cancelled)?;
     for line in cleaned.lines() {
         budget.check_cancel(cancelled)?;
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#define") {
-            budget.define_count = budget.define_count.saturating_add(1);
-            if budget.define_count > MAX_SFZ_DEFINES {
-                return Err(SfzError(format!(
-                    "SFZ define count exceeds {MAX_SFZ_DEFINES} limit"
-                )));
+        // Directives take effect where they stand, so one line can hold
+        // `<region> #define $KEY 21 lokey=21 #include "sample.txt"`.
+        let mut rest = line;
+        while let Some(at) = next_directive(rest) {
+            budget.check_cancel(cancelled)?;
+            if !rest[..at].trim().is_empty() {
+                push_line(&rest[..at], defines, out, budget, cancelled)?;
             }
-            let mut parts = rest.split_whitespace();
-            if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+            rest = &rest[at..];
+            if let Some(after) = rest.strip_prefix("#define") {
+                budget.define_count = budget.define_count.saturating_add(1);
+                if budget.define_count > MAX_SFZ_DEFINES {
+                    return Err(SfzError(format!(
+                        "SFZ define count exceeds {MAX_SFZ_DEFINES} limit"
+                    )));
+                }
+                let (name, after) = split_word(after);
+                let (value, after) = split_word(after);
+                rest = after;
+                if value.is_empty() {
+                    continue;
+                }
                 budget.define_bytes = budget
                     .define_bytes
                     .saturating_add(name.len())
@@ -513,23 +627,22 @@ fn expand(
                     )));
                 }
                 defines.insert(name.to_string(), value.to_string());
+                continue;
             }
-            continue;
-        }
-        let remaining = MAX_SFZ_EXPANSION_BYTES
-            .saturating_sub(out.len())
-            .saturating_sub(1);
-        let line = substitute(line, defines, remaining, budget, cancelled)?;
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#include") {
             budget.includes = budget.includes.saturating_add(1);
             if budget.includes > MAX_SFZ_INCLUDES {
                 return Err(SfzError(format!(
                     "#include expansion exceeds {MAX_SFZ_INCLUDES} include limit"
                 )));
             }
-            let name = rest.trim().trim_matches('"');
-            match include(name) {
+            let after = rest["#include".len()..].trim();
+            let (name, after) = after
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.split_once('"'))
+                .unwrap_or((after.trim_matches('"'), ""));
+            rest = after;
+            let name = substitute(name, defines, room(out), budget, cancelled)?;
+            match include(&name) {
                 Ok(Some(body)) => {
                     budget.charge_input(body.len())?;
                     expand(&body, include, defines, out, depth + 1, budget, cancelled)?;
@@ -539,16 +652,37 @@ fn expand(
                     return Err(SfzError(format!("include is unavailable: {error}")));
                 }
             }
-            continue;
         }
-        if out.len().saturating_add(line.len()).saturating_add(1) > MAX_SFZ_EXPANSION_BYTES {
-            return Err(SfzError(format!(
-                "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
-            )));
+        if !rest.trim().is_empty() {
+            push_line(rest, defines, out, budget, cancelled)?;
         }
-        out.push_str(&line);
-        out.push('\n');
     }
+    Ok(())
+}
+
+/// Bytes the expanded text can still take, after a line break.
+fn room(out: &str) -> usize {
+    MAX_SFZ_EXPANSION_BYTES
+        .saturating_sub(out.len())
+        .saturating_sub(1)
+}
+
+/// Add one line without directives to the expanded text.
+fn push_line(
+    line: &str,
+    defines: &HashMap<String, String>,
+    out: &mut String,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), SfzError> {
+    let line = substitute(line, defines, room(out), budget, cancelled)?;
+    if out.len().saturating_add(line.len()).saturating_add(1) > MAX_SFZ_EXPANSION_BYTES {
+        return Err(SfzError(format!(
+            "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+        )));
+    }
+    out.push_str(&line);
+    out.push('\n');
     Ok(())
 }
 
@@ -731,6 +865,16 @@ fn shortened_sample(default_path: &str, sample: &str) -> String {
     prefix
 }
 
+/// What the merged headers say that is only known once all are read.
+#[derive(Default)]
+struct RegionBuild {
+    key_set: bool,
+    center_set: bool,
+    /// `global_volume`, `master_volume` and `group_volume` in dB. They add to
+    /// the region's own volume instead of replacing it.
+    header_volume: [f32; 3],
+}
+
 fn finish_region(
     region: Option<Vec<(String, String)>>,
     levels: &[Vec<(String, String)>; 4],
@@ -750,8 +894,7 @@ fn finish_region(
         )));
     }
     let mut r = SfzRegion::default();
-    let mut key_set = false;
-    let mut center_set = false;
+    let mut build = RegionBuild::default();
     for (name, value) in levels.iter().flatten().chain(own.iter()) {
         budget.check_cancel(cancelled)?;
         budget.charge_work(name.len().saturating_add(value.len()).saturating_add(1))?;
@@ -760,12 +903,13 @@ fn finish_region(
                 "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
             )));
         }
-        apply(&mut r, name, value, &mut key_set, &mut center_set, offsets);
+        apply(&mut r, name, value, &mut build, offsets);
     }
+    r.volume += build.header_volume.iter().sum::<f32>();
     if r.sample.is_empty() || r.sample.starts_with('*') {
         return Ok(()); // generators (*sine, *noise) are not supported
     }
-    if !key_set && !center_set {
+    if !build.key_set && !build.center_set {
         r.pitch_keycenter = 60;
     }
     let joined_len = default_path.len().saturating_add(r.sample.len());
@@ -868,6 +1012,17 @@ fn parse_expanded(
                 inst.set_cc.push((controller, value));
                 continue;
             }
+            // The same with a 0..=1 value.
+            if let Some(controller) = cc_opcode(name, "set_hdcc") {
+                let value = finite(value.parse().unwrap_or(0.0)).clamp(0.0, 1.0);
+                inst.set_cc
+                    .push((controller, (value * 127.0).round() as u8));
+                continue;
+            }
+            if matches!(cc_modulation(name), Some((_, true, _))) && built_in_curve(value).is_none()
+            {
+                *inst.unsupported.entry(name.to_string()).or_default() += 1;
+            }
             match current {
                 Level::Control => match name {
                     "default_path" => default_path = value.replace('\\', "/"),
@@ -924,7 +1079,42 @@ fn parse_expanded(
             budget.unnamed_zones
         ));
     }
+    open_a_silent_instrument(&mut inst);
     Ok(inst)
+}
+
+/// Some files mix layers with controllers they never set, and leave it to the
+/// player to turn one up. Loaded like that, no key makes a sound. When nothing
+/// can play, start the first layer's controllers open and say so.
+fn open_a_silent_instrument(inst: &mut SfzInstrument) {
+    let set = |cc: u8| inst.set_cc.iter().rev().find(|entry| entry.0 == cc);
+    let closed = |&&(cc, lo, hi): &&(u8, u8, u8)| {
+        let value = set(cc).map_or(conventional_cc(cc), |entry| entry.1);
+        !(lo..=hi).contains(&value)
+    };
+    let keys = || {
+        inst.regions
+            .iter()
+            .filter(|r| r.trigger != Trigger::Release && r.on_cc64.is_none())
+    };
+    if keys().any(|r| !r.cc_conditions.iter().any(|c| closed(&c))) {
+        return;
+    }
+    // CC64 is the sustain pedal: opening it would hold every note.
+    let Some(open) = keys().find_map(|r| {
+        let gates = || r.cc_conditions.iter().filter(closed);
+        gates()
+            .all(|&(cc, lo, hi)| cc != 64 && lo <= hi && set(cc).is_none())
+            .then(|| gates().map(|&(cc, _, hi)| (cc, hi)).collect::<Vec<_>>())
+    }) else {
+        return;
+    };
+    for (cc, value) in open {
+        inst.set_cc.push((cc, value));
+        inst.approximations.push(format!(
+            "every layer waits for a controller this file never sets; CC{cc} starts at {value}"
+        ));
+    }
 }
 
 fn whole_file(inst: &mut SfzInstrument, name: &str, value: &str) {
@@ -953,8 +1143,7 @@ fn apply(
     r: &mut SfzRegion,
     name: &str,
     value: &str,
-    key_set: &mut bool,
-    center_set: &mut bool,
+    build: &mut RegionBuild,
     (octave_offset, note_offset): (i32, i32),
 ) {
     let f = || value.parse::<f32>().unwrap_or(0.0);
@@ -969,10 +1158,10 @@ fn apply(
             if let Some(n) = note(value) {
                 r.lokey = n;
                 r.hikey = n;
-                if !*center_set {
+                if !build.center_set {
                     r.pitch_keycenter = n;
                 }
-                *key_set = true;
+                build.key_set = true;
             }
         }
         "lokey" => r.lokey = note(value).unwrap_or(r.lokey),
@@ -980,7 +1169,7 @@ fn apply(
         "pitch_keycenter" => {
             if let Some(n) = note(value) {
                 r.pitch_keycenter = n;
-                *center_set = true;
+                build.center_set = true;
             }
         }
         "lovel" => r.lovel = vel(),
@@ -992,6 +1181,9 @@ fn apply(
         "tune" | "pitch" => r.tune = f(),
         "transpose" => r.transpose = value.parse().unwrap_or(0),
         "volume" | "gain" => r.volume = f(),
+        "global_volume" => build.header_volume[0] = header_volume(f()),
+        "master_volume" => build.header_volume[1] = header_volume(f()),
+        "group_volume" => build.header_volume[2] = header_volume(f()),
         "amplitude" => r.volume = 20.0 * (f().max(0.0001) / 100.0).log10(),
         "pan" => r.pan = f().clamp(-100.0, 100.0),
         "amp_veltrack" => r.amp_veltrack = f().clamp(-100.0, 100.0),
@@ -1054,10 +1246,20 @@ fn apply(
                 set_cc_condition(&mut r.cc_conditions, cc, Some(vel()), None);
             } else if let Some(cc) = cc_opcode(other, "hicc") {
                 set_cc_condition(&mut r.cc_conditions, cc, None, Some(vel()));
-            } else if let Some(cc) = cc_opcode(other, "amplitude_oncc") {
-                set_cc_modulation(&mut r.amplitude_oncc, cc, finite(f()));
-            } else if let Some(cc) = cc_opcode(other, "pan_oncc") {
-                set_cc_modulation(&mut r.pan_oncc, cc, finite(f()));
+            } else if let Some((target, true, cc)) = cc_modulation(other) {
+                r.cc_curves
+                    .retain(|entry| (entry.0, entry.1) != (target, cc));
+                if let Some(curve) = built_in_curve(value) {
+                    r.cc_curves.push((target, cc, curve));
+                }
+            } else if let Some((target, false, cc)) = cc_modulation(other) {
+                let list = match target {
+                    CcTarget::Amplitude => &mut r.amplitude_oncc,
+                    CcTarget::Pan => &mut r.pan_oncc,
+                    CcTarget::VelTrack => &mut r.amp_veltrack_oncc,
+                    CcTarget::Release => &mut r.release_oncc,
+                };
+                set_cc_modulation(list, cc, finite(f()));
             }
         }
     }
@@ -1067,6 +1269,20 @@ fn apply(
 /// 0 instead of poisoning the DSP.
 fn finite(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+/// The number of a curve every SFZ player knows, or `None` for one the file
+/// defines itself.
+fn built_in_curve(value: &str) -> Option<u8> {
+    value
+        .parse()
+        .ok()
+        .filter(|curve| *curve <= LAST_BUILT_IN_CURVE)
+}
+
+/// A header's dB value, within the range sfizz accepts.
+fn header_volume(value: f32) -> f32 {
+    finite(value).clamp(-144.0, 48.0)
 }
 
 /// Set a controller modulation amount. An opcode at a lower scope, or a
@@ -1565,5 +1781,147 @@ mod tests {
             (r.loop_start, r.loop_end, r.offset, r.end),
             (Some(100), Some(900), 10, Some(1000))
         );
+    }
+
+    #[test]
+    fn directives_work_in_the_middle_of_a_line() {
+        // Headroom Piano maps every key on one line and shares one body.
+        let inst = parse_sfz(
+            "#define $EXT flac\n<group> #include \"keys\"\n<region> sample=last.wav",
+            &mut |name| {
+                Some(match name {
+                    "keys" => "<region> #define $K 21 lokey=21 hikey=22 #include \"body\"\n\
+                               <region> #define $K 24 lokey=23 hikey=25 #include \"body\" pan=5\n"
+                        .into(),
+                    "body" => "sample=P $K.$EXT\npitch_keycenter=$K\n".into(),
+                    other => panic!("unexpected include {other}"),
+                })
+            },
+        )
+        .unwrap();
+        let zones: Vec<_> = inst
+            .regions
+            .iter()
+            .map(|r| {
+                (
+                    r.sample.as_str(),
+                    r.lokey,
+                    r.hikey,
+                    r.pitch_keycenter,
+                    r.pan,
+                )
+            })
+            .collect();
+        assert_eq!(
+            zones,
+            [
+                ("P 21.flac", 21, 22, 21, 0.0),
+                ("P 24.flac", 23, 25, 24, 5.0),
+                ("last.wav", 0, 127, 60, 0.0),
+            ]
+        );
+        // Two includes on one line, and a `#` that is part of a file name.
+        let inst = parse_sfz(
+            "<master> #include \"a\" #include \"b\"\n<region> sample=C#4 #1.wav",
+            &mut |name| Some(format!("<region> sample={name}.wav\n")),
+        )
+        .unwrap();
+        let names: Vec<_> = inst.regions.iter().map(|r| r.sample.as_str()).collect();
+        assert_eq!(names, ["a.wav", "b.wav", "C#4 #1.wav"]);
+    }
+
+    #[test]
+    fn inline_includes_keep_the_limits() {
+        let text = "#include \"x\" ".repeat(MAX_SFZ_INCLUDES + 1);
+        let error = parse_sfz(&text, &mut |_| Some(String::new())).unwrap_err();
+        assert!(error.0.contains("include limit"), "{error}");
+        let text = "#define $A 1 ".repeat(MAX_SFZ_DEFINES + 1);
+        let error = parse_sfz(&text, &mut |_| None).unwrap_err();
+        assert!(error.0.contains("define count"), "{error}");
+        let error = parse_sfz("<region> #include \"x\"", &mut |_| {
+            Some("<region> #include \"x\"".into())
+        })
+        .unwrap_err();
+        assert!(error.0.contains("nested too deeply"), "{error}");
+    }
+
+    #[test]
+    fn sample_dir_has_a_value_when_the_file_gives_none() {
+        let text = "<control> default_path=$sample_dir/\n<region> sample=a\\b.wav";
+        assert_eq!(parse(text).regions[0].sample, "../Samples/a/b.wav");
+        let own = parse(&format!("#define $sample_dir Mine\n{text}"));
+        assert_eq!(own.regions[0].sample, "Mine/a/b.wav");
+    }
+
+    #[test]
+    fn set_hdcc_and_header_volumes() {
+        let inst = parse(
+            "<control> set_hdcc80=0.5 set_hdcc81=1 set_hdcc82=0 set_hdcc83=7 set_hdcc84=nan\n\
+             <global> global_volume=-6 volume=1 <master> master_volume=2\n\
+             <group> group_volume=3 <region> sample=a.wav group_volume=4 volume=10\n\
+             <region> sample=b.wav group_volume=inf",
+        );
+        assert_eq!(
+            inst.set_cc,
+            vec![(80, 64), (81, 127), (82, 0), (83, 127), (84, 0)]
+        );
+        // The header levels add up; within one kind the innermost value wins.
+        assert_eq!(inst.regions[0].volume, 10.0 - 6.0 + 2.0 + 4.0);
+        assert_eq!(inst.regions[1].volume, 1.0 - 6.0 + 2.0);
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
+    }
+
+    #[test]
+    fn curves_shape_controller_modulation() {
+        let inst = parse(
+            "<global> pan_oncc10=100 pan_curvecc10=1 amplitude_curvecc7=2\n\
+             <region> sample=a.wav amplitude_oncc7=100 amplitude_curvecc7=4 \
+             amp_veltrack_oncc73=100 ampeg_release_oncc72=2 ampeg_release_curvecc72=17",
+        );
+        let r = &inst.regions[0];
+        let at = |target, cc, value| r.cc_value(target, cc, value);
+        assert_eq!(at(CcTarget::Pan, 10, 0), -1.0);
+        assert!(at(CcTarget::Pan, 10, 64).abs() < 0.01);
+        assert_eq!(at(CcTarget::Pan, 10, 127), 1.0);
+        let half = 64.0 / 127.0;
+        assert!((at(CcTarget::Amplitude, 7, 64) - half * half).abs() < 1.0e-6);
+        // No curve, and a curve the file defines itself: straight line.
+        assert_eq!(at(CcTarget::VelTrack, 73, 64), half);
+        assert_eq!(at(CcTarget::Release, 72, 64), half);
+        assert_eq!(r.amp_veltrack_oncc, vec![(73, 100.0)]);
+        assert_eq!(r.release_oncc, vec![(72, 2.0)]);
+        assert_eq!(
+            inst.unsupported.keys().collect::<Vec<_>>(),
+            ["ampeg_release_curvecc72"],
+            "a file's own curve is reported"
+        );
+    }
+
+    #[test]
+    fn a_file_that_would_be_silent_opens_its_first_layer() {
+        let combo = "<region> sample=r.wav trigger=release\n\
+                     <region> sample=a.wav locc91=1 amplitude_oncc91=100\n\
+                     <region> sample=b.wav locc92=1 amplitude_oncc92=100";
+        let inst = parse(combo);
+        assert_eq!(inst.set_cc, vec![(91, 127)]);
+        assert!(inst.approximations[0].contains("CC91"), "{inst:?}");
+        // Anything the file sets, or can already play, is left alone.
+        for untouched in [
+            format!("<control> set_cc91=0 set_cc92=0\n{combo}"),
+            format!("{combo}\n<region> sample=c.wav hicc91=0"),
+            "<region> sample=a.wav locc64=1".to_string(),
+            "<region> sample=a.wav locc20=90 hicc20=10".to_string(),
+            "<region> sample=a.wav locc1=1 trigger=release".to_string(),
+        ] {
+            let inst = parse(&untouched);
+            assert!(
+                inst.set_cc.iter().all(|&(_, value)| value == 0),
+                "{untouched}"
+            );
+            assert!(inst.approximations.is_empty(), "{untouched}");
+        }
+        // The file sets CC91 to 0 on purpose, so CC92 is the one to open.
+        let inst = parse(&format!("<control> set_cc91=0\n{combo}"));
+        assert_eq!(inst.set_cc, vec![(91, 0), (92, 127)]);
     }
 }

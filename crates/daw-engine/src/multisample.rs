@@ -15,8 +15,9 @@
 //! keyswitches (`sw_last`), choke groups (`group`/`off_by`), loops (from the
 //! SFZ or the WAV `smpl` chunk), offsets, the DAHDSR amplitude envelope,
 //! tuning, volume, pan and velocity tracking, MIDI CC conditions
-//! (`loccN`/`hiccN`), `set_ccN` starting values and `amplitude_onccN` /
-//! `pan_onccN` modulation (applied at block boundaries). Everything else an
+//! (`loccN`/`hiccN`), `set_ccN`/`set_hdccN` starting values and controller
+//! modulation of amplitude and pan (applied at block boundaries) and of
+//! velocity tracking and release (read when a note starts). Everything else an
 //! SFZ asks for is listed in [`MultiSampleSet::unsupported`].
 
 use std::collections::{BTreeMap, HashMap};
@@ -26,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use daw_core::sfz::{LoopMode, SfzRegion, Trigger};
+use daw_core::sfz::{CcTarget, LoopMode, SfzRegion, Trigger, conventional_cc};
 use symphonia::core::{
     audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
     formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
@@ -183,18 +184,18 @@ impl Zone {
         if region.amplitude_oncc.is_empty() && region.pan_oncc.is_empty() {
             return (1.0, self.pan);
         }
-        let normalized = |controller: u8| f32::from(cc[usize::from(controller)]) / 127.0;
+        let value = |target, controller: u8| {
+            region.cc_value(target, controller, cc[usize::from(controller)])
+        };
         let mut amplitude = 1.0_f32;
         let mut wide_required = false;
         for &(controller, percent) in &region.amplitude_oncc {
             let previous = amplitude;
-            amplitude *= normalized(controller) * (percent / 100.0);
+            let level = value(CcTarget::Amplitude, controller);
+            amplitude *= level * (percent / 100.0);
             if !amplitude.is_finite()
                 || amplitude.is_subnormal()
-                || (amplitude == 0.0
-                    && previous != 0.0
-                    && cc[usize::from(controller)] != 0
-                    && percent != 0.0)
+                || (amplitude == 0.0 && previous != 0.0 && level != 0.0 && percent != 0.0)
             {
                 wide_required = true;
                 break;
@@ -208,8 +209,8 @@ impl Zone {
             let mut scale_steps = 0_i32;
             const SCALE: f64 = 1.0e150;
             for &(controller, percent) in &region.amplitude_oncc {
-                let factor =
-                    f64::from(cc[usize::from(controller)]) / 127.0 * (f64::from(percent) / 100.0);
+                let factor = f64::from(value(CcTarget::Amplitude, controller))
+                    * (f64::from(percent) / 100.0);
                 if factor == 0.0 || !factor.is_finite() {
                     wide = 0.0;
                     break;
@@ -243,19 +244,9 @@ impl Zone {
         }
         let mut pan = region.pan / 100.0;
         for &(controller, percent) in &region.pan_oncc {
-            pan += normalized(controller) * (percent / 100.0);
+            pan += value(CcTarget::Pan, controller) * (percent / 100.0);
         }
         (amplitude, pan_gains(pan.clamp(-1.0, 1.0)))
-    }
-}
-
-/// Controller values before any MIDI input, matching the engine's fixed
-/// state before CC support: CC7 and CC11 at unity, CC10 centred, others 0.
-fn conventional_cc(controller: u8) -> u8 {
-    match controller {
-        7 | 11 => 127,
-        10 => 64,
-        _ => 0,
     }
 }
 
@@ -900,7 +891,8 @@ impl MultiSamplerInstrument {
         };
         let rate = self.rate;
         let secs = |s: f32| (s * rate).max(1.0);
-        let release = (r.release * release_scale).max(0.002);
+        let release = r.release + self.cc_sum(r, CcTarget::Release, &r.release_oncc);
+        let release = (release * release_scale).max(0.002);
         self.clock += 1;
         let voice = Voice {
             active: true,
@@ -938,13 +930,22 @@ impl MultiSamplerInstrument {
         self.voices[slot] = voice;
     }
 
+    /// What the current controllers add to `target` for this region.
+    fn cc_sum(&self, region: &SfzRegion, target: CcTarget, sources: &[(u8, f32)]) -> f32 {
+        sources
+            .iter()
+            .map(|&(cc, amount)| region.cc_value(target, cc, self.cc[usize::from(cc)]) * amount)
+            .sum()
+    }
+
     fn velocity_amp(&self, r: &SfzRegion, velocity: u8) -> f32 {
         let sens = self.overrides[3]
             .unwrap_or_else(|| MultiSamplerShared::get(&self.shared.velocity_sens));
         if let Some(curve) = r.velcurve_gain(velocity) {
             return 1.0 + (curve - 1.0) * sens;
         }
-        let track = (r.amp_veltrack / 100.0) * sens;
+        let track = r.amp_veltrack + self.cc_sum(r, CcTarget::VelTrack, &r.amp_veltrack_oncc);
+        let track = (track.clamp(-100.0, 100.0) / 100.0) * sens;
         let v = f32::from(velocity.max(1)) / 127.0;
         if track >= 0.0 {
             v.powf(2.0 * track)
@@ -2142,6 +2143,65 @@ mod tests {
             (voice.base_step - 1.0).abs() < 1.0e-9,
             "octave up at half the rate = 1.0, got {}",
             voice.base_step
+        );
+    }
+
+    #[test]
+    fn curves_release_and_velocity_follow_controllers() {
+        let parsed = |text: &str| {
+            daw_core::sfz::parse_sfz(&format!("<region> sample=t.wav key=60 {text}"), &mut |_| {
+                None
+            })
+            .unwrap()
+        };
+        let sample = || vec![tone(48_000, 48_000, 16_000)];
+        let stereo = |inst: &mut MultiSamplerInstrument| {
+            let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+            inst.render(&mut left, &mut right);
+            (peak(&left), peak(&right))
+        };
+        // The Headroom Piano idiom: a centred controller must stay centred.
+        let mut inst = instrument_from_sfz(
+            parsed("amp_veltrack=0 set_hdcc75=0.5 pan_oncc75=100 pan_curvecc75=1"),
+            sample(),
+        );
+        inst.note_on(60, 100);
+        let (l, r) = stereo(&mut inst);
+        assert!((l - r).abs() < 0.02 && l > 0.4, "centre: {l} {r}");
+        inst.control_change(75, 0);
+        let (l, r) = stereo(&mut inst);
+        assert!(l > 0.4 && r < 1.0e-6, "bipolar curve at 0 is left: {l} {r}");
+
+        // Release: 0.5 s from the controller instead of a click.
+        for (text, rings) in [
+            ("ampeg_release=0", false),
+            ("ampeg_release=0 ampeg_release_oncc72=1 set_cc72=64", true),
+            (
+                "ampeg_release=1 ampeg_release_oncc72=-9 set_cc72=127",
+                false,
+            ),
+        ] {
+            let mut inst = instrument_from_sfz(parsed(text), sample());
+            inst.note_on(60, 100);
+            render(&mut inst, 512);
+            inst.note_off(60);
+            render(&mut inst, 1_024);
+            assert_eq!(render(&mut inst, 64) > 0.05, rings, "{text}");
+        }
+
+        // Velocity: the controller turns tracking on.
+        let soft = |text: &str| {
+            let mut inst = instrument_from_sfz(parsed(text), sample());
+            inst.note_on(60, 32);
+            render(&mut inst, 512)
+        };
+        let full = 16_000.0 / 32_768.0;
+        let flat = soft("amp_veltrack=0 amp_veltrack_oncc73=100");
+        assert!((flat - full).abs() < 0.02, "{flat}");
+        let tracked = soft("amp_veltrack=0 amp_veltrack_oncc73=100 set_cc73=127");
+        assert!(
+            (tracked - soft("")).abs() < 1.0e-4 && tracked < 0.1,
+            "{tracked}"
         );
     }
 }
