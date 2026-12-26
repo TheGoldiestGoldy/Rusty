@@ -52,6 +52,25 @@ temporary file in the destination directory and atomically renamed, so staging
 can be on another filesystem and a previously published path stays available
 until replacement; old paths are removed only after publication succeeds.
 
+The immutable v3 package journal is limited to 4 MiB before acquisition.
+The writer keeps its own synced ownership log under
+`$XDG_CACHE_HOME/rusty/preview-transactions/` (default `~/.cache/rusty/preview-transactions/`),
+keyed by content-root path, device and inode. It binds the journal digest and
+nonce to the staging directory and the inodes used for installation and
+manifest publication. Keep the root and this private cache together until
+cleanup finishes. A missing, redirected, shared or incomplete ownership log
+blocks automatic recovery. Do not copy a log from another root or include it
+in a distributed package.
+
+Only the writer log advances the phase. Preparation syncs the staged files,
+backups, previous manifest snapshot and staging directory before installation.
+Before renaming the manifest the writer records uncertain publication. If the
+rename fails it can restore the old files. If the rename succeeds but the
+directory sync fails, the writer stops with the evidence intact. On retry it
+verifies the published inode and contents and syncs the directory before
+committing and removing old files. Rollback retries sync the affected
+directories even when an earlier restoration is already visible.
+
 Authorized renders hold an exclusive flock on the content-root directory
 descriptor across recovery, staging, installation, validation, publication and
 cleanup. `--check` takes a nonblocking shared lock and reports a busy active
@@ -61,7 +80,8 @@ pending journals and unexpected `.rusty-preview-txn-*` entries without
 repairing or sweeping them by prefix. Legacy or unverifiable journals are
 preserved for manual resolution.
 
-Recovery preflights the entire journal, exact artifact membership, manifest
+Recovery preflights the projected package inventory and selected destinations
+alongside the entire journal, exact artifact membership, manifest
 replacement identity, parent/leaf containment and every target/pending-removal
 state through descriptor-relative no-follow operations before any mutation.
 Already-restored targets are idempotent, backups are copied rather than
@@ -71,7 +91,14 @@ can be retried safely. Changed targets, forged records, foreign backups,
 redirected parents and retained-file removals fail closed without touching any
 file. Equal old/new manifest bytes are classified by the manifest file's
 replacement identity, not bytes alone; journal acquisition failure never
-triggers rollback or removes another writer's artifacts.
+triggers rollback or removes another writer's artifacts. Empty destination
+directories may remain after rollback. An unexpected install or restore
+temporary, even with matching bytes, blocks recovery for manual inspection.
+An interrupted copy without a live ownership guard is preserved.
+
+Run the failure and lock regressions with `cargo test -p daw-engine --features
+test-gates --bin render-previews --test preview_cli` in debug and with
+`--release`. Production builds omit the environment-controlled gates.
 
 ## Generate
 
@@ -192,8 +219,8 @@ directory and an atomic rename. The manifest is written to an exclusively
 created fresh temporary file, synced and renamed, with the previews directory
 synced before the transaction is treated as committed. Pre-existing temporary
 hard links or symlinks are never opened or truncated. A crash cannot expose a
-partial Ogg or a half-written manifest; an in-flight transaction is rolled
-forward or back on restart from its durable journal after full preflight.
+partial Ogg or a half-written manifest. Automatic restart requires a
+verifiable journal, writer log and phase-appropriate physical evidence.
 
 ## Storage
 
@@ -245,33 +272,40 @@ without reading or parsing the SFZ; raw mapping resolution runs on a single
 cancellable worker with latest-request-wins stale protection. Raw mapping and
 kit pad paths are resolved against the canonical content-pack boundary,
 including includes, and validated audio results are delivered as canonical
-paths without UI-side re-probing; missing-source outcomes stay terminal until a
-new request even if the file later appears. Raw mapping/include readers use one
+paths without UI-side re-probing. When raw audio or a missing-source result
+arrives, a now-ready generated preview for the same item takes precedence.
+A missing raw path is never retried as audio if it appears before delivery.
+Raw mapping/include readers use one
 pack-bound nonblocking regular-file opener, verify the actually opened
 descriptor resolves inside the canonical content pack before consuming bytes,
 enforce per-file and cumulative read budgets and cancellation checkpoints, and
 propagate include errors immediately. SFZ expansion is a bounded, cancellable
 parser: cumulative input (16 MiB), definitions, tokens, substitution
 intermediates (checked before allocation), expansion/output (8 MiB), includes
-(2,048), regions (8,192), inherited/opcode work and retained sample-path bytes
-(4 MiB) all have limits, so a named pipe, substitution amplification or
+(2,048), attempted regions (8,192), inherited/opcode work and sample-path bytes
+(4 MiB) all have limits. Invalid ranges are checked before joining paths;
+their diagnostics use bounded prefixes and a separate 1 MiB budget.
+These limits and descriptor checks mean a named pipe, substitution amplification or
 oversized includes cannot monopolize the sole fallback worker. WAV variants
 rejected by the Symphonia parser but known in the installed catalogue (such as
 VCSL's 20-byte PCM `fmt ` chunk) are decoded by the same bounded, cancellable
 preview path; both decoder attempts use the same opened file descriptor, so
 pathname replacement between attempts cannot redirect audio. The fallback
 rejects premature EOF of declared audio data and partial frames while
-preserving intentional 60-second prefix completion, validates supported
+reading only the input frames required for the 60-second prefix, validates supported
 channel counts/sample formats before allocating, uses the shared resampler
 workspace guard, and checks cancellation during streaming conversion. Raw
-fallback sources remember their canonical pack boundary and the decode worker
-verifies the actually opened descriptor remains inside that boundary for
+instrument, kit, one-shot and loop sources retain their canonical pack boundary.
+The decode worker opens nonblocking and verifies the regular file descriptor
+remains inside that boundary for
 initial playback and replay. Every factory audition path (generated preview,
 native preset, instrument/kit raw fallback and ordinary raw one-shot/loop)
 starts in a loading state, promotes to playing only after successful worker
 completion, and reports terminal decode or output-stream failures in
 `Studio.status` while retaining generated-preview diagnostics; superseding a
-request clears obsolete completion state. Unreadable or missing mappings
+request clears obsolete completion state. Stream failures carry the stream
+generation; an old callback cannot cancel a pending raw mapping. A source
+worker startup failure is reported immediately. Unreadable or missing mappings
 report source errors rather than becoming decoder input. A manifest whose Ogg
 is missing reports a broken preview install (`preview file missing`), a
 missing raw fallback reports the missing source file, and an unreadable

@@ -302,6 +302,7 @@ fn a_missing_preview_is_reported_without_fake_player_state() {
         "missing:id",
         "missing sound",
         None,
+        None,
         PreviewSoundHint::default(),
     );
     assert!(studio.factory.previewer.track().is_none());
@@ -408,6 +409,18 @@ fn q18_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn q18_test_ogg(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let pcm: Vec<f32> = (0..4_800)
+        .flat_map(|index| {
+            let sample = (index as f32 * 0.08).sin() * 0.4;
+            [sample, sample]
+        })
+        .collect();
+    let ogg = daw_engine::preview_render::encode_ogg(&pcm, 48_000).unwrap();
+    fs::write(path, ogg).unwrap();
 }
 
 fn q18_library(root: &Path) -> (ContentLibrary, PathBuf, PathBuf) {
@@ -1337,10 +1350,11 @@ fn plain_wav_fallback_rejects_truncated_data_but_keeps_prefix_completion() {
     assert!(decode_preview(&complete, 48_000, None).is_ok());
 
     // Intentional 60-second prefix completion stops before a later
-    // truncated tail only because the preview limit was reached.
-    let prefix = root.join("prefix.wav");
-    fs::write(&prefix, fmt20_wav(8_000, 600_000, 500_000)).unwrap();
+    // truncated tail only because the preview limit was reached. The file
+    // contains exactly the needed prefix frames (no overread beyond it).
     let never = PreviewAtomicBool::new(false);
+    let prefix = root.join("prefix-exact.wav");
+    fs::write(&prefix, fmt20_wav(8_000, 600_000, 480_000)).unwrap();
     let mut decoded = 0_usize;
     let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
         decoded += frames.len();
@@ -1354,6 +1368,56 @@ fn plain_wav_fallback_rejects_truncated_data_but_keeps_prefix_completion() {
     )
     .unwrap();
     assert_eq!(decoded, 8_000 * MAX_PREVIEW_SECONDS);
+
+    // One frame short of the needed prefix is a terminal truncation.
+    let short = root.join("prefix-short.wav");
+    fs::write(&short, fmt20_wav(8_000, 600_000, 479_999)).unwrap();
+    let mut consume =
+        |_frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> { Ok(()) };
+    let error = decode_plain_wav_preview(
+        std::fs::File::open(&short).unwrap(),
+        8_000,
+        &never,
+        &mut consume,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("truncated data chunk"),
+        "{error}"
+    );
+
+    // Resampled exact prefix and one-frame-short controls. 661,500 input
+    // frames at 11,025 Hz produce exactly 480,000 frames at 8,000 Hz.
+    let resampled_exact = root.join("resampled-exact.wav");
+    fs::write(&resampled_exact, fmt20_wav(11_025, 700_000, 661_500)).unwrap();
+    let mut decoded = 0_usize;
+    let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
+        decoded += frames.len();
+        Ok(())
+    };
+    decode_plain_wav_preview(
+        std::fs::File::open(&resampled_exact).unwrap(),
+        8_000,
+        &never,
+        &mut consume,
+    )
+    .unwrap();
+    assert_eq!(decoded, 8_000 * MAX_PREVIEW_SECONDS);
+    let resampled_short = root.join("resampled-short.wav");
+    fs::write(&resampled_short, fmt20_wav(11_025, 700_000, 661_499)).unwrap();
+    let mut consume =
+        |_frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> { Ok(()) };
+    let error = decode_plain_wav_preview(
+        std::fs::File::open(&resampled_short).unwrap(),
+        8_000,
+        &never,
+        &mut consume,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("truncated data chunk"),
+        "{error}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1384,7 +1448,13 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
         ..Default::default()
     }));
     generated.factory.previewer.test_stream_ready = true;
-    generated.start_factory_preview_with(generated_id, "Ganjo", None, PreviewSoundHint::default());
+    generated.start_factory_preview_with(
+        generated_id,
+        "Ganjo",
+        None,
+        None,
+        PreviewSoundHint::default(),
+    );
     assert!(
         generated.status.contains("loading preview")
             && !generated.status.contains("previewing")
@@ -1488,11 +1558,10 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
         "{}",
         interrupted.status
     );
-    interrupted
-        .factory
-        .previewer
-        .stream_error
-        .store(true, Ordering::Release);
+    interrupted.factory.previewer.stream_error.store(
+        interrupted.factory.previewer.stream_generation + 1,
+        Ordering::Release,
+    );
     interrupted.poll_factory(&ctx);
     assert!(
         interrupted.status.contains("raw preview failed")
@@ -1508,15 +1577,7 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
     let supersede_root = q18_temp_dir("supersede-preview");
     let (library, ganjo_dir, _kit_dir) = q18_library(&supersede_root);
     let second_ogg = supersede_root.join("previews/second.ogg");
-    fs::create_dir_all(second_ogg.parent().unwrap()).unwrap();
-    let pcm: Vec<f32> = (0..4_800)
-        .flat_map(|index| {
-            let sample = (index as f32 * 0.08).sin() * 0.4;
-            [sample, sample]
-        })
-        .collect();
-    let ogg = daw_engine::preview_render::encode_ogg(&pcm, 48_000).unwrap();
-    fs::write(&second_ogg, ogg).unwrap();
+    q18_test_ogg(&second_ogg);
     let mut superseding = Studio::with_sample_rate(48_000);
     superseding.factory.library = Some(Arc::new(library));
     superseding.factory.previews = Some(Arc::new(PreviewManifest {
@@ -1533,6 +1594,7 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
         "fixture:first",
         "First Sound",
         Some(ganjo_dir.join("tone.wav")),
+        Some(ganjo_dir.canonicalize().unwrap()),
         PreviewSoundHint::default(),
     );
     assert!(
@@ -1543,6 +1605,7 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
     superseding.start_factory_preview_with(
         "fixture:second",
         "Second Sound",
+        None,
         None,
         PreviewSoundHint::default(),
     );
@@ -1583,6 +1646,317 @@ fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_fail
 }
 
 #[test]
+fn ordinary_raw_factory_audio_uses_verified_nonblocking_open() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let ctx = eg_test_context();
+    let root = q18_temp_dir("ordinary-raw-open");
+    let pack_dir = root.join("p");
+    fs::create_dir_all(&pack_dir).unwrap();
+    let raw = pack_dir.join("raw.wav");
+    q18_test_wav(&raw);
+    let outside = root.join("outside.wav");
+    q18_test_wav(&outside);
+    let pack_root = pack_dir.canonicalize().unwrap();
+    let asset = AssetRecord {
+        id: "p:raw".into(),
+        name: "Raw One Shot".into(),
+        path: "raw.wav".into(),
+        kind: "one-shot".into(),
+        ..Default::default()
+    };
+    let make_studio = || {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: root.clone(),
+            packs: vec![InstalledPack {
+                dir: pack_dir.clone(),
+                manifest: daw_core::content::PackManifest {
+                    id: "p".into(),
+                    name: "Fixture".into(),
+                    ..Default::default()
+                },
+                assets: vec![asset.clone()],
+            }],
+            errors: Vec::new(),
+        }));
+        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        studio.factory.previewer.test_stream_ready = true;
+        studio
+    };
+
+    // A normal ordinary raw one-shot retains its canonical pack boundary
+    // through playback/replay.
+    let mut valid = make_studio();
+    valid.preview_factory_row(FactoryRow::Sound(0, 0));
+    let track = valid.factory.previewer.track().cloned().expect("raw track");
+    assert_eq!(track.source_pack_root, Some(pack_root.clone()));
+    assert!(
+        valid.status.contains("loading raw preview"),
+        "{}",
+        valid.status
+    );
+    settle_preview_decode(&mut valid, &ctx);
+    assert!(
+        valid.status.contains("playing raw preview"),
+        "{}",
+        valid.status
+    );
+    // Replay reopens through the same canonical pack boundary.
+    valid.factory.previewer.replay(None);
+    settle_preview_decode(&mut valid, &ctx);
+    assert!(
+        valid.status.contains("playing raw preview"),
+        "{}",
+        valid.status
+    );
+
+    // A raw asset symlinked outside its pack must not be opened.
+    fs::remove_file(&raw).unwrap();
+    std::os::unix::fs::symlink(&outside, &raw).unwrap();
+    let mut escaped = make_studio();
+    escaped.preview_factory_row(FactoryRow::Sound(0, 0));
+    settle_preview_decode(&mut escaped, &ctx);
+    assert!(
+        escaped.status.contains("raw preview failed")
+            && !escaped.status.contains("playing raw preview"),
+        "{}",
+        escaped.status
+    );
+    let error = escaped.factory.previewer.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("not a regular file") || error.contains("escapes the content pack"),
+        "{error}"
+    );
+    drop(escaped);
+
+    // A FIFO substituted at the validated audio path must not block the
+    // sole decode worker.
+    fs::remove_file(&raw).unwrap();
+    let c_path = CString::new(raw.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let (sender, receiver) = mpsc::channel();
+    let job = PreviewJob {
+        path: raw.clone(),
+        source_pack_root: Some(pack_root.clone()),
+        rate: 48_000,
+        tempo_match: None,
+        cancel: Arc::new(PreviewAtomicBool::new(false)),
+        result: sender,
+    };
+    let started = std::time::Instant::now();
+    execute_preview_job(&job);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "FIFO audio open must be nonblocking"
+    );
+    let error = match receiver.try_recv().unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("FIFO must not decode as audio"),
+    };
+    assert!(error.contains("not a regular file"), "{error}");
+
+    // Deterministic substitution between pathname validation and the
+    // actual open: the descriptor open itself must remain nonblocking.
+    fs::remove_file(&raw).unwrap();
+    q18_test_wav(&raw);
+    let (sender, _receiver) = mpsc::channel();
+    let job = PreviewJob {
+        path: raw.clone(),
+        source_pack_root: Some(pack_root.clone()),
+        rate: 48_000,
+        tempo_match: None,
+        cancel: Arc::new(PreviewAtomicBool::new(false)),
+        result: sender,
+    };
+    let started = std::time::Instant::now();
+    let error = open_preview_source_before(&job, || {
+        fs::remove_file(&raw).unwrap();
+        let c_path = CString::new(raw.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    })
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "open-time FIFO substitution must not block"
+    );
+    assert!(error.contains("not a regular file"), "{error}");
+    // The replay path retains the pack boundary and rejects a symlink
+    // swapped in after the initial audition.
+    fs::remove_file(&raw).unwrap();
+    std::os::unix::fs::symlink(&outside, &raw).unwrap();
+    let mut replay = valid;
+    replay.factory.previewer.replay(None);
+    settle_preview_decode(&mut replay, &ctx);
+    assert!(
+        !replay.status.contains("playing raw preview")
+            && replay
+                .factory
+                .previewer
+                .track()
+                .is_some_and(|track| track.source_pack_root.as_ref() == Some(&pack_root)),
+        "{}",
+        replay.status
+    );
+    drop(replay);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_stream_error_and_raw_worker_start_failure_do_not_poison_new_audition() {
+    let ctx = eg_test_context();
+    let root = q18_temp_dir("stream-generation");
+    let (library, _ganjo_dir, _kit_dir) = q18_library(&root);
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.factory.library = Some(Arc::new(library.clone()));
+    studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+    studio.factory.previewer.test_stream_ready = true;
+    studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+    settle_raw_preview(&mut studio);
+    assert!(
+        studio.status.contains("loading raw preview"),
+        "{}",
+        studio.status
+    );
+    let first_generation = studio.factory.previewer.stream_generation;
+    assert!(first_generation > 0);
+    // Audition A's output callback failed before the next poll.
+    studio
+        .factory
+        .previewer
+        .stream_error
+        .store(first_generation + 1, Ordering::Release);
+    // Selecting audition B before polling must clear A's pending failure
+    // and create a fresh stream generation.
+    studio.preview_factory_row(FactoryRow::Kit(1, 0));
+    // A late callback from A arrives while B is still resolving its raw
+    // mapping and before B creates its pool stream; polling must ignore it.
+    studio
+        .factory
+        .previewer
+        .stream_error
+        .store(first_generation + 1, Ordering::Release);
+    studio.factory.previewer.poll();
+    assert!(
+        studio.status.contains("resolving raw source")
+            && !studio.status.contains("failed")
+            && !studio.status.contains("audio output stopped"),
+        "{}",
+        studio.status
+    );
+    settle_raw_preview(&mut studio);
+    assert!(
+        studio.factory.previewer.stream_generation > first_generation
+            && studio.status.contains("loading raw preview")
+            && !studio.status.contains("failed"),
+        "{}",
+        studio.status
+    );
+    // A very late callback from A's old stream must not fail B.
+    studio
+        .factory
+        .previewer
+        .stream_error
+        .store(first_generation + 1, Ordering::Release);
+    studio.poll_factory(&ctx);
+    assert!(
+        !studio.status.contains("failed") && !studio.status.contains("audio output stopped"),
+        "{}",
+        studio.status
+    );
+    settle_preview_decode(&mut studio, &ctx);
+    assert!(
+        studio.status.contains("playing raw preview"),
+        "{}",
+        studio.status
+    );
+    // A genuine failure of B's current stream still reaches status.
+    let current_generation = studio.factory.previewer.stream_generation;
+    studio
+        .factory
+        .previewer
+        .stream_error
+        .store(current_generation + 1, Ordering::Release);
+    studio.poll_factory(&ctx);
+    assert!(
+        studio.status.contains("raw preview failed")
+            && studio.status.contains("audio output stopped"),
+        "{}",
+        studio.status
+    );
+    drop(studio);
+
+    // Immediate raw fallback worker startup failure must not leave a
+    // permanent "resolving raw source" status.
+    let mut failed_start = Studio::with_sample_rate(48_000);
+    failed_start.factory.library = Some(Arc::new(library));
+    failed_start.factory.previews = Some(Arc::new(PreviewManifest::default()));
+    failed_start.factory.previewer.test_stream_ready = true;
+    failed_start.factory.previewer.fail_raw_worker_spawn = true;
+    failed_start.preview_factory_row(FactoryRow::Instrument(0, 0));
+    assert!(!failed_start.factory.previewer.is_resolving_raw());
+    assert!(
+        failed_start.status.contains("raw preview lookup failed")
+            && failed_start.status.contains("preview worker failed")
+            && !failed_start.status.contains("resolving raw source"),
+        "{}",
+        failed_start.status
+    );
+    assert!(
+        failed_start
+            .factory
+            .previewer
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("preview worker failed")
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generated_preview_arriving_before_missing_source_delivery_wins() {
+    let root = q18_temp_dir("late-generated");
+    let (library, ganjo_dir, _) = q18_library(&root);
+    fs::remove_file(ganjo_dir.join("ganjo.sfz")).unwrap();
+    let id = "ganjo:instrument:ganjo.sfz";
+    let relative = "previews/ganjo.ogg";
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.factory.library = Some(Arc::new(library));
+    studio.factory.previews = Some(Arc::new(PreviewManifest {
+        items: vec![PreviewItem {
+            id: id.into(),
+            path: relative.into(),
+            fingerprint: "0123456789abcdef".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    studio.factory.previewer.test_stream_ready = true;
+    studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+    assert!(studio.factory.previewer.is_resolving_raw_id(id));
+
+    // Keep the SFZ missing. Only the generated file appears before the
+    // first UI poll, regardless of when the raw worker finishes.
+    let generated = root.join(relative);
+    q18_test_ogg(&generated);
+    settle_raw_preview(&mut studio);
+    let track = studio
+        .factory
+        .previewer
+        .track()
+        .expect("late generated preview");
+    assert_eq!(track.id, id);
+    assert_eq!(track.path, generated);
+    assert_eq!(studio.status, "loading preview for Ganjo ganjo");
+    settle_preview_decode(&mut studio, &eg_test_context());
+    assert_eq!(studio.status, "playing preview for Ganjo ganjo");
+    assert!(studio.factory.previewer.error.is_none());
+    drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn missing_mapping_outcome_stays_terminal_if_source_appears_before_delivery() {
     let root = q18_temp_dir("missing-terminal");
     let (library, ganjo_dir, _kit_dir) = q18_library(&root);
@@ -1604,12 +1978,6 @@ fn missing_mapping_outcome_stays_terminal_if_source_appears_before_delivery() {
         },
         receiver,
         cancel: Arc::new(PreviewAtomicBool::new(false)),
-        presentation: PreviewPresentation {
-            loading_status: "resolving raw source for Ganjo ganjo".into(),
-            playing_status: "playing raw preview for Ganjo ganjo".into(),
-            failure_prefix: "Ganjo ganjo: raw preview lookup failed".into(),
-            diagnostics: None,
-        },
     });
     // The source appears after resolution but before the UI consumes it.
     fs::write(&sfz, "<region> sample=tone.wav key=60\n").unwrap();
@@ -1672,12 +2040,6 @@ fn missing_raw_source_uses_ready_generated_preview() {
         },
         receiver,
         cancel: Arc::new(PreviewAtomicBool::new(false)),
-        presentation: PreviewPresentation {
-            loading_status: "resolving raw source for Ganjo ganjo".into(),
-            playing_status: "playing raw preview for Ganjo ganjo".into(),
-            failure_prefix: "Ganjo ganjo: raw preview lookup failed".into(),
-            diagnostics: None,
-        },
     });
 
     assert!(studio.poll_preview_fallback());
@@ -1754,6 +2116,7 @@ fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
         "fixture:broken-preview",
         "Broken Preview",
         None,
+        None,
         PreviewSoundHint::default(),
     );
     assert!(studio.factory.previewer.track().is_none());
@@ -1773,6 +2136,7 @@ fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
         "fixture:missing-source",
         "Missing Source",
         Some(PathBuf::from("/definitely/not/installed/rusty-source.wav")),
+        None,
         PreviewSoundHint::default(),
     );
     assert!(studio.factory.previewer.track().is_none());
@@ -1792,6 +2156,7 @@ fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
     studio.start_factory_preview_with(
         "fixture:no-manifest",
         "Unreadable Manifest",
+        None,
         None,
         PreviewSoundHint::default(),
     );
@@ -1814,6 +2179,7 @@ fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
         "fixture:manifest-and-missing-source",
         "Broken Source",
         Some(root.join("missing.wav")),
+        None,
         PreviewSoundHint::default(),
     );
     assert!(studio.factory.previewer.track().is_none());
@@ -1833,6 +2199,7 @@ fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
         "fixture:manifest-raw-play",
         "Raw Still Plays",
         Some(raw.clone()),
+        Some(root.canonicalize().unwrap()),
         PreviewSoundHint::default(),
     );
     let track = studio

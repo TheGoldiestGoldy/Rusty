@@ -393,9 +393,19 @@ fn send_preview_outcome(job: &PreviewJob, outcome: Result<PreviewDecoded, Previe
     }
 }
 
-/// Open a preview source once. Raw fallback sources must be regular files
-/// whose actually-opened descriptor resolves inside the canonical pack root.
+/// Open a preview source once with nonblocking regular-file semantics. Raw
+/// fallback sources must have a descriptor that resolves inside the canonical
+/// pack root before any bytes are consumed.
 fn open_preview_source(job: &PreviewJob) -> Result<std::fs::File, String> {
+    open_preview_source_before(job, || {})
+}
+
+fn open_preview_source_before(
+    job: &PreviewJob,
+    before_open: impl FnOnce(),
+) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(pack_root) = &job.source_pack_root {
         let metadata = std::fs::symlink_metadata(&job.path).map_err(|error| {
             format!(
@@ -421,25 +431,31 @@ fn open_preview_source(job: &PreviewJob) -> Result<std::fs::File, String> {
                 job.path.display()
             ));
         }
-        let file = std::fs::File::open(&job.path).map_err(|error| {
+    }
+    before_open();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&job.path)
+        .map_err(|error| {
             format!(
                 "raw preview source is unavailable {}: {error}",
                 job.path.display()
             )
         })?;
-        let opened_metadata = file.metadata().map_err(|error| {
-            format!(
-                "raw preview source metadata {}: {error}",
-                job.path.display()
-            )
-        })?;
-        if !opened_metadata.is_file() {
-            return Err(format!(
-                "raw preview source is not a regular file: {}",
-                job.path.display()
-            ));
-        }
-        use std::os::fd::AsRawFd as _;
+    let opened_metadata = file.metadata().map_err(|error| {
+        format!(
+            "raw preview source metadata {}: {error}",
+            job.path.display()
+        )
+    })?;
+    if !opened_metadata.is_file() {
+        return Err(format!(
+            "raw preview source is not a regular file: {}",
+            job.path.display()
+        ));
+    }
+    if let Some(pack_root) = &job.source_pack_root {
         let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
         let opened_path = std::fs::read_link(&fd_link).map_err(|error| {
             format!(
@@ -457,11 +473,8 @@ fn open_preview_source(job: &PreviewJob) -> Result<std::fs::File, String> {
                 job.path.display()
             ));
         }
-        Ok(file)
-    } else {
-        std::fs::File::open(&job.path)
-            .map_err(|error| daw_engine::AudioLoadError::Io(error).to_string())
     }
+    Ok(file)
 }
 
 /// Job pipeline around a decode/read step. Tests inject a deliberately
@@ -1051,7 +1064,6 @@ pub(super) struct RawFallbackPending {
     pub(super) hint: PreviewSoundHint,
     pub(super) receiver: mpsc::Receiver<RawFallbackResult>,
     pub(super) cancel: Arc<PreviewAtomicBool>,
-    presentation: PreviewPresentation,
 }
 
 /// Fill one output callback from the audition buffer. Pure apart from the
@@ -1099,9 +1111,12 @@ pub(super) struct SamplePreviewer {
     pub(super) peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
     pub(super) track: Option<PreviewTrack>,
     pub(super) looping: bool,
-    /// Set by the stream error callback. Polling drops the stream and lets
-    /// the next PLAY recreate it after a device change.
-    stream_error: Arc<std::sync::atomic::AtomicBool>,
+    /// Stream error generation (0 means no pending failure; generation+1
+    /// identifies the failed stream). A stale callback from an earlier stream
+    /// cannot fail a newer audition.
+    stream_error: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic generation of the current output stream.
+    stream_generation: u64,
     pub(super) error: Option<String>,
     /// Tempo of the last auditioned file, measured in its decode thread.
     /// Display only: previewing never changes a project.
@@ -1126,6 +1141,8 @@ pub(super) struct SamplePreviewer {
     /// Tests exercise the real decode worker without opening a sound device.
     #[cfg(test)]
     pub(super) test_stream_ready: bool,
+    #[cfg(test)]
+    fail_raw_worker_spawn: bool,
 }
 
 impl Default for SamplePreviewer {
@@ -1142,7 +1159,8 @@ impl Default for SamplePreviewer {
             peaks: None,
             track: None,
             looping: false,
-            stream_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_error: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stream_generation: 0,
             error: None,
             tempo: None,
             tempo_match: None,
@@ -1154,6 +1172,8 @@ impl Default for SamplePreviewer {
             clear_generation: 0,
             #[cfg(test)]
             test_stream_ready: false,
+            #[cfg(test)]
+            fail_raw_worker_spawn: false,
         }
     }
 }
@@ -1190,6 +1210,7 @@ impl SamplePreviewer {
         #[cfg(test)]
         if self.test_stream_ready {
             self.rate = 48_000;
+            self.stream_generation = self.stream_generation.wrapping_add(1);
             return Ok(());
         }
         let host = cpal::default_host();
@@ -1204,12 +1225,14 @@ impl SamplePreviewer {
         let rate = config.sample_rate();
         let shared = Arc::clone(&self.shared);
         let stream_error = Arc::clone(&self.stream_error);
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let error_generation = self.stream_generation.wrapping_add(1);
         let stream = device
             .build_output_stream(
                 config.config(),
                 move |data: &mut [f32], _| shared.render(data, channels),
                 move |_error| {
-                    stream_error.store(true, Ordering::Release);
+                    stream_error.fetch_max(error_generation, Ordering::AcqRel);
                 },
                 None,
             )
@@ -1305,6 +1328,11 @@ impl SamplePreviewer {
         );
     }
 
+    fn drop_stream(&mut self) {
+        self.stream = None;
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+    }
+
     pub(super) fn stop(&mut self) {
         self.loading = None;
         self.last_completion = None;
@@ -1320,6 +1348,9 @@ impl SamplePreviewer {
         if let Some(worker) = &self.raw_worker {
             worker.queue.cancel_current();
         }
+        if self.stream_error.swap(0, Ordering::AcqRel) == self.stream_generation.wrapping_add(1) {
+            self.drop_stream();
+        }
         self.shared.stop();
     }
 
@@ -1332,14 +1363,21 @@ impl SamplePreviewer {
         id: String,
         name: String,
         hint: PreviewSoundHint,
-    ) {
+    ) -> Result<(), String> {
         self.forget_item();
         if self.raw_worker.is_none() {
+            #[cfg(test)]
+            if self.fail_raw_worker_spawn {
+                let error = "preview worker failed: injected raw source worker failure".to_owned();
+                self.error = Some(error.clone());
+                return Err(error);
+            }
             match RawFallbackWorker::spawn() {
                 Ok(worker) => self.raw_worker = Some(worker),
                 Err(error) => {
-                    self.error = Some(format!("preview worker failed: {error}"));
-                    return;
+                    let error = format!("preview worker failed: {error}");
+                    self.error = Some(error.clone());
+                    return Err(error);
                 }
             }
         }
@@ -1351,24 +1389,18 @@ impl SamplePreviewer {
             cancel: Arc::clone(&cancel),
             result: sender,
         };
-        let presentation = PreviewPresentation {
-            loading_status: format!("resolving raw source for {name}"),
-            playing_status: format!("playing raw preview for {name}"),
-            failure_prefix: format!("{name}: raw preview lookup failed"),
-            diagnostics: None,
-        };
         self.raw_fallback = Some(RawFallbackPending {
             id,
             name,
             hint,
             receiver,
             cancel,
-            presentation,
         });
         if let Some(worker) = &self.raw_worker {
             worker.queue.submit(job);
         }
         self.error = None;
+        Ok(())
     }
 
     fn is_resolving_raw(&self) -> bool {
@@ -1461,17 +1493,18 @@ impl SamplePreviewer {
 
     /// Start playback once a decode finishes. Returns true while busy.
     pub(super) fn poll(&mut self) -> bool {
-        if self.stream_error.swap(false, Ordering::AcqRel) {
+        let error_generation = self.stream_error.swap(0, Ordering::AcqRel);
+        if self.stream_generation > 0 && error_generation == self.stream_generation.wrapping_add(1)
+        {
+            self.drop_stream();
+            // A pending mapping hasn't requested an output stream yet.
+            if self.raw_fallback.is_some() {
+                return true;
+            }
             let presentation = self
                 .track
                 .as_ref()
-                .and_then(|track| track.presentation.clone())
-                .or_else(|| {
-                    self.raw_fallback
-                        .as_ref()
-                        .map(|pending| pending.presentation.clone())
-                });
-            self.stream = None;
+                .and_then(|track| track.presentation.clone());
             self.stop();
             let combined = combine_preview_error(
                 "audio output stopped; press play to retry".into(),
@@ -1861,7 +1894,10 @@ fn decode_plain_wav_preview(
             if preview_cancelled(cancel) {
                 return Err(AudioLoadError::Decode("preview cancelled".into()));
             }
-            let to_read = remaining_bytes.min(byte_buf.len() as u64) as usize;
+            let needed_bytes = input_frames_needed
+                .saturating_sub(frames_read)
+                .saturating_mul(frame_bytes as u64);
+            let to_read = remaining_bytes.min(byte_buf.len() as u64).min(needed_bytes) as usize;
             let aligned = to_read - (to_read % frame_bytes);
             if aligned == 0 {
                 break;
@@ -3508,55 +3544,43 @@ impl Studio {
         };
         let generated = self.factory.generated_preview_state(&id);
         let manifest_error = self.factory.preview_error.clone();
-        match result {
-            RawFallbackResult::Audio(audio) => match generated {
-                GeneratedPreviewState::Ready(generated_path) => {
-                    let tempo_match = self.preview_tempo_request_for(hint);
-                    self.start_presented_preview(
-                        generated_path,
-                        None,
-                        &id,
-                        &name,
-                        tempo_match,
-                        hint,
-                        generated_preview_presentation(&name),
-                    );
-                }
-                other => {
-                    self.play_validated_raw_fallback(
-                        &id,
-                        &name,
-                        &audio,
-                        hint,
-                        &other,
-                        manifest_error.as_deref(),
-                    );
-                }
-            },
-            RawFallbackResult::MissingSource(path) => match generated {
-                GeneratedPreviewState::Ready(generated_path) => {
-                    let tempo_match = self.preview_tempo_request_for(hint);
-                    self.start_presented_preview(
-                        generated_path,
-                        None,
-                        &id,
-                        &name,
-                        tempo_match,
-                        hint,
-                        generated_preview_presentation(&name),
-                    );
-                }
-                other => {
-                    self.report_raw_fallback_failure(
-                        &name,
-                        &other,
-                        manifest_error.as_deref(),
-                        format!("source file is missing: {}", path.display()),
-                        true,
-                    );
-                }
-            },
-            RawFallbackResult::Error(message) => {
+        match (result, generated) {
+            // The manifest's Ogg may have arrived since the initial click.
+            (
+                RawFallbackResult::Audio(_) | RawFallbackResult::MissingSource(_),
+                GeneratedPreviewState::Ready(path),
+            ) => {
+                let tempo_match = self.preview_tempo_request_for(hint);
+                self.start_presented_preview(
+                    path,
+                    None,
+                    &id,
+                    &name,
+                    tempo_match,
+                    hint,
+                    generated_preview_presentation(&name),
+                );
+            }
+            (RawFallbackResult::Audio(audio), generated) => {
+                self.play_validated_raw_fallback(
+                    &id,
+                    &name,
+                    &audio,
+                    hint,
+                    &generated,
+                    manifest_error.as_deref(),
+                );
+            }
+            (RawFallbackResult::MissingSource(path), generated) => {
+                self.report_raw_fallback_failure(
+                    &name,
+                    &generated,
+                    manifest_error.as_deref(),
+                    format!("source file is missing: {}", path.display()),
+                    true,
+                );
+            }
+            (RawFallbackResult::Error(message), generated) => {
                 self.report_raw_fallback_failure(
                     &name,
                     &generated,
@@ -3632,6 +3656,7 @@ impl Studio {
         id: &str,
         name: &str,
         fallback: Option<PathBuf>,
+        fallback_pack_root: Option<PathBuf>,
         hint: PreviewSoundHint,
     ) {
         let tempo_match = self.preview_tempo_request_for(hint);
@@ -3666,7 +3691,21 @@ impl Studio {
                 };
                 let presentation =
                     raw_fallback_presentation(name, &generated_state, manifest_error.as_deref());
-                self.start_presented_preview(path, None, id, name, tempo_match, hint, presentation);
+                let Some(source_pack_root) = fallback_pack_root else {
+                    self.factory.previewer.forget_item();
+                    self.status = format!("{name}: raw preview failed: content pack unavailable");
+                    self.factory.previewer.error = Some(self.status.clone());
+                    return;
+                };
+                self.start_presented_preview(
+                    path,
+                    Some(source_pack_root),
+                    id,
+                    name,
+                    tempo_match,
+                    hint,
+                    presentation,
+                );
             } else {
                 self.factory.previewer.forget_item();
                 let mut errors = Vec::new();
@@ -3722,6 +3761,7 @@ impl Studio {
         self.start_factory_preview_with(
             &id,
             &name,
+            None,
             None,
             PreviewSoundHint {
                 loop_kind: Some(true),
@@ -4212,16 +4252,17 @@ impl Studio {
                         asset.id.clone(),
                         asset.name.clone(),
                         pack.file(&asset.path),
+                        pack.dir.canonicalize().ok(),
                         PreviewSoundHint {
                             loop_kind: Some(asset.kind == "loop"),
                             bpm: asset.bpm.map(f64::from),
                         },
                     ))
                 });
-                let Some((id, name, fallback, hint)) = prepared else {
+                let Some((id, name, fallback, pack_root, hint)) = prepared else {
                     return;
                 };
-                self.start_factory_preview_with(&id, &name, fallback, hint);
+                self.start_factory_preview_with(&id, &name, fallback, pack_root, hint);
             }
             FactoryRow::Instrument(_, i) => {
                 let prepared = library.packs.get(pack_index).and_then(|pack| {
@@ -4250,7 +4291,7 @@ impl Studio {
                     return;
                 }
                 self.factory.previewer.forget_item();
-                self.factory.previewer.start_raw_fallback(
+                match self.factory.previewer.start_raw_fallback(
                     library,
                     RawFallbackTarget::Instrument {
                         pack: pack_index,
@@ -4259,8 +4300,15 @@ impl Studio {
                     id,
                     name.trim().to_string(),
                     hint,
-                );
-                self.status = format!("resolving raw source for {}", name.trim());
+                ) {
+                    Ok(()) => {
+                        self.status = format!("resolving raw source for {}", name.trim());
+                    }
+                    Err(error) => {
+                        self.status =
+                            format!("{}: raw preview lookup failed: {error}", name.trim());
+                    }
+                }
             }
             FactoryRow::Kit(_, k) => {
                 let prepared = library.packs.get(pack_index).and_then(|pack| {
@@ -4280,7 +4328,7 @@ impl Studio {
                     return;
                 }
                 self.factory.previewer.forget_item();
-                self.factory.previewer.start_raw_fallback(
+                match self.factory.previewer.start_raw_fallback(
                     library,
                     RawFallbackTarget::Kit {
                         pack: pack_index,
@@ -4289,8 +4337,12 @@ impl Studio {
                     id,
                     name.clone(),
                     hint,
-                );
-                self.status = format!("resolving raw source for {name}");
+                ) {
+                    Ok(()) => self.status = format!("resolving raw source for {name}"),
+                    Err(error) => {
+                        self.status = format!("{name}: raw preview lookup failed: {error}");
+                    }
+                }
             }
         }
     }
@@ -4486,6 +4538,7 @@ impl Studio {
                         &asset.id,
                         &asset.name,
                         path.clone(),
+                        pack.dir.canonicalize().ok(),
                         PreviewSoundHint {
                             loop_kind: Some(asset.kind == "loop"),
                             bpm: asset.bpm.map(f64::from),

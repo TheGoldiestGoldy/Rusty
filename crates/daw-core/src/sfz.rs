@@ -23,6 +23,9 @@ const MAX_SFZ_TOKENS: usize = 262_144;
 /// on the audio thread at note-on, and indexes each zone under up to 128 keys.
 const MAX_SFZ_REGIONS: usize = 10_240;
 const MAX_SFZ_RETAINED_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
+const MAX_SFZ_DIAGNOSTIC_SAMPLE_BYTES: usize = 160;
+const MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
 const MAX_SFZ_WORK_UNITS: usize = 64 * 1024 * 1024;
 
 struct ExpansionBudget {
@@ -33,6 +36,7 @@ struct ExpansionBudget {
     tokens: usize,
     regions: usize,
     retained_sample_bytes: usize,
+    retained_diagnostic_bytes: usize,
     work: usize,
 }
 
@@ -51,6 +55,7 @@ impl ExpansionBudget {
             tokens: 0,
             regions: 0,
             retained_sample_bytes: 0,
+            retained_diagnostic_bytes: 0,
             work: 0,
         })
     }
@@ -709,6 +714,22 @@ pub fn parse_note(value: &str) -> Option<u8> {
         .filter(|n| *n <= 127)
 }
 
+fn bounded_diagnostic_sample(default_path: &str, sample: &str) -> String {
+    let mut prefix = String::new();
+    let mut truncated = false;
+    for ch in default_path.chars().chain(sample.chars()) {
+        if prefix.len() + ch.len_utf8() > MAX_SFZ_DIAGNOSTIC_SAMPLE_BYTES {
+            truncated = true;
+            break;
+        }
+        prefix.push(if ch == '\\' { '/' } else { ch });
+    }
+    if truncated {
+        prefix.push('…');
+    }
+    prefix
+}
+
 fn finish_region(
     region: Option<Vec<(String, String)>>,
     levels: &[Vec<(String, String)>; 4],
@@ -727,6 +748,11 @@ fn finish_region(
             "SFZ region count exceeds {MAX_SFZ_REGIONS} limit"
         )));
     }
+    // Charge every attempted region, including invalid/unsupported ones, so
+    // malformed repeated regions cannot bypass the region, work and memory
+    // budgets.
+    budget.regions += 1;
+    budget.charge_work(default_path.len())?;
     let mut r = SfzRegion::default();
     let mut key_set = false;
     let mut center_set = false;
@@ -752,19 +778,34 @@ fn finish_region(
             "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
         )));
     }
-    let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
-    r.sample = joined;
-    // A reversed range can never match a key or velocity, so the region
-    // would silently never play. Drop it and say so instead.
+    // Charge joined-path work and the retained sample budget before allocating
+    // or retaining either a joined path or an invalid-region diagnostic.
+    budget.charge_work(joined_len)?;
+    budget.retained_sample_bytes += joined_len;
+    // A reversed range can never match a key or velocity, so the region would
+    // silently never play. Validate it before joining the full path and store
+    // only a bounded, independently budgeted diagnostic.
     if r.lokey > r.hikey || r.lovel > r.hivel {
-        inst.approximations.push(format!(
+        if MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES
+            > MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES.saturating_sub(budget.retained_diagnostic_bytes)
+        {
+            return Err(SfzError(format!(
+                "SFZ retained diagnostic bytes exceed {MAX_SFZ_RETAINED_DIAGNOSTIC_BYTES} byte limit"
+            )));
+        }
+        budget.charge_work(MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES)?;
+        budget.retained_diagnostic_bytes += MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES;
+        let sample = bounded_diagnostic_sample(default_path, &r.sample);
+        let diagnostic = format!(
             "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
-            r.sample, r.lokey, r.hikey, r.lovel, r.hivel
-        ));
+            sample, r.lokey, r.hikey, r.lovel, r.hivel
+        );
+        debug_assert!(diagnostic.len() <= MAX_SFZ_DIAGNOSTIC_MESSAGE_BYTES);
+        inst.approximations.push(diagnostic);
         return Ok(());
     }
-    budget.regions += 1;
-    budget.retained_sample_bytes += joined_len;
+    let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
+    r.sample = joined;
     inst.regions.push(r);
     Ok(())
 }
@@ -1177,6 +1218,110 @@ mod tests {
             error.to_string().contains("retained sample paths"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn invalid_region_diagnostics_have_independent_bounds() {
+        let huge_sample = format!("{}.wav", "p".repeat(1024 * 1024));
+        let text = format!("<region> sample={huge_sample} key=60 hikey=59\n");
+        let inst = parse_sfz(&text, &mut |_| None).unwrap();
+        assert!(inst.regions.is_empty());
+        assert_eq!(inst.approximations.len(), 1);
+        assert!(
+            inst.approximations[0].len() < 512,
+            "diagnostic path must be bounded: {}",
+            inst.approximations[0].len()
+        );
+        assert!(inst.approximations[0].contains('…'));
+
+        let default_path = "p".repeat(1024 * 1024);
+        let mut reversed = format!("<control> default_path={default_path}\n");
+        for _ in 0..8 {
+            reversed.push_str("<region> sample=a.wav key=60 hikey=59\n");
+        }
+        assert!(reversed.len() < 2 * 1024 * 1024);
+        let error = parse_sfz(&reversed, &mut |_| None).unwrap_err();
+        assert!(
+            error.to_string().contains("retained sample paths"),
+            "{error}"
+        );
+
+        let repeated = format!("<region> sample={} key=60 hikey=59\n", "x".repeat(160))
+            .repeat(MAX_SFZ_REGIONS);
+        let error = parse_sfz(&repeated, &mut |_| None).unwrap_err();
+        assert!(
+            error.to_string().contains("retained diagnostic bytes"),
+            "{error}"
+        );
+
+        let mut attempted = "<region> sample=*noise\n".repeat(MAX_SFZ_REGIONS - 1);
+        attempted.push_str("<region> sample=a.wav lovel=100 hivel=1\n");
+        let inst = parse_sfz(&attempted, &mut |_| None).unwrap();
+        assert_eq!(inst.approximations.len(), 1);
+        attempted.push_str("<region> sample=valid.wav\n");
+        let error = parse_sfz(&attempted, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("region count"), "{error}");
+    }
+
+    #[test]
+    fn cancellation_checks_substitution_and_region_finalization() {
+        use std::cell::Cell;
+        let mut defines = HashMap::new();
+        defines.insert("$B".to_string(), "x".repeat(100));
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let calls = Cell::new(0_usize);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        };
+        let line = "$B".repeat(100);
+        let error = substitute(&line, &defines, 100_000, &mut budget, &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(calls.get() >= 3);
+
+        // Cancellation is observed inside region finalization before the
+        // region is retained.
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let mut inst = SfzInstrument::default();
+        let error = finish_region(
+            Some(vec![("sample".into(), "a.wav".into())]),
+            &Default::default(),
+            "",
+            (0, 0),
+            &mut budget,
+            &|| true,
+            &mut inst,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(inst.regions.is_empty());
+        assert!(inst.approximations.is_empty());
+
+        // A cancellation that flips during inherited/own opcode application
+        // also stops before path joining.
+        let mut budget = ExpansionBudget::new(1_000).unwrap();
+        let calls = Cell::new(0_usize);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let mut levels: [Vec<(String, String)>; 4] = Default::default();
+        levels[1].push(("tune".into(), "3".into()));
+        let error = finish_region(
+            Some(vec![
+                ("sample".into(), "a.wav".into()),
+                ("key".into(), "60".into()),
+            ]),
+            &levels,
+            "",
+            (0, 0),
+            &mut budget,
+            &cancel,
+            &mut inst,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(inst.regions.is_empty());
     }
 
     #[test]

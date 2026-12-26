@@ -28,7 +28,6 @@ LONG_FILES = {
     "crates/daw-core/src/midi_file.rs": 2700,
     "crates/daw-core/src/model.rs": 5000,
     "crates/daw-engine/src/beat_effects.rs": 3800,
-    "crates/daw-engine/src/bin/render-previews.rs": 4300,
     "crates/daw-engine/src/effects.rs": 3500,
     "crates/daw-engine/src/engine.rs": 6600,
     "crates/daw-engine/src/graph.rs": 7900,

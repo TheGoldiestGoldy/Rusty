@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 26 December 2026 · Steadier Library previews
+
+- The Library no longer waits forever on something that only looks like a sound file, and it says why it can't play it.
+- When the sound device drops out, the message belongs to the sound that stopped. A late one from an earlier sound no longer stops the next.
+- A sound from a factory pack can't be replaced by a link to a file outside the pack. Links to your own samples still play.
+- A damaged or hostile SFZ file can't fill the memory with error messages.
+- Building the factory previews can be interrupted at any point. The next run finishes or undoes it, and leaves alone anything it can't prove it wrote.
+
 ## 26 December 2026 · A new website, manual and README
 
 - The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.

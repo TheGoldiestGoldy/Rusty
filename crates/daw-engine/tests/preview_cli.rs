@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(feature = "test-gates")]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(feature = "test-gates")]
+use std::process::Stdio;
 
-use daw_core::preview::{
-    PreviewItem, PreviewManifest, instrument_id, preview_rel_path, sha256_hex,
-};
+use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, preview_rel_path};
 use daw_core::recorded::RecordedCatalogue;
 use daw_engine::preview_render::encode_ogg;
 
@@ -121,13 +122,60 @@ fn write_kit_pack(root: &Path) {
     .unwrap();
 }
 
-fn run_previews(root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_render-previews"))
+fn test_trust_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rusty-preview-trust-{}", std::process::id()))
+}
+
+fn preview_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_render-previews"));
+    command
         .arg("--root")
         .arg(root)
-        .args(args)
-        .output()
-        .unwrap()
+        .env("XDG_CACHE_HOME", test_trust_dir());
+    command
+}
+
+fn run_previews_with_env(
+    root: &Path,
+    args: &[&str],
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    let mut command = preview_command(root);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn run_previews(root: &Path, args: &[&str]) -> std::process::Output {
+    run_previews_with_env(root, args, &[])
+}
+
+#[test]
+fn writer_state_cannot_reside_in_or_be_redirected_into_the_package() {
+    let root = preview_root("cache-boundary");
+    write_ganjo_pack(&root, false);
+    let before = snapshot_tree(&root);
+    let redirect = preview_root("cache-redirect");
+    std::os::unix::fs::symlink(&root, redirect.join("rusty")).unwrap();
+    for cache in [root.join("cache"), redirect.clone()] {
+        let out = run_previews_with_env(
+            &root,
+            &["--set", "accepted", "--yes"],
+            &[("XDG_CACHE_HOME", cache.as_os_str())],
+        );
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{error}");
+        assert!(
+            error.contains("outside the content root")
+                || error.contains("unsafe transaction cache"),
+            "{error}"
+        );
+        assert_eq!(snapshot_tree(&root), before);
+    }
+    fs::remove_dir_all(redirect).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn rejected_catalogue_row() -> daw_core::recorded::RecordedPatch {
@@ -201,49 +249,6 @@ fn preview_ogg_paths(root: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     walk(&root.join("previews"), root, &mut out);
     out
-}
-
-fn state_json(path: &Path) -> serde_json::Value {
-    let meta = fs::symlink_metadata(path).unwrap();
-    let bytes = fs::read(path).unwrap();
-    serde_json::json!({
-        "dev": meta.dev(),
-        "ino": meta.ino(),
-        "len": bytes.len(),
-        "sha256": sha256_hex(&bytes)
-    })
-}
-
-fn artifact_json(relative: &str, bytes: &[u8]) -> serde_json::Value {
-    serde_json::json!({
-        "relative": relative,
-        "len": bytes.len(),
-        "sha256": sha256_hex(bytes)
-    })
-}
-
-fn target_json(
-    record: &PreviewItem,
-    previous_record: Option<&PreviewItem>,
-    old_state: Option<serde_json::Value>,
-    new_bytes: &[u8],
-    txn_dir: &str,
-    index: usize,
-) -> serde_json::Value {
-    let staged = format!("{txn_dir}/new-{index}.ogg");
-    let backup = old_state
-        .as_ref()
-        .map(|_| format!("{txn_dir}/backup-{index}.ogg"));
-    serde_json::json!({
-        "relative": record.path,
-        "record": record,
-        "previous_record": previous_record,
-        "old": old_state,
-        "new_len": new_bytes.len(),
-        "new_sha256": sha256_hex(new_bytes),
-        "staged_relative": staged,
-        "backup_relative": backup
-    })
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -1078,44 +1083,6 @@ fn exact_render_refuses_unowned_selected_destination() {
 }
 
 #[test]
-fn same_path_replacement_rolls_back_when_manifest_save_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = preview_root("same-path-rollback");
-    write_ganjo_pack(&root, false);
-    write_kit_pack(&root);
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--yes"])
-            .status
-            .success()
-    );
-    let manifest_path = root.join("previews/manifest.json");
-    let manifest = PreviewManifest::load(&root).unwrap();
-    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
-    let old_manifest = fs::read(&manifest_path).unwrap();
-    let old_audio = fs::read(root.join(&ganjo.path)).unwrap();
-    // No-index Ganjo hashes only its SFZ/pack metadata, so changing the WAV
-    // keeps the same fingerprint/path while forcing --force to replace it.
-    write_tone_wav_step(&root.join("ganjo/tone.wav"), 0.13);
-    let previews = root.join("previews");
-    fs::set_permissions(&previews, fs::Permissions::from_mode(0o555)).unwrap();
-    let output = run_previews(&root, &["--set", "accepted", "--yes", "--force"]);
-    fs::set_permissions(&previews, fs::Permissions::from_mode(0o755)).unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("FAILED writing manifest"), "{stderr}");
-    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
-    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), old_audio);
-    assert!(!root.join(".rusty-preview-transaction.json").exists());
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--check"])
-            .status
-            .success()
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn corrupted_same_length_member_is_regenerated_and_retained_damage_is_refused() {
     let root = preview_root("same-length-corruption");
     write_ganjo_pack(&root, false);
@@ -1164,223 +1131,215 @@ fn corrupted_same_length_member_is_regenerated_and_retained_damage_is_refused() 
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn interrupted_transaction_restarts_and_restores_previous_package() {
-    let root = preview_root("interrupted-txn");
-    write_ganjo_pack(&root, false);
-    write_kit_pack(&root);
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--yes"])
-            .status
-            .success()
-    );
-    let manifest_path = root.join("previews/manifest.json");
-    let manifest = PreviewManifest::load(&root).unwrap();
-    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
-    let old_manifest = fs::read(&manifest_path).unwrap();
-    let old_ganjo = fs::read(root.join(&ganjo.path)).unwrap();
-    let old_manifest_state = state_json(&manifest_path);
-    let old_state = state_json(&root.join(&ganjo.path));
-    let new_bytes = b"interrupted replacement bytes";
-    let mut new_record = ganjo.clone();
-    new_record.bytes = new_bytes.len() as u64;
-    let txn_dir = ".rusty-preview-txn-interrupted";
-    fs::create_dir_all(root.join(txn_dir)).unwrap();
-    fs::write(root.join(txn_dir).join("new-0.ogg"), new_bytes).unwrap();
-    fs::write(root.join(txn_dir).join("backup-0.ogg"), &old_ganjo).unwrap();
-    fs::write(root.join(&ganjo.path), new_bytes).unwrap();
-    let new_digest = sha256_hex(b"new manifest that was never written");
-    let journal = serde_json::json!({
-        "version": 2,
-        "transaction_id": "interrupted",
-        "staging_dir_relative": txn_dir,
-        "manifest": {
-            "old": old_manifest_state,
-            "new_digest": new_digest,
-            "temp": {
-                "relative": "previews/.rusty-preview-manifest-interrupted.tmp",
-                "len": 1,
-                "sha256": new_digest
-            }
-        },
-        "targets": [
-            target_json(&new_record, Some(&ganjo), Some(old_state), new_bytes, txn_dir, 0)
-        ],
-        "artifacts": [
-            artifact_json(&format!("{txn_dir}/new-0.ogg"), new_bytes),
-            artifact_json(&format!("{txn_dir}/backup-0.ogg"), &old_ganjo)
-        ],
-        "created_dirs": [],
-        "pending_removals": []
-    });
-    fs::write(
-        root.join(".rusty-preview-transaction.json"),
-        serde_json::to_string_pretty(&journal).unwrap(),
-    )
-    .unwrap();
+#[cfg(feature = "test-gates")]
+mod transactions {
+    use super::*;
+    const RENDER: &[&str] = &["--set", "accepted", "--yes"];
+    const FORCE: &[&str] = &["--set", "accepted", "--yes", "--force"];
+    const JOURNAL: &str = ".rusty-preview-transaction.json";
 
-    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
-    assert!(
-        output.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), old_ganjo);
-    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
-    assert!(!root.join(txn_dir).exists());
-    assert!(!root.join(".rusty-preview-transaction.json").exists());
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--check"])
-            .status
-            .success()
-    );
-    let _ = fs::remove_dir_all(&root);
-}
+    fn run(root: &Path, args: &[&str]) {
+        let out = run_previews(root, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
-#[test]
-fn forged_and_changed_journal_targets_preserve_unowned_files() {
-    let root = preview_root("forged-journal-target");
-    write_ganjo_pack(&root, false);
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--yes"])
-            .status
-            .success()
-    );
-    let manifest_path = root.join("previews/manifest.json");
-    let manifest = PreviewManifest::load(&root).unwrap();
-    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
-    let old_manifest = fs::read(&manifest_path).unwrap();
-    let old_ganjo = fs::read(root.join(&ganjo.path)).unwrap();
-    let old_manifest_state = state_json(&manifest_path);
-    let old_state = state_json(&root.join(&ganjo.path));
-    let new_bytes = b"journal replacement bytes";
-    let mut new_record = ganjo.clone();
-    new_record.bytes = new_bytes.len() as u64;
-    let txn_dir = ".rusty-preview-txn-forged";
-    fs::create_dir_all(root.join(txn_dir)).unwrap();
-    fs::write(root.join(txn_dir).join("new-0.ogg"), new_bytes).unwrap();
-    fs::write(root.join(txn_dir).join("backup-0.ogg"), &old_ganjo).unwrap();
-    let changed_bytes = b"changed target after interruption";
-    fs::write(root.join(&ganjo.path), changed_bytes).unwrap();
-    let new_digest = sha256_hex(b"never published manifest");
-    let journal = serde_json::json!({
-        "version": 2,
-        "transaction_id": "forged",
-        "staging_dir_relative": txn_dir,
-        "manifest": {
-            "old": old_manifest_state,
-            "new_digest": new_digest,
-            "temp": {
-                "relative": "previews/.rusty-preview-manifest-forged.tmp",
-                "len": 1,
-                "sha256": new_digest
-            }
-        },
-        "targets": [
-            target_json(&new_record, Some(&ganjo), Some(old_state), new_bytes, txn_dir, 0)
-        ],
-        "artifacts": [
-            artifact_json(&format!("{txn_dir}/new-0.ogg"), new_bytes),
-            artifact_json(&format!("{txn_dir}/backup-0.ogg"), &old_ganjo)
-        ],
-        "created_dirs": [],
-        "pending_removals": []
-    });
-    fs::write(
-        root.join(".rusty-preview-transaction.json"),
-        serde_json::to_string_pretty(&journal).unwrap(),
-    )
-    .unwrap();
-    let before = snapshot_tree(&root);
-    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("FAILED recovering preview transaction")
-            && stderr.contains("neither previous nor installed"),
-        "{stderr}"
-    );
-    assert_eq!(snapshot_tree(&root), before);
-    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), changed_bytes);
-    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
-    assert!(root.join(txn_dir).join("backup-0.ogg").is_file());
-    let checked = run_previews(&root, &["--set", "accepted", "--check"]);
-    assert!(!checked.status.success());
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&checked.stdout),
-        String::from_utf8_lossy(&checked.stderr)
-    );
-    assert!(combined.contains("PENDING"), "{combined}");
-    assert_eq!(snapshot_tree(&root), before);
-    let _ = fs::remove_dir_all(&root);
+    fn fixture(label: &str) -> PathBuf {
+        let root = preview_root(label);
+        write_ganjo_pack(&root, false);
+        write_kit_pack(&root);
+        run(&root, RENDER);
+        // No asset index: change both tones while keeping the selected paths.
+        write_tone_wav_step(&root.join("ganjo/tone.wav"), 0.13);
+        write_tone_wav_step(&root.join("octal-house-core/kick.wav"), 0.19);
+        root
+    }
 
-    // A journal target whose record does not own the destination must never
-    // remove the unowned regular Ogg file.
-    let root = preview_root("forged-unowned-target");
-    write_ganjo_pack(&root, false);
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--yes"])
-            .status
-            .success()
-    );
-    let manifest_path = root.join("previews/manifest.json");
-    let manifest = PreviewManifest::load(&root).unwrap();
-    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
-    let old_manifest = fs::read(&manifest_path).unwrap();
-    let old_state = state_json(&root.join(&ganjo.path));
-    let old_manifest_state = state_json(&manifest_path);
-    let orphan_rel = "previews/ganjo/unowned-sentinel.ogg";
-    fs::write(root.join(orphan_rel), b"unowned sentinel").unwrap();
-    let new_digest = sha256_hex(b"forged manifest digest");
-    let mut target = target_json(
-        &ganjo,
-        Some(&ganjo),
-        Some(old_state),
-        b"unowned sentinel",
-        ".rusty-preview-txn-forged-unowned",
-        0,
-    );
-    target["relative"] = serde_json::json!(orphan_rel);
-    let journal = serde_json::json!({
-        "version": 2,
-        "transaction_id": "forged-unowned",
-        "staging_dir_relative": ".rusty-preview-txn-forged-unowned",
-        "manifest": {
-            "old": old_manifest_state,
-            "new_digest": new_digest,
-            "temp": {
-                "relative": "previews/.rusty-preview-manifest-forged-unowned.tmp",
-                "len": 1,
-                "sha256": new_digest
+    fn fail(root: &Path, args: &[&str], spec: &str) -> String {
+        let out = run_previews_with_env(
+            root,
+            args,
+            &[("RUSTY_PREVIEW_TEST_FAILPOINT", spec.as_ref())],
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && err.contains("injected preview failpoint"),
+            "{spec}: {err}"
+        );
+        err
+    }
+
+    fn pending(root: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(root.join(JOURNAL)).unwrap()).unwrap()
+    }
+
+    fn refused(root: &Path, reason: &str) {
+        let before = snapshot_tree(root);
+        let out = run_previews(root, RENDER);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && err.contains(reason), "{err}");
+        assert_eq!(snapshot_tree(root), before);
+    }
+
+    #[test]
+    fn prepublication_failures_restore_both_members_and_retry() {
+        let root = fixture("rollback");
+        let old = snapshot_tree(&root);
+        for spec in ["staging-sync", "install-target@2", "manifest-rename"] {
+            fail(&root, FORCE, spec);
+            assert_eq!(snapshot_tree(&root), old, "{spec}");
+        }
+        for spec in [
+            "journal-sync",
+            "before-publication,restore-target@2",
+            "manifest-rename,restore-sync",
+        ] {
+            let err = fail(&root, FORCE, spec);
+            assert!(
+                err.contains(
+                    spec.split(',')
+                        .next_back()
+                        .unwrap()
+                        .split('@')
+                        .next()
+                        .unwrap()
+                ),
+                "{err}"
+            );
+            let journal = pending(&root);
+            if spec != "journal-sync" {
+                let dir = root.join(journal["staging_dir_relative"].as_str().unwrap());
+                assert!(dir.join("backup-1.ogg").is_file());
+                for i in 0..2 {
+                    let path = journal["targets"][i]["relative"].as_str().unwrap();
+                    assert_eq!(fs::read(root.join(path)).unwrap() == old[path], i == 0);
+                }
             }
-        },
-        "targets": [target],
-        "artifacts": [],
-        "created_dirs": [],
-        "pending_removals": []
-    });
-    fs::write(
-        root.join(".rusty-preview-transaction.json"),
-        serde_json::to_string_pretty(&journal).unwrap(),
-    )
-    .unwrap();
-    let before = snapshot_tree(&root);
-    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("FAILED recovering preview transaction"),
-        "{stderr}"
-    );
-    assert_eq!(snapshot_tree(&root), before);
-    assert_eq!(
-        fs::read(root.join(orphan_rel)).unwrap(),
-        b"unowned sentinel"
-    );
-    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
-    let _ = fs::remove_dir_all(&root);
+            run(&root, RENDER);
+            assert_eq!(snapshot_tree(&root), old);
+            run(&root, RENDER);
+            assert_eq!(snapshot_tree(&root), old);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uncertain_publication_preserves_backups_and_pending_removals_until_sync() {
+        for changed_path in [false, true] {
+            let root = fixture("publication");
+            let manifest = root.join("previews/manifest.json");
+            let old = fs::read(&manifest).unwrap();
+            let ino = fs::metadata(&manifest).unwrap().ino();
+            if changed_path {
+                let sfz = root.join("ganjo/ganjo.sfz");
+                fs::write(
+                    &sfz,
+                    format!(
+                        "{}\n// source revision\n",
+                        fs::read_to_string(&sfz).unwrap()
+                    ),
+                )
+                .unwrap();
+            } else {
+                write_tone_wav(&root.join("ganjo/tone.wav"));
+                write_tone_wav(&root.join("octal-house-core/kick.wav"));
+            }
+            fail(&root, FORCE, "manifest-sync");
+            assert_ne!(fs::metadata(&manifest).unwrap().ino(), ino);
+            assert_eq!(fs::read(&manifest).unwrap() == old, !changed_path);
+            let journal = pending(&root);
+            let stage = root.join(journal["staging_dir_relative"].as_str().unwrap());
+            assert!(stage.join("old-manifest.json").is_file());
+            assert!(stage.join("backup-1.ogg").is_file());
+            let removals = journal["pending_removals"].as_array().unwrap();
+            assert_eq!(removals.len(), usize::from(changed_path));
+            for entry in removals {
+                assert!(root.join(entry["relative"].as_str().unwrap()).is_file());
+            }
+            let before = snapshot_tree(&root);
+            fail(&root, RENDER, "recovery-sync");
+            assert_eq!(snapshot_tree(&root), before);
+            run(&root, RENDER);
+            for entry in removals {
+                assert!(!root.join(entry["relative"].as_str().unwrap()).exists());
+            }
+            assert!(!stage.exists() && !root.join(JOURNAL).exists());
+            run(&root, &["--set", "accepted", "--check"]);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_refusals_precede_mutation_even_with_real_interrupted_writer() {
+        let root = fixture("refusal");
+        let old = snapshot_tree(&root);
+        fail(&root, FORCE, "before-publication,restore-target");
+        let journal = pending(&root);
+        let id = journal["transaction_id"].as_str().unwrap();
+        let target = root.join(journal["targets"][0]["relative"].as_str().unwrap());
+        let parent = target.parent().unwrap();
+        for (path, reason) in [
+            (root.join("previews/orphan.ogg"), "unexpected preview file"),
+            (
+                root.join(".rusty-preview-txn-another"),
+                "unexpected preview transaction",
+            ),
+            (
+                parent.join(format!(".rusty-preview-install-{id}-0.tmp")),
+                "unowned transaction temporary",
+            ),
+            (
+                parent.join(format!(".rusty-preview-restore-{id}-0.tmp")),
+                "unowned transaction temporary",
+            ),
+        ] {
+            fs::write(&path, b"foreign sentinel").unwrap();
+            let ino = fs::metadata(&path).unwrap().ino();
+            refused(&root, reason);
+            assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+            fs::remove_file(path).unwrap();
+        }
+        let orig = fs::read(root.join(JOURNAL)).unwrap();
+        let mut changed = journal.clone();
+        changed["phase"] = serde_json::json!("durably_committed");
+        fs::write(root.join(JOURNAL), serde_json::to_vec(&changed).unwrap()).unwrap();
+        refused(&root, "ownership record");
+        fs::write(root.join(JOURNAL), orig).unwrap();
+        // Identical contents at a new inode must not authorize rollback.
+        let moved = root.join("saved-target");
+        fs::rename(&target, &moved).unwrap();
+        fs::copy(&moved, &target).unwrap();
+        refused(&root, "identity changed");
+        fs::write(&target, b"third-party replacement").unwrap();
+        refused(&root, "neither previous nor installed");
+        fs::rename(&moved, &target).unwrap();
+        // Select an unowned destination by changing the source fingerprint.
+        let sfz = root.join("ganjo/ganjo.sfz");
+        let original_sfz = fs::read(&sfz).unwrap();
+        let control = preview_root("new-path");
+        write_ganjo_pack(&control, false);
+        for dir in [&root, &control] {
+            fs::write(
+                dir.join("ganjo/ganjo.sfz"),
+                "<region> sample=tone.wav key=60\n// newer\n",
+            )
+            .unwrap();
+        }
+        run(&control, RENDER);
+        let unowned = root.join(&PreviewManifest::load(&control).unwrap().items[0].path);
+        assert!(!unowned.exists());
+        fs::write(&unowned, b"unowned").unwrap();
+        refused(&root, "not owned");
+        fs::remove_file(unowned).unwrap();
+        fs::write(sfz, original_sfz).unwrap();
+        run(&root, RENDER);
+        assert_eq!(snapshot_tree(&root), old);
+        fs::remove_dir_all(control).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -1471,6 +1430,7 @@ fn check_dry_run_and_refused_render_are_read_only_for_pending_transactions() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(feature = "test-gates")]
 #[test]
 fn concurrent_writer_and_checker_respect_live_transaction_lock() {
     // One re-rendered pack is enough to hold the lock at each gate. Rendering
@@ -1490,6 +1450,7 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
         let manifest = PreviewManifest::load(&root).unwrap();
         let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
         let before_audio = fs::read(root.join(&ganjo.path)).unwrap();
+        write_tone_wav_step(&root.join("ganjo/tone.wav"), 0.13);
         let gate = std::env::temp_dir().join(format!(
             "rusty-preview-gate-{}-{stage}-{}",
             std::process::id(),
@@ -1499,9 +1460,8 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
                 .as_nanos()
         ));
         fs::create_dir_all(&gate).unwrap();
-        let mut first = Command::new(env!("CARGO_BIN_EXE_render-previews"))
-            .arg("--root")
-            .arg(&root)
+        let mut first = preview_command(&root);
+        let mut first = first
             .args(GATED_RENDER)
             .env("RUSTY_PREVIEW_TEST_GATE", &gate)
             .env("RUSTY_PREVIEW_TEST_GATE_STAGE", stage)
@@ -1522,14 +1482,31 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
             let _ = first.wait();
             panic!("first renderer did not reach gate {stage}");
         }
-        let mut second = Command::new(env!("CARGO_BIN_EXE_render-previews"))
-            .arg("--root")
-            .arg(&root)
+        let contention_marker = gate.join("second.contended");
+        let mut second = preview_command(&root);
+        let mut second = second
             .args(GATED_RENDER)
+            .env("RUSTY_PREVIEW_TEST_LOCK_MARKER", &contention_marker)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !contention_marker.exists() && std::time::Instant::now() < deadline {
+            if let Some(status) = second.try_wait().unwrap() {
+                panic!("second renderer exited before observing contention: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(&contention_marker).unwrap_or_default(),
+            b"contended\n",
+            "second writer must observe WouldBlock before blocking at {stage}"
+        );
+        assert!(
+            second.try_wait().unwrap().is_none(),
+            "second writer must wait for the exclusive writer lock at {stage}"
+        );
         let live_snapshot = snapshot_tree(&root);
         let check = run_previews(&root, &["--set", "accepted", "--check"]);
         assert!(
@@ -1545,10 +1522,10 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
             combined.contains("BUSY") || combined.contains("PENDING"),
             "{combined}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert!(
-            second.try_wait().unwrap().is_none(),
-            "second writer must wait for the exclusive writer lock at {stage}"
+        assert_eq!(
+            snapshot_tree(&root),
+            live_snapshot,
+            "checker must not mutate live transaction state"
         );
         if stage == "before-journal" {
             assert!(!root.join(".rusty-preview-transaction.json").exists());
@@ -1557,12 +1534,16 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
         } else {
             assert!(root.join(".rusty-preview-transaction.json").is_file());
             assert_eq!(fs::read(&manifest_path).unwrap(), before_manifest);
-            assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), before_audio);
+            assert_ne!(
+                fs::read(root.join(&ganjo.path)).unwrap(),
+                before_audio,
+                "before publication the replacement audio is installed while the old manifest remains"
+            );
         }
         assert_eq!(
             snapshot_tree(&root),
             live_snapshot,
-            "checker and blocked writer must not mutate live transaction state"
+            "blocked writer must not mutate live transaction state"
         );
         fs::write(gate.join(format!("{stage}.release")), b"release").unwrap();
         let first_output = first.wait_with_output().unwrap();
@@ -1598,6 +1579,11 @@ fn concurrent_writer_and_checker_respect_live_transaction_lock() {
         for item in &manifest.items {
             assert!(root.join(&item.path).is_file(), "{} missing", item.id);
         }
+        assert_ne!(
+            fs::read(root.join(&ganjo.path)).unwrap(),
+            before_audio,
+            "distinguishable replacement audio must have been published"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&gate);
     }
