@@ -1228,11 +1228,11 @@ fn audio_loop(
         };
     }
 
+    let _ = daw_engine::realtime::request_realtime_for_tid(
+        daw_engine::realtime::current_kernel_tid(),
+        daw_engine::realtime::DEFAULT_RT_PRIORITY,
+    );
     if let Some(mut shm) = shm.take() {
-        let _ = daw_engine::realtime::request_realtime_for_tid(
-            daw_engine::realtime::current_kernel_tid(),
-            daw_engine::realtime::DEFAULT_RT_PRIORITY,
-        );
         loop {
             match shm.wait_ready_with_control(input.as_fd()) {
                 daw_engine::live_shm::ChildWake::Closed => break,

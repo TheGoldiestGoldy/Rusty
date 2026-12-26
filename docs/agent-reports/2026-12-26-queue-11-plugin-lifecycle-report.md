@@ -11,11 +11,12 @@
 | LV2 dry audio under load | `studio_live_plugins.rs` | A live bridge and its LV2 worker both ask for real-time priority. The bridge of an export doesn't. | Working |
 | Errors in a plug-in's window code | `editor_window.rs`, `main.rs` | The worker reports an X11 error. Xlib's own handler ended the worker, and the sound with it. | Working |
 | A CLAP plug-in closes its own window | `clap_host.rs` | `closed(true)` gets exactly one `gui.destroy`, also when Rusty closes the window at the same moment. | Working |
+| CLAP dry audio under load on the pipe fallback | `clap_stream.rs` | The CLAP worker's audio thread asks for real-time priority on pipes too, as it did on shared memory and as the VST3 worker does. | Working |
 | Crash message | `studio_live_plugins.rs` | Rusty waits up to 50 ms for the exit status, so it can say how the worker ended. | Working |
 | Test CLAP | `rusty-test-clap` | It can close its own window, make an X11 error, turn a mouse press into a gesture and save a state of any size. | Test only |
 | Tests | `editor_window.rs` tests, `studio_plugin_lifecycle_tests.rs`, `ci.yml` | See section 3. | Test only |
 
-The three CLAP and X11 changes are in `crates/daw-plugin-host/src`, the others in `crates/daw-ui/src`.
+The CLAP and X11 changes are in `crates/daw-plugin-host/src`, the others in `crates/daw-ui/src`.
 
 ### Why LV2 effects went dry
 
@@ -78,14 +79,15 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 
 - The X11 error test uses the test CLAP. VST3 workers install the same handler, but no VST3 test makes such an error.
 - A plug-in that sets its own X11 error handler keeps it.
-- A CLAP worker on the pipe fallback keeps normal priority. Live playback uses it only when shared memory can't be created. With two whole test programs running beside it, its replies came up to 70 ms late, and 13 of 29 runs had dry blocks. Shared memory had none in the same 29 runs.
+- A CLAP worker asks for real-time priority on both transports, so during an export too, as the VST3 worker already did.
 - The bridge allocates memory for saved states and parameter reports between audio blocks. Inside a test program with many busy threads, one such allocation waited 64 ms and the audio went dry. That did not happen in a process of its own. The lifecycle tests therefore wait for each reply, and late blocks are counted only at the device's pace.
 - The installed LSP VST3 bundle still fails when Rusty reads its classes, so no vendor's VST3 editor was tested. No commercial plug-in was tested.
 - A fifth local CLAP effect leaves the test tone unchanged, so the probe can't tell its wet audio from the input. It missed no block.
 - Without permission for real-time priority, LV2 effects behave as before. The real-time test returns early, without failing, when the account may not use real-time priority. On a computer where Rusty gets real-time priority only through RTKit, the LV2 worker probably is not raised (`realtime.rs` falls back to `MakeThreadRealtime`, which may not accept another process's thread). Not tested.
-- The LV2 half of the real-time test is skipped, without failing, when the LV2 fixture cannot be built (no pkg-config `lv2` or no compiler). That is the main LV2 fix of this change, so it may be untested.
+- The LV2 half of the real-time test now fails in CI when its fixture can't be built (`RUSTY_REQUIRE_LV2_TEST`). The whole test still returns early where the account may not use real-time priority, which may be so on the CI machines. It ran in full on this computer.
 - Two editor tests (20 cycles and the press test) return early, without failing, when no private X server is available. Their editor claims are untested in that case.
-- Two tests from this change failed beside other programs on the first run and passed when run alone (see section 3): `clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker` and `editor_opens_and_closes_twenty_times_without_a_late_audio_block`. Under load, these are the editor timing tests this change is about, so their load result is not established.
+- Before the last fix, the editor timing tests failed in every one of 5 runs with 16 busy processes on 7 CPUs. The worker's audio thread on pipes had normal priority, and so did the test thread that timed it. With both raised, as the app does it, 10 of 10 runs passed all 7 tests.
+- The editor tests share one X server in CI. In one of five earlier loaded runs a connection to it failed. The load runs after the fix did not show this.
 - Advisory, not fixed: `studio_live_plugins.rs` sets SCHED_FIFO on the LV2 worker's process. Threads the plug-in creates later from its main thread inherit that priority, because `realtime.rs` does not set `SCHED_RESET_ON_FORK`. A follow-up should add it when raising another process's thread.
 - Exports that mix plug-in formats have their own gate and were left out.
 
@@ -97,7 +99,7 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 
 ## 6. Git state and deliverables
 
-- Review of head `1baa0a9` by Opus 5.5 at high (separate process) returned APPROVE with five low or advisory findings. Those are recorded above. Recheck of `7b3c9f0` returned REQUEST_CHANGES: no draft pull request exists yet and no branch is pushed (`gh pr list` empty; `origin` has no `claude/q11-lifecycle`). That is corrected here. The next step, after this recheck approves, is one draft pull request from `claude/q11-lifecycle` naming the exact head, checks and review. Merge is not requested and needs the owner's approval.
+- Private reviews by Opus 5.5 at high, in separate processes, approved `4a27415`. Draft pull request #399 was opened from it, and its hosted checks passed. The pipe fallback fix came after that and is reviewed separately; the pull request records that verdict and its head.
 - `CHANGELOG.md`, `docs/AUDIO_ENGINE.md` and `docs/KNOWN_LIMITATIONS.md` are updated.
 - Raw logs and recordings stay on the owner's computer.
 - I read the changes for private paths and secrets.
