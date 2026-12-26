@@ -228,3 +228,17 @@ pre.cmd code { color: var(--bone); font-size: 14.5px; line-height: 1.7; }
 .lab-cell:nth-child(2) .knob-fill { stroke: var(--amber); }
 .lab-cell:nth-child(3) .knob-fill { stroke: var(--bone); }
 .lab-cell:nth-child(4) .knob-fill { stroke: var(--ember); }
+
+/* Text beside a tall picture, live effect boxes, and pictures that open full size. */
+.beside { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 32px; align-items: start; }
+a.frame { display: block; }
+a.frame:hover { border-color: var(--cobalt); }
+em.k { font-style: normal; font-weight: 700; color: var(--bone); }
+.faces { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 32px 0 20px; }
+.faces .whole { grid-column: 1 / -1; }
+.chap .fx p { max-width: none; margin: auto 0 0; }
+@media (max-width: 720px) {
+  .beside { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .beside figure { max-width: 260px; }
+  .faces { grid-template-columns: minmax(0, 1fr); }
+}

@@ -4,28 +4,36 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rusty — Free Linux DAW, Open Source</title>
-<meta name="description" content="Explore Rusty, a free, open-source DAW for Linux. Try the drum sequencer, hear the instruments and build the development preview.">
+<meta name="description" content="Rusty is a free, open-source DAW for Linux with six effects that draw what their knobs do. Turn them, write a beat and hear it in your browser.">
 <link rel="canonical" href="https://thegoldiestgoldy.github.io/Rusty/">
 <meta property="og:title" content="Rusty — Free Linux DAW, Open Source">
-<meta property="og:description" content="A free, open-source Linux DAW in development. Record, arrange and mix with Rusty.">
-<meta property="og:image" content="https://thegoldiestgoldy.github.io/Rusty/media/afterburn-film.jpg">
+<meta property="og:description" content="A free, open-source DAW for Linux with six effects that draw what their knobs do. Turn them and hear them in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://thegoldiestgoldy.github.io/Rusty/">
+<meta property="og:image" content="https://thegoldiestgoldy.github.io/Rusty/media/og-faces.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Six Rusty effects drawn as small creatures and machines">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=afterburn-1">
+<link rel="stylesheet" href="style.css?v=faces-1">
+<link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
 
 <header class="topbar">
-  <a class="wordmark" href="#top">RUSTY<span>.</span></a>
+  <a class="wordmark" href="#top">RUSTY.</a>
   <button class="key menu" aria-expanded="false" aria-controls="primary" hidden>menu</button>
   <nav id="primary">
-    <a href="#tour">TOUR</a>
-    <a href="#play">PLAY</a>
-    <a href="#listen">LISTEN</a>
-    <a href="#story">STORY</a>
-    <a href="#free">FREE</a>
-    <a href="manual/">MANUAL</a>
-    <a class="key" href="https://github.com/TheGoldiestGoldy/Rusty">GITHUB</a>
+    <a href="#effects">effects</a>
+    <a href="#play">drums</a>
+    <a href="#listen">listen</a>
+    <a href="#look">look</a>
+    <a href="#new">new</a>
+    <a href="#free">free</a>
+    <a href="manual/">manual</a>
+    <a class="key small" href="https://github.com/TheGoldiestGoldy/Rusty">github</a>
   </nav>
 </header>
 
@@ -43,44 +51,62 @@
     </button>
   </figure>
   <div class="intro">
+    <h1>A free, <span class="nb">open-source</span> DAW for Linux.</h1>
     <div>
-      <h1>A free, open-source DAW for Linux.</h1>
-      <p class="lede">Rusty is a free Linux DAW in development. Record, arrange and mix with built-in instruments and supported plug-ins.</p>
-    </div>
-    <div class="cta">
-      <a class="btn ember" href="#play">play the drums</a>
-      <a class="btn" href="#listen">inside Afterburn ↓</a>
+      <p class="lede">Write a beat, record a take, then hand it to a creature made of blocks. Rusty is a music studio built like a piece of hardware, with effects that show you what they do.</p>
+      <div class="cta">
+        <a class="btn ember" href="#effects">meet the effects</a>
+        <a class="btn" href="#play">play the drums</a>
+        <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">build it</a>
+      </div>
+      <p class="preview">This is a development preview, not a finished release. <a href="#open">See what is still open</a>.</p>
     </div>
   </div>
 </section>
 
-<!-- DEVELOPMENT NOTE -->
-<section class="release-note" aria-label="Development status">
-  <p><strong>Development preview</strong> · Linux · GPL-3.0+</p>
-  <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Build Rusty</a>
-  <a href="#story">Read the latest development notes</a>
-</section>
-
-<!-- TOUR -->
-<section id="tour" class="tour">
-  <h2><span class="idx">01</span> TOUR</h2>
-  <p class="section-lede">Pick a station. Every image is a capture of the compiled app.</p>
-  <div class="tour-grid">
-    <div class="tour-keys" role="tablist" aria-label="Tour stations"></div>
-    <figure class="tour-view">
-      <img id="tourImg" alt="">
-      <figcaption>
-        <h3 id="tourTitle"></h3>
-        <p id="tourText"></p>
-      </figcaption>
-    </figure>
+<!-- EFFECTS -->
+<section id="effects">
+  <h2>six effects have a face.</h2>
+  <p class="section-lede">Turn a knob and the picture changes with it. Every part is drawn from a setting, in the colour of its knob. Start a sound and it goes through all six.</p>
+  <div id="fxRack">
+    <div class="fx-controls">
+      <div class="fx-group" role="group" aria-label="Sound"><span>send in</span><div>
+        <button type="button" class="key" data-source="beat" aria-pressed="false">your beat</button>
+        <button type="button" class="key" data-source="piano" data-src="media/instruments/pno-1.mp3" aria-pressed="false">piano</button>
+        <button type="button" class="key" data-source="synth" data-src="media/instruments/syn-1.mp3" aria-pressed="false">synth</button>
+        <button type="button" class="key" data-source="song" data-src="media/afterburn.m4a" aria-pressed="false">a whole song</button>
+      </div></div>
+      <div class="fx-group" role="group" aria-label="Mood"><span>set the mood</span><div>
+        <button type="button" class="key" data-mood="warm" aria-pressed="false">warm</button>
+        <button type="button" class="key" data-mood="telephone" aria-pressed="false">telephone</button>
+        <button type="button" class="key" data-mood="arcade" aria-pressed="false">arcade</button>
+        <button type="button" class="key" data-mood="squash" aria-pressed="false">squash</button>
+        <button type="button" class="key" data-mood="choir" aria-pressed="false">choir</button>
+        <button type="button" class="key" data-mood="seasick" aria-pressed="false">seasick</button>
+        <button type="button" class="key" data-mood="clean" aria-pressed="false">clean</button>
+      </div></div>
+      <div class="fx-scope"><canvas id="fxScope" role="img" aria-label="Waveform leaving the effects"></canvas></div>
+    </div>
+    <div id="fxStatus" role="status"></div>
+    <div class="fx-row four">
+      <div data-fx="eq3"></div>
+      <div data-fx="comp"></div>
+      <div data-fx="limiter"></div>
+      <div data-fx="bitcrush"></div>
+    </div>
+    <div class="fx-row two">
+      <div data-fx="utility"></div>
+      <div data-fx="chorus"></div>
+    </div>
+    <noscript><img src="media/faces.gif" width="1204" height="656" alt="The six effects in Rusty, with their knobs being turned"></noscript>
   </div>
+  <p class="fine">Drag a knob up or down, hold Shift for fine steps, double-click to reset. The pictures and the sound are browser ports of the six devices in the app, with one extra limiter at the end to look after your ears. Only the web version blinks.</p>
 </section>
 
 <!-- PLAY -->
 <section id="play" class="play">
-  <h2><span class="idx">02</span> PLAY</h2>
-  <p class="section-lede">Play Rusty's factory drums, acoustic-inspired kits, and two recorded kits. Tap the pads or write a beat below.</p>
+  <h2>write a beat.</h2>
+  <p class="section-lede">Eleven kits, sixteen pads, and the same drums as the app: nine kits synthesized from scratch and two recorded from real drums. Tap the pads or paint steps, then send the beat through the effects above.</p>
 
   <div class="device">
     <div class="device-head">
@@ -140,6 +166,7 @@
           <button type="button" class="key" id="presetBtn">groove</button>
           <button type="button" class="key" id="clearBtn">clear</button>
           <button type="button" class="key" id="undoBtn" disabled>undo</button>
+          <button type="button" class="key" id="fxSend" aria-pressed="false">beat through effects</button>
         </div>
         <div class="seq-guide">
           <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase</span> · on / off fills every other step<span class="touch-guide"> · swipe for more steps</span></span>
@@ -162,11 +189,11 @@
 
 <!-- LISTEN -->
 <section id="listen" class="listen">
-  <h2><span class="idx">03</span> LISTEN</h2>
+  <h2>hear a whole song.</h2>
   <article class="song" aria-labelledby="song-title">
     <header>
-      <h3 id="song-title">watch <em>Afterburn</em> play in Rusty.</h3>
-      <p>8 tracks · 176 bpm · F minor</p>
+      <h3 id="song-title">Watch Afterburn play in Rusty</h3>
+      <p>8 tracks, 176 bpm, F minor</p>
     </header>
     <div class="session">
       <div class="replay">
@@ -190,126 +217,131 @@
     <div class="project">
       <a class="btn ember" href="media/afterburn.zip" download>download project <small>ZIP · 34 MB</small></a>
       <p>Unzip the folder and open <em>Afterburn.rusty</em> in the <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Linux development preview</a>. Edit the piano and drums or remix the six audio tracks. All samples are included.</p>
-      <a href="media/afterburn.m4a" download>audio only ↓</a>
+      <a href="media/afterburn.m4a" download>audio only</a>
     </div>
   </article>
-  <p class="section-lede">Hear four of Rusty’s built-in instruments on their own.</p>
+  <h3>Four instruments, built in</h3>
+  <p class="section-lede">No sample packs to hunt for, no licence keys, no account. Press play to hear each one.</p>
   <div class="cards">
     <article class="card" data-src="media/instruments/pno-1.mp3">
-      <header><span class="code">PNO-1</span><button class="key small play">▶</button></header>
-      <h3>Acoustic piano</h3>
+      <img src="media/app/pno-1.webp" width="2160" height="520" loading="lazy" alt="The PNO-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
+      <header><button class="key small play">▶</button><span class="code">PNO-1</span><h3>acoustic piano</h3></header>
       <p>Sampled piano with hardness, muffling and stretch tuning. 32 voices.</p>
     </article>
     <article class="card" data-src="media/instruments/epn-1.mp3">
-      <header><span class="code">EPN-1</span><button class="key small play">▶</button></header>
-      <h3>Electric piano</h3>
+      <img src="media/app/epn-1.webp" width="2256" height="544" loading="lazy" alt="The EPN-1 panel with its dot-matrix preset display, seven knobs and a keyboard">
+      <header><button class="key small play">▶</button><span class="code">EPN-1</span><h3>electric piano</h3></header>
       <p>Tine piano with tremolo, auto-pan and drive.</p>
     </article>
     <article class="card" data-src="media/instruments/syn-1.mp3">
-      <header><span class="code">SYN-1</span><button class="key small play">▶</button></header>
-      <h3>Analog poly synth</h3>
-      <p>Two oscillators, 52 patches from pads to basses.</p>
+      <img src="media/app/syn-1.webp" width="2256" height="544" loading="lazy" alt="The SYN-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
+      <header><button class="key small play">▶</button><span class="code">SYN-1</span><h3>analog poly synth</h3></header>
+      <p>Two oscillators and 52 presets, from pads to basses.</p>
     </article>
     <article class="card" data-src="media/instruments/fm-1.mp3">
-      <header><span class="code">FM-1</span><button class="key small play">▶</button></header>
-      <h3>FM synth</h3>
-      <p>Two-operator FM for bells, keys and basses.</p>
+      <img src="media/app/fm-1.webp" width="2256" height="544" loading="lazy" alt="The FM-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
+      <header><button class="key small play">▶</button><span class="code">FM-1</span><h3>FM synth</h3></header>
+      <p>Two-operator FM for bells, keys and basses. 32 presets.</p>
     </article>
   </div>
-  <p class="credit">PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by Paul Kellett, via Matthijs Hollemans' JUCE edition. The browser rack also includes two recorded drum kits. See the <a href="#play">kit credits beside the pads</a>.</p>
+  <p class="fine">PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by Paul Kellett, via Matthijs Hollemans’ JUCE edition.</p>
 </section>
 
-<!-- THINKING -->
-<section class="thinking">
-  <h2><span class="idx">04</span> DESIGN NOTES</h2>
-  <div class="ideas">
-    <article>
-      <span class="code">BLACK GLASS</span>
-      <h3>An interface for making music</h3>
-      <p>The screen is true OLED black, with no grey panels. Text is bone white and easy to read. Every key you can press is a bold lamp-red box, and ember orange marks what is live: the playhead, a selected clip, a lit key. Knobs and fader wheels replace sliders, and cobalt blue picks out hover and the ring on a knob. Your eye goes where the music is.</p>
-    </article>
-    <article>
-      <span class="code">THE DASHBOARD</span>
-      <h3>A top bar you read like hardware</h3>
-      <p>Position, time, tempo and meter sit in segmented LCD readouts, next to a live output scope and peak meter. Hover any control and a small readout up there tells you what it does.</p>
-    </article>
-    <article>
-      <span class="code">REAL METERS</span>
-      <h3>Meters driven by audio</h3>
-      <p>Track meters, the output scope and the compressor needle read real peaks from the audio engine. If it moves, sound is moving.</p>
-    </article>
-    <article>
-      <span class="code">SAFE AUDIO</span>
-      <h3>Real-time audio design</h3>
-      <p>The audio callback talks to the app only through bounded lock-free queues, and allocation-guard tests cover 48 cases at the 7 December checkpoint. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
-    </article>
-    <article>
-      <span class="code">BATTERIES IN</span>
-      <h3>Built-in instruments</h3>
-      <p>Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
-    </article>
-    <article>
-      <span class="code">IN THE OPEN</span>
-      <h3>Development in public</h3>
-      <p>Every feature lands with tests and a dated report, and our release gates are public, including the ones still failing. You can check every claim on this page in the repository.</p>
-    </article>
+<!-- LOOK -->
+<section id="look">
+  <h2>look inside.</h2>
+  <p class="section-lede">These are captures of the running app from 26 December 2026, taken before the device boxes got their X. Select one to see it at full size.</p>
+  <div class="shots">
+    <figure>
+      <a href="media/app/arrangement.webp"><img src="media/app/arrangement.webp" srcset="media/app/arrangement-half.webp 1300w, media/app/arrangement.webp 2600w" sizes="(max-width: 1432px) 100vw, 1400px" width="2600" height="1806" loading="lazy" alt="The arrangement of Afterburn playing, with eight coloured tracks above a mixer with live meters"></a>
+      <figcaption><h3>the whole song, playing</h3><p>Tracks, waveforms and markers on top, any editor you like underneath. Orange marks what is live: the playhead, the selected clip, a lit key, a moving meter.</p></figcaption>
+    </figure>
+    <div class="pair" style="--split:1.11fr">
+      <figure>
+        <a href="media/app/beats.webp"><img src="media/app/beats.webp" srcset="media/app/beats-half.webp 1282w, media/app/beats.webp 2564w" sizes="(max-width: 900px) 100vw, 700px" width="2564" height="1160" loading="lazy" alt="The drum sequencer with the Big Rusty Drums kit and two bars of steps"></a>
+        <figcaption><h3>beats</h3><p>Swap the kit while the beat loops and your steps stay. Kits load already mixed, so the hats sit below the kick from the first bar.</p></figcaption>
+      </figure>
+      <figure>
+        <a href="media/app/notes.webp"><img src="media/app/notes.webp" srcset="media/app/notes-half.webp 1282w, media/app/notes.webp 2564w" sizes="(max-width: 900px) 100vw, 700px" width="2564" height="1290" loading="lazy" alt="The piano roll with chords, a highlighted scale and velocity stems"></a>
+        <figcaption><h3>notes</h3><p>Double-click to add a note and drag either end to resize. Highlight a scale, fold to it, and draw velocity underneath.</p></figcaption>
+      </figure>
+    </div>
+    <div class="pair" style="--split:1.285fr">
+      <figure>
+        <a href="media/app/session.webp"><img src="media/app/session.webp" srcset="media/app/session-half.webp 1300w, media/app/session.webp 2600w" sizes="(max-width: 900px) 100vw, 700px" width="2600" height="1806" loading="lazy" alt="The Session grid with scene three looping across six tracks"></a>
+        <figcaption><h3>jam first, arrange later</h3><p>Launch clips and scenes on the bar. Record the performance and it becomes an arrangement you can edit.</p></figcaption>
+      </figure>
+      <figure>
+        <a href="media/app/kits.webp"><img src="media/app/kits.webp" srcset="media/app/kits-half.webp 500w, media/app/kits.webp 1000w" sizes="(max-width: 900px) 100vw, 700px" width="1000" height="892" loading="lazy" alt="The kit menu open in the drum sequencer, with recorded kits above synthesized ones"></a>
+        <figcaption><h3>eleven kits</h3><p>Two are recordings of real drums and nine are synthesized. Your own samples work on any pad.</p></figcaption>
+      </figure>
+    </div>
+    <figure>
+      <a href="media/app/mixer.webp"><img src="media/app/mixer.webp" srcset="media/app/mixer-half.webp 1282w, media/app/mixer.webp 2564w" sizes="(max-width: 1432px) 100vw, 1400px" width="2564" height="1290" loading="lazy" alt="The mixer playing, with eight channel strips, meters and a master strip with loudness readings"></a>
+      <figcaption><h3>the mixer</h3><p>Hardware-style faders with meters beside them, a pan knob on every strip, and loudness on the master. Every meter reads the audio engine: if it moves, sound is moving.</p></figcaption>
+    </figure>
+    <figure>
+      <a href="media/app/master.webp"><img src="media/app/master.webp" srcset="media/app/master-half.webp 1282w, media/app/master.webp 2564w" sizes="(max-width: 1432px) 100vw, 1400px" width="2564" height="760" loading="lazy" alt="The master channel with a seesaw for UTILITY, a press for COMP and a ceiling for LIMITER"></a>
+      <figcaption><h3>mastering in one drop</h3><p>Drag a chain such as Clean Finish, Punch or Warm Finish onto the master. Open any device in it, compare before and after, and match the loudness so louder can’t fool you.</p></figcaption>
+    </figure>
   </div>
 </section>
 
-<!-- STORY -->
-<section id="story" class="story">
-  <h2><span class="idx">05</span> DEVELOPMENT PROGRESS</h2>
-  <ol class="timeline">
-    <li><time>16 NOV</time><div><h3>First sound</h3><p>Musical time model and a native audio engine with realtime allocation guards.</p></div></li>
-    <li><time>17 NOV</time><div><h3>A real interface</h3><p>Arrangement, piano roll, Library, Session grid, group routing and a mixer.</p></div></li>
-    <li><time>19 NOV</time><div><h3>Hardware and effects</h3><p>MIDI keyboard audition, native EQ and reverbs, metronome, audio recording.</p></div></li>
-    <li><time>20 NOV</time><div><h3>Plug-ins, safely</h3><p>CLAP and VST3 effects and instruments in an isolated worker process.</p></div></li>
-    <li><time>21 NOV</time><div><h3>First integrated build</h3><p>Saved Session scenes, batch editing and SoundFonts. 154 tests passed; a ten-minute recording ran with zero dropped input.</p></div></li>
-    <li><time>22 NOV</time><div><h3>Listening to the musician</h3><p>A real mic session found takes that were too quiet and feedback that was too weak. Input meters, channel choice and click-to-seek followed.</p></div></li>
-    <li><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Then loop and automation, a compressor with sidechain, four built-in instruments, the drum rack and sampler, swing, MIDI controller lanes, a velocity editor and hover help.</p></div></li>
-    <li><time>1 DEC</time><div><h3>Engine 2.0</h3><p>Block-based multi-core rendering, exact-frame Arrangement sequencing, live graph edits and shared offline rendering.</p></div></li>
-    <li><time>5–6 DEC</time><div><h3>Long sessions and direct audio</h3><p>Direct ALSA and standalone JACK recording, disk-backed Arrangement and Session clips, cached waveforms and bounded offline reads.</p></div></li>
-    <li><time>7 DEC</time><div><h3>Recording, routing and plug-ins</h3><p>Input latency calibration, interrupted take recovery, physical channel routing, bounce/freeze/stems and the isolated VST3 editor split merged. Hardware listening and dynamic latency qualification remain.</p></div></li>
-    <li><time>8–9 DEC</time><div><h3>Plug-in timing and MIDI effects</h3><p>Plug-ins follow the song clock and report changing latency. CLAP and VST3 move audio through shared memory. The Plug-in Manager and seven MIDI effects landed.</p></div></li>
-    <li><time>10 DEC</time><div><h3>Edit the whole song</h3><p>Set tempo ramps and time signatures, add markers, blend overlapping clips, and insert or remove time across tracks. Bounce and freeze timing fixes landed alongside a built-in chorus.</p></div></li>
-    <li><time>11 DEC</time><div><h3>Record, perform and recover</h3><p>Keep every loop pass and combine the best parts. Record knob moves, map hardware controllers, launch Session clips on the beat, and save sounds with presets and A/B comparison. Use supported LV2 plug-ins, collect project audio and recover from a backup.</p></div></li>
-    <li><time datetime="2026-12-12">12 DEC</time><div><h3>Shape clips and hear the mix</h3><p>Session can record into slots and edit clip envelopes. Rusty adds spatial reverbs, a spectrum display and a tuner. The browser drum sequencer gained step editing with undo, per-pad controls and two recorded kits.</p></div></li>
-    <li class="now"><time datetime="2026-12-13">13 DEC</time><div><h3>The final retouch</h3><p>The whole interface was redone in three passes: a cobalt accent, black glass with no grey panels, wheel knobs and hardware faders in place of every slider, bone-white text, boxed lamp-red keys for everything you can press, and the dot-matrix RUSTY. logo. The pictures, tour and video on this page and in the manual were recaptured from that build.</p></div></li>
-  </ol>
+<!-- NEW -->
+<section id="new">
+  <h2>new this december.</h2>
+  <p class="section-lede">Everything here is on the main branch and landed in December 2026.</p>
+  <dl class="news">
+    <div><dt>devices</dt>
+      <dd><b>Effects with pictures.</b> EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS each draw what their knobs do.</dd>
+      <dd><b>One row of equal boxes.</b> Instruments, effects and plug-ins sit side by side. Drag the panel up and every box grows with it. Press swap to replace a device in place, or its X to remove it.</dd></div>
+    <div><dt>beats and notes</dt>
+      <dd><b>Kits in the sequencer.</b> Eleven kits beside the steps, 4 to 16 drums in view, and mixed volumes from the start.</dd>
+      <dd><b>A quicker piano roll.</b> Resize from both ends, several notes at a time. Alt+scroll makes the rows taller.</dd></div>
+    <div><dt>sound</dt>
+      <dd><b>Stretch and pitch.</b> Fit an audio clip to the song with the Tonal, Texture or Beats mode and warp markers.</dd>
+      <dd><b>Mastering chains.</b> Seven for the master and three for a bus, all made of devices you can open and change.</dd></div>
+    <div><dt>recording</dt>
+      <dd><b>Capture a performance.</b> Turn a live Session run, with its launches and mixer moves, into an arrangement.</dd>
+      <dd><b>MON on every audio track.</b> Hear yourself only when you ask to. A new track takes the next free input.</dd></div>
+    <div><dt>library</dt>
+      <dd><b>Your folders, indexed.</b> Search by name, tempo and key, keep favourites, and sort sounds into six colours.</dd>
+      <dd><b>Drop anywhere.</b> Files from the desktop land on the pad, track, strip or slot under the pointer.</dd>
+      <dd><b>Real instruments.</b> Recorded acoustic and electric instruments have their own tab, once you’ve built their sound packs.</dd></div>
+    <div><dt>safety</dt>
+      <dd><b>Plug-ins stay in their place.</b> A shared project can’t start one you haven’t allowed, and an optional setting limits what they can read.</dd>
+      <dd><b>Recover Session.</b> After a crash, Rusty shows what it kept and falls back to an earlier copy if the newest one is damaged.</dd></div>
+  </dl>
+  <p class="fine"><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CHANGELOG.md">Every change, with dates</a>, and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/DEVELOPMENT_STORY.md">the story since Rusty began on 16 November</a>.</p>
 </section>
 
-<!-- HONEST -->
-<section class="honest">
-  <h2><span class="idx">06</span> WHERE IT STANDS</h2>
-  <p class="section-lede">Rusty is a free Linux development preview. Record and edit audio or MIDI, mix with built-in devices or supported plug-ins, then save, reopen and export a song.</p>
-  <ul class="limits" id="limits">
-    <li>Long clips and takes stream from disk. Sustained testing on physical audio devices remains open.</li>
-    <li>CLAP, VST3 and LV2 support covers tested combinations. LV2 uses Rusty’s parameter card. Low-buffer performance and broader plug-in listening still need verification.</li>
-    <li>Arrangement supports bounce, freeze, flatten and stem export. Mix to WAV, FLAC or optional MP3. MIDI export is also available. Some freeze and external-sidechain combinations have limits.</li>
-  </ul>
-  <h3 style="margin-top:24px">Coming next</h3>
+<!-- OPEN -->
+<section id="open">
+  <h2>not finished yet.</h2>
+  <p class="section-lede">Rusty records, edits, mixes, saves and exports songs today. It is still a preview, and Beta 1 waits for checks that need real hardware and real ears.</p>
   <ul class="limits">
-    <li>Fit audio to a new tempo or pitch without changing the source. The stretch engine is in review, with clip settings and controls still ahead.</li>
-    <li>Turn a live Session performance into an editable Arrangement. Capture is in review, with playback matching still to verify at clip starts and crossfades.</li>
-    <li>Test opt-in native PipeWire and finish Beta 1 hardware listening, recording-to-export, recovery and Linux packaging checks.</li>
+    <li><b>Recording and listening.</b> Physical recording, headphone listening, latency and long sessions on more sound cards are still to be accepted.</li>
+    <li><b>Plug-ins.</b> CLAP, VST3 and LV2 work in tested combinations. LV2 uses Rusty’s own parameter card, and very small audio buffers need more testing.</li>
+    <li><b>Stretch.</b> It works on audio clips in the arrangement, and Beats needs a clip that fits in memory. Session clips, reversed clips and repitched clips don’t use it yet.</li>
+    <li><b>Packaging.</b> You build Rusty from source with one script. There is no finished installer.</li>
   </ul>
-  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a> · <a href="manual/#dec08-progress">Latest manual update</a></p>
+  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a>, <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/KNOWN_LIMITATIONS.md">known limitations</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">the roadmap</a> are public.</p>
 </section>
 
 <!-- FREE -->
 <section id="free" class="free">
-  <h2><span class="idx">07</span> FREE FOR LIFE</h2>
+  <h2>free for life.</h2>
   <div class="free-grid">
     <div>
-      <h3>Free and open source.</h3>
-      <p>Rusty will stay free for everyone, for good. The licence (GPL-3.0-or-later) guarantees the code stays open: anyone can read it, change it and share it, and nobody can lock it away.</p>
-      <p>Development is open to contributions from musicians and developers. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
+      <p>No price, no tiers, no subscription. The licence, GPL-3.0-or-later, keeps the code open: anyone can read it, change it and share it, and nobody can lock it away.</p>
+      <p>Donations pay for development time, test hardware and, one day, a team. Code, sounds, testing and honest feedback matter just as much.</p>
     </div>
     <div class="support">
-      <a class="btn ember" href="#" data-donate="primary">SUPPORT RUSTY</a>
-      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CONTRIBUTING.md">CONTRIBUTE</a>
-      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty/issues">REPORT A BUG</a>
-      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty">STAR ON GITHUB</a>
+      <a class="btn ember" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">build Rusty on Linux</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty">star it on github</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty#free-for-life" data-donate="primary">support Rusty</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CONTRIBUTING.md">contribute</a>
+      <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty/issues">report a bug</a>
     </div>
   </div>
 </section>
@@ -317,14 +349,14 @@
 </main>
 
 <footer>
-  <span class="wordmark small">RUSTY<span>.</span></span>
-  <a href="https://github.com/TheGoldiestGoldy/Rusty#press-kit">Press kit</a>
-  <span>GPL-3.0-or-later · Made on Linux, in Rust</span>
-  <span>Display and control fonts: Doto, Familjen Grotesk and Red Hat Mono (SIL OFL)</span>
+  <span class="wordmark small">RUSTY.</span>
+  <a href="https://github.com/TheGoldiestGoldy/Rusty#press-kit">press kit</a>
+  <span>GPL-3.0-or-later. Made on Linux, in Rust.</span>
+  <span>Fonts: Doto, Familjen Grotesk and Red Hat Mono (SIL OFL)</span>
 </footer>
 
-<script src="tour.js"></script>
-<script src="drums.js?v=afterburn-1"></script>
-<script src="site.js?v=afterburn-1"></script>
+<script src="drums.js?v=faces-1"></script>
+<script src="fx.js?v=faces-1"></script>
+<script src="site.js?v=faces-1"></script>
 </body>
 </html>
