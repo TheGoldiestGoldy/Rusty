@@ -124,3 +124,54 @@ fn pictures_stay_inside_their_stage_at_every_extreme() {
         }
     }
 }
+
+#[test]
+fn synced_choir_draws_note_cycles_per_whole_note_or_bar_cycles_per_four_bars() {
+    let ctx = eg_test_context();
+    let mut fx = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+    let mut seen = Vec::new();
+    for (sync, cycles) in [
+        (LfoSync::L16, 16),
+        (LfoSync::L8, 8),
+        (LfoSync::L4, 4),
+        (LfoSync::L2, 2),
+        (LfoSync::Bar, 4),
+        (LfoSync::Bars2, 2),
+        (LfoSync::Bars4, 1),
+    ] {
+        fx.beat.chorus.sync = sync;
+        let shapes = drawing(&ctx, &fx).shapes;
+        let wave = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.points.len() > 100 => Some(&path.points),
+                _ => None,
+            })
+            .unwrap();
+        let peaks = wave
+            .windows(3)
+            .filter(|p| p[0].y > p[1].y && p[1].y <= p[2].y)
+            .count();
+        assert_eq!(peaks, cycles, "{sync:?}");
+        assert!((wave.first().unwrap().y - wave.last().unwrap().y).abs() < 0.001);
+        assert!(!seen.contains(&shapes), "ambiguous subdivision {sync:?}");
+        seen.push(shapes);
+    }
+}
+
+#[test]
+fn swapped_polarity_stays_visible_when_channels_fold_together() {
+    let ctx = eg_test_context();
+    let mut fx = BuiltinEffect::new(BuiltinEffectKind::Utility);
+    for (mono, width) in [(true, 1.0), (false, 0.0)] {
+        fx.utility.mono = mono;
+        fx.utility.width = width;
+        for phase in [UtilityPhase::InvertLeft, UtilityPhase::InvertRight] {
+            fx.utility.phase = phase;
+            fx.utility.swap = false;
+            let before = drawing(&ctx, &fx).shapes;
+            fx.utility.swap = true;
+            assert!(before != drawing(&ctx, &fx).shapes, "mono={mono} {phase:?}");
+        }
+    }
+}
