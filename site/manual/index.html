@@ -37,6 +37,7 @@
     <a class="key ember" href="#start">start here</a>
     <a class="key" href="#beats">make a beat</a>
     <a class="key" href="#sound">meet the effects</a>
+    <a class="key" href="rusty-manual.pdf" download>download manual (PDF)</a>
   </div>
   <figure>
     <a class="frame" href="../media/app/arrangement.webp"><img src="../media/app/arrangement.webp" width="2600" height="1806" srcset="../media/app/arrangement-half.webp 1300w, ../media/app/arrangement.webp 2600w" sizes="(max-width: 1132px) 95vw, 1084px" alt="Afterburn playing in Rusty: eight colourful tracks in the arrangement with the mixer underneath"></a>
@@ -96,7 +97,7 @@ cd Rusty
   <h3>choose your audio</h3>
   <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer. If a new size doesn’t work on your device, Rusty puts the previous one back and tells you why.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" width="1500" height="673" alt="Rusty settings, audio page: driver, sample rate and buffer size"></div>
+    <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" width="1468" height="700" alt="Rusty settings, audio page: driver, sample rate and buffer size"></div>
     <figcaption>Settings, audio. Driver, sample rate and buffer size live together.</figcaption>
   </figure>
   <p>Plug in a MIDI keyboard or an audio interface and open <kbd>F3</kbd> for the devices page. Rusty lists every input it can see and lets you say which one feeds the selected track. The settings also show the buffer your device really uses beside the one you asked for.</p>
@@ -130,7 +131,7 @@ cd Rusty
     </figure>
   </div>
 
-  <h3>the timeline</h3>
+  <h3 id="timeline">the timeline</h3>
   <p>Arrangement is your song, left to right. Clips sit on a grid you can set from four bars down to a thirty-second note, or turn off. Click an empty lane or the ruler to move the playhead. Drag the top of the ruler to bracket a loop.</p>
 
   <h3>the editor</h3>
@@ -140,13 +141,13 @@ cd Rusty
   <p>The Channel shows the selected track’s instrument and effects in the order the sound passes through them, one box each, all the same height. Drag the panel up and every box grows with it. Press <em class="k">swap</em> on a device, then click a sound in the Library to replace it in place. Undo brings the old one back.</p>
   <p>Every instrument and effect box has an X at its top right. You can also click a box beside its controls and press <kbd>Delete</kbd>. <kbd>Ctrl</kbd> <kbd>Z</kbd> brings the device back with its settings.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/channel.webp" width="1800" height="741" alt="The Channel with EQ3, COMP and LIMITER side by side, each with a picture and knobs in matching colours"></div>
-    <figcaption>EQ3, COMP and LIMITER side by side. Each picture shows what the knobs below it are doing. Captured just before the X replaced the remove key.</figcaption>
+    <div class="frame"><img loading="lazy" src="img/channel.webp" width="3366" height="662" alt="Afterburn’s Grand channel with the PNO-1 keyboard, COMP and EQ3"></div>
+    <figcaption>The piano feeds COMP, then EQ3. Use the arrows above the devices to move along a longer chain.</figcaption>
   </figure>
 
   <h3>how knobs behave</h3>
-  <p>Every knob in Rusty works the same way. Drag up or down to turn it. Hold <kbd>Shift</kbd> for fine control. Double-click to snap it back to its default. In the app, the mouse wheel turns it too. Try the four below; they are the same shape as the real ones.</p>
-  <div class="lab">
+  <p>Every knob in Rusty works the same way. Drag up or down to turn it. Hold <kbd>Shift</kbd> for fine control. Double-click to snap it back to its default. In the app, the mouse wheel turns it too. Try all four controls in the <a href="./#knob-lab">online knob lab</a>.</p>
+  <div class="lab" id="knob-lab">
     <div class="lab-top"><span><b>knob lab</b> · drag, shift for fine, double-click to reset</span><span>arrow keys work too</span></div>
     <div class="lab-row">
       <div class="lab-cell"><div class="knob" data-knob="0"></div><output></output><label>level</label></div>
@@ -171,12 +172,12 @@ cd Rusty
   <h3>the drum rack</h3>
   <p>Add a drum rack from the Library and it fills with a factory kit. Nine kits are synthesized by Rusty’s own engine. Two are recordings of real drums, Big Rusty Drums and Virtuosity Drums, both free to use in anything you make (CC0). Every pad has tune, decay, gain, pan and mute, plus a choke group so a closed hat can shut an open one. Drop your own sample on any pad to replace it. The pads answer to MIDI notes 36 to 51.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/drumrack.webp" width="1800" height="741" alt="The drum rack: sixteen pads, the selected pad’s waveform, and knobs for tune, decay, gain and pan"></div>
-    <figcaption>The drum rack in the Channel, with a custom kit of brushes and a felt kick.</figcaption>
+    <div class="frame"><img loading="lazy" src="img/drumrack.webp" width="2110" height="662" alt="The Afterburn drum rack with Punch selected and its waveform and pad controls visible"></div>
+    <figcaption>The Breakbeat track in Afterburn. Select a pad to edit just that sound.</figcaption>
   </figure>
   <p>Kits load already mixed. Each drum starts near the level it would have on a miked kit, so the hats sit below the kick and snare. Double-click a pad’s gain to return to that level.</p>
 
-  <h3>the step sequencer</h3>
+  <h3 id="steps">the step sequencer</h3>
   <p>Open the drum sequencer from the panel tabs to program a pattern row by row, sixteen steps a bar, with a velocity strip underneath. It starts with the eight drums of a classic kit and shows 4 to 16 at a time. A drum that has steps always stays in view.</p>
   <p>Change the kit while the beat loops. Your steps stay where they are, so one pattern can try on all eleven.</p>
   <figure class="wide">
@@ -219,7 +220,7 @@ cd Rusty
   <p>Use the keyboard strip on a device, a MIDI keyboard, or your computer keyboard: <kbd>A</kbd> to <kbd>K</kbd> are the notes, <kbd>Z</kbd> and <kbd>X</kbd> change octave, <kbd>C</kbd> and <kbd>V</kbd> change velocity. Plug a keyboard in, pick it on the devices page, and whichever MIDI track is selected will play.</p>
 
   <h3>presets and A/B</h3>
-  <p>Every native instrument and effect has a preset display with previous and next, save, save as and a favourite star. Your presets live in <code>~/.local/share/rusty/presets</code> and appear in the Library's Presets category. A and B hold two complete settings for one device so you can flip between them while the music plays, then keep the side you prefer.</p>
+  <p>Open <em class="k">presets</em> on an effect, or use the preset display on an instrument. The arrows step through sounds. Your presets live in <code>~/.local/share/rusty/presets</code> and appear in the Library's Presets category. A and B hold two complete settings for one device so you can flip between them while the music plays, then keep the side you prefer.</p>
 </section>
 
 <!-- 05 -->
@@ -305,7 +306,7 @@ cd Rusty
 <!-- 08 -->
 <section class="chap" id="sound">
   <header class="chap-head"><span class="chap-no">08</span><h2>shape the sound</h2></header>
-  <p class="lede">Rusty has 24 built-in effects. Six of them have a picture that shows what every knob does, and each part of the picture has the colour of its knob. Turn these and watch.</p>
+  <p class="lede">Rusty has 24 built-in effects. Six of them have a picture that shows what every knob does, and each part of the picture has the colour of its knob. Open Afterburn and select Grand for COMP and EQ3. The chain in the film is in <a href="#export">Master Inserts</a>.</p>
 
   <div class="faces">
     <div data-fx="eq3"></div>
@@ -315,7 +316,7 @@ cd Rusty
     <div data-fx="utility" class="whole"></div>
     <div data-fx="chorus" class="whole"></div>
   </div>
-  <noscript><figure class="wide"><div class="frame"><img src="../media/faces.gif" width="1204" height="656" alt="The six effect pictures in the app, changing as their knobs turn"></div></figure></noscript>
+  <noscript><figure class="wide"><div class="frame"><img src="../media/faces.gif" width="1204" height="500" alt="The six effect pictures in the app, changing as their knobs turn"></div></figure></noscript>
   <p>These are pictures only. To hear them, <a href="../#effects">send a beat, a piano or a whole song through them</a> on the home page.</p>
 
   <h3>the whole box</h3>
@@ -341,8 +342,8 @@ cd Rusty
   <header class="chap-head"><span class="chap-no">09</span><h2>automate</h2></header>
   <p class="lede">Anything you can turn, you can automate: draw it, or perform it once and let Rusty remember.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-automation.png" width="2550" height="940" alt="A loop bracket on the ruler and volume and pan automation lanes under a track"></div>
-    <figcaption>A loop bracket on the ruler, and volume and pan lanes opened under a track.</figcaption>
+    <div class="frame"><img loading="lazy" src="../media/closeup-automation.png" width="3322" height="572" alt="Volume and pan automation below Breakbeat in a copy of Afterburn"></div>
+    <figcaption>A volume ramp and a pan sweep drawn on the Breakbeat track in a copy of Afterburn.</figcaption>
   </figure>
   <p>Open a lane under any track and draw points for volume, pan or any device parameter. Choose between holding a value and a smooth curve. To perform it instead, record your knob and fader moves and Rusty writes the lane for you.</p>
 
@@ -376,7 +377,7 @@ cd Rusty
   <h3>master in one drop</h3>
   <p>Open mastering in the Library and drag a chain onto the master. There are seven: Clean Finish, Punch, Acoustic, Warm Finish, Bass Control, Smooth Top and Stereo Check. Three more, Drum Glue, Even Level and Clear Centre, are for groups. Each one is a row of ordinary Rusty effects, so you can open any of them and change it.</p>
   <figure class="wide">
-    <a class="frame" href="../media/app/master.webp"><img loading="lazy" src="../media/app/master.webp" width="2564" height="760" srcset="../media/app/master-half.webp 1282w, ../media/app/master.webp 2564w" sizes="(max-width: 980px) 92vw, 800px" alt="The master chain open in the Channel, with pictures for UTILITY, COMP and LIMITER"></a>
+    <a class="frame" href="../media/app/master.webp"><img loading="lazy" src="../media/app/master.webp" width="3136" height="764" srcset="../media/app/master-half.webp 1568w, ../media/app/master.webp 3136w" sizes="(max-width: 980px) 92vw, 800px" alt="The master chain open in the Channel, with pictures for UTILITY, COMP and LIMITER"></a>
     <figcaption>A master chain, open. Every step is a device you can change.</figcaption>
   </figure>
   <p>Switch between <em class="k">before</em> and <em class="k">after</em> to hear what the chain does, and turn on <em class="k">match</em> so the louder one can’t win just by being louder. <em class="k">Mono</em> checks how the mix holds up on one speaker. These only change what you hear, never the export.</p>

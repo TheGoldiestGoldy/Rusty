@@ -44,6 +44,7 @@
   <figure class="film">
     <video id="heroVideo" src="media/afterburn-film.mp4" poster="media/afterburn-film.jpg"
            width="1920" height="1080" controls playsinline preload="none" aria-label="Rusty in one minute, featuring Afterburn">
+      <track kind="captions" src="media/afterburn-film.vtt" srclang="en" label="English">
       <a href="media/afterburn-film.mp4">watch the Rusty film</a>
     </video>
     <button class="watch" type="button" aria-controls="heroVideo" hidden>
@@ -98,7 +99,7 @@
       <div data-fx="utility"></div>
       <div data-fx="chorus"></div>
     </div>
-    <noscript><img src="media/faces.gif" width="1204" height="656" alt="The six effects in Rusty, with their knobs being turned"></noscript>
+    <noscript><img src="media/faces.gif" width="1204" height="500" alt="The six effects in Rusty, with their knobs being turned"></noscript>
   </div>
   <p class="fine">Drag a knob up or down, hold Shift for fine steps, double-click to reset. The pictures and the sound are browser ports of the six devices in the app, with one extra limiter at the end to look after your ears. Only the web version blinks.</p>
 </section>
@@ -193,12 +194,13 @@
   <article class="song" aria-labelledby="song-title">
     <header>
       <h3 id="song-title">Watch Afterburn play in Rusty</h3>
-      <p>8 tracks, 176 bpm, F minor</p>
+      <p>We made Afterburn with eight tracks and no paid plug-ins.</p>
     </header>
     <div class="session">
       <div class="replay">
         <video id="sessionVideo" src="media/afterburn-session.mp4" poster="media/afterburn-session.jpg"
-               width="1920" height="1176" playsinline controls preload="none" aria-label="Afterburn, the film soundtrack playing in Rusty">
+               width="1920" height="1176" playsinline controls preload="none" aria-label="Afterburn, the original project mix playing in Rusty">
+          <track kind="captions" src="media/afterburn-session.vtt" srclang="en" label="English">
           <a href="media/afterburn-session.mp4">watch the session</a>
         </video>
         <button class="watch" type="button" aria-controls="sessionVideo" hidden>
@@ -216,8 +218,8 @@
     </div>
     <div class="project">
       <a class="btn ember" href="media/afterburn.zip" download>download project <small>ZIP · 34 MB</small></a>
-      <p>Unzip the folder and open <em>Afterburn.rusty</em> in the <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Linux development preview</a>. Edit the piano and drums or remix the six audio tracks. All samples are included.</p>
-      <a href="media/afterburn.m4a" download>audio only</a>
+      <p>At 176 BPM in F minor, the project pairs editable piano and drums with six audio tracks. Unzip the folder and open <em>Afterburn.rusty</em> in the <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Linux development preview</a>. All samples are included.</p>
+      <a href="media/afterburn.m4a" download>audio only · original mix</a>
     </div>
   </article>
   <h3>Four instruments, built in</h3>
@@ -250,7 +252,7 @@
 <!-- LOOK -->
 <section id="look">
   <h2>look inside.</h2>
-  <p class="section-lede">These are captures of the running app from 26 December 2026, taken before the device boxes got their X. Select one to see it at full size.</p>
+  <p class="section-lede">These are captures of the running app from 26 December 2026. Select one to see it at full size.</p>
   <div class="shots">
     <figure>
       <a href="media/app/arrangement.webp"><img src="media/app/arrangement.webp" srcset="media/app/arrangement-half.webp 1300w, media/app/arrangement.webp 2600w" sizes="(max-width: 1432px) 100vw, 1400px" width="2600" height="1806" loading="lazy" alt="The arrangement of Afterburn playing, with eight coloured tracks above a mixer with live meters"></a>
@@ -281,7 +283,7 @@
       <figcaption><h3>the mixer</h3><p>Hardware-style faders with meters beside them, a pan knob on every strip, and loudness on the master. Every meter reads the audio engine: if it moves, sound is moving.</p></figcaption>
     </figure>
     <figure>
-      <a href="media/app/master.webp"><img src="media/app/master.webp" srcset="media/app/master-half.webp 1282w, media/app/master.webp 2564w" sizes="(max-width: 1432px) 100vw, 1400px" width="2564" height="760" loading="lazy" alt="The master channel with a seesaw for UTILITY, a press for COMP and a ceiling for LIMITER"></a>
+      <a href="media/app/master.webp"><img src="media/app/master.webp" srcset="media/app/master-half.webp 1568w, media/app/master.webp 3136w" sizes="(max-width: 1432px) 100vw, 1400px" width="3136" height="764" loading="lazy" alt="The master channel with a seesaw for UTILITY, a press for COMP and a ceiling for LIMITER"></a>
       <figcaption><h3>mastering in one drop</h3><p>Drag a chain such as Clean Finish, Punch or Warm Finish onto the master. Open any device in it, compare before and after, and match the loudness so louder can’t fool you.</p></figcaption>
     </figure>
   </div>
@@ -351,6 +353,7 @@
 <footer>
   <span class="wordmark small">RUSTY.</span>
   <a href="https://github.com/TheGoldiestGoldy/Rusty#press-kit">press kit</a>
+  <a href="manual/rusty-manual.pdf" download>manual (PDF)</a>
   <span>GPL-3.0-or-later. Made on Linux, in Rust.</span>
   <span>Fonts: Doto, Familjen Grotesk and Red Hat Mono (SIL OFL)</span>
 </footer>

@@ -46,8 +46,8 @@ adds the changes below.
   (`cargo test -p daw-engine --release --locked --test rt_no_alloc`).
 - Lines: 8,815 `daw-core` + 29,857 `daw-engine` + 38,517 `daw-ui` + 3,470
   `daw-plugin-host` = **80,659** physical lines in 140 Rust files.
-- Screenshots: ten fresh captures of the compiled app at `5f67737` (2× scale),
-  including Settings, the step sequencer and a beat-effect card.
+- The current PDF uses 26 December captures of `1c2f1ed` and `bcc1507` at 2× scale.
+  See the step sequencer, instruments and effects on pages 38–42.
 
 The booklet does not count the open layout (#59), plug-in editor (#55) or
 factory preview (#60) branches as shipped. It makes no acoustic, hardware

@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "2026-12-26T14:58:17+00:00",
-  "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: exact current sweep and repaired-patch boundaries verified; physical listening open. Q18: measured factory gain and cold-start fix verified; 287/290 offline pass, three random-layer cases, runtime limits and listening open. Q12: owner approved 75% after installed search, reopen and X verification; full owner desktop acceptance remains open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 48/96 kHz queued rejection/retry passes exact PCM and no allocation; high-end timing and installed acceptance open.",
+  "asof": "26 DEC 2026 15:58  /  LISBON",
+  "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: exact current sweep and repaired-patch boundaries verified; physical listening open. Q18: measured factory gain and cold-start fix verified; 287/290 offline pass, three random-layer cases, runtime limits and listening open. Q12: owner approved 75% after installed search, reopen and X verification; full owner desktop acceptance remains open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 96 kHz virtual-route 512-frame preference and exact release controls verified; physical AIR and high-load deadline open. Q19: remaining-case matrix and compact arrow repair merged; integrated desktop/owner gates open.",
   "groups": [
     [
       "First session",
@@ -422,10 +422,14 @@
             [
               34,
               15
+            ],
+            [
+              40,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "24 Dec 20:36 UTC: #305 merged at 9d7dd89 after exact head 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Complete queued rejection/retry and hardware/installed continuity/listening remain open. 25 Dec 11:21 UTC: #356 merged at abbfb0f, exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage and independent review approved with report-hygiene suggestion. Release no-allocation test at 48 and 96 kHz fills two waiting graph slots, rejects a third compensated graph and retries it after the first callback frees room; all stereo sibling PCM frames remain exactly [0.25, 0.125], three graph swaps settle, no allocation. This closes the scoped queued rejection/retry fixture without a production DSP change. High-end callback budget, hardware/installed continuity and listening remain open.",
+          "evidence": "24 Dec 20:36 UTC: #305 merged at 9d7dd89 after exact head 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Complete queued rejection/retry and hardware/installed continuity/listening remain open. 25 Dec 11:21 UTC: #356 merged at abbfb0f, exact head 5817b73 passed Rust checks, DevSkim and Speed and coverage and independent review approved with report-hygiene suggestion. Release no-allocation test at 48 and 96 kHz fills two waiting graph slots, rejects a third compensated graph and retries it after the first callback frees room; all stereo sibling PCM frames remain exactly [0.25, 0.125], three graph swaps settle, no allocation. This closes the scoped queued rejection/retry fixture without a production DSP change. High-end callback budget, hardware/installed continuity and listening remain open. 26 Dec 15:56 UTC: paired 3a61706e77e3 exact-source engineering follow-up passed seven Flanger PCM and three release real-time tests. On the isolated 96 kHz stereo digital route, fixed-off and off/on/off with a 512-frame buffer preference had no multi-frame near-zero gaps; at 256, one 64-frame gap was fixed-off only. Prior 128-frame virtual route gaps occurred in both fixed and toggled runs, not an isolated mode defect. Exact synthetic 128-track/256-Flanger steady median still exceeds 1.333 ms budget (2.002 ms reserve, 1.857 ms comparator); max toggle adoption 0.0854 ms. This qualifies bounded engineering transition tests, not actual AIR period, high-end deadline or physical listening.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/305",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701109",
@@ -436,7 +440,8 @@
             "https://github.com/TheGoldiestGoldy/Rusty/pull/356",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570208",
             "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570238",
-            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313"
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51774570313",
+            "https://github.com/TheGoldiestGoldy/Rusty/commit/3a61706e77e3af0fc1a8825ebbf070e93b2067f3"
           ]
         },
         {
@@ -526,8 +531,21 @@
           "id": "19",
           "desc": "Close only unmatched desktop and hardening cases",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              41,
+              50
+            ]
+          ],
+          "unscored": false,
+          "evidence": "26 Dec 15:07 UTC: matched installed 3a61706e77e3 five-file manifest verified. Local remaining-case matrix joins H11/310: Session pointer Off then L stayed Off, Arrangement L control toggled; OLED sampled hidden through 1863px and visible from 1864; scripted Settings and empty drum discovery; #215 LSP wheel save/reopen retained gain even with immediate Stop. Surge XT unavailable, normal owner discovery, rack Add choice, hardware and dependent Q11/Q18 acceptance remain. Compact Channel arrows reproduced failing at 1280×800; matched candidate 6e8f187b45f4 passed both arrows and Shift+wheel. #384 merged 15:58 at cb9eea9 after final 529f289 Rust checks and DevSkim green, prior exact product-head Codex code review clear; final Speed/coverage and report count review noted separately. Report records 12 matching tests. Integrated paired replay and owner acceptance remain open. First engineering estimate, not owner approval.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/215",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/384",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51969228199",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51969228230",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/529f289c99afe2dab7df7884271b1a960f64b93e/docs/agent-reports/2026-12-26-channel-arrow-scroll.md"
+          ]
         }
       ]
     ],
@@ -1772,6 +1790,16 @@
       "26 DEC · Q12 OWNER MILESTONE",
       "#b7a7dd",
       "2026-12-26T14:58:17+00:00"
+    ],
+    [
+      "26 DEC 15:56 · FLANGER QUALIFICATION",
+      "#9dbbd1",
+      "2026-12-26T15:56:00+00:00"
+    ],
+    [
+      "26 DEC 15:58 · DESKTOP HARDENING",
+      "#c5a5cc",
+      "2026-12-26T15:58:45+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1814,10 +1842,14 @@
     "#64c7b9",
     "#72b7ce",
     "#a4c4a0",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68",
+    "#d94f17"
   ],
   "ember_session_indexes": [
-    39
+    39,
+    40,
+    41
   ],
-  "rendered_at": "2026-12-26T14:59:22.345586+00:00"
+  "rendered_at": "2026-12-26T16:00:42.935839+00:00"
 }
