@@ -69,7 +69,7 @@ The older pictures in `site/media/` stay, because outside links may use them. Th
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `claude/site-refresh`, with `main` merged in up to `b7680cd`.
+- Branch and HEAD: `claude/site-refresh`, with `main` merged in up to `3a61706`.
 - Committed and pushed: with this report, in one draft pull request.
 - Changed files: the pull request lists them all. Section 1 summarises the changed areas.
 - Secret and privacy checks: the diff was searched for home paths, addresses and key patterns before the commit.
