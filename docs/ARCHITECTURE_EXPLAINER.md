@@ -1,6 +1,6 @@
 # Rusty — Architecture Explainer
 
-**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 12 December**
+**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 26 December**
 
 [Read the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived 49-page PDF](rusty-architecture-explainer.pdf) ·
 [HTML source and build notes](explainer/README.md)
@@ -11,11 +11,11 @@ live edits, project persistence, plug-in isolation and parameters, mixing,
 recording, devices, export, testing evidence, the launch plan, a screen tour,
 a glossary and contributor rules.
 
-## Development update — 12 December 2026
+## Development update — 26 December 2026
 
-The two-page supplement covers merged recording, Arrangement, Session, plug-in, preset and project-recovery workflows. It also tracks audio stretch and pitch, Session performance capture, native PipeWire and the remaining Beta 1 checks.
+The updated screen tour follows Afterburn through the sequencer, instruments, mixer and master effects. The supplement covers recent changes and lists remaining listening, hardware and packaging checks.
 
-[Read the online supplement](https://thegoldiestgoldy.github.io/Rusty/manual/#dec08-progress) · [See the latest changes and evidence](../README.md#development-update--12-december-2026) · [Roadmap](ROADMAP.md)
+[Read the studio manual](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-manual.pdf) · [See the latest changes and evidence](../CHANGELOG.md) · [Roadmap](ROADMAP.md)
 
 ## What changed since Edition 01
 
@@ -46,8 +46,7 @@ adds the changes below.
   (`cargo test -p daw-engine --release --locked --test rt_no_alloc`).
 - Lines: 8,815 `daw-core` + 29,857 `daw-engine` + 38,517 `daw-ui` + 3,470
   `daw-plugin-host` = **80,659** physical lines in 140 Rust files.
-- Screenshots: ten fresh captures of the compiled app at `5f67737` (2× scale),
-  including Settings, the step sequencer and a beat-effect card.
+- Screenshots: the current download uses ten captures from `1c2f1ed` and `bcc1507` (2× scale). The archive retains the original pictures.
 
 The booklet does not count the open layout (#59), plug-in editor (#55) or
 factory preview (#60) branches as shipped. It makes no acoustic, hardware

@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 26 December 2026 · Inside Afterburn
+
+- Watch the film or follow the song in Rusty, with optional English captions. The new cut shows how the piano, breakbeat and master effects fit together. The original mix and the editable project are unchanged.
+- See the current drum sequencer and effects in the tour, press pictures and illustrated guides. The 14-chapter manual now has its own PDF alongside the architecture guide.
+
 ## 26 December 2026 · Remove devices with an X or the Delete key
 
 - Every device box has an X at its top right: instruments, MIDI effects, effects, plug-ins, racks and the master's effects. Before, instruments and racks could not be removed, and the others had a small "remove" key inside the box. The input, the master fader and the default sine belong to their channel and stay.

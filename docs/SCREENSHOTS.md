@@ -1,10 +1,16 @@
 # Actual application screenshots
 
-> The sets below are dated records of the build on the day each was captured. Anything dated before 13 December 2026 shows an earlier design (orange text throughout, sliders, grey panels) and is kept as evidence, not as the current look. The newest set is first.
+> Each capture records the build named in its section. Earlier sets are preserved for comparison.
+
+## 26 December 2026 — Afterburn
+
+[Arrangement](../site/media/arrangement.png) · [Drum sequencer](explainer/img/steps-detail3.jpg) · [Grand channel](explainer/img/channel-tall-detail.jpg) · [Master inserts](explainer/img/beatfx2.jpg) · [Bitcrush and chorus](../site/manual/img/bitcrush-chorus.jpg) · [Screen tour and build notes](explainer/README.md#screenshot-capture)
+
+The last picture demonstrates adding two effects to a copy of the bass part. The downloadable project retains its original mix.
 
 ## 13 December 2026 — final UI retouch (launch 310)
 
-Release build of the readability-pass head (`be5cb5e`, merged as `c355e82`), captured with `scripts/showcase/capture.sh` on a private X11 display with a null audio sink and a disposable home folder. The project is the generated *Ember Night* showcase. These are the pictures the website, manual, README and explainer now use. They show appearance and visible state, not audio quality or measured latency.
+Release build of the readability-pass head (`be5cb5e`, merged as `c355e82`), captured with `scripts/showcase/capture.sh` on a private X11 display with a null audio sink and a disposable home folder. The project is the generated *Ember Night* showcase. They show appearance and visible state, not audio quality or measured latency.
 
 - [Arrangement, playing, 1540×940 at 2×](screenshots/2026-12-13-final-retouch/arrangement.jpg)
 - [Session grid, scene 1 launched](screenshots/2026-12-13-final-retouch/session.jpg)

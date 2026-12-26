@@ -163,10 +163,18 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 .panel{border-radius:0;background:#0d0d0e}
 .callout{border-left-width:.5mm}
 .part-title{font-family:"ArchivoX";font-weight:800;text-transform:none;letter-spacing:-.025em}
+/* Keep the reference line and folio clear on the denser fixed-size spreads. */
+.glossary{font-size:8.5pt;column-gap:6mm}
+.glossary dt{margin-top:1.55mm;font-size:8pt}
+.glossary dd{margin-bottom:1mm;line-height:1.28}
+#tour-arrangement .panel{padding:3mm}
+#tour-arrangement .note{font-size:7.5pt}
+:is(#ch-one-page,#ch-rt,#ch-graph,#ch-knob,#ch-durability,#ch-limits,#ch-glossary,#ch-sources) > :not(.src,.folio,.kicker,h1){zoom:.945}
+:is(#ch-what-changed,#ch-instruments,#ch-effects,#ch-testing,#ch-road,#ch-type,#ch-blocks,#ch-arrangement) > :not(.src,.folio,.kicker,h1){zoom:.90}
 </style>
 </head><body>
 <section class="page cover" id="cover">
-<div class="cover-art"><img src="img/cover-timeline2.jpg" alt="Rusty Arrangement view, playing the Ember Night showcase project"></div>
+<div class="cover-art"><img src="img/cover-timeline2.jpg" alt="Rusty Arrangement view, playing Afterburn"></div>
 <div class="cover-shade"></div>
 <div class="cover-copy">
   <div class="kicker">Architecture explainer · Edition 02</div>
@@ -175,9 +183,9 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
   <p class="cover-lede">The native Linux DAW, from the audio callback to the launch plan. Architecture, workflow, evidence and the road to 1.0, measured on <span class="mono">main 5f67737</span>.</p>
 </div>
 <div class="cover-meta">
-  3 December 2026 · main <b>5f67737</b> · 49 pages<br>
+  3 December 2026 · main <b>5f67737</b> · 51 pages<br>
   github.com/TheGoldiestGoldy/Rusty · GPL-3.0-or-later<br>
-  Screenshots from the compiled app at this revision
+  Screen tour and supplement · 26 December 2026
 </div>
 </section><section class="page" id="read"><div class="kicker">00 · Reading map</div><h1>Read it your way.</h1>
 <div class="split">
@@ -210,7 +218,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
     <div class="panel">
       <span class="tag">What “measured” means here</span>
       <p style="margin-top:1mm">Test counts are a fresh <code>cargo test --workspace</code> run on that commit. Benchmarks are the named stress harness, not a promise for every project.</p>
-      <p style="margin-bottom:0">Screenshots are the compiled app at this revision. Nothing is a mock-up, and no audio claim is made from a screenshot.</p>
+      <p style="margin-bottom:0">The screen tour shows the compiled app on 26 December. The pictures document the controls and their settings.</p>
     </div>
     <div class="callout">A merged change is not a closed acceptance gate. The book marks both states.</div>
   </div>
@@ -233,7 +241,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 <div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>03</b></div></section><section class="page" id="contents-2"><div class="kicker">00 · Reading map</div><h1>Contents, continued.</h1>
 <div class="cols c2" style="gap:14mm">
   <div>
-<div class="unit" style="margin:2mm 0 1mm">Part III · The evidence</div><div class="row"><span class="no">26</span><a class="t" href="#ch-testing">Testing and evidence</a><span class="pg">33</span></div><div class="row"><span class="no">27</span><a class="t" href="#ch-human-ear">What still needs a human ear</a><span class="pg">34</span></div><div class="row"><span class="no">28</span><a class="t" href="#ch-limits">What still blocks a release</a><span class="pg">35</span></div><div class="row"><span class="no">29</span><a class="t" href="#ch-road">The road to launch</a><span class="pg">36</span></div><div class="unit" style="margin:2mm 0 1mm">Part IV · The surface</div><div class="row"><span class="no">30</span><a class="t" href="#tour-arrangement">Screen tour: Arrangement and Session</a><span class="pg">38</span></div><div class="row"><span class="no">31</span><a class="t" href="#tour-piano">Screen tour: Piano roll and Drum Rack</a><span class="pg">39</span></div><div class="row"><span class="no">32</span><a class="t" href="#tour-channel">Screen tour: CHANNEL, Mixer and Master</a><span class="pg">40</span></div><div class="row"><span class="no">33</span><a class="t" href="#tour-settings">Screen tour: Settings and step sequencer</a><span class="pg">41</span></div><div class="row"><span class="no">34</span><a class="t" href="#tour-beatfx">Screen tour: Beat FX</a><span class="pg">42</span></div><div class="row"><span class="no">35</span><a class="t" href="#ch-contributing">Before you change Rusty</a><span class="pg">43</span></div><div class="row"><span class="no">36</span><a class="t" href="#ch-glossary">Glossary</a><span class="pg">44</span></div><div class="row"><span class="no">37</span><a class="t" href="#ch-colour">Colour tokens</a><span class="pg">46</span></div><div class="row"><span class="no">38</span><a class="t" href="#ch-type">Type, grid and reproduction</a><span class="pg">47</span></div><div class="row"><span class="no">39</span><a class="t" href="#ch-sources">Sources and verification</a><span class="pg">48</span></div>
+<div class="unit" style="margin:2mm 0 1mm">Part III · The evidence</div><div class="row"><span class="no">26</span><a class="t" href="#ch-testing">Testing and evidence</a><span class="pg">33</span></div><div class="row"><span class="no">27</span><a class="t" href="#ch-human-ear">What still needs a human ear</a><span class="pg">34</span></div><div class="row"><span class="no">28</span><a class="t" href="#ch-limits">What still blocks a release</a><span class="pg">35</span></div><div class="row"><span class="no">29</span><a class="t" href="#ch-road">The road to launch</a><span class="pg">36</span></div><div class="unit" style="margin:2mm 0 1mm">Part IV · The surface</div><div class="row"><span class="no">30</span><a class="t" href="#tour-arrangement">Screen tour: Arrangement and Session</a><span class="pg">38</span></div><div class="row"><span class="no">31</span><a class="t" href="#tour-piano">Screen tour: Piano roll and Drum Rack</a><span class="pg">39</span></div><div class="row"><span class="no">32</span><a class="t" href="#tour-channel">Screen tour: CHANNEL, Mixer and Master</a><span class="pg">40</span></div><div class="row"><span class="no">33</span><a class="t" href="#tour-settings">Screen tour: Settings and step sequencer</a><span class="pg">41</span></div><div class="row"><span class="no">34</span><a class="t" href="#tour-beatfx">Screen tour: Master effects</a><span class="pg">42</span></div><div class="row"><span class="no">35</span><a class="t" href="#ch-contributing">Before you change Rusty</a><span class="pg">43</span></div><div class="row"><span class="no">36</span><a class="t" href="#ch-glossary">Glossary</a><span class="pg">44</span></div><div class="row"><span class="no">37</span><a class="t" href="#ch-colour">Colour tokens</a><span class="pg">46</span></div><div class="row"><span class="no">38</span><a class="t" href="#ch-type">Type, grid and reproduction</a><span class="pg">47</span></div><div class="row"><span class="no">39</span><a class="t" href="#ch-sources">Sources and verification</a><span class="pg">48</span></div>
   </div>
   <div>
     <div class="panel" style="margin-bottom:5mm">
@@ -250,7 +258,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
     <div class="panel">
       <span class="tag">How to use the PDF</span>
       <p style="margin-top:1mm">Every chapter title and contents row is a link. Page numbers stay fixed in print. The source for each technical claim is on page 48 and in the footnotes.</p>
-      <p class="note">The browser view is responsive; the print view is A4 landscape. Screenshots are from the compiled app at the pinned SHA.</p>
+      <p class="note">The browser view is responsive; the print view is A4 landscape. The screen tour was updated on 26 December.</p>
     </div>
   </div>
 </div>
@@ -1255,62 +1263,62 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 <div class="part-inner">
   <div class="part-num">IV</div>
   <div class="part-title">The surface<span style="color:var(--ember)">.</span></div>
-  <p class="part-lede">The compiled app at this revision, screen by screen, followed by the words, rules and design values a future edition should keep.</p>
+  <p class="part-lede">The compiled app on 26 December, screen by screen, followed by the words, rules and design values a future edition should keep.</p>
 </div>
-<div class="part-toc"><div class="row"><span class="no">30</span><a class="t" href="#tour-arrangement">Arrangement and Session</a><span class="pg">38</span></div><div class="row"><span class="no">31</span><a class="t" href="#tour-piano">Piano roll and Drum Rack</a><span class="pg">39</span></div><div class="row"><span class="no">32</span><a class="t" href="#tour-channel">CHANNEL, Mixer and Master</a><span class="pg">40</span></div><div class="row"><span class="no">33</span><a class="t" href="#tour-settings">Settings and step sequencer</a><span class="pg">41</span></div><div class="row"><span class="no">34</span><a class="t" href="#tour-beatfx">Beat FX</a><span class="pg">42</span></div><div class="row"><span class="no">35</span><a class="t" href="#ch-contributing">Before you change Rusty</a><span class="pg">43</span></div><div class="row"><span class="no">36</span><a class="t" href="#ch-glossary">Glossary</a><span class="pg">44</span></div><div class="row"><span class="no">37</span><a class="t" href="#ch-colour">Colour tokens</a><span class="pg">46</span></div><div class="row"><span class="no">38</span><a class="t" href="#ch-type">Type, grid and reproduction</a><span class="pg">47</span></div><div class="row"><span class="no">39</span><a class="t" href="#ch-sources">Sources and verification</a><span class="pg">48</span></div></div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>37</b></div></section><section class="page" id="tour-arrangement"><div class="kicker">30 · Screen tour</div><h1>Arrangement and Session.</h1>
+<div class="part-toc"><div class="row"><span class="no">30</span><a class="t" href="#tour-arrangement">Arrangement and Session</a><span class="pg">38</span></div><div class="row"><span class="no">31</span><a class="t" href="#tour-piano">Piano roll and Drum Rack</a><span class="pg">39</span></div><div class="row"><span class="no">32</span><a class="t" href="#tour-channel">CHANNEL, Mixer and Master</a><span class="pg">40</span></div><div class="row"><span class="no">33</span><a class="t" href="#tour-settings">Settings and step sequencer</a><span class="pg">41</span></div><div class="row"><span class="no">34</span><a class="t" href="#tour-beatfx">Master effects</a><span class="pg">42</span></div><div class="row"><span class="no">35</span><a class="t" href="#ch-contributing">Before you change Rusty</a><span class="pg">43</span></div><div class="row"><span class="no">36</span><a class="t" href="#ch-glossary">Glossary</a><span class="pg">44</span></div><div class="row"><span class="no">37</span><a class="t" href="#ch-colour">Colour tokens</a><span class="pg">46</span></div><div class="row"><span class="no">38</span><a class="t" href="#ch-type">Type, grid and reproduction</a><span class="pg">47</span></div><div class="row"><span class="no">39</span><a class="t" href="#ch-sources">Sources and verification</a><span class="pg">48</span></div></div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>37</b></div></section><section class="page" id="tour-arrangement"><div class="kicker">30 · Screen tour</div><h1>Arrangement and Session.</h1>
 <div class="shot-pair">
-  <div><div class="shot"><img src="img/arrangement.jpg" alt="Rusty Arrangement view playing the Ember Night showcase"></div><div class="cap"><b>Arrangement</b> · playing · top bar, Library, timeline with loop bracket, and the step sequencer</div></div>
-  <div><div class="shot"><img src="img/session.jpg" alt="Rusty Session view with scene 1 launched and the mixer open"></div><div class="cap"><b>Session</b> · scene 1 launched · scene grid above, mixer below</div></div>
+  <div><div class="shot"><img src="img/arrangement.jpg" alt="Rusty Arrangement view playing Afterburn"></div><div class="cap"><b>Arrangement</b> · Afterburn · eight tracks, markers and Library</div></div>
+  <div><div class="shot"><img src="img/session.jpg" alt="Rusty Session view with a scene playing and the mixer open"></div><div class="cap"><b>Session</b> · a scene playing · scene grid above, mixer below</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Top bar</h2><p>ARR / SES / MIX, transport, position, tempo, TAP, BEATS/BAR and BEAT VALUE, GRID, SNAP, Settings, output, project name, SAVE, stereo master meter and scope. The old swing knob is gone.</p></div>
   <div class="panel"><h2>Timeline</h2><p>Clip lanes, volume and pan automation, loop bracket, zoom and seek. Clip bodies seek on release; trim edges and drags do not. The step sequencer opens for a drum clip.</p></div>
   <div class="panel"><h2>Session</h2><p>Scenes launch on the chosen grid. Every cell is an independent persisted slot; LOOPING is the active state. Mixer strips expose sends and the selected track.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">Captured from the compiled app at be5cb5e on 13 December 2026, 2× scale, 1540×940 logical window (the Channel view in a taller window). The pictures show the final retouched design; the text of this edition is still pinned to 5f67737. No audio claim is made from a screenshot.</p>
-<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>38</b></div></section><section class="page" id="tour-piano"><div class="kicker">31 · Screen tour</div><h1>Piano roll and Drum Rack.</h1>
+<p class="note" style="margin-top:2mm">Afterburn at 2× scale. The engineering chapters retain their 3 December baseline. Listening and hardware checks remain separate.</p>
+<div class="src">App capture 26 Dec 2026 · build 1c2f1ed</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>38</b></div></section><section class="page" id="tour-piano"><div class="kicker">31 · Screen tour</div><h1>Piano roll and Drum Rack.</h1>
 <div class="shot-pair">
-  <div><div class="shot"><img src="img/piano.jpg" alt="Rusty piano roll with a Keys clip, scale controls and velocity lane"></div><div class="cap"><b>Piano roll</b> · Keys clip · scale, fold, grid, groove and velocity lane</div></div>
-  <div><div class="shot"><img src="img/drumrack2-detail.jpg" alt="Rusty Drum Rack device with pads, waveform and per-pad swing"></div><div class="cap"><b>Drum Rack</b> · Boom Kit · pads, sample view, tune/decay/gain/pan and swing</div></div>
+  <div><div class="shot"><img src="img/piano.jpg" alt="Rusty piano roll with a Grand clip, scale controls and velocity lane"></div><div class="cap"><b>Piano roll</b> · Grand · melody and velocity in F minor</div></div>
+  <div><div class="shot"><img src="img/drumrack2-detail.jpg" alt="Rusty Drum Rack device with pads, waveform and sample editor"></div><div class="cap"><b>Drum Rack</b> · Afterburn · pads and sample controls</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Piano roll</h2><p>Scale root and mode, key highlighting, fold, in-key drawing, snap and length. VELOCITY, PITCH BEND, MOD, EXPR, SUSTAIN, AFTERTOUCH and any CC lane share the selector.</p></div>
   <div class="panel"><h2>Groove</h2><p>PROJECT follows the saved swing, shown as a readout with RESET. Per-clip grooves are non-destructive until COMMIT GROOVE writes them into the notes.</p></div>
   <div class="panel"><h2>Drum Rack</h2><p>16 pads, choke groups, four voices per pad, per-pad swing and a dedicated step grid. The step sequencer is a view of the clip, not a second pattern store.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">The Keys clip shows the piano roll on the left; the Drum Rack is the CHANNEL view of the Drums track. Both are the same build.</p>
-<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>39</b></div></section><section class="page" id="tour-channel"><div class="kicker">32 · Screen tour</div><h1>CHANNEL, Mixer and Master.</h1>
+<p class="note" style="margin-top:2mm">Double-click to add a note. Drag either end to change its length. For the pads on the right, select Breakbeat and open Channel.</p>
+<div class="src">App captures 26 Dec 2026 · builds 1c2f1ed and bcc1507</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>39</b></div></section><section class="page" id="tour-channel"><div class="kicker">32 · Screen tour</div><h1>CHANNEL, Mixer and Master.</h1>
 <div class="shot-pair">
-  <div><div class="shot"><img src="img/channel-tall-detail.jpg" alt="Rusty CHANNEL view of the Bells track with FM-1, Guitar Reverb and Delay"></div><div class="cap"><b>CHANNEL</b> · Bells · FM-1, Guitar Reverb and DELAY in signal order</div></div>
-  <div><div class="shot"><img src="img/mixer.jpg" alt="Rusty mixer with six track strips and a master meter"></div><div class="cap"><b>Mixer</b> · six tracks and MASTER · fader, meter and pan knob per strip</div></div>
+  <div><div class="shot"><img src="img/channel-tall-detail.jpg" alt="Rusty CHANNEL view of Grand with PNO-1, COMP and EQ3"></div><div class="cap"><b>CHANNEL</b> · Grand · concert piano into COMP and EQ3</div></div>
+  <div><div class="shot"><img src="img/mixer.jpg" alt="Rusty mixer with eight track strips and a master meter"></div><div class="cap"><b>Mixer</b> · eight tracks and MASTER · fader, meter and pan knob per strip</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Signal order</h2><p>CHANNEL shows only what is on the selected track, in order: input or instrument, native effects, plug-in inserts, then the fader and send taps. Drop a device to append it.</p></div>
   <div class="panel"><h2>Mixer</h2><p>Upright strips with level, mute, solo, pan and sends. Return strips are solo-safe; Master carries gain, peak and the built-in effect chain. No fake per-track telemetry.</p></div>
   <div class="panel"><h2>Master</h2><p>The top bar shows real stereo peaks and a master scope. The master strip shows two peak bars. Both are fed by the engine, not by a UI animation.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">The Beat FX card on the next page is the DELAY insert visible at the bottom of the CHANNEL shot.</p>
-<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>40</b></div></section><section class="page" id="tour-settings"><div class="kicker">33 · Screen tour</div><h1>Settings and step sequencer.</h1>
+<p class="note" style="margin-top:2mm">Open Master Inserts in the Mixer to see the three effects on the full mix. Turn to page 42 for a closer look.</p>
+<div class="src">App captures 26 Dec 2026 · builds 1c2f1ed and bcc1507</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>40</b></div></section><section class="page" id="tour-settings"><div class="kicker">33 · Screen tour</div><h1>Settings and step sequencer.</h1>
 <div class="shot-pair">
   <div><div class="shot"><img src="img/settings-audio-detail.jpg" alt="Rusty Settings window, AUDIO section"></div><div class="cap"><b>Settings</b> · AUDIO · driver, sample rate and buffer</div></div>
-  <div><div class="shot"><img src="img/steps-detail3.jpg" alt="Rusty step sequencer with pad rows, steps and velocity strip"></div><div class="cap"><b>Step sequencer</b> · pad rows, steps, groove, swing and velocity</div></div>
+  <div><div class="shot"><img src="img/steps-detail3.jpg" alt="Rusty step sequencer with pad rows, steps and velocity strip"></div><div class="cap"><b>Step sequencer</b> · kit and bank, two bars of steps and velocity</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Settings</h2><p>One window for AUDIO, DEVICES, PLUG-INS, ARRANGEMENT and GENERAL. Audio driver, rate and buffer; input and MIDI; plug-in folders and scan; Library side; hover help and autosave count.</p></div>
   <div class="panel"><h2>Step editing</h2><p>Click toggles a step, drag paints, Shift-click accents, M mutes a pad. The velocity strip edits the selected pad’s steps. Each gesture is one undo step.</p></div>
   <div class="panel"><h2>Groove</h2><p>PROJECT reads the saved swing. Per-pad swing can replace it for that pad’s notes, marked S on the pad. COMMIT writes the result into the clip.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">Settings is opened by the top-bar key, Ctrl+, or F3 (DEVICES). The step view opens for a drum clip and remembers the last choice.</p>
-<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>41</b></div></section><section class="page" id="tour-beatfx"><div class="kicker">34 · Screen tour</div><h1>Beat FX.</h1>
-<div class="shot" style="width:96%;margin:0 auto 2mm"><img src="img/beatfx2.jpg" alt="Rusty DELAY beat effect card with tempo sync, time, feedback and wet knobs"></div>
-<div class="cap"><b>DELAY</b> · sync 1/8 dotted · 35% feedback · 30% wet · ping-pong, high-pass and low-pass below</div>
-<div class="cols c3" style="margin-top:3mm">
-  <div class="panel"><h2>One card, real DSP</h2><p>DELAY, FILTER, SATURATOR, LIMITER and BITCRUSH share the same effect-card grammar and the same lock-free parameter bank as EQ and COMP.</p></div>
-  <div class="panel"><h2>What the knobs do</h2><p>SYNC chooses a note value or FREE; TIME is milliseconds when free; FEEDBACK and WET are percentages. The LCD shows the synced value and feedback.</p></div>
-  <div class="panel"><h2>Live, not recompiled</h2><p>A knob move writes the bank. The rack reloads at the next block boundary and glides. Adding or removing the card is the structural path.</p></div>
+<p class="note" style="margin-top:2mm">Select Breakbeat at bar 25 in Afterburn and open Drum Sequencer. Pick the kit and bank above the grid. Switch between eight and sixteen drums. Changing kits keeps the pattern.</p>
+<div class="src">App capture 26 Dec 2026 · build 1c2f1ed</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>41</b></div></section><section class="page" id="tour-beatfx"><div class="kicker">34 · Screen tour</div><h1>Master effects.</h1>
+<div class="shot" style="width:94%;margin:0 auto 2mm"><img src="img/beatfx2.jpg" alt="The master chain in Afterburn with the balance in UTILITY, spring in COMP and ceiling in LIMITER"></div>
+<div class="cap"><b>Afterburn</b> · open Master Inserts in the Mixer · read the chain from left to right</div>
+<div class="cols c3" style="margin-top:4mm">
+  <div class="panel"><h2>Utility</h2><p>Follow the balance above the controls. On this mix the pan stays centred and the bass folds to mono below 110 Hz.</p></div>
+  <div class="panel"><h2>Compressor</h2><p>Match the colours on the spring and its guides to the knobs. Threshold and ratio set how much the peaks are reduced. Attack and release set the timing.</p></div>
+  <div class="panel"><h2>Limiter</h2><p>The orange line marks the ceiling. Afterburn adds 3.2 dB of gain here and sets the ceiling at −1.6 dB. Open the meter to check the result.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">Listening acceptance is still pending: the five cards have tests and measured latency, not an owner’s ears.</p>
-<div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>42</b></div></section><section class="page" id="ch-contributing"><div class="kicker">35 · Reference</div><h1>Before you change Rusty.</h1>
+<p class="note" style="margin-top:3mm">Try a change on a copy of the project. Compare before and after at matched levels in the master panel.</p>
+<div class="src">App capture 26 Dec 2026 · build bcc1507</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>42</b></div></section><section class="page" id="ch-contributing"><div class="kicker">35 · Reference</div><h1>Before you change Rusty.</h1>
 <p class="lede">A compact contract for a human or an AI agent about to touch the code. The full rules live in the repository’s <code>AGENTS.md</code> and launch-plan common rules.</p>
 <div class="cols c3">
   <div class="panel"><h2>Read before editing</h2><ul class="tick"><li>Pin a SHA and inspect the source and call sites.</li><li>Use an isolated worktree and your own target directory.</li><li>Do not change another agent’s files or switch the canonical checkout.</li><li>Read <code>ARCHITECTURE.md</code>, <code>AUDIO_ENGINE.md</code>, <code>FEATURE_MATRIX.md</code> and <code>PROJECT_FORMAT.md</code>.</li></ul></div>
@@ -1473,7 +1481,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
       <tr><td>17–19</td><td><code>graph.rs</code>; <code>studio_sends.rs</code>; <code>monitor.rs</code></td></tr>
       <tr><td>20–25</td><td><code>FEATURE_MATRIX.md</code>; <code>KNOWN_LIMITATIONS.md</code>; source modules</td></tr>
       <tr><td>26–29</td><td>fresh test run; <code>examples/stress.rs</code>; <code>PROGRESS.md</code>; <code>INDEX.md</code></td></tr>
-      <tr><td>30–34</td><td>compiled app at <code>be5cb5e</code> (13 Dec 2026), 2× scale; text pinned at <code>5f67737</code></td></tr>
+      <tr><td>30–34</td><td>builds <code>1c2f1ed</code> and <code>bcc1507</code> (26 Dec), 2× scale. Original measurements at <code>5f67737</code></td></tr>
     </table>
   </div>
   <div>
@@ -1486,29 +1494,29 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 
 <div class="callout" style="margin-top:4mm">The next edition starts from <code>docs/explainer/rusty.html</code> and its <code>img/</code> and <code>fonts/</code> folders, not from this PDF. Refresh the SHA, counts, screenshots and open-PR list before release.</div>
 <div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page" id="dec08-progress">
-<div class="kicker">Supplement · 12 December 2026</div>
+<div class="kicker">Supplement · 26 December 2026</div>
 <h1>What landed since Edition 02<span class="dot">.</span></h1>
-<p class="small">Features merged through 12 December. The preceding chapters and screenshots describe the 3 December edition.</p>
+<p class="small">Selected changes through 26 December. The engineering baseline is 3 December. The screen tour shows the 26 December build.</p>
 <div class="split" style="margin-top:5mm">
 <div>
 <div class="panel" style="margin-bottom:4mm"><h2>Record and arrange</h2><p>Turn on the Arrangement loop to record one audio take per pass. Drag across a take lane to choose a section or flatten the result while keeping the originals. The timeline adds markers, crossfades, insert and delete time, and audio/MIDI consolidation. Enable the tempo lane from View to edit tempo ramps and time signatures.</p></div>
-<div class="panel" style="margin-bottom:4mm"><h2>Play and automate</h2><p>Record audio or MIDI into armed Session slots and add clip envelopes. Set when clips launch and what plays next. In Arrangement, arm automation and move a control during playback. Use MIDI Learn to map hardware knobs and faders.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Build a beat</h2><p>Choose a kit above the drum sequencer. Switch banks, draw a pattern and change the velocity of each hit. Swap kits while keeping your notes. In the piano roll you can drag either end of a note.</p></div>
 <div class="panel"><h2>Save and recover</h2><p>Collect project audio and relink missing files. Restore a newer backup, start from a template or jump to a labelled undo step.</p></div>
 </div>
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Shape sound</h2><p>Seven MIDI effects, built-in chorus and spatial reverbs, mixer utility and metering, spectrum and tuner. Save device presets, mark favourites and compare settings with A/B. The updated Library uses shared controls and menus.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Follow the signal</h2><p>Open Channel to see the instrument and its effects in order. Match the knob colours to the display on EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS. The × in the header removes that device.</p></div>
 <div class="panel" style="margin-bottom:4mm"><h2>Plug-ins and export</h2><p>Manage CLAP/VST3, route sidechains into compatible effects, and use supported LV2 with saved state, a parameter card and offline export. Bounce and freeze Arrangement tracks, export aligned stems, and mix down to WAV, FLAC or optional MP3.</p></div>
 <div class="panel"><h2>Long sessions</h2><p>Disk-backed clips and takes, cached waveforms, physical ALSA/JACK routing, input calibration and interrupted-take recovery. The cited tests include a 30-minute take and a 20-minute export comparison.</p></div>
 </div></div>
-<div class="src">Sources · <a href="https://github.com/TheGoldiestGoldy/Rusty#development-update--12-december-2026">development update and merged changes</a></div>
+<div class="src">Sources · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CHANGELOG.md">development update and merged changes</a></div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>49</b></div></section>
 <section class="page" id="dec08-roadmap">
 <div class="kicker">Supplement · Next steps</div>
 <h1>From implementation to acceptance<span class="dot">.</span></h1>
 <div class="split" style="margin-top:6mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Audio stretch and pitch</h2><p>The processing foundation has merged. The playback engine is in review. Saved clip settings and editing controls come next. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/134">Follow the engine work</a>.</p></div>
-<div class="panel"><h2>Session performance capture</h2><p>Capture work is in review. It records launches, stops and mixer moves for replay from Arrangement. Playback must match when capture begins during a clip or crossfade. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/132">Follow the capture work</a>.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Audio stretch and pitch</h2><p>Try Warp on an Arrangement clip. Check transients, pitch and timing after a tempo change and after seeking. Verify the result by ear as well as against the grid.</p></div>
+<div class="panel"><h2>Session performance capture</h2><p>Record launches, stops and mixer moves from Session into Arrangement. Replay the performance and compare the timing of transitions on your audio hardware.</p></div>
 </div><div>
 <div class="panel" style="margin-bottom:4mm"><h2>Audio and devices</h2><p>Test the open native PipeWire backend and qualify physical ALSA/JACK routing, analogue loopback, headphone listening, plug-ins at low buffers, sustained disk streaming and interrupted-take recovery. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/81">Follow PipeWire</a>.</p></div>
 <div class="panel"><h2>Packaging and release</h2><p>Beta 1 requires a complete recording-to-export pass on hardware and verified Linux packages. Later priorities include device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility.</p></div>

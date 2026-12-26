@@ -2,12 +2,12 @@
 
 This directory is the editable source for
 [`docs/rusty-architecture-explainer.pdf`](../rusty-architecture-explainer.pdf),
-the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page 12 December development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
+the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page 26 December development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
 
 | Path | What it is |
 |---|---|
 | `rusty.html` | The complete booklet: 51 pages, inline SVG diagrams, internal links, print CSS. |
-| `img/` | Ten screenshots of the compiled app, recaptured 13 December 2026 at `be5cb5e` (the text is still pinned to `main 5f67737`). |
+| `img/` | Ten screenshots of the compiled app, recaptured 26 December 2026 at `1c2f1ed` and `bcc1507` (the text is still pinned to `main 5f67737`). |
 | `fonts/` | Courier Prime Regular/Bold, Archivo Medium, Archivo Expanded ExtraBold and IBM Plex Mono Regular/Medium, plus their SIL Open Font License files. |
 | `README.md` | This file. |
 
@@ -17,8 +17,11 @@ the archived 49-page A4 landscape booklet. The canonical HTML now includes a dat
 - Numbers measured on 3 December 2026: 80,659 physical Rust lines in 140 files
   across four product crates; 668 workspace tests passing, 16 ignored, 0 failing;
   37 release-mode `rt_no_alloc` cases passing.
-- Screenshots are fresh captures of the compiled app at the same commit. No
-  Edition 01 screenshot is reused where the interface changed.
+- Keep the dated engineering measurements separate from the screen tour.
+
+## Print the studio manual
+
+The [studio manual](../../site/manual/rusty-manual.pdf) is a separate dark A4 portrait download. From the repository root, use a Python environment with Playwright and its Chromium browser, or set `CHROME_BIN` to a local Chromium executable. Run `python3 scripts/print-manual.py` after changing the web manual, its pictures or print styles. Check the contents, links and all fourteen chapters. Commit the PDF alongside the source. Pages serves that file directly.
 
 ## Build
 
@@ -47,27 +50,20 @@ pdftoppm -r 80 -png rusty-architecture-explainer.pdf page
 
 ## Screenshot capture
 
-The ten images were recaptured on 13 December 2026 from the release build at
-`be5cb5e` (the final UI retouch) with `scripts/showcase/capture.sh`: a private
-X11 display, a disposable home folder, 2× scale and a 1540×940 logical window
-(1540×1300 for the Channel view so nothing is clipped), using the generated
-*Ember Night* showcase project, which has a Guitar Reverb and a Delay on the
-Bells track. The first edition's images, taken at `5f67737`, showed the earlier
-design. The captures are visual evidence only: the capture machine used a null
-audio sink, so no listening or latency claim is made from them.
+On 26 December 2026 we opened a copy of *Afterburn* in Rusty on an isolated X11 display at 2× scale. The project views use `1c2f1ed`. The updated device headers, rack and effects use `bcc1507`. The private audio sink produced no physical listening evidence. Keep shared JPEGs identical in `docs/explainer/img` and `site/manual/img`. Pages copies the former into the latter.
 
 Files and what they show:
 
 - `cover-timeline2.jpg` — Arrangement lanes and playhead (cover crop).
-- `arrangement.jpg` — Arrangement, loop bracket and the step sequencer open.
-- `session.jpg` — Session grid with scene 1 launched, mixer open.
+- `arrangement.jpg` — Arrangement with the eight parts of Afterburn.
+- `session.jpg` — Session grid and mixer.
 - `piano.jpg` — Piano roll, scale controls and velocity lane.
-- `channel-tall-detail.jpg` — CHANNEL view: FM-1, Guitar Reverb, DELAY.
-- `mixer.jpg` — six tracks and the master.
+- `channel-tall-detail.jpg` — Grand channel with PNO-1, COMP and EQ3.
+- `mixer.jpg` — eight tracks and the master.
 - `drumrack2-detail.jpg` — Drum Rack pads and per-pad controls.
 - `settings-audio-detail.jpg` — Settings > AUDIO.
 - `steps-detail3.jpg` — step sequencer.
-- `beatfx2.jpg` — DELAY beat-effect card.
+- `beatfx2.jpg` — UTILITY, COMP and LIMITER on Master.
 
 ## Font licences
 

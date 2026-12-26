@@ -13,7 +13,7 @@ True black, ember orange for what is live, lamp-red keys you can see are pressab
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [**Support on Ko-fi**](https://ko-fi.com/rustydaw) · [Press kit](#press-kit)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-manual.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [**Support on Ko-fi**](https://ko-fi.com/rustydaw) · [Press kit](#press-kit)
 
 [**Launch Queue progress: 162 briefs**](docs/launch-progress/README.md)
 
@@ -44,7 +44,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 - **Hear the workstation.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the film soundtrack](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). Unzip the folder and open `Afterburn.rusty` in the Linux development preview.
 - **Play the drum sounds.** Pick a kit, press Play and switch steps on or off to build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play).
 - **Test a Linux audio trade-off.** On an AIR 192|6 at 44.1 kHz with 32 frames selected, raising the output request to 256 frames brought the first 100 ms of playback from zero exact matches in six starts to six in six. Median time from pressing Play to signal on the PulseAudio stream monitor rose from 16.95 to 22.27 ms. [Repeat the test on another interface](https://github.com/TheGoldiestGoldy/Rusty/pull/202). The measurement ends at the stream monitor. Physical output latency remains unmeasured.
-- **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png) and [drum rack](site/media/closeup-drumrack.png) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
+- **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png), [drum sequencer](site/manual/img/steps-detail3.jpg) and [master effects](site/manual/img/beatfx2.jpg) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
 
 ## A closer look
 
@@ -59,18 +59,18 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 </tr>
 <tr>
 <td><img src="site/media/closeup-drumrack.png" alt="The drum rack: sixteen pads with LEDs"></td>
-<td><img src="site/media/closeup-effects.png" alt="The effects chain with the COMP device and its gain-reduction needle"></td>
+<td><img src="site/media/closeup-effects.png" alt="COMP and EQ3 on the Grand track of Afterburn"></td>
 </tr>
 <tr>
 <td><b>Drum rack.</b> Sixteen pads with LEDs that light on every hit. Your own samples, nine synthesized kits or two recorded ones, with tune, decay, pan and choke per pad.</td>
-<td><b>Effects that show their work.</b> EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction. Key it from another track for sidechain ducking: here the pad breathes with the kick.</td>
+<td><b>Effects that show their work.</b> Afterburn’s piano passes through COMP and EQ3. The controls share their colours with the spring and the three bands above them.</td>
 </tr>
 <tr>
-<td><img src="site/media/closeup-automation.png" alt="Loop bracket and automation lanes in the arrangement"></td>
+<td><img src="site/media/closeup-automation.png" alt="Volume and pan lanes below Breakbeat"></td>
 <td><img src="site/media/closeup-pianoroll.png" alt="The piano roll with a light keyboard, bone notes and velocity stems"></td>
 </tr>
 <tr>
-<td><b>Loop and automation.</b> Drag the top of the ruler for a loop. Volume and pan lanes open under each track, and the engine follows every ramp.</td>
+<td><b>Loop and automation.</b> Volume and pan lanes open under each track. Draw points and the engine follows the ramps.</td>
 <td><b>Piano roll.</b> A light-chassis keyboard, scale highlighting and fold-to-key. Underneath: a velocity editor (draw, ramp, randomize, compress) and lanes for pitch bend, mod wheel, sustain and any CC.</td>
 </tr>
 <tr>
@@ -89,15 +89,15 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 
 **Colour means something.** The screen is true OLED black with no grey panels. Text is bone white. Every key you can press is a bold lamp-red box, so you can see what is clickable without hunting. Ember orange appears where something is live: the playhead, the selected clip, a lit key, a moving meter. Cobalt blue is where your pointer is. Knobs and fader wheels replace sliders. Your eye goes straight to the music. We call the design language *Ember/Grid*. It takes cues from hardware instruments, and every part of it is our own.
 
-**Read it like hardware.** Numbers that matter live in segmented LCD readouts. Keys light when they're on. Devices draw their own response curves and needles. The goal is an interface you can read across the room.
+**Read it like hardware.** Numbers that matter live in segmented LCD readouts. Keys light when they're on. Effects show which part of the sound each control changes. The goal is an interface you can read across the room.
 
-**Nothing on screen is decoration.** Meters, the output scope and the compressor needle are driven by the audio engine. If something moves, sound is moving.
+**Follow the signal.** Check levels on the mixer, inspect the waveform on the output scope and open the compressor meter to see gain reduction.
 
 **The audio thread never waits.** The realtime callback owns its graph outright and talks to the rest of the app only through bounded lock-free queues and atomics. Old graphs are handed back to the UI to free, never freed mid-callback. Allocation-guard tests cover 26 render paths, from the drum rack to the sidechain, and events land on the exact sample.
 
 **Plug-ins can't take your song down.** Each CLAP or VST3 plug-in runs in its own worker process. If one crashes, that insert falls back to the dry signal and Rusty keeps playing.
 
-**Sound on first launch.** Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.
+**Sound on first launch.** Pianos, synths and eleven drum kits are built in. No sample packs to hunt for, no licence keys, no account.
 
 **Evidence over adjectives.** Every feature lands with tests and a dated report. Our release gates are public, including the ones still failing. You can check every claim in this README against the code.
 
@@ -210,7 +210,7 @@ cargo test --workspace --locked
 
 [**Read the illustrated architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived Edition 02 PDF](docs/rusty-architecture-explainer.pdf)
 
-Edition 02 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. The original Edition 02 is a dated 3 December snapshot of `5f67737`; the December 8 development supplement records later merged work separately. The companion page records subsequent merged work and remaining release gates.
+Edition 02 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. The original Edition 02 is a dated 3 December snapshot of `5f67737`; the 26 December screen tour and supplement show Afterburn, the new devices and the remaining release checks.
 
 <br>
 
