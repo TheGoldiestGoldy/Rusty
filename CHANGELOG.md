@@ -2,6 +2,7 @@
 
 ## 26 December 2026 · Afterburn and the illustrated manuals
 
+- At 38 seconds in the Afterburn film, hear the mix follow the Utility pan knob, then dip and recover as the compressor threshold moves.
 - Watch the Grand clip slide into place, turn two master controls and launch a scene in Afterburn. The film brings the piano forward with a longer hall reverb. The session replay and project retain the original mix. Both videos have English captions.
 - Download the dark studio manual from the manual page. The separate architecture guide has a new screen tour with the current sequencer, instruments and effects.
 
