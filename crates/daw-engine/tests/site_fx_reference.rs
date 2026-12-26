@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Write what six built-in effects do to a fixed signal, as JSON.
+//! What six built-in effects do to a fixed signal.
 //!
 //! The website plays sound through JavaScript ports of these effects.
-//! `scripts/test-site-fx.mjs` renders the same signal through the ports and
-//! compares. After changing one of the effects, refresh the reference:
+//! `scripts/test-site-fx.mjs` compares the ports with the committed result in
+//! `scripts/fixtures/site-fx-reference.json`, and this test compares that file
+//! with the engine as it is now. If it fails, one of the six effects changed:
+//! write the file again, then make `site/fx-worklet.js` match it.
 //!
 //! ```text
-//! cargo run --locked -p daw-engine --example site_fx_reference -- scripts/fixtures/site-fx-reference.json
+//! RUSTY_WRITE_SITE_FX=1 cargo test -p daw-engine --test site_fx_reference
 //! ```
 use daw_core::params::EffectParam as P;
 use daw_core::{BuiltinEffect, BuiltinEffectKind as Kind};
 use daw_engine::beat_effects::RackTempo;
 use daw_engine::effects::EffectRack;
 use daw_engine::graph::StereoFrame;
+use std::path::Path;
 
 const RATE: u32 = 48_000;
 const FRAMES: usize = 24_000;
@@ -41,10 +44,8 @@ fn effect(kind: Kind, values: &[(u16, f32)]) -> BuiltinEffect {
     effect
 }
 
-fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .expect("the path of the JSON file to write");
+/// Each case's name and its samples, left and right in turn.
+fn render() -> Vec<(&'static str, Vec<f32>)> {
     let eq3 = effect(Kind::Eq3, &[(0, 6.0), (1, -5.0), (2, 9.0)]);
     let comp = effect(
         Kind::Compressor,
@@ -114,16 +115,57 @@ fn main() {
         ("chorus synced", vec![chorus(3.0)]),
         ("all", all.to_vec()),
     ];
+    cases
+        .iter()
+        .map(|(name, specs)| {
+            let mut rack = EffectRack::prepare_with_tempo(specs, RATE, tempo);
+            let samples = (0..FRAMES)
+                .map(|frame| rack.process(input(frame)))
+                .step_by(STEP)
+                .flat_map(|StereoFrame { left, right }| [left, right])
+                .collect();
+            (*name, samples)
+        })
+        .collect()
+}
+
+fn json(cases: &[(&str, Vec<f32>)]) -> String {
     let mut json = format!("{{\"rate\":{RATE},\"frames\":{FRAMES},\"step\":{STEP},\"cases\":{{\n");
-    for (i, (name, specs)) in cases.iter().enumerate() {
-        let mut rack = EffectRack::prepare_with_tempo(specs, RATE, tempo);
-        let samples: Vec<String> = (0..FRAMES)
-            .map(|frame| rack.process(input(frame)))
-            .step_by(STEP)
-            .map(|StereoFrame { left, right }| format!("{left:.6},{right:.6}"))
-            .collect();
+    for (i, (name, samples)) in cases.iter().enumerate() {
+        let samples: Vec<String> = samples.iter().map(|v| format!("{v:.6}")).collect();
         let comma = if i + 1 < cases.len() { "," } else { "" };
         json += &format!("\"{name}\":[{}]{comma}\n", samples.join(","));
     }
-    std::fs::write(path, json + "}}\n").expect("write the reference");
+    json + "}}\n"
+}
+
+#[test]
+fn the_website_is_compared_with_the_engine_as_it_is_now() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fixtures/site-fx-reference.json");
+    let cases = render();
+    if std::env::var_os("RUSTY_WRITE_SITE_FX").is_some() {
+        std::fs::write(path, json(&cases)).expect("write the reference");
+        return;
+    }
+    let text = std::fs::read_to_string(path).expect("read the reference");
+    let committed: serde_json::Value = serde_json::from_str(&text).expect("parse the reference");
+    assert_eq!(
+        committed["cases"].as_object().map(|object| object.len()),
+        Some(cases.len())
+    );
+    for (name, samples) in &cases {
+        let want = committed["cases"][name]
+            .as_array()
+            .expect("a committed case");
+        assert_eq!(want.len(), samples.len(), "{name}");
+        for (i, (want, &got)) in want.iter().zip(samples).enumerate() {
+            let want = want.as_f64().expect("a number") as f32;
+            assert!(
+                (want - got).abs() < 1e-4,
+                "{name}: sample {i} is {got}, the website was checked against {want}. \
+                 See the top of this file."
+            );
+        }
+    }
 }

@@ -333,6 +333,10 @@ class Strip {
   }
   tempo(bpm) { this.slots.find((s) => s.id === "chorus").device.bpm = bpm; }
   process(io) {
+    // A bad sample from outside must not reach a delay line or a filter: it
+    // would stay there, and the strip would be silent from then on.
+    if (!Number.isFinite(io[0])) io[0] = 0;
+    if (!Number.isFinite(io[1])) io[1] = 0;
     for (const { device, on } of this.slots) {
       const amount = on.next(), left = io[0], right = io[1];
       if (amount === 0) continue;
@@ -342,7 +346,6 @@ class Strip {
         io[1] = right + (io[1] - right) * amount;
       }
     }
-    // A bad sample from outside must not stay in the feedback path.
     if (!Number.isFinite(io[0])) io[0] = 0;
     if (!Number.isFinite(io[1])) io[1] = 0;
   }

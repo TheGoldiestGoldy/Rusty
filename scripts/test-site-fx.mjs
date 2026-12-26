@@ -65,3 +65,18 @@ for (let frame = 0; frame < rate; frame++) {
   assert.ok(Number.isFinite(io[0]) && Number.isFinite(io[1]) && Math.abs(io[0]) < 64, `frame ${frame}: ${io}`);
 }
 console.log("PASS extreme settings, fast changes and bad samples stay finite");
+
+// Neither one bad sample nor those settings may leave the strip silent.
+function peakAfter(strip, spoil) {
+  for (const [id, values] of Object.entries(SETTINGS)) strip.set(id, values, true, 0);
+  let peak = 0;
+  for (let frame = 0; frame < rate; frame++) {
+    const io = frame === spoil ? [NaN, -Infinity] : input(frame);
+    strip.process(io);
+    if (frame >= rate / 2) peak = Math.max(peak, Math.abs(io[0]), Math.abs(io[1]));
+  }
+  return peak;
+}
+assert.ok(peakAfter(new globalThis.RustyStrip(rate), 9000) > 0.05, "one bad sample silenced the strip");
+assert.ok(peakAfter(strip, -1) > 0.05, "the strip stayed silent after rough settings");
+console.log("PASS the strip keeps sounding after a bad sample and after rough settings");
