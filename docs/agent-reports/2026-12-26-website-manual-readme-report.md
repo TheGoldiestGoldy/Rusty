@@ -20,7 +20,9 @@ The DAW itself is unchanged. The only Rust change is the new test.
 
 An independent review asked for changes, all made: claims that said more than the app does (every effect, the date range, what stretch works on), a browser test that only passed with loud audio, one bad sample silencing the web effects, the bass mono knob sticking under the arrow keys, the synced chorus rate, the gain readout at its floor, a still scope under reduced motion, and source keys that stayed silent without a message when the sound strip could not load. `main` moved during the work and is merged in, with its removal of devices added to the pages.
 
-The pull request's review bot then found more, all fixed except two points answered in their threads: the source keys losing their mark after two quick clicks, a pressed key looking unpressed under the pointer, a synced chorus counting every bar as 4/4, a 34 px navigation key on phones, manual pictures without a size, and tests that did not check the file's header, the right channel or other sample rates. The chorus is now also compared at 44.1 and 96 kHz and over a 3/4 bar.
+The pull request's review bot then found more. Fixed: the source keys losing their mark after two quick clicks, a pressed key looking unpressed under the pointer, a synced chorus counting every bar as 4/4, a 34 px navigation key on phones, manual pictures without a size, tests that did not check the file's header, the right channel or other sample rates, a picture check that passed a picture that did not load, and a menu check that measured only the height of its links. The chorus is now also compared at 44.1 and 96 kHz and over a 3/4 bar.
+
+Two points were answered and not changed. On the web, a synced chorus still does not follow the song position (see the limitations). The capture script keeps its screen mode, which it only sets on the private display it starts itself.
 
 ## 2. Current state and real screenshots
 
