@@ -1,7 +1,7 @@
 name: Website and manual checks
 on:
   pull_request:
-    paths: ["site/**", "docs/explainer/**", "scripts/test-site-mobile.py", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/explainer/**", "scripts/test-site-*", "scripts/fixtures/site-fx-reference.json", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
 permissions:
   contents: read
 jobs:
@@ -11,11 +11,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check JavaScript and browser interactions
         run: |
-          node --check site/drums.js
+          for script in site/*.js site/manual/*.js; do node --check "$script"; done
+          node scripts/test-site-fx.mjs
           python -m pip install playwright==1.56.0
           export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
           python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
           python scripts/test-site-mobile.py
+          python scripts/test-site-effects.py
       - name: Render manual and verify both supplement pages
         if: always()
         run: |
