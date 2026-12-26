@@ -5,8 +5,8 @@
 #   scripts/showcase/capture.sh OUT_DIR       # a scratch folder; copy what you want into site/media
 #                                             # (the *-full.png files there are intermediates, not published)
 #
-# Needs Xvfb, xdotool, ImageMagick, ffmpeg and pulseaudio (no sound card: the
-# engine plays into a null sink, and recordings take its real output).
+# Needs Xvfb, xrandr, xdotool, ImageMagick, ffmpeg and pulseaudio (no sound card:
+# the engine plays into a null sink, and recordings take its real output).
 #
 # Environment (all optional):
 #   RUSTY_BIN         the daw-ui binary to capture          (./target/release/daw-ui)

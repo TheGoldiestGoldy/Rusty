@@ -3561,3 +3561,32 @@ fn a_plain_wav_preview_with_nan_and_infinity_is_finite() {
     );
     assert_eq!(heard[3].left, 0.5);
 }
+
+#[test]
+fn factory_load_seeds_measured_gain_only_for_the_exact_patch() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio
+        .project
+        .tracks
+        .push(Track::new(1, "Keys", TrackKind::Midi));
+
+    for (pack, sfz, expected) in [
+        ("karoryfer-growlybass", "growlybass_excessive.sfz", 0.072),
+        (
+            "different-pack",
+            "growlybass_excessive.sfz",
+            daw_core::multisampler::DEFAULT_GAIN,
+        ),
+        ("ganjo", "ganjo.sfz", daw_core::multisampler::DEFAULT_GAIN),
+    ] {
+        studio.load_factory_instrument(Some(1), pack, sfz, "Recorded patch");
+        let state = studio.project.tracks[0]
+            .instrument
+            .as_ref()
+            .unwrap()
+            .multisampler
+            .as_ref()
+            .unwrap();
+        assert_eq!(state.gain, expected, "{pack}/{sfz}");
+    }
+}

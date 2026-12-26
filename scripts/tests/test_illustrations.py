@@ -38,7 +38,7 @@ class Illustrations(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("pdftoppm"), "needs Poppler")
     def test_every_download_page_has_a_dark_background(self):
-        for name, count in (("rusty-manual", 15), ("rusty-architecture-explainer", 51)):
+        for name, count in (("rusty-manual", 17), ("rusty-architecture-explainer", 51)):
             with self.subTest(pdf=name), tempfile.TemporaryDirectory() as folder:
                 subprocess.run([
                     "pdftoppm", "-scale-to", "96", "-gray",
@@ -60,7 +60,7 @@ class Illustrations(unittest.TestCase):
                          "needs Poppler")
     def test_explainer_download_is_legible_on_dark_print(self):
         pdf = MANUAL / "rusty-manual.pdf"
-        arguments = ["-f", "15", "-l", "15"]
+        arguments = ["-f", "17", "-l", "17"]
         positions = ET.fromstring(subprocess.check_output(
             ["pdftotext", *arguments, "-bbox-layout", pdf, "-"]
         ))

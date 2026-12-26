@@ -31,12 +31,32 @@ def render(output):
         page.emulate_media(media="print", reduced_motion="reduce")
         page.add_style_tag(path=SITE / "manual" / "print.css")
         page.evaluate("""async () => {
+          // Keep the chapter numbers and anchors from the web edition.
+          for (const id of ['timeline', 'steps']) {
+            const heading = document.getElementById(id);
+            const first = heading.closest('.chap');
+            const rest = document.createElement('section');
+            rest.className = 'chap';
+            rest.id = id;
+            const header = first.querySelector('.chap-head').cloneNode(true);
+            header.querySelector('h2').textContent = heading.textContent;
+            rest.append(header);
+            while (heading.nextSibling) rest.append(heading.nextSibling);
+            heading.remove();
+            first.after(rest);
+          }
           const chapters = [...document.querySelectorAll('.chap')];
           const contents = document.querySelector('.rail ol');
           const hero = document.querySelector('.hero');
           hero.querySelector('h1').textContent = 'Rusty';
           hero.querySelector('.sub').textContent = 'The Linux studio manual';
           hero.append(contents);
+          const effects = document.querySelector('#sound .faces');
+          const picture = document.createElement('figure');
+          picture.innerHTML = '<img src="img/bitcrush-chorus.jpg" alt="BITCRUSH and CHORUS">' +
+            '<figcaption>BITCRUSH and CHORUS in the Channel. Match each knob to its colour above.</figcaption>';
+          effects.replaceWith(picture);
+          document.querySelector('#sound noscript').remove();
           document.body.replaceChildren(hero, ...chapters);
           document.title = 'Rusty · The Linux studio manual';
           for (const image of document.images) image.loading = 'eager';
@@ -47,14 +67,15 @@ def render(output):
             footer.textContent = 'RUSTY   /   LINUX DEVELOPMENT PREVIEW';
             const index = document.createElement('a');
             index.href = '#contents';
-            index.textContent = 'CONTENTS     /     ' + String(i+1).padStart(2, '0');
+            index.textContent = 'CONTENTS     /     ' + String(i+2).padStart(2, '0');
             footer.append(index);
             chapter.append(footer);
           }
           hero.id = 'contents';
         }""")
         pages = page.locator(".hero, .chap")
-        assert pages.count() == 15
+        if pages.count() != 17:
+            raise RuntimeError(f"Expected 17 pages including the cover, found {pages.count()} pages")
         for leaf in pages.all():
             # Only tighten longer chapters. A layout change must never silently clip.
             size = leaf.evaluate("""el => {

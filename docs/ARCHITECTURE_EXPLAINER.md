@@ -13,9 +13,9 @@ a glossary and contributor rules.
 
 ## Development update — 26 December 2026
 
-The updated screen tour follows Afterburn through the sequencer, instruments, mixer and master effects. The supplement covers recent changes and lists remaining listening, hardware and packaging checks.
+The two-page supplement covers effect pictures, drum kits, stretch, mastering chains, the Library and project safety. It also lists the remaining Beta 1 checks.
 
-[Read the studio manual](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-manual.pdf) · [See the latest changes and evidence](../CHANGELOG.md) · [Roadmap](ROADMAP.md)
+[Read the supplement in the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf#page=49) · [See what is new](../README.md#new-this-december) · [Roadmap](ROADMAP.md)
 
 ## What changed since Edition 01
 
@@ -46,7 +46,8 @@ adds the changes below.
   (`cargo test -p daw-engine --release --locked --test rt_no_alloc`).
 - Lines: 8,815 `daw-core` + 29,857 `daw-engine` + 38,517 `daw-ui` + 3,470
   `daw-plugin-host` = **80,659** physical lines in 140 Rust files.
-- Screenshots: the current download uses ten captures from `1c2f1ed` and `bcc1507` (2× scale). The archive retains the original pictures.
+- The current PDF uses 26 December captures of `1c2f1ed` and `bcc1507` at 2× scale.
+  See the step sequencer, instruments and effects on pages 38–42.
 
 The booklet does not count the open layout (#59), plug-in editor (#55) or
 factory preview (#60) branches as shipped. It makes no acoustic, hardware

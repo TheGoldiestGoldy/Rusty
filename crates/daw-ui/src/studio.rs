@@ -2442,6 +2442,7 @@ impl Studio {
             .tracks
             .push(Track::new(id, format!("AUDIO {id}"), TrackKind::Audio));
         self.selected_track = Some(id);
+        self.selected_tracks = vec![id];
         self.selected_clip = None;
         self.dirty = true;
         self.status = "audio track created • right-click its name to import a clip".into();
@@ -2500,6 +2501,7 @@ impl Studio {
 
         self.project.tracks.push(track);
         self.selected_track = Some(track_id);
+        self.selected_tracks = vec![track_id];
         self.selected_clip = selected_clip;
         self.dirty = true;
         self.finish_structural_edit();
@@ -4506,7 +4508,7 @@ impl Studio {
             Detail::Channel | Detail::Mixer => {
                 self.edit_focus = EditFocus::Channel;
                 // Using the panel chooses the channel that it shows.
-                if let Some(id) = self.selected_track
+                if let Some(id) = self.selected_track.filter(|_| !self.master_selected())
                     && !self.selected_tracks.contains(&id)
                 {
                     self.selected_tracks = vec![id];

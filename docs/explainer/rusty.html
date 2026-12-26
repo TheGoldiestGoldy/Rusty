@@ -223,7 +223,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
     <div class="callout">A merged change is not a closed acceptance gate. The book marks both states.</div>
   </div>
 </div>
-<div class="src">Sources: fresh workspace run and app captures, 3 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>02</b></div></section><section class="page" id="contents"><div class="kicker">00 · Reading map</div><h1>Contents.</h1>
+<div class="src">Workspace run · 3 Dec 2026 · Screen tour · 26 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>02</b></div></section><section class="page" id="contents"><div class="kicker">00 · Reading map</div><h1>Contents.</h1>
 <div class="cols c2" style="gap:14mm">
   <div>
 <div class="unit" style="margin:2mm 0 1mm">Part I · The machine</div><div class="row"><span class="no">01</span><a class="t" href="#ch-one-page">Rusty in one page</a><span class="pg">6</span></div><div class="row"><span class="no">02</span><a class="t" href="#ch-what-changed">What changed since edition 01</a><span class="pg">7</span></div><div class="row"><span class="no">03</span><a class="t" href="#ch-numbers">How the project is tested</a><span class="pg">8</span></div><div class="row"><span class="no">04</span><a class="t" href="#ch-layers">Five layers, one contract</a><span class="pg">9</span></div><div class="row"><span class="no">05</span><a class="t" href="#ch-crates">Crate boundaries</a><span class="pg">10</span></div><div class="row"><span class="no">06</span><a class="t" href="#ch-threads">Threads and ownership</a><span class="pg">11</span></div><div class="row"><span class="no">07</span><a class="t" href="#ch-rt">The real-time rule</a><span class="pg">12</span></div><div class="row"><span class="no">08</span><a class="t" href="#ch-graph">Inside the audio graph</a><span class="pg">13</span></div><div class="row"><span class="no">09</span><a class="t" href="#ch-blocks">Blocks, levels, many cores</a><span class="pg">14</span></div><div class="row"><span class="no">10</span><a class="t" href="#ch-clocks">Two clocks</a><span class="pg">15</span></div><div class="row"><span class="no">11</span><a class="t" href="#ch-knob">How a knob turn reaches the speaker</a><span class="pg">16</span></div><div class="row"><span class="no">12</span><a class="t" href="#ch-live-edits">Live edits and state keys</a><span class="pg">17</span></div>
@@ -1496,30 +1496,30 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 <div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page" id="dec08-progress">
 <div class="kicker">Supplement · 26 December 2026</div>
 <h1>What landed since Edition 02<span class="dot">.</span></h1>
-<p class="small">Selected changes through 26 December. The engineering baseline is 3 December. The screen tour shows the 26 December build.</p>
+<p class="small">The engineering baseline is 3 December. The screen tour and these updates are from 26 December.</p>
 <div class="split" style="margin-top:5mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Record and arrange</h2><p>Turn on the Arrangement loop to record one audio take per pass. Drag across a take lane to choose a section or flatten the result while keeping the originals. The timeline adds markers, crossfades, insert and delete time, and audio/MIDI consolidation. Enable the tempo lane from View to edit tempo ramps and time signatures.</p></div>
-<div class="panel" style="margin-bottom:4mm"><h2>Build a beat</h2><p>Choose a kit above the drum sequencer. Switch banks, draw a pattern and change the velocity of each hit. Swap kits while keeping your notes. In the piano roll you can drag either end of a note.</p></div>
-<div class="panel"><h2>Save and recover</h2><p>Collect project audio and relink missing files. Restore a newer backup, start from a template or jump to a labelled undo step.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Devices and effects</h2><p>EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS have a picture that shows each setting in the colour of its knob. Instruments, effects and plug-ins sit in one row of equal boxes that grow with the panel. There are 24 built-in effects and seven MIDI effects.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Beats and notes</h2><p>Eleven drum kits, two of them recorded, can be swapped inside the drum sequencer. The piano roll resizes notes from both ends and several at once, and its rows can be made taller.</p></div>
+<div class="panel"><h2>Record and arrange</h2><p>Loop takes, tempo ramps, markers and crossfades. Session performances record into the Arrangement. MON makes input monitoring a choice for each audio track.</p></div>
 </div>
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Follow the signal</h2><p>Open Channel to see the instrument and its effects in order. Match the knob colours to the display on EQ3, COMP, LIMITER, BITCRUSH, UTILITY and CHORUS. The × in the header removes that device.</p></div>
-<div class="panel" style="margin-bottom:4mm"><h2>Plug-ins and export</h2><p>Manage CLAP/VST3, route sidechains into compatible effects, and use supported LV2 with saved state, a parameter card and offline export. Bounce and freeze Arrangement tracks, export aligned stems, and mix down to WAV, FLAC or optional MP3.</p></div>
-<div class="panel"><h2>Long sessions</h2><p>Disk-backed clips and takes, cached waveforms, physical ALSA/JACK routing, input calibration and interrupted-take recovery. The cited tests include a 30-minute take and a 20-minute export comparison.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Stretch and master</h2><p>Audio clips in the Arrangement can be fitted to the song with Tonal, Texture or Beats warping. Seven master chains and three bus chains are built from ordinary devices, with a before and after comparison at matched loudness.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Library and flow</h2><p>Sample folders are indexed in the background and searched by name, tempo and key. Loading audio, starting plug-ins and choosing files no longer freeze the window.</p></div>
+<div class="panel"><h2>Safety</h2><p>Recover Session finds the newest copy that opens. A shared project cannot start a plug-in the user has not allowed, and an optional setting limits what plug-ins can read. An interrupted take is kept and named.</p></div>
 </div></div>
-<div class="src">Sources · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/CHANGELOG.md">development update and merged changes</a></div>
+<div class="src">Sources · <a href="https://github.com/TheGoldiestGoldy/Rusty#new-this-december">development update and merged changes</a></div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>49</b></div></section>
 <section class="page" id="dec08-roadmap">
 <div class="kicker">Supplement · Next steps</div>
 <h1>From implementation to acceptance<span class="dot">.</span></h1>
 <div class="split" style="margin-top:6mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Audio stretch and pitch</h2><p>Try Warp on an Arrangement clip. Check transients, pitch and timing after a tempo change and after seeking. Verify the result by ear as well as against the grid.</p></div>
-<div class="panel"><h2>Session performance capture</h2><p>Record launches, stops and mixer moves from Session into Arrangement. Replay the performance and compare the timing of transitions on your audio hardware.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Recording and listening</h2><p>Qualify physical recording, headphone listening, analogue loopback and measured latency on real devices. Automated tests and digital captures do not replace these checks.</p></div>
+<div class="panel"><h2>Audio stretch and pitch</h2><p>Warp works on Arrangement clips, and Beats needs a clip that fits in memory. Session, reversed and repitched clips come next, along with pitch accuracy and listening checks.</p></div>
 </div><div>
-<div class="panel" style="margin-bottom:4mm"><h2>Audio and devices</h2><p>Test the open native PipeWire backend and qualify physical ALSA/JACK routing, analogue loopback, headphone listening, plug-ins at low buffers, sustained disk streaming and interrupted-take recovery. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/81">Follow PipeWire</a>.</p></div>
-<div class="panel"><h2>Packaging and release</h2><p>Beta 1 requires a complete recording-to-export pass on hardware and verified Linux packages. Later priorities include device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Audio and plug-ins</h2><p>Test the opt-in PipeWire build, small buffers with production plug-ins, sustained disk streaming and long sessions. Plug-in support is confirmed for named combinations.</p></div>
+<div class="panel"><h2>Packaging and release</h2><p>Beta 1 requires a complete recording-to-export pass on hardware and verified Linux packages. Rusty is built from source until then. Accessibility and testing on more distributions follow.</p></div>
 </div></div>
 <div class="callout">Rusty remains a Linux development preview. Milestones depend on engineering and listening checks. See the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">roadmap</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 decision</a>.</div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>50</b></div></section><section class="page back" id="back">

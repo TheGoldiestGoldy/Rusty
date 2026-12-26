@@ -3316,6 +3316,7 @@ impl Studio {
                 path: sfz.into(),
             }),
             name: name.to_string(),
+            gain: recorded_gain::initial_gain(pack, sfz),
             ..MultiSamplerState::default()
         };
         if !self.can_assign_flat_instrument(track_id) {
@@ -4762,3 +4763,6 @@ pub(super) fn build_multisampler_source(
 #[cfg(test)]
 #[path = "studio_factory_tests.rs"]
 mod factory_tests;
+
+#[path = "studio_factory_recorded_gain.rs"]
+mod recorded_gain;

@@ -1,9 +1,29 @@
 # Rusty changelog
 
-## 26 December 2026 · Inside Afterburn
+## 26 December 2026 · Afterburn and the illustrated manuals
 
-- Watch the film or follow the song in Rusty, with optional English captions. The new cut shows how the piano, breakbeat and master effects fit together. The original mix and the editable project are unchanged.
-- See the current drum sequencer and effects in the tour, press pictures and illustrated guides. The 14-chapter manual now has its own PDF alongside the architecture guide.
+- The film follows Afterburn from piano to breakbeat, with a new grand piano mix and a steadier view of the effects. The session replay and project retain the original mix. Both videos have English captions.
+- Download the dark studio manual from the manual page. The separate architecture guide has a new screen tour with the current sequencer, instruments and effects.
+
+## 26 December 2026 · A new website, manual and README
+
+- The website opens with the film and then hands you the six effect pictures. Turn their knobs, pick a mood and send your own beat, a piano, a synth or a whole song through them. The sound is a browser port of the same six devices, and a test compares it with the app's engine.
+- The drum sequencer on the website can play through the effects.
+- The website, manual and README show the app with its effect pictures and cover what landed in December. They also say what isn't finished.
+- The manual has live effect pictures and new parts on the Channel, the Library, stretching audio, mastering chains, plug-in permissions, monitoring and Recover Session.
+- The PDF supplement and the roadmap are up to date.
+
+## 26 December 2026 · Scroll the Channel devices with the arrows
+
+- The Channel arrows reveal earlier and later devices when the rack is wider than the panel.
+
+## 26 December 2026 · Use sampler gain from the first note
+
+- A newly loaded multisampler starts at its saved gain and controller levels, so the first note no longer starts at unity before the gain settles.
+
+## 26 December 2026 · Headroom for recorded factory instruments
+
+- Newly loaded factory patches that exceeded full scale in the qualification phrase start with measured instrument gain to leave headroom. The gain remains editable.
 
 ## 26 December 2026 · Remove devices with an X or the Delete key
 
@@ -14,6 +34,8 @@
 - While you record, devices and channels can't be removed. Before, a channel could be removed during a MIDI recording, and the take was lost.
 - Undo brings a removed plug-in back with the sound it had, also one set in its own window.
 - After a recording, Delete means the new clip.
+- After playing a drum pad, Delete leaves the drum rack alone while the pads have keyboard focus.
+- Creating a channel or group selects the new one without leaving the source channel selected.
 
 ## 26 December 2026 · Piano roll editing
 
