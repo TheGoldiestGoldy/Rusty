@@ -68,7 +68,13 @@ def check_grooves(page):
     page.locator("#undoBtn").click()
     expect(page.locator("#grooveName")).to_have_text(name_before)
     assert page.locator("#seq .step.on").evaluate_all("els => els.map(el => el.getAttribute('aria-label'))") == before
+    print("PASS at least 16 unique grooves per meter, shuffle boundaries, 6/8 blues, groove button and undo")
+
+
+def check_refill_after_undo(page):
     page.goto(f"{url}/#play")
+    expect(page.locator("#meter")).to_have_value("4/4")
+    expect(page.locator("#grooveName")).to_have_text("studio pop")
     restored, last, picked = page.evaluate("""() => {
         const button = document.querySelector("#presetBtn");
         const name = () => document.querySelector("#grooveName").textContent;
@@ -87,7 +93,7 @@ def check_grooves(page):
         }
     }""")
     assert len({restored, last, picked}) == 3, (restored, last, picked)
-    print("PASS at least 16 unique grooves per meter, shuffle boundaries, 6/8 blues, groove button and undo")
+    print("PASS shuffle refill after Undo skips the last draw and the restored groove")
 
 
 def check_space_transport(page):
@@ -143,10 +149,10 @@ def check_space_transport(page):
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
-    shortcut_page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
-    check_space_transport(shortcut_page)
-    check_grooves(shortcut_page)
-    shortcut_page.close()
+    for check in (check_space_transport, check_grooves, check_refill_after_undo):
+        page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+        check(page)
+        page.close()
     for width, height in [(320, 568), (390, 844), (667, 375), (844, 390), (932, 430), (768, 1024),
                           (1024, 600), (1280, 720)]:
         mobile = width <= 932
