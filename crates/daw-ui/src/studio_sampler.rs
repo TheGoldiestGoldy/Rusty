@@ -740,7 +740,7 @@ impl Studio {
                     _ => {}
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(3.0);
             // The sample and its keys, beside the knobs and the zone map.
             ui.horizontal_top(|ui| {
             let wide = ui.available_width() >= SAMPLER_WAVE_WIDTH + SAMPLER_KNOBS_WIDTH;
