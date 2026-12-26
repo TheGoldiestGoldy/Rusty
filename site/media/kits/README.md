@@ -32,3 +32,42 @@ its browser encoding settings.
 
 - [Big Rusty Drums](big-rusty-drums-kit/ATTRIBUTION.md) by Karoryfer Samples.
 - [Virtuosity Drums](virtuosity-drums-kit/ATTRIBUTION.md) by Versilian Studios and Karoryfer Samples, played by Austin McMahon.
+
+## Starting mix
+
+The browser sets pad gain from the MP3 shipped for each pad. After replacing a
+kit sample, regenerate and commit the gain table with
+`python3 scripts/measure-site-drums.py > site/drum-levels.js` (FFmpeg required).
+
+The generator measures the loudest 100 ms of each hit with BS.1770 K-weighting,
+matching the method in Rusty's desktop drum mixer. Its targets describe the
+measured hit relative to the kick. The pad percentage is a linear gain
+calculated separately for every sample. The kick and snare anchor together
+before individual pad peak and gain limits are applied.
+
+| Sound | Starting target relative to kick |
+| --- | ---: |
+| Kick | 0 dB |
+| Snare | −3 dB |
+| Alternate snare, recorded rimshot and stickshot, toms | −5 dB |
+| Synthesized clap | −6 dB |
+| Crash, stack, sizzle, conga | −8 dB |
+| Synthesized rim, sidestick, cross-stick | −10 dB |
+| Open hi-hat | −12 dB |
+| Ride, ride bell, flat ride, cowbell | −13 dB |
+| Closed hi-hat | −14 dB |
+| Pedal hat, synthesized shaker | −17 dB |
+
+The notes describe the sound of each asset. The recorded kits also use
+familiar rack slots for different sounds. Big Rusty's conga slot is a floor
+tom at −5 dB. Virtuosity's conga slot is a flat ride at −13 dB. Their clap
+slots play rimshot and stickshot at −5 dB, and their shaker slots play stack
+and sizzle at −8 dB.
+
+These targets follow the native Rusty presets. The recordings and genres
+determine how far to turn each individual pad up or down. [Avid's drum mixing
+guide](https://www.avid.com/pro-tools/learn/mixing-drums) anchors the mix on kick
+and snare, then brings the supporting elements into balance.
+[Sound On Sound's drum miking guide](https://www.soundonsound.com/techniques/practical-drum-kit-miking-part-2)
+describes the kick and snare as the main elements and explains the large
+difference between a drum hit's peak and average level.

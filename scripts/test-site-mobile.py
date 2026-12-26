@@ -1,4 +1,4 @@
-"""Browser acceptance for the continuous horizontal drum timeline."""
+"""Browser acceptance for the compact drum timeline and variable step resolution."""
 from pathlib import Path
 import os
 from playwright.sync_api import sync_playwright, expect
@@ -8,45 +8,74 @@ url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: igno
 out.mkdir(exist_ok=True)
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
-    for width, height in [(320, 568), (390, 844), (844, 390), (768, 1024), (1280, 900)]:
-        mobile = width <= 900
-        page = browser.new_page(viewport={"width": width, "height": height}, is_mobile=mobile, has_touch=mobile)
+    for width, height in [(320, 568), (390, 844), (667, 375), (844, 390), (932, 430), (768, 1024),
+                          (1024, 600), (1280, 720)]:
+        mobile = width <= 932
+        page = browser.new_page(viewport={"width": width, "height": height},
+                                is_mobile=mobile, has_touch=mobile, reduced_motion="reduce")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(f"{url}/#play")
         steps = page.locator("#seq .step")
-        expect(steps).to_have_count(128)
-        expect(page.locator("#seq .step:visible")).to_have_count(128)
-        expect(page.locator("#seq .seq-count")).to_have_count(16)
+        default_steps = 8 if mobile else 16
+        grid = page.get_by_role("combobox", name="Step resolution")
+        expect(grid).to_have_value(str(default_steps))
+        expect(steps).to_have_count(default_steps * 8)
+        expect(page.locator("#seq .step:visible")).to_have_count(default_steps * 8)
+        expect(page.locator("#seq .seq-count")).to_have_count(default_steps)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
         first = page.get_by_role("button", name="Kick step 1", exact=True)
-        last = page.get_by_role("button", name="Kick step 16", exact=True)
-        # The #play anchor scrolls smoothly. Compare all five rectangles in one frame.
-        kick_start, kick_end, snare_start, pads, seq = page.evaluate("""() => [
-            '[aria-label="Kick step 1"]', '[aria-label="Kick step 16"]',
-            '[aria-label="Snare step 1"]', '#pads', '#seq'
-        ].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON())""")
-        assert kick_start["width"] >= 43.9 and kick_start["height"] >= 43.9
+        last = page.get_by_role("button", name=f"Kick step {default_steps}", exact=True)
+        page.evaluate("document.fonts.ready")
+        page.locator("#play").evaluate("(el) => el.scrollIntoView({behavior: 'instant'})")
+        rack = page.locator(".device").bounding_box()
+        assert rack["y"] >= -1 and rack["y"] + rack["height"] <= height + 1, (width, height, rack)
+        scroller = page.locator("#seqScroll")
+        assert rack["x"] >= 0 and rack["x"] + rack["width"] <= width + 1, (width, rack)
+        assert scroller.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1"), width
+        expect(page.locator("#seqFollow")).to_be_hidden()
+        page.locator(".device").screenshot(path=str(out / f"sequencer-{width}.png"))
+        kick_start, kick_end, snare_start = [el.bounding_box() for el in (
+            first, last, page.get_by_role("button", name="Snare step 1", exact=True)
+        )]
+        assert kick_start["height"] >= 24
         assert abs(kick_start["y"] - kick_end["y"]) < 1 and kick_end["x"] > kick_start["x"]
         assert abs(kick_start["x"] - snare_start["x"]) < 1 and snare_start["y"] > kick_start["y"]
-        assert pads["y"] < seq["y"]
+        page.emulate_media(reduced_motion="no-preference")
         page.locator("#clearBtn").click()
         first.tap() if mobile else first.click()
         expect(first).to_have_attribute("aria-pressed", "true")
-        scroller = page.locator("#seqScroll")
-        scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
+        # A hit at the end of the bar maps to the same time in the finer grids.
         last.tap() if mobile else last.click()
         expect(last).to_have_attribute("aria-pressed", "true")
-        scroller.evaluate("(el) => el.scrollLeft = 0")
+        grid.select_option("32")
+        expect(page.locator("#seq .seq-count")).to_have_count(32)
+        mapped_step = 33 - 32 // default_steps
+        expect(page.get_by_role("button", name=f"Kick step {mapped_step}", exact=True)).to_have_attribute("aria-pressed", "true")
+        late = page.get_by_role("button", name="Kick step 32", exact=True)
+        if mobile:
+            assert late.bounding_box()["width"] >= 24
+        if scroller.evaluate("(el) => el.scrollWidth > el.clientWidth + 1"):
+            expect(page.locator("#seqRight")).to_be_visible()
+            scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
+        late.tap() if mobile else late.click()
+        expect(late).to_have_attribute("aria-pressed", "true")
+        grid.select_option("16")
+        expect(page.locator("#seq .seq-count")).to_have_count(16)
+        snapped = page.get_by_role("button", name="Kick step 16", exact=True)
+        expect(snapped).to_have_attribute("aria-description", "Contains hits on a finer grid")
+        grid.select_option(str(default_steps))
         expect(first).to_have_attribute("aria-pressed", "true")
         expect(last).to_have_attribute("aria-pressed", "true")
+        grid.select_option("16")
         page.locator("#meter").select_option("6/8")
         expect(page.locator("#seq .seq-count")).to_have_count(12)
         expect(page.locator("#seq .seq-count.beat")).to_have_count(6)
         expect(page.locator("#seq .seq-count.group")).to_have_count(2)
         expect(first).to_have_attribute("aria-pressed", "true")
         page.locator("#meter").select_option("4/4")
-        expect(last).to_have_attribute("aria-pressed", "true")
+        grid.select_option("32")
+        expect(late).to_have_attribute("aria-pressed", "true")
         page.locator("#presetBtn").click()
         page.locator("#bpm").focus()
         page.keyboard.press("Home")
@@ -57,6 +86,8 @@ with sync_playwright() as pw:
         page.keyboard.press("End")
         expect(page.locator("#swingOut")).to_have_text("75%")
         page.locator("#bpm").evaluate("el => { el.value = 112; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+        if not page.locator("#seqFollow").is_visible():
+            page.locator("#meter").select_option("7/4")
         page.locator("#seqFollow").click()
         expect(page.locator("#seqFollow")).to_have_attribute("aria-pressed", "true")
         page.locator("#playBtn").click()
@@ -66,6 +97,8 @@ with sync_playwright() as pw:
         expect(page.locator("#beatCatStep")).to_have_text("01")
         expect(page.locator("#beatScreen")).to_have_attribute("data-pose", "a", timeout=2000)
         expect(page.locator("#beatCatStep")).to_have_text("02", timeout=2000)
+        grid.select_option("16")
+        expect(page.locator("#playBtn")).to_have_text("■ stop")
         page.locator("#meter").select_option("7/8")
         expect(page.locator("#seq .seq-count")).to_have_count(14)
         expect(page.locator("#rackPosition")).to_contain_text("/ 14")
@@ -73,10 +106,10 @@ with sync_playwright() as pw:
         expect(page.locator("#playBtn")).to_have_text("▶ play")
         expect(page.locator("#seq .step.play")).to_have_count(0)
         page.locator("#meter").select_option("4/4")
-        print(f"PASS {width}×{height} continuous timeline, meter and playback")
+        grid.select_option(str(default_steps))
+        print(f"PASS {width}×{height} rack fit, 1/8–1/32 edits, meter and playback")
         assert not errors, errors
         scroller.evaluate("(el) => el.scrollLeft = 0")
-        page.locator(".device").screenshot(path=str(out / f"sequencer-{width}.png"))
         page.close()
     page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
     errors = []
@@ -85,7 +118,7 @@ with sync_playwright() as pw:
     pads = page.locator("#pads")
     pads.scroll_into_view_if_needed()
     expect(pads.locator(".pad")).to_have_count(16)
-    assert pads.bounding_box()["x"] < page.locator(".pad-editor").bounding_box()["x"]
+    assert pads.bounding_box()["y"] < page.locator(".pad-editor").bounding_box()["y"]
     page.locator("#clearBtn").click()
     row = page.locator('#seq button[aria-label^="Closed Hat step "]')
     row.nth(0).scroll_into_view_if_needed()
@@ -170,8 +203,95 @@ with sync_playwright() as pw:
     expect(clap).to_have_attribute("aria-pressed", "true")
     assert not errors, errors
     print("PASS 32 recorded sample responses, decoded waveforms, kit labels, stable patterns and playback")
-    # The two videos, instrument previews and drum sequencer share one audio lane.
     page.close()
+
+    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{url}/#play")
+    page.evaluate("""() => {
+        window.drumGains = [];
+        const create = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function() {
+            const node = create.call(this);
+            const connect = node.connect.bind(node);
+            node.connect = target => {
+                if (target instanceof GainNode) window.drumGains.push(target.gain.value);
+                return connect(target);
+            };
+            return node;
+        };
+    }""")
+    selectors = page.locator("#kitSelect")
+    kits = selectors.locator("option").evaluate_all("options => options.map(o => o.value)")
+    assert len(kits) == 11
+    editor = page.locator("#padEditorToggle")
+    expect(page.locator("#padEditor")).to_be_hidden()
+    failed_sample = "**/punch-kit/ride.mp3"
+    page.route(failed_sample, lambda route: route.abort())
+    selectors.select_option("Punch")
+    expect(page.locator("#kitStatus")).to_contain_text("play to retry")
+    expect(page.locator("#kitStatus")).to_be_visible()
+    expect(page.locator("#padEditor")).to_be_hidden()
+    page.unroute(failed_sample)
+    page.locator("#playBtn").tap()
+    expect(page.locator("#playBtn")).to_have_text("■ stop")
+    expect(page.locator("#kitStatus")).to_have_text("")
+    page.locator("#playBtn").tap()
+    editor.tap()
+    expect(editor).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#padEditor")).to_be_visible()
+    kick_pad = page.get_by_role("button", name="Kick pad", exact=True)
+    level = page.locator("#padLevel")
+    # Match the visible pad's physical position to the shipped sample.
+    pad_order = ("conga", "crash", "shaker", "ride", "pedal-hat", "high-tom", "open-hat", "cowbell",
+                 "snare-b", "low-tom", "closed-hat", "mid-tom", "kick", "rim", "snare", "clap")
+    for kit in kits:
+        defaults = page.evaluate("kit => drumKitLevels[kit.toLowerCase().replaceAll(' ', '-')]", kit)
+        selectors.select_option(kit)
+        expect(page.locator("#kitStatus")).to_have_text("")
+        gains = page.locator("#pads .pad").evaluate_all("""pads => {
+            window.drumGains.length = 0;
+            pads.forEach(pad => pad.click());
+            return window.drumGains.slice();
+        }""")
+        assert [round(gain * 100) for gain in gains] == [defaults[voice] for voice in pad_order], (kit, gains)
+        expect(page.locator("#padLevelOut")).to_have_text(f"{defaults['clap']}%")
+    edited_kit = kits[-1]
+    kick_pad.tap()
+    level.press("Home")
+    expect(page.locator("#padLevelOut")).to_have_text("0%")
+    selectors.select_option("Boom")
+    expect(level).not_to_have_value("0")
+    selectors.select_option(edited_kit)
+    expect(level).to_have_value("0")
+    page.locator("#padResetLevel").tap()
+    expect(level).to_have_value(str(defaults["kick"]))
+    page.locator("#clearBtn").tap()
+    page.locator("#padEven").tap()
+    expect(page.locator("#padEven")).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("button", name="Kick step 2", exact=True)).to_have_attribute("aria-pressed", "true")
+    page.locator("#padEven").tap()
+    expect(page.get_by_role("button", name="Kick step 2", exact=True)).to_have_attribute("aria-pressed", "false")
+    page.get_by_role("button", name="Crash pad", exact=True).tap()
+    lane_toggle = page.locator("#seqLanes")
+    crash_step = page.get_by_role("button", name="Crash step 1", exact=True)
+    expect(crash_step).to_have_count(0)
+    page.locator("#padOdd").tap()
+    expect(page.locator("#padOdd")).to_have_attribute("aria-pressed", "true")
+    lane_toggle.tap()
+    expect(crash_step).to_have_attribute("aria-pressed", "true")
+    lane_toggle.tap()
+    page.locator("#padOdd").tap()
+    expect(page.locator("#padOdd")).to_have_attribute("aria-pressed", "false")
+    lane_toggle.tap()
+    expect(crash_step).to_have_attribute("aria-pressed", "false")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    assert not errors, errors
+    print("PASS all 176 audition gains, kit changes, and touch pad actions")
+    page.close()
+
+    # The two videos, instrument previews and drum sequencer share one audio lane.
     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, reduced_motion="reduce")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -197,7 +317,7 @@ with sync_playwright() as pw:
         page.route("**/media/afterburn-session.mp4", serve_range)
     page.goto(f"{url}/")
     expect(page.locator("main > :first-child video")).to_have_attribute("src", "media/afterburn-film.mp4")
-    expect(page.locator("#play + #listen video")).to_have_attribute("src", "media/afterburn-session.mp4")
+    expect(page.locator(".play + #listen video")).to_have_attribute("src", "media/afterburn-session.mp4")
     expect(page.locator("body")).not_to_contain_text("Ember Night")
     assert not media, media
     film = page.locator("#heroVideo")

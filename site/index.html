@@ -17,7 +17,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=faces-1">
+<link rel="stylesheet" href="style.css?v=drum-rack-2">
 <link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
@@ -105,11 +105,11 @@
 </section>
 
 <!-- PLAY -->
-<section id="play" class="play">
+<section class="play">
   <h2>write a beat.</h2>
-  <p class="section-lede">Eleven kits, sixteen pads, and the same drums as the app: nine kits synthesized from scratch and two recorded from real drums. Tap the pads or paint steps, then send the beat through the effects above.</p>
+  <p class="section-lede">Eleven kits, sixteen pads, and the same drums as the app: nine kits synthesized from scratch and two recorded from real drums. Each kit loads with a starting mix. Tap the pads or paint steps, then send the beat through the effects above.</p>
 
-  <div class="device">
+  <div id="play" class="device" tabindex="-1" role="group" aria-label="Drum rack">
     <div class="device-head">
       <span class="device-name">drum rack</span>
       <div class="beat-screen" id="beatScreen" aria-hidden="true" data-pose="a">
@@ -147,17 +147,26 @@
     <div class="device-body">
       <div class="rack-panel">
         <div class="pads" id="pads" aria-label="Drum pads" role="group"></div>
-        <div class="pad-editor">
+        <div class="pad-tools">
+          <button type="button" class="key pad-editor-toggle" id="padEditorToggle" aria-expanded="false" aria-controls="padEditor">pad controls</button>
+          <span id="kitStatus" role="status"></span>
+        </div>
+        <div class="pad-editor" id="padEditor">
           <div class="rack-screen">
             <div class="rack-screen-head"><span id="padName">kick</span><span id="rackPosition">step —</span></div>
             <canvas id="padWave" aria-label="Selected pad waveform" role="img"></canvas>
-            <div class="rack-screen-foot"><span id="kitStatus" role="status"></span><span id="padDuration"></span></div>
+            <div class="rack-screen-foot"><span id="padDuration"></span></div>
           </div>
           <div class="pad-controls" aria-label="Selected pad controls" role="group">
             <label class="knob-label"><span>level</span><output id="padLevelOut">100%</output><input type="range" id="padLevel" aria-label="Pad level" min="0" max="100" value="100"></label>
             <label class="knob-label"><span>pan</span><output id="padPanOut">center</output><input type="range" id="padPan" aria-label="Pad pan" min="-100" max="100" value="0"></label>
             <label class="knob-label"><span>tune</span><output id="padTuneOut">0 st</output><input type="range" id="padTune" aria-label="Pad tune" min="-12" max="12" value="0"></label>
             <label class="knob-label"><span>repeat</span><output id="padRepeatOut">1×</output><input type="range" id="padRepeat" aria-label="Hits per active step" min="1" max="4" value="1" title="Hits per active step for this pad"></label>
+          </div>
+          <div class="pad-actions" role="group" aria-label="Selected pad actions">
+            <button type="button" class="key" id="padOdd" aria-pressed="false">odd steps</button>
+            <button type="button" class="key" id="padEven" aria-pressed="false">even steps</button>
+            <button type="button" class="key" id="padResetLevel">reset level</button>
           </div>
         </div>
       </div>
@@ -167,15 +176,20 @@
           <button type="button" class="key" id="presetBtn">groove</button>
           <button type="button" class="key" id="clearBtn">clear</button>
           <button type="button" class="key" id="undoBtn" disabled>undo</button>
-          <button type="button" class="key" id="fxSend" aria-pressed="false">beat through effects</button>
+          <button type="button" class="key" id="fxSend" aria-pressed="false">send to fx</button>
         </div>
         <div class="seq-guide">
-          <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase</span> · on / off fills every other step<span class="touch-guide"> · swipe for more steps</span></span>
+          <span id="stepCount">16 steps</span>
           <div class="seq-scroll-keys">
-            <button type="button" class="key small" id="seqLanes" aria-pressed="false">all voices</button>
-            <button type="button" class="key small" id="seqFollow" aria-pressed="false" aria-label="Follow the playhead">follow</button>
-            <button type="button" class="key small" id="seqLeft" aria-label="Scroll to earlier steps">←</button>
-            <button type="button" class="key small" id="seqRight" aria-label="Scroll to later steps">→</button>
+            <button type="button" class="key small" id="seqLanes" aria-controls="seq" aria-pressed="false">all voices</button>
+            <label class="seq-resolution" for="seqResolution">grid
+              <select id="seqResolution" aria-label="Step resolution" aria-controls="seq">
+                <option value="8">1/8</option><option value="16" selected>1/16</option><option value="32">1/32</option>
+              </select>
+            </label>
+            <button type="button" class="key small" id="seqFollow" hidden aria-pressed="false" aria-label="Follow the playhead">follow</button>
+            <button type="button" class="key small" id="seqLeft" hidden aria-label="Scroll to earlier steps">←</button>
+            <button type="button" class="key small" id="seqRight" hidden aria-label="Scroll to later steps">→</button>
           </div>
         </div>
         <div class="seq-scroll" id="seqScroll" tabindex="0" role="region" aria-label="Scrollable drum timeline">
@@ -183,9 +197,9 @@
         </div>
       </div>
     </div>
-    <p class="device-foot">Play the marked pads with numpad <kbd>1</kbd>–<kbd>9</kbd> or <kbd>Q W E</kbd> <kbd>A S D</kbd> <kbd>Z X C</kbd>. All 16 pads work with a click, tap or keyboard focus.<br>
-      Recorded kits (CC0) · <a href="https://shop.karoryfer.com/pages/free-big-rusty-drums">Big Rusty Drums by Karoryfer Samples</a> · <a href="https://versilian-studios.com/virtuosity-drums/">Virtuosity Drums by Versilian Studios and Karoryfer Samples, played by Austin McMahon</a>.</p>
   </div>
+  <p class="device-foot">Play pads with numpad <kbd>1</kbd>–<kbd>9</kbd> or <kbd>Q W E</kbd> <kbd>A S D</kbd> <kbd>Z X C</kbd>. All 16 pads work with a click, tap or keyboard focus.<br>
+      Recorded kits (CC0) · <a href="https://shop.karoryfer.com/pages/free-big-rusty-drums">Big Rusty Drums by Karoryfer Samples</a> · <a href="https://versilian-studios.com/virtuosity-drums/">Virtuosity Drums by Versilian Studios and Karoryfer Samples, played by Austin McMahon</a>.</p>
 </section>
 
 <!-- LISTEN -->
@@ -358,7 +372,8 @@
   <span>Fonts: Doto, Familjen Grotesk and Red Hat Mono (SIL OFL)</span>
 </footer>
 
-<script src="drums.js?v=faces-1"></script>
+<script src="drum-levels.js?v=drum-rack-2"></script>
+<script src="drums.js?v=drum-rack-2"></script>
 <script src="fx.js?v=faces-1"></script>
 <script src="site.js?v=faces-1"></script>
 </body>
