@@ -312,11 +312,13 @@ impl Studio {
     }
 
     /// The Delete key while a widget has the keyboard, such as the grip of the
-    /// selected device. Only a text field keeps the key for itself.
+    /// selected device. A text field keeps the key for itself. So do the drum
+    /// pads: whoever just played one does not mean the whole rack.
     pub(super) fn delete_device_key(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|memory| memory.focused());
         let typing = |id| egui::text_edit::TextEditState::load(ctx, id).is_some();
         if focused.is_some_and(|id| !typing(id))
+            && !self.drum_ui.grid_has_focus(ctx)
             && matches!(self.edit_focus, EditFocus::Device { .. })
         {
             self.delete_edit_selection(ctx);
@@ -327,7 +329,12 @@ impl Studio {
     /// choice, so remember what was chosen before it.
     pub(super) fn note_hovered_channel(&self, ctx: &egui::Context, track: u64) {
         let chosen = self.selected_channels(ctx);
-        ctx.data_mut(|data| data.insert_temp(hovered_channel_id(), (track, chosen)));
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                hovered_channel_id(),
+                (self.project_generation, track, chosen),
+            )
+        });
     }
 
     /// The channels that Delete would remove, in track order. Never the master.
@@ -336,9 +343,10 @@ impl Studio {
             return Vec::new();
         };
         let several = self.selected_tracks.contains(&selected);
-        let hovered = ctx.data(|data| data.get_temp::<(u64, Vec<u64>)>(hovered_channel_id()));
+        let hovered = ctx.data(|data| data.get_temp::<(u64, u64, Vec<u64>)>(hovered_channel_id()));
         if !several
-            && let Some((track, mut chosen)) = hovered
+            && let Some((generation, track, mut chosen)) = hovered
+            && generation == self.project_generation
             && track == selected
         {
             chosen.retain(|id| self.project.tracks.iter().any(|track| track.id == *id));

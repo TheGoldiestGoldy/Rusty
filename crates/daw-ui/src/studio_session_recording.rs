@@ -380,6 +380,7 @@ impl Studio {
             self.session_uncompiled_clips.insert(id);
         }
         self.session_slot = Some((slot.track, slot.scene));
+        self.show_recorded_clip();
         true
     }
 

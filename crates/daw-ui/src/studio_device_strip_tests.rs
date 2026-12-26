@@ -894,6 +894,21 @@ fn delete_cannot_reach_an_instrument_behind_a_plugin() {
     strip.key(egui::Key::Delete);
     let track = &strip.studio.project.tracks[0];
     assert!(track.instrument.is_some() && track.live_inserts.len() == 1);
+    // Removing the plug-in brings the rack back into view. The same key, held
+    // or pressed again, must not take the rack too.
+    let both = strip.studio.project.clone();
+    strip.studio.edit_focus = EditFocus::Device {
+        owner: 7,
+        device: plugin,
+    };
+    strip.key(egui::Key::Delete);
+    strip.key(egui::Key::Delete);
+    let track = &strip.studio.project.tracks[0];
+    assert!(track.instrument.is_some() && track.live_inserts.is_empty());
+    assert_eq!(orange(&strip.frame(vec![])), [false]);
+    strip.studio.project = both;
+    strip.frame(vec![]);
+    strip.studio.edit_focus = rack;
     // With its box open it is shown, and can go.
     let open = egui::Id::new(("channel_native_fallback", 7_u64));
     strip.ctx.data_mut(|data| data.insert_temp(open, true));
@@ -970,6 +985,62 @@ fn delete_means_the_clicked_channels_after_the_pointer_crossed_another() {
     strip.studio.detail = Detail::Clip;
     strip.studio.select_detail_tab(Detail::Mixer, false);
     assert_eq!(strip.studio.selected_channels(&ctx), [7]);
+
+    // Hover data from an old project must not target matching IDs in a new one.
+    strip.studio.select_hovered_arrangement_track(&ctx, 9);
+    strip.studio.project_generation = strip.studio.project_generation.wrapping_add(1);
+    strip.studio.selected_tracks.clear();
+    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
+}
+
+/// A channel's menu chooses that channel, for Delete as for the other keys.
+#[test]
+fn delete_means_the_channel_whose_menu_was_used_last() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    for id in [8, 9] {
+        let track = Track::new(id, "Other", TrackKind::Audio);
+        strip.studio.project.tracks.push(track);
+    }
+    let ctx = strip.ctx.clone();
+    strip.studio.click_track_header(7, false);
+    strip.studio.select_hovered_arrangement_track(&ctx, 9);
+    strip.studio.apply_track_action(TrackAction::CopyChannel(9));
+    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
+    strip.studio.click_track_header(8, true);
+    strip.studio.apply_track_action(TrackAction::CopyChannel(9));
+    assert_eq!(strip.studio.selected_channels(&ctx), [8, 9], "both stay");
+}
+
+/// After a click on a pad the keyboard plays pads. Delete is no answer to one.
+#[test]
+fn delete_after_playing_a_pad_keeps_the_drum_rack() {
+    let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {
+        track.instrument = Some(BuiltinInstrument::drum_rack(default_drum_rack()));
+    });
+    let frame = boxes(&strip.frame(vec![]))[0];
+    strip.pick(frame);
+    strip.frame(vec![]);
+    let pad = strip
+        .studio
+        .drum_ui
+        .pad_drop_geometry
+        .as_ref()
+        .unwrap()
+        .visible_pad_rects[0];
+    assert!(pad.is_positive(), "the pad is visible");
+    strip.frame(vec![Event::PointerMoved(pad.center())]);
+    strip.click(pad.center());
+    strip.frame(vec![]);
+    assert!(
+        strip.studio.drum_ui.keyboard_focus,
+        "the pads have the keys"
+    );
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project.tracks[0].instrument.is_some());
+    // A click on the box itself means the rack again.
+    strip.pick(frame);
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project.tracks[0].instrument.is_none());
 }
 
 #[test]

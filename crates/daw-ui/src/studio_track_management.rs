@@ -36,6 +36,34 @@ pub(super) enum TrackAction {
     SetColor(u64, Option<daw_core::TimelineColor>),
 }
 
+impl TrackAction {
+    /// The channel whose menu it came from.
+    fn channel(&self) -> Option<u64> {
+        match *self {
+            Self::AddMidi | Self::AddAudio | Self::AddReturn => None,
+            Self::NewGroup(channel) => channel,
+            Self::Print(id, _)
+            | Self::Unfreeze(id)
+            | Self::Flatten(id)
+            | Self::FlattenComp(id)
+            | Self::ToggleTakeLanes(id)
+            | Self::ImportAudioToTrack(id)
+            | Self::AddMidiToGroup(id)
+            | Self::AddAudioToGroup(id)
+            | Self::BeginRename(id)
+            | Self::MoveToGroup(id, _)
+            | Self::Ungroup(id)
+            | Self::AddAutomation(id, _)
+            | Self::AddLastTouchedAutomation(id)
+            | Self::Remove(id)
+            | Self::CopyChannel(id)
+            | Self::DuplicateChannel(id)
+            | Self::PasteChannel(id)
+            | Self::SetColor(id, _) => Some(id),
+        }
+    }
+}
+
 pub(super) struct GroupMenuEntry {
     pub(super) id: u64,
     pub(super) name: String,
@@ -253,8 +281,17 @@ const MIXER_FADER_MIN: f32 = 56.0;
 
 impl Studio {
     pub(super) fn apply_track_action(&mut self, action: TrackAction) {
-        // Using a channel's menu puts the channel in focus for Ctrl+C/V/D.
+        // Using a channel's menu puts the channel in focus for Ctrl+C/V/D and
+        // Delete. Several selected channels stay selected together.
         self.edit_focus = EditFocus::Channel;
+        if let Some(id) = action.channel()
+            && self.project.tracks.iter().any(|track| track.id == id)
+        {
+            self.selected_track = Some(id);
+            if !self.selected_tracks.contains(&id) {
+                self.selected_tracks = vec![id];
+            }
+        }
         match action {
             TrackAction::CopyChannel(id) => self.copy_channel(id),
             TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),

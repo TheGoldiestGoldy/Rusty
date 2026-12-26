@@ -678,7 +678,9 @@ fn session_record_publishes_without_a_live_rebuild_and_rejects_stale_launch() {
     studio.playing = true;
     studio.playback_view = View::Session;
     let slot = destination(None);
+    studio.edit_focus = EditFocus::Channel;
     assert!(studio.insert_session_recording(slot, ClipKind::Midi(MidiClip::default()), PPQ));
+    assert_eq!(studio.edit_focus, EditFocus::Clips, "Delete means the take");
     let id = studio.project.tracks[0].session_slots[&1].id;
     assert!(studio.session_uncompiled_clips.contains(&id));
     assert!(studio.playing);

@@ -9,6 +9,7 @@
 - While you record, devices and channels can't be removed. Before, a channel could be removed during a MIDI recording, and the take was lost.
 - Undo brings a removed plug-in back with the sound it had, also one set in its own window.
 - After a recording, Delete means the new clip.
+- After playing a drum pad, Delete leaves the drum rack alone while the pads have keyboard focus.
 
 ## 26 December 2026 · Piano roll editing
 

@@ -4506,7 +4506,7 @@ impl Studio {
             Detail::Channel | Detail::Mixer => {
                 self.edit_focus = EditFocus::Channel;
                 // Using the panel chooses the channel that it shows.
-                if let Some(id) = self.selected_track
+                if let Some(id) = self.selected_track.filter(|_| !self.master_selected())
                     && !self.selected_tracks.contains(&id)
                 {
                     self.selected_tracks = vec![id];
