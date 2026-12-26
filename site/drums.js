@@ -42,6 +42,8 @@
   const follow = ui("seqFollow");
   const lanes = ui("seqLanes");
   const undoBtn = ui("undoBtn");
+  const large = ui("seqLarge");
+  const editorToggle = ui("padEditorToggle");
   const wave = ui("padWave");
   const paint = wave.getContext("2d");
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -54,7 +56,11 @@
     { id: "padTune", key: "tune", format: (n) => (n > 0 ? "+" : "") + n + " st" },
     { id: "padRepeat", key: "repeat", format: (n) => n + "×" },
   ];
-  const settings = VOICES.map(() => ({ level: 100, pan: 0, tune: 0, repeat: 1 }));
+  const settings = VOICES.map(() => ({ pan: 0, tune: 0, repeat: 1 }));
+  const defaults = Object.fromEntries([...KITS, ...Object.keys(RECORDED_KITS)].map((name) =>
+    [name, VOICES.map((voice) => drumKitLevels[slug(name)][slug(voice)])]));
+  const levels = Object.fromEntries(Object.entries(defaults).map(([name, values]) => [name, values.slice()]));
+  ui("padLevel").max = drumLevelMax;
   let pattern = VOICES.map(() => Array(MAX_STEPS).fill(false));
   let undo = null;
   let grooveIndex = 0;
@@ -99,7 +105,7 @@
     if (!ctx) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
       master = ctx.createGain();
-      master.gain.value = 0.5;
+      master.gain.value = 0.4;
       // Soften the top end and the transient spikes before the limiter:
       // a high shelf and low-pass take the edge off the hats and snares,
       // a gentle compressor glues the kit, the limiter only catches peaks.
@@ -177,7 +183,8 @@
     }
     paint.setTransform(dpr, 0, 0, dpr, 0, 0);
     paint.clearRect(0, 0, width, height);
-    const { level, pan, tune, repeat } = settings[selected];
+    const { pan, tune, repeat } = settings[selected];
+    const level = levels[kit][selected];
     const sample = buffers.get(kit)?.[selected];
     const mid = Math.floor(height * 0.46) + 0.5;
     const left = 8;
@@ -235,10 +242,11 @@
   function labelRow(voice) {
     const name = voiceName(voice);
     rowEls[voice].textContent = name.toLowerCase();
+    rowEls[voice].title = name;
     rowEls[voice].setAttribute("aria-label", `Audition ${name}`);
     stepEls[voice].forEach((button, s) => button.setAttribute("aria-label", `${name} step ${s + 1}`));
     volEls[voice]?.setAttribute("aria-label", `${name} volume`);
-    volEls[voice]?.paintKnob(settings[voice].level);
+    volEls[voice]?.paintKnob(levels[kit][voice]);
     halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-label",
       `${name}: fill half the steps ${offset ? "off" : "on"} the beat`));
   }
@@ -249,14 +257,15 @@
     padEls.forEach((pad, i) => pad.classList.toggle("sel", i === voice));
     rowEls.forEach((row, i) => row.classList.toggle("sel", i === voice));
     for (const { id, key, format } of controls) {
-      ui(id).value = settings[voice][key];
-      ui(id + "Out").textContent = format(settings[voice][key]);
+      const value = key === "level" ? levels[kit][voice] : settings[voice][key];
+      ui(id).value = value;
+      ui(id + "Out").textContent = format(value);
     }
     drawWave();
   }
 
   function setLevel(voice, level) {
-    settings[voice].level = level;
+    levels[kit][voice] = level;
     volEls[voice]?.paintKnob(level);
     if (voice === selected) {
       ui("padLevel").value = level;
@@ -267,8 +276,12 @@
 
   for (const { id, key, format } of controls) {
     ui(id).addEventListener("input", (event) => {
-      if (key === "level") setLevel(selected, Number(event.target.value));
-      settings[selected][key] = Number(event.target.value);
+      const value = Number(event.target.value);
+      if (key === "level") {
+        setLevel(selected, value);
+        return;
+      }
+      settings[selected][key] = value;
       ui(id + "Out").textContent = format(settings[selected][key]);
       drawWave();
     });
@@ -353,7 +366,8 @@
     const name = activeKit;
     const sample = buffers.get(name)?.[voice];
     if (!sample) return;
-    const { level, pan, tune } = settings[voice];
+    const { pan, tune } = settings[voice];
+    const level = levels[name][voice];
     const src = ctx.createBufferSource();
     src.buffer = sample;
     src.playbackRate.value = 2 ** (tune / 12);
@@ -415,6 +429,7 @@
     button.type = "button";
     button.className = "pad";
     button.setAttribute("aria-label", VOICES[voice] + " pad");
+    button.title = VOICES[voice];
     const keys = document.createElement("span");
     keys.className = "pad-key";
     const column = slot % 4;
@@ -457,6 +472,7 @@
     padEls.forEach((pad, voice) => {
       const name = voiceName(voice);
       pad.lastElementChild.textContent = name.toLowerCase();
+      pad.title = name;
       pad.setAttribute("aria-label", name + " pad");
     });
     rowEls.forEach((_, voice) => labelRow(voice));
@@ -520,7 +536,7 @@
   }
 
   // Rusty-style rotary knob: 270 degree sweep, ticks, glowing ember arc.
-  // Mouse wheel (shift = finer), vertical drag, arrow keys, double-click resets.
+  // Mouse wheel (shift = finer), vertical drag, arrow keys, double-click or Delete resets.
   const SVG = "http://www.w3.org/2000/svg";
   function makeKnob(voice) {
     const size = 34;
@@ -539,7 +555,7 @@
     el.tabIndex = 0;
     el.setAttribute("role", "slider");
     el.setAttribute("aria-valuemin", "0");
-    el.setAttribute("aria-valuemax", "100");
+    el.setAttribute("aria-valuemax", String(drumLevelMax));
     const svg = document.createElementNS(SVG, "svg");
     svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
     const part = (tag, attrs) => {
@@ -561,7 +577,7 @@
     const pointer = part("line", { class: "knob-pointer" });
     el.appendChild(svg);
     el.paintKnob = (level) => {
-      const a = start + sweep * level / 100;
+      const a = start + sweep * level / drumLevelMax;
       const d = level > 0 ? arc(start, Math.max(a, start + 0.001)) : "";
       glow.setAttribute("d", d);
       fill.setAttribute("d", d);
@@ -574,18 +590,18 @@
       el.setAttribute("aria-valuenow", String(level));
       el.setAttribute("aria-valuetext", `${level}%`);
       el.setAttribute("aria-label", `${voiceName(voice)} volume`);
-      el.title = `${voiceName(voice)} volume ${level}% · scroll, drag or arrow keys · double-click resets`;
+      el.title = `${voiceName(voice)} volume ${level}% · scroll, drag or arrow keys · double-click or Delete resets`;
     };
-    const set = (level) => setLevel(voice, Math.max(0, Math.min(100, Math.round(level))));
+    const set = (level) => setLevel(voice, Math.max(0, Math.min(drumLevelMax, Math.round(level))));
     el.addEventListener("wheel", (event) => {
       event.preventDefault();
       const direction = event.deltaY < 0 ? 1 : -1;
-      set(settings[voice].level + direction * (event.shiftKey ? 1 : 2));
+      set(levels[kit][voice] + direction * (event.shiftKey ? 1 : 2));
     }, { passive: false });
     let drag = null;
     el.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
-      drag = { y: event.clientY, level: settings[voice].level };
+      drag = { y: event.clientY, level: levels[kit][voice] };
       el.setPointerCapture(event.pointerId);
       el.focus({ preventScroll: true });
       event.preventDefault();
@@ -596,20 +612,38 @@
     const end = () => { drag = null; };
     el.addEventListener("pointerup", end);
     el.addEventListener("pointercancel", end);
-    el.addEventListener("dblclick", () => set(100));
+    el.addEventListener("dblclick", () => set(defaults[kit][voice]));
     el.addEventListener("keydown", (event) => {
       const step = event.shiftKey ? 1 : 5;
       const keys = { ArrowUp: step, ArrowRight: step, ArrowDown: -step, ArrowLeft: -step, PageUp: 10, PageDown: -10 };
-      if (event.key in keys) set(settings[voice].level + keys[event.key]);
+      if (event.key in keys) set(levels[kit][voice] + keys[event.key]);
       else if (event.key === "Home") set(0);
-      else if (event.key === "End") set(100);
+      else if (event.key === "End") set(drumLevelMax);
+      else if (event.key === "Delete") set(defaults[kit][voice]);
       else return;
       event.preventDefault();
       event.stopPropagation();
     });
-    el.paintKnob(settings[voice].level);
+    el.paintKnob(levels[kit][voice]);
     return el;
   }
+
+  function updateScrollControls() {
+    const scrollable = scroller.scrollWidth > scroller.clientWidth + 1;
+    for (const id of ["seqFollow", "seqLeft", "seqRight"]) ui(id).hidden = !scrollable;
+  }
+
+  large.addEventListener("click", () => {
+    const next = large.getAttribute("aria-pressed") !== "true";
+    large.setAttribute("aria-pressed", String(next));
+    seq.classList.toggle("large", next);
+    updateScrollControls();
+  });
+  editorToggle.addEventListener("click", () => {
+    const next = editorToggle.getAttribute("aria-expanded") !== "true";
+    editorToggle.setAttribute("aria-expanded", String(next));
+  });
+  new ResizeObserver(updateScrollControls).observe(scroller);
 
   function buildGrid() {
     const [beats, denominator] = meter.value.split("/").map(Number);
@@ -628,7 +662,7 @@
     stepEls = [];
     const corner = document.createElement("span");
     corner.className = "seq-corner";
-    corner.textContent = "voice / step";
+    corner.textContent = "step";
     seq.appendChild(corner);
     for (let s = 0; s < steps; s++) {
       const count = document.createElement("span");
@@ -692,6 +726,7 @@
       labelRow(voice);
     });
     renderPattern();
+    updateScrollControls();
   }
 
   seq.addEventListener("pointerdown", (event) => {
@@ -811,7 +846,8 @@
     if (!gesture && follow.getAttribute("aria-pressed") === "true") {
       const rect = countEls[index].getBoundingClientRect();
       const bounds = scroller.getBoundingClientRect();
-      const labelWidth = seq.firstElementChild.getBoundingClientRect().width + 4;
+      const labelWidth = seq.firstElementChild.getBoundingClientRect().width
+        + parseFloat(getComputedStyle(seq).columnGap);
       if (rect.left < bounds.left + labelWidth || rect.right > bounds.right) {
         scroller.scrollLeft += rect.left - bounds.left - labelWidth;
       }

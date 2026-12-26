@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 26 December 2026 · The browser drum rack
+
+- See the default 16-step drum rack in one view on phones and desktops, with a larger-step option for editing.
+- All eleven browser kits start with pad volumes matched to their samples. Change a pad's level, switch kits and come back to your edit.
+
 ## 26 December 2026 · Afterburn and the illustrated manuals
 
 - At 38 seconds in the Afterburn film, hear the mix follow the Utility pan knob, then dip and recover as the compressor threshold moves.
