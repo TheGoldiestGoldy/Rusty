@@ -10,7 +10,7 @@ The exact-source offline audition matrix tested 290 recorded patches. All 45 tar
 
 ## 3. Verification
 
-The normal factory assignment regression failed on the preceding default-gain code, which returned 0.7 instead of 0.072 for the largest measured overshoot. Its controls cover an unrelated pack with the same filename and an unlisted instrument. The measured table matches all 45 accepted catalogue identities. Source layout, formatting and license checks passed. The focused check passed after the change. Final repository gates are tracked with the candidate.
+The normal factory assignment regression failed on the preceding default-gain code, which returned 0.7 instead of 0.072 for the largest measured overshoot. Its controls cover an unrelated pack with the same filename and an unlisted instrument. The measured table matches all 45 candidate catalogue identities. This evidence does not confer catalogue admission. Source layout, formatting and license checks passed. The focused check passed after the change. Final repository gates are tracked with the candidate.
 
 ## 4. Limits
 
