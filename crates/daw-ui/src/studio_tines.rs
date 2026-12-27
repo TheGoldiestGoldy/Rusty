@@ -374,17 +374,6 @@ fn hit(keys: &Keybed, pos: Pos2) -> Option<(u8, u8)> {
     Some((key, (20. + 107. * depth).round() as u8))
 }
 
-// The channel strip and the floating editor can both show the same instrument.
-// Only the view holding the pointer may keep the shared audition voice alive.
-fn pointer_id() -> egui::Id {
-    egui::Id::new("tines-held-pass")
-}
-pub(super) fn held(ctx: &egui::Context, previous: bool) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<u64>(pointer_id()))
-        .is_some_and(|seen| seen == pass || (previous && seen + 1 == pass))
-}
-
 impl Studio {
     fn tines_keyboard(&mut self, ui: &mut egui::Ui) {
         let base = (60 + 12 * i32::from(self.keyboard_octave)).clamp(24, 84) as u8;
@@ -401,8 +390,7 @@ impl Studio {
         let target = response
             .interact_pointer_pos()
             .filter(|_| {
-                response.is_pointer_button_down_on()
-                    && ui.input(|i| i.focused && i.pointer.primary_down())
+                response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())
             })
             .and_then(|pos| hit(&keys, pos));
         response.help(
@@ -410,15 +398,7 @@ impl Studio {
             "Press or drag across the keys. Strike closer to the front for a harder sound.",
         );
         if let Some((key, velocity)) = target {
-            let note = base + key;
-            let pass = ui.ctx().cumulative_pass_nr();
-            ui.ctx().data_mut(|d| d.insert_temp(pointer_id(), pass));
-            if self.keyboard_mouse_note.map(|(_, held)| held) != Some(note) {
-                if let Some(old) = self.keyboard_mouse_note.take() {
-                    self.stop_audition_note(old);
-                }
-                self.keyboard_mouse_note = self.start_audition_note_velocity(note, velocity);
-            }
+            self.hold_audition_key(ui.ctx(), base + key, velocity);
         }
         let p = ui.painter_at(area);
         for (key, rect, black) in keys {
@@ -445,15 +425,6 @@ impl Studio {
                     eg_mono(10.),
                     EG_CARBON,
                 );
-            }
-        }
-    }
-
-    pub(super) fn finish_tines_pointer(&mut self, ctx: &egui::Context) {
-        if held(ctx, true) && !held(ctx, false) {
-            ctx.data_mut(|d| d.remove::<u64>(pointer_id()));
-            if let Some(old) = self.keyboard_mouse_note.take() {
-                self.stop_audition_note(old);
             }
         }
     }

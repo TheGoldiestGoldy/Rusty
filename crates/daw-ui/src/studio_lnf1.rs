@@ -232,7 +232,7 @@ impl Studio {
         }
     }
 
-    pub(super) fn draw_lnf1_keyboard(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn draw_lnf1_keyboard(&mut self, ui: &mut egui::Ui) {
         let whites: [u8; 14] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23];
         let base = 60 + i32::from(self.keyboard_octave) * 12;
         ui.label(
@@ -306,15 +306,9 @@ impl Studio {
                 egui::StrokeKind::Inside,
             );
         }
-        let changed = !studio_tines::held(ui.ctx(), false)
-            && self.keyboard_mouse_note.map(|(_, note)| note) != target;
-        if changed {
-            if let Some(previous) = self.keyboard_mouse_note.take() {
-                self.stop_audition_note(previous);
-            }
-            self.keyboard_mouse_note = target.and_then(|note| self.start_audition_note(note));
+        if let Some(note) = target {
+            self.hold_audition_key(ui.ctx(), note, 100);
         }
-        changed
     }
 }
 
