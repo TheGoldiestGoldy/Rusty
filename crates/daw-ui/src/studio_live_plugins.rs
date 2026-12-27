@@ -695,21 +695,26 @@ impl From<String> for PluginActivationFailure {
     }
 }
 
-fn signal_exit_during_activation(child: &mut std::process::Child) -> Option<String> {
-    use std::os::unix::process::ExitStatusExt;
-    // An EOF can arrive a moment before the exit is observable by waitpid.
-    let deadline = Instant::now() + Duration::from_millis(10);
+/// How a worker that stopped answering ended, or `None` when it still runs.
+/// An EOF can arrive a moment before the exit is observable by waitpid.
+fn exit_status_soon(
+    child: &mut std::process::Child,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + Duration::from_millis(50);
     loop {
-        match child.try_wait().ok()? {
-            Some(status) => {
-                return status
-                    .signal()
-                    .map(|_| format!("worker exited during activation ({status})"));
-            }
-            None if Instant::now() >= deadline => return None,
-            None => std::thread::sleep(Duration::from_millis(1)),
+        match child.try_wait()? {
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            status => return Ok(status),
         }
     }
+}
+
+fn signal_exit_during_activation(child: &mut std::process::Child) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    let status = exit_status_soon(child).ok()??;
+    status
+        .signal()
+        .map(|_| format!("worker exited during activation ({status})"))
 }
 
 pub(super) fn prepare_live_plugin_with_transport(
@@ -800,6 +805,11 @@ pub(super) fn prepare_live_plugin_with_transport(
             let mut command = Command::new(host);
             limit_plugin_worker(&mut command, limited);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
+            if offline {
+                command.env_remove(daw_engine::live_plugin::LIVE_WORKER_ENV);
+            } else {
+                command.env(daw_engine::live_plugin::LIVE_WORKER_ENV, "1");
+            }
             if is_lv2 {
                 command
                     .arg(if instrument {
@@ -940,11 +950,20 @@ pub(super) fn prepare_live_plugin_with_transport(
             let mut last_exchange = std::time::Instant::now();
             let mut command_bytes = Vec::new();
             let mut pending_state = None;
+            // Playback waits for the bridge and the worker's audio thread alike,
+            // so a busy computer must not hold up either. A CLAP or VST3 worker
+            // asks for its own audio thread. An LV2 worker plays on its main
+            // thread and cannot tell playback from an export, so Rusty asks.
+            if !offline {
+                use daw_engine::realtime::{
+                    DEFAULT_RT_PRIORITY, current_kernel_tid, request_realtime_for_tid,
+                };
+                let _ = request_realtime_for_tid(current_kernel_tid(), DEFAULT_RT_PRIORITY);
+                if is_lv2 {
+                    let _ = request_realtime_for_tid(child.id() as i32, DEFAULT_RT_PRIORITY);
+                }
+            }
             if let Some(mut shm) = shm {
-                let _ = daw_engine::realtime::request_realtime_for_tid(
-                    daw_engine::realtime::current_kernel_tid(),
-                    daw_engine::realtime::DEFAULT_RT_PRIORITY,
-                );
                 while !worker.stopped() {
                     // Editor commands must reach the worker even with a full audio queue.
                     let block = if control.editor_command_pending() { None } else { worker.recv() };
@@ -1219,7 +1238,7 @@ pub(super) fn prepare_live_plugin_with_transport(
             // A normal graph retirement stops the worker explicitly. Report
             // unexpected process death or bridge termination to the UI only.
             if !worker.stopped() {
-                let reason = match child.try_wait() {
+                let reason = match exit_status_soon(&mut child) {
                     Ok(Some(status)) => format!("worker exited ({status})"),
                     Ok(None) => "worker stopped responding to the audio bridge".into(),
                     Err(error) => format!("could not read the worker exit status: {error}"),
@@ -1355,6 +1374,10 @@ pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Resul
 #[cfg(test)]
 #[path = "studio_live_clap_tests.rs"]
 pub(super) mod live_clap_tests;
+
+#[cfg(test)]
+#[path = "studio_plugin_lifecycle_tests.rs"]
+mod plugin_lifecycle_tests;
 
 /// Safe device-free end-to-end performance probe of the actual isolated live
 /// CLAP/VST3 worker + bounded graph bridge. This does NOT produce speaker sound.

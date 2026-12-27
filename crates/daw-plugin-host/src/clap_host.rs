@@ -47,7 +47,7 @@ struct GuiRequests {
     hints_changed: bool,
     show: bool,
     hide: bool,
-    /// `closed(was_destroyed)` from a floating window.
+    /// `closed(was_destroyed)`: the user or a lost display closed the GUI.
     closed: Option<bool>,
 }
 
@@ -130,7 +130,9 @@ impl HostGuiImpl for HostShared {
     }
 
     fn closed(&self, was_destroyed: bool) {
-        self.0.gui(|gui| gui.closed = Some(was_destroyed));
+        // A GUI that was destroyed stays so, whatever another thread adds.
+        self.0
+            .gui(|gui| gui.closed = Some(was_destroyed || gui.closed == Some(true)));
     }
 }
 
@@ -526,6 +528,8 @@ impl MainLoop {
         let Some(gui) = self.gui else {
             return self.fail(EditorFailure::NoEditor);
         };
+        // What still waits was asked of an earlier GUI.
+        self.take_gui_requests();
 
         let handle = plugin.plugin_handle();
         let embedded = GuiConfiguration {
@@ -589,23 +593,41 @@ impl MainLoop {
         }
     }
 
+    fn take_gui_requests(&self) -> GuiRequests {
+        self.state
+            .gui
+            .lock()
+            .map(|mut gui| std::mem::take(&mut *gui))
+            .unwrap_or_default()
+    }
+
     /// Destroy the GUI (then its window). `tell` reports the close.
     fn close_editor(&mut self, plugin: &mut PluginInstance<RustyHost>, tell: bool) {
-        let Some(editor) = self.editor.take() else {
-            if tell {
-                self.notice(notice::EDITOR_CLOSED, 0);
+        // The plug-in may have lost its GUI a moment before this.
+        let was_destroyed = self.take_gui_requests().closed == Some(true);
+        self.destroy_editor(plugin, tell, was_destroyed);
+    }
+
+    /// `was_destroyed`: the plug-in said that its GUI is gone. It then waits
+    /// for `destroy` as the answer, and CLAP allows no other GUI call.
+    fn destroy_editor(
+        &mut self,
+        plugin: &mut PluginInstance<RustyHost>,
+        tell: bool,
+        was_destroyed: bool,
+    ) {
+        if let Some(editor) = self.editor.take() {
+            if let Some(gui) = self.gui {
+                let handle = plugin.plugin_handle();
+                if !was_destroyed {
+                    let _ = gui.hide(&handle);
+                }
+                gui.destroy(&handle);
             }
-            return;
-        };
-        if let Some(gui) = self.gui {
-            let handle = plugin.plugin_handle();
-            let _ = gui.hide(&handle);
-            gui.destroy(&handle);
-        }
-        // The window goes only after the plug-in let go of it.
-        drop(editor);
-        if let Ok(mut gui) = self.state.gui.lock() {
-            *gui = GuiRequests::default();
+            // The window goes only after the plug-in let go of it.
+            drop(editor);
+            // Whatever it asked for while closing no longer applies.
+            self.take_gui_requests();
         }
         if tell {
             self.notice(notice::EDITOR_CLOSED, 0);
@@ -613,19 +635,13 @@ impl MainLoop {
     }
 
     fn handle_gui_requests(&mut self, plugin: &mut PluginInstance<RustyHost>) {
-        let requests = match self.state.gui.lock() {
-            Ok(mut gui) => std::mem::take(&mut *gui),
-            Err(_) => return,
-        };
+        let requests = self.take_gui_requests();
         let Some(gui) = self.gui else { return };
+        if self.editor.is_none() {
+            return;
+        }
         if let Some(was_destroyed) = requests.closed {
-            if was_destroyed {
-                // The plug-in already freed its GUI; only forget it.
-                self.editor = None;
-                self.notice(notice::EDITOR_CLOSED, 0);
-            } else {
-                self.close_editor(plugin, true);
-            }
+            self.destroy_editor(plugin, true, was_destroyed);
             return;
         }
         if requests.hide {
