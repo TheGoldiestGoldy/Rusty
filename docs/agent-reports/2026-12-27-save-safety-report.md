@@ -53,7 +53,7 @@ A debug build in a private X server with its own home folder, software rendering
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,664 passed, 0 failed |
+| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,672 passed, 0 failed, on the merge with `main` at `b3bee19` |
 | Clippy 1.97.0 | `-p daw-core -p daw-ui --all-targets -- -D warnings` | Passed |
 | Format, source layout, licences, script tests | The commands in `AGENTS.md` | Passed |
 | Engine, release and PipeWire tests | No engine source changed | Not run locally, hosted checks cover them |
@@ -95,7 +95,7 @@ The full record is in the launch plan's `reference/2026-12-27-test-profile-incid
 
 ## 6. Git state and deliverables
 
-- Branch `claude/save-safety`, from `dee9c93`.
+- Branch `claude/save-safety`, merged with `main` at `b3bee19`. The third review approved the code at `8573858`. After it only one test and this report changed.
 - Secret and privacy checks: read the diff and the screenshot. Neither has private paths or names.
 
 ## 7. Next-agent handoff

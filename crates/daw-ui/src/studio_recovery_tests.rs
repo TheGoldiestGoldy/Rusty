@@ -351,6 +351,8 @@ fn a_second_crash_right_after_a_recovery_still_offers_the_song() {
         let bytes = fs::read(&songs[0].path).unwrap();
         let song = daw_core::load_project_bytes(&bytes).unwrap().project;
         assert_eq!(song.name, "Precious");
+        // The autosave of the second window may still be on its way.
+        finish_autosave(&mut second);
         fs::remove_dir_all(dir).unwrap();
     }
 }
