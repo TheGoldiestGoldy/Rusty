@@ -32,6 +32,20 @@ fn ladder_panel_visits_every_page_and_preserves_a_high_index_edit() {
             })
             .collect();
         assert!(labels.contains(&"ladder"), "{labels:?}");
+        if page == 4 {
+            // Walnut bass uses a triangle at -2 octaves. Half a cycle looks
+            // like a sawtooth instead of showing the return slope.
+            let points = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(path) if path.points.len() == 385 => Some(&path.points),
+                    _ => None,
+                })
+                .expect("oscillator preview");
+            assert!(points.windows(2).any(|p| p[0].y < p[1].y));
+            assert!(points.windows(2).any(|p| p[0].y > p[1].y));
+        }
         assert_eq!(studio.native_panels[&id].page, page);
     }
     let bytes = daw_core::project_to_json(&studio.project, false).unwrap();

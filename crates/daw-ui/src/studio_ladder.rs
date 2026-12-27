@@ -309,7 +309,8 @@ fn stage(p: &egui::Painter, r: Rect, page: usize, v: &[f32], live: (usize, u32))
         let cycles = if page == 8 {
             1. + 12. * v[33]
         } else {
-            (choice(v[ids[1]], 4) as f32 - 1.
+            // Always show a full waveform, even at the lowest tuning.
+            1. + (choice(v[ids[1]], 4) as f32 - 1.
                 + (choice(v[ids[2]], 24) as f32 - 12.) / 12.
                 + (v[ids[3]] - 0.5) / 12.)
                 .exp2()
