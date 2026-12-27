@@ -91,9 +91,71 @@ struct RackUnit {
     params: Option<Arc<EffectParams>>,
     seen: u32,
     unit: EffectUnit,
+    offline_reduction: Option<Box<ReductionTrace>>,
     analysis_tap: Option<AnalysisTap>,
     analysis_reader: Option<AnalysisReader>,
     curves: Vec<(daw_core::params::DeviceParamInfo, AutomationSpan)>,
+}
+
+/// Only allocated on a disposable offline master, never by the render path.
+/// The last render block is enough, including a partial block after preroll.
+#[derive(Debug)]
+pub(crate) struct ReductionTrace {
+    values: [f32; crate::offline::OFFLINE_BLOCK],
+    next: usize,
+}
+
+impl Default for ReductionTrace {
+    fn default() -> Self {
+        Self {
+            values: [f32::NAN; crate::offline::OFFLINE_BLOCK],
+            next: 0,
+        }
+    }
+}
+
+impl ReductionTrace {
+    pub(crate) fn push(&mut self, value: f32) {
+        self.values[self.next] = value;
+        self.next = (self.next + 1) % self.values.len();
+    }
+
+    pub(crate) fn count_tail(
+        &self,
+        frames: usize,
+        run: &mut u64,
+        longest: &mut u64,
+    ) -> Result<(), String> {
+        let n = self.values.len();
+        if frames > n {
+            return Err("candidate block exceeds measurement capacity".into());
+        }
+        let start = (self.next + n - frames) % n;
+        for offset in 0..frames {
+            let db = self.values[(start + offset) % n];
+            if !db.is_finite() {
+                return Err("candidate gain reduction could not be measured".into());
+            }
+            if db > daw_core::mastering_assist::VERIFY_MAX_REDUCTION_DB {
+                *run = run.saturating_add(1);
+                *longest = (*longest).max(*run);
+            } else {
+                *run = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EffectUnit {
+    fn reduction_db(&self) -> f32 {
+        match self {
+            Self::Compressor(comp) => comp.reduction_db,
+            Self::Limiter(limiter) => limiter.reduction_db(),
+            Self::Dynamics(dynamics) => dynamics.current_reduction_db(),
+            _ => 0.0,
+        }
+    }
 }
 
 impl RackUnit {
@@ -251,6 +313,7 @@ impl EffectRack {
                     params: Some(params),
                     seen,
                     unit,
+                    offline_reduction: None,
                     analysis_tap,
                     analysis_reader,
                     curves: Vec::with_capacity(daw_core::params::effect_params(spec.kind).len()),
@@ -313,6 +376,7 @@ impl EffectRack {
             params: None,
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
+            offline_reduction: None,
             analysis_tap: None,
             analysis_reader: None,
             curves: Vec::new(),
@@ -460,6 +524,9 @@ impl EffectRack {
                 }
                 other => other.process(frame, position, modulation_timeline),
             };
+            if let Some(trace) = &mut unit.offline_reduction {
+                trace.push(unit.unit.reduction_db());
+            }
             if let Some(tap) = &mut unit.analysis_tap {
                 tap.capture(rendered);
             }
@@ -670,6 +737,31 @@ impl EffectRack {
                 tap.discontinuity();
             }
         }
+    }
+
+    pub(crate) fn trace_reduction(&mut self, uid: u64) {
+        if let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == uid) {
+            unit.offline_reduction = Some(Box::default());
+        }
+    }
+
+    pub(crate) fn reduction_trace(&self, uid: u64) -> Option<&ReductionTrace> {
+        self.units
+            .iter()
+            .find(|unit| unit.uid == uid)?
+            .offline_reduction
+            .as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_reduction_db(&self, uid: u64) -> Option<f32> {
+        Some(
+            self.units
+                .iter()
+                .find(|unit| unit.uid == uid)?
+                .unit
+                .reduction_db(),
+        )
     }
 
     /// Deepest compressor or limiter gain reduction (positive dB) since the

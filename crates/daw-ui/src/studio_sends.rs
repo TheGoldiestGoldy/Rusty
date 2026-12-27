@@ -568,7 +568,11 @@ impl Studio {
             self.automation_knob_change(MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume, volume);
         }
         ui.add_space(6.0);
-        self.mastering_master_tools(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("master-tools")
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| self.mastering_master_tools(ui));
     }
 }
 

@@ -23,6 +23,7 @@ pub mod live_plugin;
 pub mod live_shm;
 pub mod lnf1;
 pub mod loudness;
+pub mod mastering_analysis;
 pub mod media;
 pub mod midi_capture;
 pub mod midi_clock;

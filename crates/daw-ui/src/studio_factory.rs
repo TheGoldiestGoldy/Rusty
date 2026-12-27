@@ -1100,6 +1100,18 @@ fn fill_preview_block(
     true
 }
 
+pub(super) struct GuidedOutput {
+    pub(super) rate: u32,
+    opened: Option<OpenedOutput>,
+}
+
+struct OpenedOutput {
+    stream: Option<cpal::Stream>,
+    shared: Arc<PreviewShared>,
+    error: Arc<std::sync::atomic::AtomicU64>,
+    generation: u64,
+}
+
 pub(super) struct SamplePreviewer {
     pub(super) stream: Option<cpal::Stream>,
     pub(super) rate: u32,
@@ -1109,6 +1121,7 @@ pub(super) struct SamplePreviewer {
     pub(super) peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
     pub(super) track: Option<PreviewTrack>,
     pub(super) looping: bool,
+    guided_playback: bool,
     /// Stream error generation (0 means no pending failure; generation+1
     /// identifies the failed stream). A stale callback from an earlier stream
     /// cannot fail a newer audition.
@@ -1136,6 +1149,9 @@ pub(super) struct SamplePreviewer {
     /// pad-load requests remember this generation so a stale decode cannot
     /// land in a replacement project with reused track or pad IDs.
     pub(super) clear_generation: u64,
+    /// Bumped only by new library requests, so they invalidate a guided
+    /// comparison even when they reuse its output stream.
+    library_generation: u64,
     /// Tests exercise the real decode worker without opening a sound device.
     #[cfg(test)]
     pub(super) test_stream_ready: bool,
@@ -1157,6 +1173,7 @@ impl Default for SamplePreviewer {
             peaks: None,
             track: None,
             looping: false,
+            guided_playback: false,
             stream_error: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stream_generation: 0,
             error: None,
@@ -1168,6 +1185,7 @@ impl Default for SamplePreviewer {
             raw_fallback: None,
             raw_worker: None,
             clear_generation: 0,
+            library_generation: 0,
             #[cfg(test)]
             test_stream_ready: false,
             #[cfg(test)]
@@ -1241,6 +1259,106 @@ impl SamplePreviewer {
         Ok(())
     }
 
+    pub(super) fn output_generation(&self) -> (u64, u64, u64) {
+        (
+            self.clear_generation,
+            self.stream_generation,
+            self.library_generation,
+        )
+    }
+
+    /// Snapshot only the open rate or an instruction to open a private
+    /// stream on the comparison worker. No driver calls on the UI thread.
+    pub(super) fn guided_output_worker(
+        &self,
+    ) -> impl FnOnce() -> Result<GuidedOutput, String> + Send + use<> {
+        let rate = self.stream.as_ref().map(|_| self.rate);
+        let generation = self.stream_generation;
+        #[cfg(test)]
+        let test_stream_ready = self.test_stream_ready;
+        move || {
+            if let Some(rate) = rate {
+                return Ok(GuidedOutput { rate, opened: None });
+            }
+            let mut worker = Self::default();
+            worker.stream_generation = generation;
+            #[cfg(test)]
+            {
+                worker.test_stream_ready = test_stream_ready;
+            }
+            worker.ensure_stream()?;
+            Ok(GuidedOutput {
+                rate: worker.rate,
+                opened: Some(OpenedOutput {
+                    stream: worker.stream.take(),
+                    shared: Arc::clone(&worker.shared),
+                    error: Arc::clone(&worker.stream_error),
+                    generation: worker.stream_generation,
+                }),
+            })
+        }
+    }
+
+    /// The caller checks the output generation before receiving a stream,
+    /// so a competing library request always wins.
+    pub(super) fn adopt_guided_output(&mut self, output: GuidedOutput) {
+        if let Some(opened) = output.opened {
+            debug_assert!(self.stream.is_none());
+            let volume = self.shared.volume_bits.load(Ordering::Relaxed);
+            opened.shared.volume_bits.store(volume, Ordering::Relaxed);
+            opened.shared.looping.store(self.looping, Ordering::Relaxed);
+            self.shared = opened.shared;
+            self.stream = opened.stream;
+            self.stream_generation = opened.generation;
+            self.stream_error = opened.error;
+            self.rate = output.rate;
+        }
+    }
+
+    pub(super) fn play_guided_frames(
+        &mut self,
+        frames: Arc<[StereoFrame]>,
+        output_rate: u32,
+    ) -> Result<(), String> {
+        if output_rate != self.rate || frames.is_empty() {
+            return Err("audition output changed; prepare the comparison again".into());
+        }
+        #[cfg(not(test))]
+        if self.stream.is_none() {
+            return Err("audition output is unavailable".into());
+        }
+        let generation = self.stream_generation;
+        self.forget_item();
+        // Forgetting the old item can retire a failed stream.
+        if self.stream_generation != generation
+            || self.stream_error.load(Ordering::Acquire) == self.stream_generation.wrapping_add(1)
+        {
+            return Err("audition output was lost; prepare the comparison again".into());
+        }
+        // The excerpt plays once. `looping` keeps the user's choice for `stop`.
+        self.shared.looping.store(false, Ordering::Relaxed);
+        let old = std::mem::replace(
+            &mut *self.shared.playback.lock().unwrap(),
+            PreviewPlayback {
+                frames: Some(frames),
+                position: 0,
+                playing: true,
+            },
+        );
+        drop(old);
+        self.guided_playback = true;
+        self.error = None;
+        Ok(())
+    }
+
+    /// The guided owner can stop its own playback without stopping a newer
+    /// library audition that has already taken the output stream.
+    pub(super) fn stop_guided_frames(&mut self) {
+        if self.guided_playback {
+            self.forget_item();
+        }
+    }
+
     /// Start a named preview. The previous voice is stopped and its work
     /// cancelled before the new file is submitted to the single worker, so
     /// rapid clicks never layer two items or accumulate detached jobs.
@@ -1255,6 +1373,7 @@ impl SamplePreviewer {
         hint: PreviewSoundHint,
         presentation: Option<PreviewPresentation>,
     ) {
+        self.library_generation = self.library_generation.wrapping_add(1);
         self.stop();
         self.track = Some(PreviewTrack {
             id,
@@ -1332,6 +1451,7 @@ impl SamplePreviewer {
     }
 
     pub(super) fn stop(&mut self) {
+        let guided = std::mem::take(&mut self.guided_playback);
         self.loading = None;
         self.last_completion = None;
         if let Some(token) = self.current_cancel.take() {
@@ -1349,7 +1469,15 @@ impl SamplePreviewer {
         if self.stream_error.swap(0, Ordering::AcqRel) == self.stream_generation.wrapping_add(1) {
             self.drop_stream();
         }
-        self.shared.stop();
+        if guided {
+            // Retire temporary audition audio off the callback, including on
+            // takeover by a library preview or a project replacement.
+            let previous = std::mem::take(&mut *self.shared.playback.lock().unwrap());
+            drop(previous);
+            self.shared.looping.store(self.looping, Ordering::Relaxed);
+        } else {
+            self.shared.stop();
+        }
     }
 
     /// Stop the previous audition and resolve a raw fallback mapping on the
@@ -1362,7 +1490,7 @@ impl SamplePreviewer {
         name: String,
         hint: PreviewSoundHint,
     ) -> Result<(), String> {
-        self.forget_item();
+        self.forget_for_library_request();
         if self.raw_worker.is_none() {
             #[cfg(test)]
             if self.fail_raw_worker_spawn {
@@ -1432,6 +1560,13 @@ impl SamplePreviewer {
         self.clear_generation = self.clear_generation.wrapping_add(1);
     }
 
+    /// Forget the current preview for a new or rejected library request and
+    /// invalidate its guided comparison.
+    fn forget_for_library_request(&mut self) {
+        self.library_generation = self.library_generation.wrapping_add(1);
+        self.forget_item();
+    }
+
     /// Clear the player without marking a project replacement. Used when an
     /// individual preview has no generated file, so pending pad swaps keep
     /// their project generation.
@@ -1462,7 +1597,9 @@ impl SamplePreviewer {
 
     pub(super) fn set_loop(&mut self, looping: bool) {
         self.looping = looping;
-        self.shared.looping.store(looping, Ordering::Relaxed);
+        self.shared
+            .looping
+            .store(looping && !self.guided_playback, Ordering::Relaxed);
     }
 
     fn loop_enabled(&self) -> bool {
@@ -3259,6 +3396,10 @@ impl Studio {
         if previewer.is_active() {
             return;
         }
+        if previewer.guided_playback {
+            self.report_mastering_assist_preview_end();
+            return;
+        }
         let playing = previewer
             .track()
             .and_then(|track| track.presentation.as_ref())
@@ -3713,7 +3854,7 @@ impl Studio {
                 let presentation =
                     raw_fallback_presentation(name, &generated_state, manifest_error.as_deref());
                 let Some(source_pack_root) = fallback_pack_root else {
-                    self.factory.previewer.forget_item();
+                    self.factory.previewer.forget_for_library_request();
                     self.status = format!("{name}: raw preview failed: content pack unavailable");
                     self.factory.previewer.error = Some(self.status.clone());
                     return;
@@ -3728,7 +3869,7 @@ impl Studio {
                     presentation,
                 );
             } else {
-                self.factory.previewer.forget_item();
+                self.factory.previewer.forget_for_library_request();
                 let mut errors = Vec::new();
                 if let Some(error) = &manifest_error {
                     errors.push(format!("preview manifest is unreadable: {error}"));
@@ -3751,7 +3892,7 @@ impl Studio {
             }
             return;
         }
-        self.factory.previewer.forget_item();
+        self.factory.previewer.forget_for_library_request();
         if let Some(path) = missing_generated {
             self.factory.previewer.error = Some(format!(
                 "preview file is missing: {} (the manifest points to a file that is not installed; regenerate or reinstall previews)",
@@ -4298,7 +4439,7 @@ impl Studio {
                     return;
                 };
                 if let Err(reason) = gate {
-                    self.factory.previewer.forget_item();
+                    self.factory.previewer.forget_for_library_request();
                     self.factory.previewer.error = Some(format!(
                         "{name} is not an accepted recorded patch: {reason}"
                     ));

@@ -298,6 +298,7 @@ fn preview_block_stops_at_the_end_and_wraps_only_when_looping() {
 fn a_missing_preview_is_reported_without_fake_player_state() {
     let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
     let mut studio = Studio::new(&creation, None);
+    let generation = studio.factory.previewer.output_generation();
     studio.start_factory_preview_with(
         "missing:id",
         "missing sound",
@@ -317,6 +318,7 @@ fn a_missing_preview_is_reported_without_fake_player_state() {
             .contains("no preview generated")
     );
     assert!(studio.status.contains("no preview for missing sound"));
+    assert_ne!(studio.factory.previewer.output_generation().2, generation.2);
 }
 
 fn q18_plain_wav(tag: u16, channels: u16, rate: u32, bits: u16, frames: u32) -> Vec<u8> {
@@ -4152,5 +4154,51 @@ fn the_stop_key_says_that_the_preview_was_stopped() {
     studio.poll_factory(&ctx);
     assert_eq!(studio.status, "preview stopped");
     drop(studio);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adv_q39_guided_playback_rejects_output_lost_during_takeover() {
+    let mut previewer = SamplePreviewer::default();
+    previewer.test_stream_ready = true;
+    previewer.ensure_stream().unwrap();
+    let rate = previewer.rate;
+    previewer
+        .stream_error
+        .store(previewer.stream_generation + 1, Ordering::Release);
+    let pcm: Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.1,
+            right: -0.1
+        };
+        16
+    ]
+    .into();
+    assert!(previewer.play_guided_frames(pcm, rate).is_err());
+    assert!(!previewer.is_playing());
+    assert!(!previewer.guided_playback);
+}
+
+#[test]
+fn adv_q39_raw_library_request_invalidates_comparison_before_opening_a_stream() {
+    let root = q18_temp_dir("q39-raw-handoff");
+    let (library, _, _) = q18_library(&root);
+    let mut previewer = SamplePreviewer::default();
+    let generation = previewer.output_generation();
+    let stream = previewer.stream_generation;
+    let project = previewer.clear_generation;
+    previewer
+        .start_raw_fallback(
+            Arc::new(library),
+            RawFallbackTarget::Instrument { pack: 0, index: 0 },
+            "new-preview".into(),
+            "library".into(),
+            PreviewSoundHint::default(),
+        )
+        .unwrap();
+    assert_eq!(previewer.stream_generation, stream);
+    assert_eq!(previewer.clear_generation, project);
+    assert_ne!(previewer.output_generation(), generation);
+    previewer.stop();
     let _ = fs::remove_dir_all(&root);
 }

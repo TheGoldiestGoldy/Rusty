@@ -127,6 +127,29 @@ impl SoundFontLibrary {
         self.loaded.contains_key(bank)
     }
 
+    /// Capture the exact parsed banks needed by an offline worker. Missing or
+    /// still-loading banks are an error: verification must not omit audio.
+    pub(super) fn snapshot_required(
+        &self,
+        required: &std::collections::BTreeSet<String>,
+    ) -> Result<HashMap<String, SoundFontBank>, String> {
+        required
+            .iter()
+            .map(|name| {
+                self.loaded
+                    .get(name)
+                    .cloned()
+                    .map(|bank| (name.clone(), bank))
+                    .ok_or_else(|| format!("soundfont bank is not loaded: {name}"))
+            })
+            .collect()
+    }
+
+    /// Install captured banks in a disposable offline context.
+    pub(super) fn restore_snapshot(&mut self, banks: HashMap<String, SoundFontBank>) {
+        self.loaded = banks;
+    }
+
     /// The parsed banks beside the message a graph build writes.
     pub(super) fn build_sources(
         &mut self,

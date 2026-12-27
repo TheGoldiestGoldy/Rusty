@@ -15,6 +15,9 @@ pub mod instruments;
 pub mod library_index;
 pub mod lnf1_params;
 pub mod mastering;
+pub mod mastering_assist;
+#[cfg(test)]
+mod mastering_assist_tests;
 pub mod meter;
 pub mod midi_file;
 pub mod midi_map;

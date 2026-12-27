@@ -194,3 +194,33 @@ fn a_boot_search_that_stops_says_how_to_retry() {
     );
     assert!(!studio.soundfont_library.ready());
 }
+
+#[test]
+fn offline_bank_snapshot_shares_exact_loaded_bank_and_refuses_missing() {
+    let mut studio = studio();
+    let bank = load_sound_font(&fixture()).unwrap();
+    studio
+        .soundfont_library
+        .insert_loaded("kept.sf2", bank.clone());
+    let required = ["kept.sf2".to_owned()].into_iter().collect();
+    let snapshot = studio
+        .soundfont_library
+        .snapshot_required(&required)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&snapshot["kept.sf2"], &bank));
+    studio.soundfont_library.clear_loaded();
+    assert!(std::sync::Arc::ptr_eq(&snapshot["kept.sf2"], &bank));
+    assert!(
+        studio
+            .soundfont_library
+            .snapshot_required(&required)
+            .is_err()
+    );
+    assert!(
+        studio
+            .soundfont_library
+            .snapshot_required(&Default::default())
+            .unwrap()
+            .is_empty()
+    );
+}
