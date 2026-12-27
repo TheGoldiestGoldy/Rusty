@@ -1560,6 +1560,19 @@ impl Studio {
             return;
         }
         let Some(receiver) = &audition.receiver else {
+            if COMPARISON_PLAYBACK
+                .iter()
+                .any(|(_, playing)| self.status == *playing)
+                && self
+                    .factory
+                    .previewer
+                    .shared
+                    .playback
+                    .try_lock()
+                    .is_ok_and(|playback| !playback.playing)
+            {
+                self.status = COMPARISON_READY.into();
+            }
             return;
         };
         let result = match receiver.try_recv() {

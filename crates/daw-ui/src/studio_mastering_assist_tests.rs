@@ -3623,7 +3623,45 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
     };
     assert!((integrated(before) - integrated(after)).abs() <= 0.1);
     let rate = audition.output_rate;
-    for pcm in [Arc::clone(before), Arc::clone(after)] {
+    let sides = [Arc::clone(before), Arc::clone(after)];
+    let mut output = vec![0.0; (sides[0].len() + 1) * 2];
+    for (pcm, message, expected) in [
+        (
+            &sides[0],
+            "auditioning before at matched loudness",
+            COMPARISON_READY,
+        ),
+        (
+            &sides[1],
+            "auditioning after at matched loudness",
+            COMPARISON_READY,
+        ),
+        (&sides[1], "edit saved", "edit saved"),
+    ] {
+        studio
+            .factory
+            .previewer
+            .play_guided_frames(Arc::clone(pcm), rate)
+            .unwrap();
+        studio.status = message.into();
+        studio.poll_mastering_assist_audition();
+        assert_eq!(studio.status, message);
+        studio.factory.previewer.shared.render(&mut output, 2);
+        assert!(!studio.factory.previewer.is_playing());
+        studio.poll_mastering_assist_audition();
+        assert_eq!(studio.status, expected);
+        assert!(
+            studio
+                .mastering
+                .assist
+                .audition
+                .as_ref()
+                .unwrap()
+                .frames
+                .is_some()
+        );
+    }
+    for pcm in sides {
         studio
             .factory
             .previewer
