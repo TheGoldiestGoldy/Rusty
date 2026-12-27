@@ -117,8 +117,8 @@ impl Deadline {
     }
 
     fn begin_block(&mut self, frames: usize, sample_rate: u32) {
-        if self.block_ns > 0 {
-            let measured = self.work_ns.saturating_mul(SECOND_NS) / self.block_ns;
+        let work = self.work_ns.saturating_mul(SECOND_NS);
+        if let Some(measured) = work.checked_div(self.block_ns) {
             let faded = self.work_per_second - self.work_per_second / 16;
             self.work_per_second = measured.max(faded);
         }

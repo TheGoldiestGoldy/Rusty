@@ -36,9 +36,9 @@ The benchmark was a throwaway program and is not in the repository.
 | --- | --- | --- |
 | Denormals, flushing off | `tests/denormals.rs` with the flush bits set to 0 | Failed as intended: 176,738 denormal samples in two seconds |
 | Denormals, flushing on | Same test, with 0 and 3 workers | Passed, none |
-| Engine tests | `test-local.py -p daw-engine --features test-gates` | ENGINE_RESULT |
-| Allocation guard | `test-local.py -p daw-engine --release --test rt_no_alloc` | GUARD_RESULT |
-| Clippy 1.97.0 | `-p daw-engine --all-targets -- -D warnings` | CLIPPY_RESULT |
+| Engine tests | `test-local.py -p daw-engine --features test-gates` | 985 passed, 0 failed, in three parts to stay inside the storage limit |
+| Allocation guard | `test-local.py -p daw-engine --release --test rt_no_alloc` | 99 passed, 0 failed |
+| Clippy 1.97.0 | `-p daw-engine --all-targets --locked --features test-gates -- -D warnings` | Passed |
 | Same sound on one core and on several | `tests/parallel_render.rs`, `tests/block_ramps.rs` | Passed, bit for bit |
 | Audio output, laptops, other processors | | Not tested |
 
