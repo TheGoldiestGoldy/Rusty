@@ -681,7 +681,7 @@ impl Editor {
         let resp = ui
             .interact(keys, ui.id().with("audition keys"), Sense::drag())
             .help(
-                "PLAY",
+                "JUNE-6 KEYBOARD",
                 "Press a key or drag across the keyboard to audition the patch.",
             );
         let down = resp.is_pointer_button_down_on() && ui.input(|s| s.focused);
