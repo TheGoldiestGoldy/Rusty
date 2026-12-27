@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod beat_effects;
+mod denormal;
 pub mod dither;
 pub mod driver;
 #[cfg(feature = "native-pipewire")]

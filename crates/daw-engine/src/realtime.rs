@@ -25,6 +25,16 @@ pub enum PriorityStatus {
     Unavailable,
 }
 
+impl PriorityStatus {
+    /// The thread runs with real-time priority.
+    pub fn is_realtime(&self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyRealtime { .. } | Self::GrantedDirect | Self::GrantedRtkit
+        )
+    }
+}
+
 impl fmt::Display for PriorityStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

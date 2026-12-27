@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 27 December 2026 · Silence costs nothing extra
+
+- Tracks that fall silent no longer cost more processor time than tracks that play. Equalisers and meters kept calculating with numbers far too small to hear.
+- Playback uses only as many processor cores as the song needs to stay on time, and calls the others when a passage gets heavier. Small songs run on one core.
+- When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
