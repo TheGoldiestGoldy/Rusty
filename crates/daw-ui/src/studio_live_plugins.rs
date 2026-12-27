@@ -805,6 +805,11 @@ pub(super) fn prepare_live_plugin_with_transport(
             let mut command = Command::new(host);
             limit_plugin_worker(&mut command, limited);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
+            if offline {
+                command.env_remove(daw_engine::live_plugin::LIVE_WORKER_ENV);
+            } else {
+                command.env(daw_engine::live_plugin::LIVE_WORKER_ENV, "1");
+            }
             if is_lv2 {
                 command
                     .arg(if instrument {
@@ -946,10 +951,9 @@ pub(super) fn prepare_live_plugin_with_transport(
             let mut command_bytes = Vec::new();
             let mut pending_state = None;
             // Playback waits for the bridge and the worker's audio thread alike,
-            // so a busy computer must not hold up either. A CLAP worker on
-            // shared memory and a VST3 worker ask for their own audio thread.
-            // An LV2 worker plays on its main thread and cannot tell playback
-            // from an export, so Rusty asks for it.
+            // so a busy computer must not hold up either. A CLAP or VST3 worker
+            // asks for its own audio thread. An LV2 worker plays on its main
+            // thread and cannot tell playback from an export, so Rusty asks.
             if !offline {
                 use daw_engine::realtime::{
                     DEFAULT_RT_PRIORITY, current_kernel_tid, request_realtime_for_tid,
