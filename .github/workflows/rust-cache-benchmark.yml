@@ -1,0 +1,84 @@
+name: Rust cache benchmark
+
+on:
+  push:
+    branches: [codex/ci-cache-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    name: Uncached control 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: &benchmark-steps
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential libasound2-dev libjack-jackd2-dev \
+            libpulse-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \
+            pulseaudio pulseaudio-utils \
+            xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev
+      - name: Install Rust 1.97.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.0
+          components: rustfmt, clippy
+      - name: Restore dependency cache
+        id: rust-cache
+        if: github.job == 'prime' || startsWith(github.job, 'warm')
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per benchmark attempt. Only the priming job can save it.
+          shared-key: rusty-ci-cache-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          save-if: ${{ github.job == 'prime' }}
+          cache-bin: false
+      - name: Verify cache state
+        if: github.job == 'prime' || startsWith(github.job, 'warm')
+        env:
+          EXPECTED: ${{ startsWith(github.job, 'warm') }}
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: |
+          actual=false
+          if [ "$CACHE_HIT" = true ]; then actual=true; fi
+          echo "Expected exact hit: $EXPECTED. Observed: $actual."
+          test "$actual" = "$EXPECTED"
+      - name: Strict Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build workspace test executables
+        env:
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        run: xvfb-run -a -e /dev/stderr cargo test --workspace --locked --no-run
+      - name: Audio thread allocation guard (release build)
+        run: cargo test -p daw-engine --release --locked --test rt_no_alloc
+  control-repeat:
+    name: Uncached control 2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *benchmark-steps
+  prime:
+    name: Cold cache and upload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *benchmark-steps
+  warm:
+    name: Warm cache 1
+    needs: prime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *benchmark-steps
+  warm-repeat:
+    name: Warm cache 2
+    needs: prime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *benchmark-steps
