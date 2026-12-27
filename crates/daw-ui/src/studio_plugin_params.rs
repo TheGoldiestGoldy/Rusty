@@ -441,7 +441,12 @@ impl Studio {
         }
         // Values the plug-in moves itself show up within a frame or two.
         control.request_param_refresh();
-        ui.ctx().request_repaint_after(Duration::from_millis(30));
+        if self.plugin_editors.is_empty() {
+            repaint::poll(ui.ctx(), Duration::from_millis(250));
+        } else {
+            // A control moves in the plug-in's own window.
+            repaint::motion(ui.ctx());
+        }
         let mut gesture = None;
         // The list lives under its own absolute id: an instrument card's id
         // holds its chain position, which must not reach the scroll state.
@@ -487,7 +492,10 @@ impl Studio {
         };
         let now = ctx.input(|input| input.time);
         if !force && now < pending.deadline {
-            ctx.request_repaint_after(Duration::from_secs_f64((pending.deadline - now).max(0.0)));
+            repaint::after(
+                ctx,
+                Duration::from_secs_f64((pending.deadline - now).max(0.0)),
+            );
             return;
         }
         ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
