@@ -1,7 +1,7 @@
 # Rusty agent report · Queue 11, plug-in lifecycle under load · 26 December 2026
 
 > **Status:** Implemented. Listening, sound hardware, a real graphics driver and other plug-in makers are not tested.
-> **Workspace:** branch `claude/q11-lifecycle`, from `origin/main` at `db73786`.
+> **Workspace:** branch `claude/q11-lifecycle`, from `origin/main` at `db73786`; the pipe fallback fixes are merged with `main` at `651561c`.
 > **Agent:** Claude.
 
 ## 1. What I implemented
@@ -66,7 +66,8 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 | New tests on the old code | Self-close, crossed close, X11 error, priority and crash message | Failed as expected |
 | Focused tests, before review | `scripts/test-local.py -p daw-plugin-host -p daw-ui`, filtered to editors and lifecycle | 49 passed (earlier head; superseded by the full run below) |
 | Lifecycle fixture guard | The six lifecycle tests use `with_required_fixture`, which fails when the plug-in worker is missing instead of passing | Added after review |
-| All checks in `AGENTS.md` | `cargo fmt --check`, `clippy -D warnings`, `rt_no_alloc`, `check-source-layout.py`, `check-license-compliance.py`, `unittest discover` (92 tests), full `scripts/test-local.py` | On head `1baa0a9` (same tree as this report's code): all passed, return code 0. test-local: 3423 passed, 0 failed. Three tests failed beside other programs and passed when run alone: `damaged_audio_files_are_refused_or_finite`, `clap_self_close_reports_once_and_keeps_wet_audio_on_the_same_worker`, `editor_opens_and_closes_twenty_times_without_a_late_audio_block`. The runner counts a test only if it fails twice. Its output does not show skips from passing tests, so skipped branches were not ruled out |
+| All checks in `AGENTS.md` | `cargo fmt --check`, `clippy -D warnings`, `rt_no_alloc`, `check-source-layout.py`, `check-license-compliance.py`, `unittest discover`, full `scripts/test-local.py` with `RUSTY_REQUIRE_LV2_TEST=1` | On commit `828a3c4` (the pipe fallback fixes merged with `main` at `651561c`): all passed, return code 0. test-local: 3423 passed, 0 failed, none retried. Its output does not show skips from passing tests |
+| Editor timing under load | `editor_window` tests, 10 runs, 16 busy processes on 7 CPUs | On `828a3c4`: 10 of 10 runs passed all 7 tests |
 | VST3 fixture matrix | `vst3_editor_playback.py`, pipe and shared memory | Passed, 0 late blocks |
 | Touch to arm | A press in the CLAP window and an edit from the VST3 editor each select the parameter, and "+ automation" adds its lane | Passed on both bridges |
 | Largest state | Ten saves of the largest state a project may hold, then one byte more, on both bridges | Same bytes, larger one refused, audio stayed wet |
@@ -99,7 +100,7 @@ Rows marked "earlier" or with no head were run before review, on an earlier comm
 
 ## 6. Git state and deliverables
 
-- Private reviews by Opus 5.5 at high, in separate processes, approved `4a27415`. Draft pull request #399 was opened from it, and its hosted checks passed. The pipe fallback fix came after that and is reviewed separately; the pull request records that verdict and its head.
+- Private reviews by Opus 5.5 at high, in separate processes, approved `4a27415`. It became pull request #399, which the owner merged as `614fd4b`. The pipe fallback fixes came after it and go in a second pull request, reviewed separately; that pull request records the verdict and its head.
 - `CHANGELOG.md`, `docs/AUDIO_ENGINE.md` and `docs/KNOWN_LIMITATIONS.md` are updated.
 - Raw logs and recordings stay on the owner's computer.
 - I read the changes for private paths and secrets.
