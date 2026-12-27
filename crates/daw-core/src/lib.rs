@@ -22,6 +22,7 @@ pub mod meter;
 pub mod midi_file;
 pub mod midi_map;
 pub mod migrate;
+pub mod mix_plan;
 pub mod model;
 pub mod multisampler;
 pub mod native_params;

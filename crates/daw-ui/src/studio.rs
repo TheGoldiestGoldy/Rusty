@@ -581,6 +581,8 @@ use studio_mastering::*;
 #[path = "studio_mastering_assist.rs"]
 mod studio_mastering_assist;
 use studio_mastering_assist::*;
+#[path = "studio_mix_bindings.rs"]
+mod studio_mix_bindings;
 
 #[path = "studio_take_lanes.rs"]
 mod studio_take_lanes;

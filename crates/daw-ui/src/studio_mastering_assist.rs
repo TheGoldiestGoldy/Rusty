@@ -13,8 +13,9 @@ pub(super) enum AssistPhase {
     Stale,
 }
 
-/// Hash of the serialized project bytes plus analysis settings. Equal input
-/// gives an equal fingerprint, so any edit, range or rate change differs.
+/// Hash of the caller's project identity bytes plus analysis settings. The
+/// Studio caller passes the history revision and project generation, so a
+/// project mutation that records no edit does not change the fingerprint.
 fn assist_fingerprint(project_bytes: &[u8], region: Option<(u64, u64)>, sample_rate: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1093,7 +1094,7 @@ fn measure_render(
 }
 
 impl Studio {
-    /// Fingerprint of the current project and analysis input. Any edit,
+    /// Fingerprint of the current project and analysis input. A recorded edit,
     /// project switch, range or rate change produces a different value.
     fn mastering_assist_fingerprint(&self, region: Option<(u64, u64)>, rate: u32) -> u64 {
         // A maintained edit counter instead of serializing the whole project
@@ -1126,6 +1127,8 @@ impl Studio {
             return;
         }
         let region_key = region.then_some((start, frames));
+        // Show history any edit it has not seen yet before binding this scan to it.
+        self.history.sync(&mut self.project);
         let fingerprint = self.mastering_assist_fingerprint(region_key, rate);
         let captured = match self.capture_scan_inputs(rate) {
             Ok(captured) => Arc::new(captured),
@@ -1751,8 +1754,16 @@ impl Studio {
         &mut self,
         chain: &daw_core::mastering_assist::CandidateChain,
     ) -> bool {
+        // A take refuses first, so a refused apply leaves history alone.
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
+            return false;
+        }
         let (region, rate) = self.mastering.assist.input;
-        let now = self.mastering_assist_fingerprint(region, rate);
+        // Count any edit history has not seen yet, as scan start does, before comparing.
+        self.history.sync(&mut self.project);
+        // The scanned key keeps the scan's rate; the current one uses the engine rate.
+        let now = self.mastering_assist_fingerprint(region, self.sample_rate);
         if !self.mastering.assist.can_apply(now) {
             self.mastering.assist.observe(now);
             self.status =
@@ -1778,18 +1789,34 @@ impl Studio {
             self.status = "the mix sources changed. analyse again before applying.".into();
             return false;
         }
-        if let Some(reason) = self.insert_lock_reason() {
-            self.status = reason.into();
+        let key =
+            |content, rate| super::studio_mix_bindings::master_scan_key(content, region, rate).ok();
+        let scanned = self
+            .mastering
+            .assist
+            .result
+            .as_ref()
+            .map(|(scanned, _)| *scanned);
+        let Some(keys) = scanned
+            .and_then(|content| key(content, rate))
+            .zip(key(now, self.sample_rate))
+        else {
+            self.status = ASSIST_STALE.into();
             return false;
-        }
-        let mut candidate = self.project.clone();
-        let applied = match insert_assist_recipe(&mut candidate, chain.recipe, &chain.values) {
-            Ok(applied) => applied,
-            Err(reason) => {
-                self.status = format!("{reason}; nothing was applied and the analysis is kept");
-                return false;
-            }
         };
+        let mut candidate = self.project.clone();
+        let applied =
+            match insert_scanned_recipe(&mut candidate, chain.recipe, &chain.values, Some(keys)) {
+                Ok(applied) => applied,
+                Err(reason) if reason == ASSIST_STALE => {
+                    self.status = reason;
+                    return false;
+                }
+                Err(reason) => {
+                    self.status = format!("{reason}; nothing was applied and the analysis is kept");
+                    return false;
+                }
+            };
         let before = self
             .mastering
             .assist
@@ -1920,10 +1947,23 @@ impl Studio {
     }
 }
 
+const ASSIST_STALE: &str = "analysis is stale; rescan before applying. the project is unchanged";
+
 fn insert_assist_recipe(
     project: &mut Project,
     recipe: MasteringRecipe,
     values: &[f32],
+) -> Result<daw_core::AppliedRecipe, String> {
+    insert_scanned_recipe(project, recipe, values, None)
+}
+
+/// `keys` holds the scanned key, then the current one. A candidate render works
+/// on captured inputs and passes `None`.
+fn insert_scanned_recipe(
+    project: &mut Project,
+    recipe: MasteringRecipe,
+    values: &[f32],
+    keys: Option<(daw_core::mix_plan::ScanKey, daw_core::mix_plan::ScanKey)>,
 ) -> Result<daw_core::AppliedRecipe, String> {
     let controls = recipe.def().controls;
     if values.len() != controls.len()
@@ -1934,9 +1974,28 @@ fn insert_assist_recipe(
     {
         return Err("suggested settings are incomplete or out of range".into());
     }
-    let previous_count = project.master.effects.len();
-    let applied = daw_core::apply_recipe(project, RecipeTarget::Master, recipe, false)?;
-    let modules = &mut project.master.effects[previous_count..];
+    // Work on a copy so a refused setting leaves the caller's project as it was.
+    let mut staged = project.clone();
+    let previous_count = staged.master.effects.len();
+    use daw_core::mix_plan::{self, Edit, Outcome, Plan, Refusal};
+    let edit = Edit::Recipe {
+        target: RecipeTarget::Master,
+        recipe,
+        replace_limiters: false,
+    };
+    let outcome = match keys {
+        None => mix_plan::apply(&mut staged, edit),
+        Some((planned, current)) => {
+            Plan::new(&staged, planned, edit).and_then(|plan| plan.apply(&mut staged, current))
+        }
+    };
+    let applied = match outcome {
+        Ok(Outcome::Recipe(applied)) => applied,
+        Err(Refusal::Planner(reason)) => return Err(reason),
+        Err(Refusal::Stale) => return Err(ASSIST_STALE.into()),
+        Err(_) => return Err("the recipe could not be applied".into()),
+    };
+    let modules = &mut staged.master.effects[previous_count..];
     for (control, value) in values.iter().enumerate() {
         daw_core::apply_recipe_control(modules, recipe, control, *value);
     }
@@ -1948,6 +2007,7 @@ fn insert_assist_recipe(
             return Err("a suggested setting could not be written".into());
         }
     }
+    *project = staged;
     Ok(applied)
 }
 

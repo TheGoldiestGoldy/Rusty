@@ -133,11 +133,15 @@ mod assist_reference_tests {
 }
 
 #[cfg(test)]
+#[path = "studio_mastering_assist_mix_tests.rs"]
+mod mix_contract_tests;
+
+#[cfg(test)]
 mod assist_chain_tests {
     use super::*;
     use daw_core::mastering_assist::{CandidateChain, Measurements, candidate_values};
 
-    fn ready(studio: &mut Studio) {
+    pub(super) fn ready(studio: &mut Studio) {
         let rate = 48_000;
         let fp = studio.mastering_assist_fingerprint(None, rate);
         let (generation, _) = studio.mastering.assist.begin(fp);
@@ -152,7 +156,7 @@ mod assist_chain_tests {
             .record_verification(fp, chain.recipe, &chain.values, &verdict);
     }
 
-    fn audible() -> Measurements {
+    pub(super) fn audible() -> Measurements {
         Measurements {
             integrated_lufs: Some(-14.0),
             analysed_frames: 48_000,
@@ -161,7 +165,7 @@ mod assist_chain_tests {
         }
     }
 
-    fn chain() -> CandidateChain {
+    pub(super) fn chain() -> CandidateChain {
         let recipe = MasteringRecipe::CleanFinish;
         CandidateChain {
             recipe,
@@ -268,13 +272,53 @@ mod assist_state_tests {
         }
     }
 
-    fn scan_audible(studio: &mut Studio) -> u64 {
+    pub(super) fn scan_audible(studio: &mut Studio) -> u64 {
         let rate = 48_000;
         let fp = studio.mastering_assist_fingerprint(None, rate);
         let (generation, _) = studio.mastering.assist.begin(fp);
         studio.mastering.assist.input = (None, rate);
         assert!(studio.mastering.assist.accept(generation, fp, audible()));
         fp
+    }
+
+    #[test]
+    fn mix_mf01_scan_start_observes_pending_edit() {
+        let mut donor = Studio::with_sample_rate(48_000);
+        let recipe = MasteringRecipe::CleanFinish;
+        let values = daw_core::mastering_assist::candidate_values(recipe, &[], 0.0, 0.5, &[]);
+        let fp = scan_audible(&mut donor);
+        let passed =
+            daw_core::mastering_assist::verify_candidate(0.0, &audible(), &audible(), -1.0);
+        donor
+            .mastering
+            .assist
+            .record_verification(fp, recipe, &values, &passed);
+        assert!(donor.apply_mastering_assist_candidate(recipe, &values));
+        let mut effect = donor.project.master.effects[0].clone();
+        effect.uid = 10_000;
+        for second_edit in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.history.sync(&mut studio.project);
+            studio.project.master.effects.push(effect.clone());
+            studio.start_mastering_assist_range(0, 48_000, 48_000, false, 48_000);
+            let generation = studio.mastering.assist.generation;
+            studio.history.sync(&mut studio.project);
+            let fp = studio.mastering_assist_fingerprint(None, 48_000);
+            assert!(studio.mastering.assist.accept(generation, fp, audible()));
+            let chain = super::assist_chain_tests::chain();
+            studio
+                .mastering
+                .assist
+                .record_verification(fp, chain.recipe, &chain.values, &passed);
+            if second_edit {
+                studio.project.master.effects.pop();
+                studio.history.sync(&mut studio.project);
+            }
+            let before = studio.project.clone();
+            assert_eq!(studio.apply_mastering_assist_chain(&chain), !second_edit);
+            assert_eq!(studio.project == before, second_edit);
+            studio.cancel_mastering_assist();
+        }
     }
 
     #[test]
