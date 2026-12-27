@@ -219,22 +219,37 @@ pub fn decode_open_file_to_chunks(
     file: File,
     path: &Path,
     project_sample_rate: u32,
-    consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+    mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
 ) -> Result<u64, AudioLoadError> {
-    contained(|| decode_chunks(file, path, project_sample_rate, consume))
+    contained(|| {
+        decode_chunks(file, path, Some(project_sample_rate), |_, samples| {
+            consume(samples)
+        })
+    })
+    .unwrap_or_else(|error| Err(AudioLoadError::Decode(error.into())))
+}
+
+/// Decode for offline measurement without moving a file's sample peaks
+/// through the project resampler. The decoder owns the file throughout.
+pub fn decode_native_chunks(
+    path: &Path,
+    consume: impl FnMut(u32, &[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    let file = File::open(path)?;
+    contained(|| decode_chunks(file, path, None, consume))
         .unwrap_or_else(|error| Err(AudioLoadError::Decode(error.into())))
 }
 
 fn decode_chunks(
     file: File,
     path: &Path,
-    project_sample_rate: u32,
-    mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+    target_rate: Option<u32>,
+    mut deliver: impl FnMut(u32, &[StereoFrame]) -> Result<(), AudioLoadError>,
 ) -> Result<u64, AudioLoadError> {
     use rubato::Resampler;
     use std::os::unix::fs::FileExt;
 
-    if project_sample_rate == 0 {
+    if target_rate == Some(0) {
         return Err(AudioLoadError::InvalidSampleRate);
     }
     let mut magic = [0_u8; 4];
@@ -262,6 +277,8 @@ fn decode_chunks(
     if input_rate == 0 {
         return Err(AudioLoadError::InvalidSampleRate);
     }
+    let project_sample_rate = target_rate.unwrap_or(input_rate);
+    let mut consume = |samples: &[StereoFrame]| deliver(project_sample_rate, samples);
     let mut params = std::borrow::Cow::Borrowed(&track.codec_params);
     let flac = params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
     if flac {
@@ -348,7 +365,7 @@ fn decode_chunks(
         }
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::DecodeError(_)) if target_rate.is_some() => continue,
             Err(SymphoniaError::ResetRequired) => {
                 return Err(AudioLoadError::Decode(
                     "stream changed codec parameters".into(),
@@ -357,6 +374,11 @@ fn decode_chunks(
             Err(error) => return Err(AudioLoadError::Decode(error.to_string())),
         };
         let channels = decoded.spec().channels.count();
+        if target_rate.is_none() && (channels > 2 || decoded.spec().rate != input_rate) {
+            return Err(AudioLoadError::Decode(
+                "measurement needs a fixed-rate mono or stereo file".into(),
+            ));
+        }
         if channels == 0 {
             return Err(AudioLoadError::Decode("audio has zero channels".into()));
         }

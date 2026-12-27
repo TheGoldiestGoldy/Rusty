@@ -10,6 +10,7 @@ use daw_core::mastering_assist::Measurements;
 use crate::loudness::LoudnessMeter;
 
 const WINDOW_SECONDS: f64 = 0.4;
+pub const AUDITION_SECONDS: u64 = 8;
 const SHORT_TERM_SECONDS: f64 = 3.0;
 const ABSOLUTE_GATE_DB: f64 = -70.0;
 const TONAL_BELOW_LOUDEST_DB: f64 = 20.0;
@@ -96,6 +97,8 @@ pub struct MeasurePass {
     hist: [[f32; 4]; 2],
     run: [u32; 2],
     clipped_runs: u32,
+    candidate_runs: Vec<(u64, u64)>,
+    reduction_frames: u64,
     frames: u64,
 }
 
@@ -122,12 +125,50 @@ impl MeasurePass {
             hist: [[0.0; 4]; 2],
             run: [0; 2],
             clipped_runs: 0,
+            candidate_runs: Vec::new(),
+            reduction_frames: 0,
             frames: 0,
         }
     }
 
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Only the inserted modules can cause candidate back-off. Keep each
+    /// run separate so alternating processors cannot fake a sustained event.
+    pub fn monitor_candidate(&mut self, ids: Vec<u64>) {
+        self.candidate_runs = ids.into_iter().map(|id| (id, 0)).collect();
+        self.reduction_frames = 0;
+    }
+
+    /// Attribute each rendered block to its end-of-block envelope reading.
+    /// A synthetic gap interrupts the run. Empty preroll has no duration.
+    pub fn push_rendered(
+        &mut self,
+        chunk: &[f32],
+        graph: Option<&crate::AudioGraph>,
+    ) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        for (uid, run) in &mut self.candidate_runs {
+            let reduction = match graph {
+                Some(g) => g
+                    .master_reduction_db(*uid)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| "candidate gain reduction could not be measured".to_string())?,
+                None => 0.0,
+            };
+            if reduction > daw_core::mastering_assist::VERIFY_MAX_REDUCTION_DB {
+                *run = run.saturating_add((chunk.len() / 2) as u64);
+                self.reduction_frames = self.reduction_frames.max(*run);
+            } else {
+                *run = 0;
+            }
+        }
+        self.push(chunk);
+        Ok(())
     }
 
     /// Feed interleaved stereo samples.
@@ -195,6 +236,28 @@ impl MeasurePass {
             }
             self.frames += 1;
         }
+    }
+
+    /// Prefer the excerpt with the most meaningful windows. One isolated
+    /// transient should not outrank a whole passage. Ties keep the earlier one.
+    fn audition_offset(&self, loudest: f64) -> u64 {
+        let span = u64::from(self.sample_rate) * AUDITION_SECONDS;
+        if self.frames <= span || !loudest.is_finite() {
+            return 0;
+        }
+        let count = (span / self.window_len as u64).max(1) as usize;
+        let gate_db = (loudest - TONAL_BELOW_LOUDEST_DB).max(ABSOLUTE_GATE_DB);
+        let gate = self.window_len as f64 * 10_f64.powf(gate_db / 10.0);
+        let mut best = 0;
+        let mut offset = 0;
+        for (index, excerpt) in self.windows.windows(count).enumerate() {
+            let score = excerpt.iter().filter(|w| w.power >= gate).count();
+            if score > best {
+                best = score;
+                offset = index as u64 * self.window_len as u64;
+            }
+        }
+        offset.min(self.frames - span)
     }
 
     /// Finish the pass. Silent windows are excluded from tonal, stereo and
@@ -266,6 +329,8 @@ impl MeasurePass {
             true_peak_dbfs: db(self.true_peak.max(self.sample_peak)),
             crest_db,
             clipped_runs: self.clipped_runs,
+            reduction_frames: self.reduction_frames,
+            audition_offset: self.audition_offset(loudest),
             low_minus_mid_db,
             high_minus_mid_db,
             correlation,

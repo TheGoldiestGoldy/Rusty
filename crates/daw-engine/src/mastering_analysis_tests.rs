@@ -143,3 +143,73 @@ fn adv_q39_hot_float_sine_is_not_flat_topped() {
     assert!(measured.sample_peak_dbfs > 0.0);
     assert_eq!(measured.clipped_runs, 0);
 }
+
+#[test]
+fn adv_q39_offline_meter_isolates_candidate_from_existing_master_processors() {
+    use crate::graph::{GraphBuilder, NodeSpec, Source};
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    let mut hot = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+    hot.uid = 42;
+    hot.beat.limiter_gain_db = 24.0;
+    let mut other = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+    other.uid = 43;
+    let mut master = NodeSpec::master(9);
+    master.effects = crate::effects::EffectRack::prepare(&[hot, other], RATE);
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(master)
+        .route(1, 9, 1.0);
+    let mut monitored = MeasurePass::new(RATE, 48_000, false);
+    let mut unrelated = MeasurePass::new(RATE, 48_000, false);
+    let mut interrupted = MeasurePass::new(RATE, 48_000, false);
+    interrupted.monitor_candidate(vec![42]);
+    let mut missing = MeasurePass::new(RATE, 48_000, false);
+    missing.monitor_candidate(vec![999]);
+    monitored.monitor_candidate(vec![42]);
+    unrelated.monitor_candidate(vec![43]);
+    crate::offline::render_offline_observed(
+        builder.build().unwrap(),
+        48_000,
+        &[],
+        false,
+        |block, graph| {
+            if monitored.frames() == 0 {
+                assert!(missing.push_rendered(block, Some(graph)).is_err());
+            }
+            if interrupted.frames() / 12000
+                != (interrupted.frames() + (block.len() / 2) as u64) / 12000
+            {
+                interrupted.push_rendered(&[0.0, 0.0], None)?;
+            }
+            interrupted.push_rendered(block, Some(graph))?;
+            monitored.push_rendered(block, Some(graph))?;
+            unrelated.push_rendered(block, Some(graph))
+        },
+    )
+    .unwrap();
+    assert!(monitored.finish().reduction_frames >= 19_200);
+    assert_eq!(unrelated.finish().reduction_frames, 0);
+    assert!((1..19_200).contains(&interrupted.finish().reduction_frames));
+}
+
+#[test]
+fn adv_q39_preview_skips_a_silent_intro_and_uses_the_same_scan_clock() {
+    let cancel = AtomicBool::new(false);
+    let mut samples = vec![0.0; 8 * RATE as usize * 2];
+    let music = tones(8.0, &[(440.0, 0.1)]);
+    samples.extend_from_slice(&music);
+    let scan = measure(&samples, &cancel).unwrap();
+    assert_eq!(scan.audition_offset, 8 * u64::from(RATE));
+    assert_eq!(measure(&music, &cancel).unwrap().audition_offset, 0);
+    assert_eq!(
+        measure(&samples, &cancel).unwrap().audition_offset,
+        scan.audition_offset
+    );
+}

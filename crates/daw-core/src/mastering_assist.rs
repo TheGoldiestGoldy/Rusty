@@ -40,7 +40,11 @@ pub struct Measurements {
     pub true_peak_dbfs: f32,
     /// Peak minus gated RMS level.
     pub crest_db: f32,
-    /// Runs of three or more consecutive samples at or above full scale.
+    /// Longest continuous run of offline block readings over the candidate reduction limit.
+    pub reduction_frames: u64,
+    /// Position of the comparison excerpt relative to the scanned passage.
+    pub audition_offset: u64,
+    /// Runs of three or more flat-topped samples near or above full scale.
     pub clipped_runs: u32,
     /// Broad band balance over loudness-weighted gated windows only.
     pub low_minus_mid_db: f32,
@@ -510,11 +514,13 @@ mod rebuild_tests;
 
 /// Largest crest-factor loss tolerated before drive is backed off.
 pub const VERIFY_MAX_CREST_LOSS_DB: f32 = 3.0;
+/// More than this much attenuation for a continuous 400 ms calls for less drive.
+pub const VERIFY_MAX_REDUCTION_DB: f32 = 3.0;
 /// Bounded back-off step per verification pass.
 pub const VERIFY_DRIVE_STEP_DB: f32 = 0.5;
 
 /// Verify a rendered candidate against the pre-chain measurements. Drive is
-/// reduced by one bounded step when transients collapse or the sample peak
+/// reduced by one bounded step for sustained reduction, lost transients or a peak that
 /// exceeds the ceiling. Ceilings are sample-peak dBFS, not true peak.
 /// Signal integrity wins over reaching a level target; shortfalls are explained.
 pub fn verify_backoff(
@@ -530,8 +536,8 @@ pub fn verify_backoff(
         return (0.0, notes);
     }
     let crest_loss = before.crest_db - achieved.crest_db;
-    let (crest_breach, peak_breach) = breaches(achieved, before, ceiling_dbfs);
-    if !crest_breach && !peak_breach {
+    let (crest_breach, peak_breach, sustained) = breaches(achieved, before, ceiling_dbfs);
+    if !crest_breach && !peak_breach && !sustained {
         notes.push(format!(
             "verified: crest change {:+.1} dB, sample peak {:.1} dBFS within the {ceiling_dbfs:.1} dBFS ceiling",
             -crest_loss, achieved.sample_peak_dbfs
@@ -547,6 +553,11 @@ pub fn verify_backoff(
         notes.push(format!(
             "sample peak {:.1} dBFS exceeds the {ceiling_dbfs:.1} dBFS ceiling (dBFS, not true peak); drive reduced",
             achieved.sample_peak_dbfs
+        ));
+    }
+    if sustained {
+        notes.push(format!(
+            "sustained gain reduction above {VERIFY_MAX_REDUCTION_DB:.1} dB for at least 400 ms"
         ));
     }
     let next = (drive - VERIFY_DRIVE_STEP_DB).max(0.0);
@@ -577,12 +588,14 @@ fn verifiable(drive_db: f32, achieved: &Measurements, before: &Measurements, cei
     .all(|v| v.is_finite())
 }
 
-/// (transients collapsed, sample peak over the ceiling)
-fn breaches(achieved: &Measurements, before: &Measurements, ceiling: f32) -> (bool, bool) {
+/// (transients collapsed, sample peak over the ceiling, sustained gain reduction)
+fn breaches(achieved: &Measurements, before: &Measurements, ceiling: f32) -> (bool, bool, bool) {
     let crest_loss = before.crest_db - achieved.crest_db;
     (
         before.integrated_lufs.is_some() && crest_loss > VERIFY_MAX_CREST_LOSS_DB,
         achieved.sample_peak_dbfs > ceiling + 0.05,
+        achieved.reduction_frames > 0
+            && achieved.reduction_frames >= (u64::from(achieved.sample_rate) * 2).div_ceil(5),
     )
 }
 
@@ -616,9 +629,9 @@ pub fn verify_candidate(
             notes: vec!["not verified: the render and the scan cover different lengths".into()],
         };
     }
-    let (crest, peak) = breaches(achieved, before, ceiling_dbfs);
+    let (crest, peak, sustained) = breaches(achieved, before, ceiling_dbfs);
     let (next, mut notes) = verify_backoff(drive_db, achieved, before, ceiling_dbfs);
-    if !crest && !peak {
+    if !crest && !peak && !sustained {
         if let (Some(note), Some(lufs)) = (notes.last_mut(), achieved.integrated_lufs) {
             use std::fmt::Write as _;
             let _ = write!(note, ", {lufs:.1} LUFS integrated");
@@ -804,7 +817,7 @@ pub fn compare_reference(mix: &Measurements, reference: &Measurements) -> Vec<St
     }
     let (mt, rt) = match_trims_db(a, b);
     lines.push(format!(
-        "level match: mix {mt:+.2} dB, reference {rt:+.2} dB (monitor only)"
+        "suggested trims for a level match (monitor only) · mix {mt:+.2} dB, reference {rt:+.2} dB"
     ));
     lines.push(format!(
         "lows vs mids: mix {:+.1} dB, reference {:+.1} dB",

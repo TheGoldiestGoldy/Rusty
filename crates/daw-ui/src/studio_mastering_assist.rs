@@ -189,12 +189,13 @@ impl ValidatedScanInputs {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl FnMut(f32),
     ) -> Result<daw_core::mastering_assist::Measurements, String> {
-        let (compiled, schedule) = self.build_render(passage, candidate, cancel)?;
+        let (compiled, schedule, ids) = self.build_render(passage, candidate, cancel)?;
         let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
             passage.rate,
             passage.song_frames,
             passage.region,
         );
+        pass.monitor_candidate(ids);
         measure_render(
             compiled,
             &schedule,
@@ -216,12 +217,12 @@ impl ValidatedScanInputs {
         values: &[f32],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(AuditionFrames, [f32; 2]), String> {
-        const AUDITION_SECONDS: u64 = 8;
+        use daw_engine::mastering_analysis::AUDITION_SECONDS;
         passage.frames = passage
             .frames
             .min(u64::from(passage.rate) * AUDITION_SECONDS);
         let render = |candidate| {
-            let (compiled, schedule) = self.build_render(passage, candidate, cancel)?;
+            let (compiled, schedule, _) = self.build_render(passage, candidate, cancel)?;
             let mut measure = daw_engine::mastering_analysis::MeasurePass::new(
                 passage.rate,
                 passage.song_frames,
@@ -274,7 +275,7 @@ impl ValidatedScanInputs {
         passage: ScanPassage,
         candidate: Option<(MasteringRecipe, &[f32])>,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<(PluginExportGraph, ArrangementSchedule), String> {
+    ) -> Result<(PluginExportGraph, ArrangementSchedule, Vec<u64>), String> {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ASSIST_CANCELLED.into());
         }
@@ -283,9 +284,11 @@ impl ValidatedScanInputs {
             return Err("scan passage no longer matches captured inputs".into());
         }
         let mut project = captured.project.clone();
-        if let Some((recipe, values)) = candidate {
-            insert_assist_recipe(&mut project, recipe, values)?;
-        }
+        let ids = if let Some((recipe, values)) = candidate {
+            insert_assist_recipe(&mut project, recipe, values)?.module_ids
+        } else {
+            Vec::new()
+        };
         let mut offline =
             Studio::with_native_offline_project(captured.rate, project, captured.media_budget_mb);
         offline.project_path = captured.project_path.clone();
@@ -315,7 +318,7 @@ impl ValidatedScanInputs {
         }
         let compiled = offline.compiled_plugin_export_graph()?;
         let schedule = offline.arrangement_schedule_with_routes(&offline.offline_routes);
-        Ok((compiled, schedule))
+        Ok((compiled, schedule, ids))
     }
 }
 
@@ -1017,11 +1020,11 @@ fn measure_render(
     mut progress: impl FnMut(f32),
 ) -> Result<(), String> {
     let mut last_sent = 0.0_f32;
-    stream_export(compiled, schedule, start, frames, true, |samples| {
+    stream_export_observed(compiled, schedule, start, frames, true, |samples, graph| {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ASSIST_CANCELLED.into());
         }
-        pass.push(samples);
+        pass.push_rendered(samples, graph)?;
         let fraction = if frames == 0 {
             1.0
         } else {
@@ -1259,10 +1262,16 @@ impl Studio {
             let rejected = self.mastering.assist.rejected.contains(&suggestion.kind);
             ui.horizontal_wrapped(|ui| {
                 let state = if rejected { " (rejected)" } else { "" };
+                use daw_core::mastering_assist::Confidence;
+                let confidence = match suggestion.confidence {
+                    Confidence::Low => "low",
+                    Confidence::Medium => "medium",
+                    Confidence::High => "high",
+                };
                 ui.label(egui::RichText::new(format!(
-                    "{}{} — {} (tradeoff: {})",
+                    "{}{} · {confidence} confidence — {} (tradeoff: {})",
                     suggestion.title, state, suggestion.reason, suggestion.tradeoff
-                )).font(eg_mono(8.5)).color(if rejected { EG_ASH } else { EG_SMOKE }));
+                )).font(eg_mono(10.0)).color(if rejected { EG_ASH } else { EG_BONE }));
                 if ui.small_button(if rejected { "restore" } else { "reject" })
                     .help("REJECT SUGGESTION", "leave this suggestion out of the proposed chain. kept when you rescan; nothing changes until you press apply.")
                     .clicked()
@@ -1495,13 +1504,27 @@ impl Studio {
     fn prepare_mastering_assist_audition(&mut self, current: u64, recipe: MasteringRecipe) {
         self.stop_mastering_assist_audition();
         let assist = &self.mastering.assist;
-        let (Some(values), Some(passage), Some(capture)) = (
+        let (Some(values), Some(mut passage), Some(capture)) = (
             assist.verified_values(current, recipe),
             assist.passage,
             assist.captured_scan.as_ref(),
         ) else {
             return;
         };
+        let Some((fingerprint, measured)) = &assist.result else {
+            return;
+        };
+        if *fingerprint != current {
+            return;
+        }
+        let span = u64::from(passage.rate) * daw_engine::mastering_analysis::AUDITION_SECONDS;
+        let offset = measured
+            .audition_offset
+            .min(passage.frames.saturating_sub(span));
+        let Some(start) = passage.start.checked_add(offset) else {
+            return;
+        };
+        passage.start = start;
         let capture = Arc::clone(capture);
         let slot = assist.slot;
         let output_rate = match self.factory.previewer.guided_output_rate() {
@@ -1967,12 +1990,15 @@ fn assist_passage_note(
 /// Decode a local file and measure it in memory. Errors never name the file.
 fn assist_measure_file(
     path: &std::path::Path,
-    rate: u32,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<daw_core::mastering_assist::Measurements, String> {
-    let mut pass = daw_engine::mastering_analysis::MeasurePass::new(rate, 0, false);
+    let mut pass = None;
     let mut interleaved = Vec::new();
-    let decoded = daw_engine::audio_file::decode_to_chunks(path, rate, |stereo| {
+    let decoded = daw_engine::audio_file::decode_native_chunks(path, |rate, stereo| {
+        // Bound time-based meter buffers before trusting file metadata.
+        if !(8_000..=384_000).contains(&rate) {
+            return Err(daw_engine::audio_file::AudioLoadError::InvalidSampleRate);
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(daw_engine::audio_file::AudioLoadError::Decode(
                 ASSIST_CANCELLED.into(),
@@ -1980,15 +2006,18 @@ fn assist_measure_file(
         }
         interleaved.clear();
         interleaved.extend(stereo.iter().flat_map(|frame| [frame.left, frame.right]));
-        pass.push(&interleaved);
+        pass.get_or_insert_with(|| {
+            daw_engine::mastering_analysis::MeasurePass::new(rate, 0, false)
+        })
+        .push(&interleaved);
         Ok(())
     });
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ASSIST_CANCELLED.into());
     }
-    match decoded {
-        Ok(_) => Ok(pass.finish()),
-        Err(_) => Err("the reference could not be decoded".into()),
+    match (decoded, pass) {
+        (Ok(_), Some(pass)) => Ok(pass.finish()),
+        _ => Err("the audio file could not be decoded".into()),
     }
 }
 
@@ -1999,10 +2028,9 @@ impl Studio {
         self.cancel_mastering_assist_reference();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&cancel);
-        let rate = self.sample_rate;
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = assist_measure_file(&path, rate, &flag);
+            let outcome = assist_measure_file(&path, &flag);
             drop(path);
             let _ = sender.send(outcome);
         });

@@ -672,6 +672,18 @@ impl EffectRack {
         }
     }
 
+    /// Sample the actual envelope after an offline block. The peak meter
+    /// may already have been drained by the normal playback telemetry.
+    pub(crate) fn current_reduction_db(&self, uid: u64) -> Option<f32> {
+        let unit = self.units.iter().find(|unit| unit.uid == uid)?;
+        Some(match &unit.unit {
+            EffectUnit::Compressor(comp) => comp.reduction_db,
+            EffectUnit::Limiter(limiter) => limiter.reduction_db(),
+            EffectUnit::Dynamics(dynamics) => dynamics.current_reduction_db(),
+            _ => 0.0,
+        })
+    }
+
     /// Deepest compressor or limiter gain reduction (positive dB) since the
     /// last call, then restart the measurement. 0 when the rack has neither.
     /// Realtime-safe: reads and clears plain fields.

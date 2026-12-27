@@ -3231,6 +3231,10 @@ impl AudioGraph {
         &self.levels
     }
 
+    pub(crate) fn master_reduction_db(&self, uid: u64) -> Option<f32> {
+        self.nodes[self.master].effects.current_reduction_db(uid)
+    }
+
     /// Copy the master's output of the block last run through a [`BlockJob`].
     pub(crate) fn master_block(&self, out: &mut [StereoFrame]) {
         let len = out.len().min(MAX_BLOCK);

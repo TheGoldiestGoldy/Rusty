@@ -43,7 +43,7 @@ mod assist_reference_ingest_tests {
     fn adv_q39_ui_unreadable_reference_error_hides_path() {
         let flag = std::sync::atomic::AtomicBool::new(false);
         let path = std::path::Path::new("/nonexistent/q39-private-ref.wav");
-        let error = assist_measure_file(path, 48_000, &flag).expect_err("missing file");
+        let error = assist_measure_file(path, &flag).expect_err("missing file");
         assert!(!error.contains("q39-private"));
     }
 
@@ -125,11 +125,9 @@ mod assist_reference_tests {
         assert!((mix_trim + 6.02).abs() < 0.02, "trim {mix_trim}");
         assert!((a + f64::from(mix_trim) - b).abs() < 0.2);
         let lines = daw_core::mastering_assist::compare_reference(&mix, &reference);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("reference +0.00 dB") && l.contains("monitor only"))
-        );
+        assert!(lines.iter().any(|l| l.contains("reference +0.00 dB")
+            && l.contains("monitor only")
+            && l.contains("suggested")));
         assert!(!lines.iter().any(|l| l.contains("uncertain")));
     }
 }
@@ -3431,9 +3429,10 @@ fn adv_q39_candidate_graph_build_does_not_change_the_live_project() {
         song_frames: 48_000,
     };
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (graph, _) = inputs
+    let (graph, _, ids) = inputs
         .build_render(passage, Some((recipe, &values)), &cancel)
         .unwrap();
+    assert!(!ids.is_empty());
     discard_plugin_export(graph);
     assert!(
         inputs
@@ -3768,4 +3767,55 @@ fn adv_q39_conservative_and_alternate_keep_their_own_strength_at_zero_drive() {
     state.strength = 0.5;
     assert_eq!(state.candidate_strength(0), 0.25);
     assert_eq!(state.candidate_strength(1), 0.5);
+}
+
+#[test]
+fn adv_q39_output_peak_uses_file_samples_even_at_another_project_rate() {
+    let path = std::env::temp_dir().join(format!("q39-output-{}.wav", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let mut wav = hound::WavWriter::new(
+        file,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for frame in 0..96_000 {
+        let sample = if frame == 48_001 {
+            1.0_f32
+        } else {
+            (frame as f32 * 0.1).sin() * 0.05
+        };
+        wav.write_sample(sample).unwrap();
+        wav.write_sample(sample).unwrap();
+    }
+    wav.finalize().unwrap();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.start_mastering_assist_output(path.clone());
+    for _ in 0..2_000 {
+        studio.poll_mastering_assist_reference();
+        if studio.mastering.assist.reference_job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::fs::remove_file(path).unwrap();
+    let output = studio
+        .mastering
+        .assist
+        .output
+        .as_ref()
+        .expect(&studio.status);
+    assert!(output.sample_peak_dbfs.abs() < 0.001, "{output:?}");
+    assert_eq!(output.sample_rate, 96_000);
+    assert_eq!(output.analysed_frames, 96_000);
+    assert!(
+        assist_output_file_notes(output, -1.0, false)
+            .iter()
+            .any(|text| text.contains("ceiling discrepancy"))
+    );
+    assert!(studio.mastering.assist.reference.is_none());
 }

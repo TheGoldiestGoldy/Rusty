@@ -285,12 +285,31 @@ pub(super) fn render_mix_to_wav_compensated(
 }
 
 pub(super) fn stream_export(
-    mut compiled: PluginExportGraph,
+    compiled: PluginExportGraph,
     schedule: &ArrangementSchedule,
     start_frame: u64,
     output_frames: u64,
     unclamped: bool,
     mut write: impl FnMut(&[f32]) -> Result<(), String>,
+) -> Result<f32, String> {
+    stream_export_observed(
+        compiled,
+        schedule,
+        start_frame,
+        output_frames,
+        unclamped,
+        |samples, _| write(samples),
+    )
+}
+
+/// Mastering verification observes only the graph that produced this output.
+pub(super) fn stream_export_observed(
+    mut compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    start_frame: u64,
+    output_frames: u64,
+    unclamped: bool,
+    mut write: impl FnMut(&[f32], Option<&daw_engine::AudioGraph>) -> Result<(), String>,
 ) -> Result<f32, String> {
     let Some(skip_frames) = start_frame.checked_add(compiled.latency_frames) else {
         discard_plugin_export(compiled);
@@ -313,16 +332,16 @@ pub(super) fn stream_export(
     }];
     if compiled.graph.has_live_latency() {
         let mut peak = 0.0_f32;
-        let render = daw_engine::offline::render_offline_aligned(
+        let render = daw_engine::offline::render_offline_aligned_observed(
             compiled.graph,
             start_frame..start_frame + output_frames,
             &metronome_off,
             !unclamped,
-            |samples| {
+            |samples, graph| {
                 peak = samples
                     .iter()
                     .fold(peak, |current, sample| current.max(sample.abs()));
-                write(samples)
+                write(samples, graph)
             },
         );
         let workers = finish_offline_plugins(compiled.runtimes);
@@ -333,7 +352,7 @@ pub(super) fn stream_export(
     let mut skipped = 0;
     let mut written = 0;
     let mut peak = 0.0_f32;
-    let consume = |chunk: &[f32]| {
+    let consume = |chunk: &[f32], graph: &daw_engine::AudioGraph| {
         let chunk_frames = (chunk.len() / 2) as u64;
         let skip = skip_frames.saturating_sub(skipped).min(chunk_frames);
         skipped += skip;
@@ -345,13 +364,15 @@ pub(super) fn stream_export(
                 .fold(peak, |current, sample| current.max(sample.abs()));
             written += take;
         }
-        write(samples)
+        write(samples, Some(graph))
     };
-    let render = if unclamped {
-        daw_engine::render_offline_unclamped(compiled.graph, render_frames, &metronome_off, consume)
-    } else {
-        daw_engine::render_offline_checked(compiled.graph, render_frames, &metronome_off, consume)
-    };
+    let render = daw_engine::offline::render_offline_observed(
+        compiled.graph,
+        render_frames,
+        &metronome_off,
+        !unclamped,
+        consume,
+    );
     let workers = finish_offline_plugins(compiled.runtimes);
     render.map_err(|error| error.to_string())?;
     workers?;

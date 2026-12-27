@@ -64,9 +64,9 @@ pub fn render_offline_checked<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
-    write: impl FnMut(&[f32]) -> Result<(), E>,
+    mut write: impl FnMut(&[f32]) -> Result<(), E>,
 ) -> Result<f32, OfflineRenderError<E>> {
-    render_offline_with_clamp(graph, frames, setup, true, write)
+    render_offline_observed(graph, frames, setup, true, |samples, _| write(samples))
 }
 
 /// Checked offline rendering without the output clamp. Track prints and
@@ -75,17 +75,18 @@ pub fn render_offline_unclamped<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
-    write: impl FnMut(&[f32]) -> Result<(), E>,
+    mut write: impl FnMut(&[f32]) -> Result<(), E>,
 ) -> Result<f32, OfflineRenderError<E>> {
-    render_offline_with_clamp(graph, frames, setup, false, write)
+    render_offline_observed(graph, frames, setup, false, |samples, _| write(samples))
 }
 
-fn render_offline_with_clamp<E>(
+/// Offline render with a read-only graph observation at the end of each block.
+pub fn render_offline_observed<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
     clamp: bool,
-    mut write: impl FnMut(&[f32]) -> Result<(), E>,
+    mut write: impl FnMut(&[f32], &AudioGraph) -> Result<(), E>,
 ) -> Result<f32, OfflineRenderError<E>> {
     let (_controller, mut engine) = start_offline(graph, setup);
     let mut buffer = vec![0.0_f32; OFFLINE_BLOCK * 2];
@@ -111,7 +112,7 @@ fn render_offline_with_clamp<E>(
         peak = chunk
             .iter()
             .fold(peak, |peak, sample| peak.max(sample.abs()));
-        write(chunk).map_err(OfflineRenderError::Output)?;
+        write(chunk, engine.graph()).map_err(OfflineRenderError::Output)?;
         left -= len as u64;
     }
     Ok(peak)
@@ -135,11 +136,23 @@ fn start_offline(graph: AudioGraph, setup: &[EngineCommand]) -> (Controller, Ren
 /// The sink also receives an empty block when preroll emits no samples,
 /// giving it a cancellation checkpoint without advancing the output clock.
 pub fn render_offline_aligned<E>(
-    mut graph: AudioGraph,
+    graph: AudioGraph,
     range: std::ops::Range<u64>,
     setup: &[EngineCommand],
     clamp: bool,
     mut write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_observed(graph, range, setup, clamp, |samples, _| write(samples))
+}
+
+/// Aligned export with graph readings only for real output samples.
+/// Synthesized latency gaps and preroll carry no envelope evidence.
+pub fn render_offline_aligned_observed<E>(
+    mut graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    mut write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
 ) -> Result<(), OfflineRenderError<E>> {
     graph.keep_export_mix_clock();
     let (_controller, mut engine) = start_offline(graph, setup);
@@ -181,21 +194,25 @@ pub fn render_offline_aligned<E>(
                 output_frame += gap;
                 while gap != 0 {
                     let chunk = gap.min(OFFLINE_BLOCK as u64);
-                    write(&silence[..chunk as usize * 2]).map_err(OfflineRenderError::Output)?;
+                    write(&silence[..chunk as usize * 2], None)
+                        .map_err(OfflineRenderError::Output)?;
                     gap -= chunk;
                 }
             }
             let take = (length as u64 - skip).min(range.end - output_frame);
             if take != 0 {
                 let begin = offset + skip as usize;
-                write(&buffer[begin * 2..(begin + take as usize) * 2])
-                    .map_err(OfflineRenderError::Output)?;
+                write(
+                    &buffer[begin * 2..(begin + take as usize) * 2],
+                    Some(engine.graph()),
+                )
+                .map_err(OfflineRenderError::Output)?;
                 output_frame += take;
             }
             offset += length;
         }
         if output_frame == output_before {
-            write(&[]).map_err(OfflineRenderError::Output)?;
+            write(&[], None).map_err(OfflineRenderError::Output)?;
         }
         render_frame += len as u64;
     }

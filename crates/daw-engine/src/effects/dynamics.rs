@@ -122,6 +122,23 @@ impl Dynamics {
             Kernel::Gate(_) | Kernel::Glue(_) | Kernel::DeEss(_)
         )
     }
+    pub(super) fn current_reduction_db(&self) -> f32 {
+        match &self.kernel {
+            Kernel::Glue(glue) => glue.reduction_db(),
+            Kernel::DeEss(deess) => deess.reduction_db(),
+            Kernel::Multiband(bands) => bands
+                .band_gain_db()
+                .into_iter()
+                .enumerate()
+                .map(|(band, gain)| {
+                    let makeup = self.controls[P::MbLowAbove.index() + band * 6 + 4].current();
+                    (makeup - gain).max(0.0)
+                })
+                .fold(0.0, f32::max),
+            _ => 0.0,
+        }
+    }
+
     pub(super) fn reduction(&mut self) -> f32 {
         match &mut self.kernel {
             Kernel::Gate(g) => g.take_reduction_db(),

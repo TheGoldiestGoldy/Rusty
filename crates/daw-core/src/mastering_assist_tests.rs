@@ -256,3 +256,25 @@ fn adv_q39_reference_match_is_attenuation_only() {
     let (mix, reference) = match_trims_db(-20.0, -14.0);
     assert!(mix == 0.0 && reference < 0.0);
 }
+
+#[test]
+fn adv_q39_sustained_candidate_reduction_backs_off_even_with_intact_crest() {
+    let before = base();
+    let mut achieved = before.clone();
+    achieved.reduction_frames = 19_199;
+    assert!(matches!(
+        verify_candidate(1.0, &achieved, &before, -1.0),
+        Verification::Verified { .. }
+    ));
+    achieved.reduction_frames += 1;
+    let Verification::Retry { drive_db, notes } = verify_candidate(1.0, &achieved, &before, -1.0)
+    else {
+        panic!("400 ms of sustained gain reduction must back off");
+    };
+    assert_eq!(drive_db, 0.5);
+    assert!(notes.iter().any(|note| note.contains("sustained")));
+    assert!(matches!(
+        verify_candidate(0.0, &achieved, &before, -1.0),
+        Verification::Failed { .. }
+    ));
+}

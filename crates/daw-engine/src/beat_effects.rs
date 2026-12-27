@@ -1952,6 +1952,12 @@ pub(crate) struct Limiter {
 }
 
 impl Limiter {
+    /// Current smoothed attenuation, independent of the resettable block peak.
+    pub(crate) fn reduction_db(&self) -> f32 {
+        let gain = (self.sum / self.average.len() as f64) as f32;
+        -20.0 * gain.clamp(1e-6, 1.0).log10()
+    }
+
     #[cfg(test)]
     pub(crate) fn automation_value(&self, param: u16) -> f32 {
         match usize::from(param) {
