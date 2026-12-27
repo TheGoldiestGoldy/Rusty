@@ -2,7 +2,7 @@
 
 ## 26 December 2026 · Afterburn piano and timing
 
-- The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early hi-hat count-in and tightens two shots.
+- The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early build-up hi-hats and tightens two shots.
 
 
 ## 26 December 2026 · More grooves in the website drum rack

@@ -22,6 +22,16 @@ Both MP4s decode and have 60 seconds and 1,800 frames. The film mix is
 the previous film before 26 seconds and from 38 seconds onwards. The browser
 site checks passed. English captions remain available.
 
+The reviewed media asset is `site/media/afterburn-film.mp4`, SHA-256
+`d1fb9bc37f48358f7fdef9e1892946ef541e32220ad7c263a6c5380bea26d8ca`.
+The tested film commit is `0d672ff2090dcdf5cfc5bc0b3b5a5c1e39f9b08e`.
+The local QA folder is
+`/home/johnny/Documents/ChatGPT/Rusty/Rusty Film/edit-v7/qa/`. Its
+`audio-verify.log`, `probe.log`, `workspace.log` and `rt.log` record packet,
+frame and Rust checks. From the parent edit-v7 folder, `bash browser.sh`
+tested the website in Chromium at five viewport sizes, including playback and
+captions for both 60-second videos. `qa/browser-all.log` records its pass.
+
 ## 4. Limits
 
 Headphone and physical speaker listening are owner acceptance steps. Piano and
@@ -38,6 +48,11 @@ are retained locally. Only the film changes on the website.
 
 ## 7. Next-agent handoff
 
-The editable working files are in the local Afterburn film edit-v7 folder.
-Keep the original project and recordings. Verify audio and captions on the live
-site after deployment.
+The local edit source is `/home/johnny/Documents/ChatGPT/Rusty/Rusty Film/edit-v7/`.
+It contains `film.py`, `world.py`, `printfilm.py`, `piano.py`, `remix.py`,
+`splice.py`, `score.wav`, `film.m4a` and a disposable project at
+`source/Afterburn/Afterburn.rusty`. The full 1080p and corrected 4K videos
+are in its parent folder as `Rusty - Afterburn v7 - 1080p.mp4` and
+`Rusty - Afterburn v7 - 4K corrected.mp4`. The README lists their dependencies
+on earlier edit folders. Keep the original project and recordings. Verify
+audio and captions on the live site after deployment.
