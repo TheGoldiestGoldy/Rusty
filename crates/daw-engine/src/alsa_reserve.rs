@@ -215,6 +215,52 @@ mod tests {
         assert_eq!(capture_channels("x\n\nPlayback:\n    Channels: 2\n"), None);
     }
 
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn reservation_outlives_its_creator_and_releases_on_another_thread() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        let reservation =
+            std::thread::spawn(|| reserve(&alsa("hw:CARD=95,DEV=0")).unwrap().unwrap())
+                .join()
+                .unwrap();
+
+        // Joining first leaves only the creator's runtime helper serving Held.
+        let observer = session_bus().unwrap();
+        let name = "org.freedesktop.ReserveDevice1.Audio95";
+        let released: bool = block_on(observer.call_method(
+            Some(name),
+            "/org/freedesktop/ReserveDevice1/Audio95",
+            Some(INTERFACE),
+            "RequestRelease",
+            &(PRIORITY + 1),
+        ))
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+        assert!(!released);
+        let has_owner = || -> bool {
+            block_on(observer.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &name,
+            ))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap()
+        };
+        assert!(has_owner());
+        drop(reservation);
+        let deadline = std::time::Instant::now() + CALL_TIMEOUT;
+        while has_owner() {
+            assert!(std::time::Instant::now() < deadline, "reservation leaked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Run against a private bus holding `tools/reserve-holder.py`.
     #[test]
     #[ignore = "requires a private session bus with a reservation holder"]

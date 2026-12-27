@@ -8,13 +8,17 @@ The dependency-only build failed at both removed blocking API imports. The RTKit
 
 ## 2. Observations
 
-The private bus holder yielded a card, refused others and reclaimed one after release. A disposable harness compiled the RTKit fallback expression directly from realtime.rs with the same zbus crate. A private D-Bus stand-in returned success and AccessDenied. An absent bus socket tested offline behavior. Observed GrantedRtkit, NotGranted and NotGranted respectively. This exercised only the fallback expression without invoking the scheduler. No visual change.
+The private bus holder yielded a card, refused others and reclaimed one after release. A short-lived thread reserved synthetic card 95 through reserve(). After joining it, a separate client received the Held refusal to RequestRelease and confirmed the name was still owned. Dropping the last handle on the receiving thread cleared ownership within the bounded observation period. No application thread was driving the creator's runtime during the probe.
+
+The private RTKit service exercised the production request_rtkit helper directly. Expected arguments returned GrantedRtkit or an AccessDenied refusal mapped to NotGranted. A separate test process with an absent private socket returned NotGranted. No scheduler invocation or test-thread environment mutation. The runner sets the bus addresses before starting each test process and imposes 30-second and 15-second limits after compilation.
 
 ## 3. Author verification
 
 Used Rust 1.97.0 and cargo update -p zbus@5.19.0 --precise 6.9.0. The pinned cargo-deny 0.22.2 archive matched the CI checksum. All four checks passed against advisory database a2b2d223778c83426a56eee2f20ae3eb3127c50e, including the new advisory. Dropped obsolete 0370, 0371 and 0372 ignores with their dependencies. The existing ttf-parser mitigation and licensing policy remain. Regenerated notices and dependency inventory with the repository generator.
 
-Passed cargo check --locked -p daw-engine, scripts/test-alsa-reservation.sh (4 passed), cargo test -p daw-engine --release --locked --test rt_no_alloc (99 passed, one ignored), cargo clippy --workspace --all-targets --locked -- -D warnings, formatting, notice verification, source layout, licence checks, diff whitespace and 92 script tests.
+The original candidate passed cargo check --locked -p daw-engine, scripts/test-alsa-reservation.sh (4 passed), cargo test -p daw-engine --release --locked --test rt_no_alloc (99 passed, one ignored), cargo clippy --workspace --all-targets --locked -- -D warnings, formatting, notice verification, source layout, licence checks, diff whitespace and 92 script tests.
+
+After review, scripts/test-alsa-reservation.sh passed six private-session tests and one separate offline test in each of three runs. Workspace Clippy passed again and the release rt_no_alloc rerun passed 99 with one ignored. The new cases supersede the copied-expression probe. cargo tree --locked --workspace -e features -i zbus confirmed default-rt and no tokio feature. The pinned dependency gate, formatting, layout, licence and whitespace checks passed again.
 
 ## 4. Limits
 

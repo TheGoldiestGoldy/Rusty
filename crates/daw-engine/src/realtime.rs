@@ -87,6 +87,10 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     }
 
     // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.
+    request_rtkit(tid, requested)
+}
+
+fn request_rtkit(tid: i32, requested: i32) -> PriorityStatus {
     let result = zbus::block_on(async {
         zbus::Connection::system()
             .await?
@@ -103,5 +107,54 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     match result {
         Ok(()) => PriorityStatus::GrantedRtkit,
         Err(error) => PriorityStatus::NotGranted(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRtkit;
+
+    #[zbus::interface(name = "org.freedesktop.RealtimeKit1")]
+    impl MockRtkit {
+        fn make_thread_realtime(&self, tid: u64, priority: u32) -> zbus::fdo::Result<()> {
+            match (tid, priority) {
+                (111, 5) => Ok(()),
+                (222, 5) => Err(zbus::fdo::Error::AccessDenied("fixture denied".into())),
+                _ => Err(zbus::fdo::Error::InvalidArgs("unexpected request".into())),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn private_rtkit_grant_and_refusal() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        assert_eq!(
+            std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap()
+        );
+        let _service = zbus::block_on(
+            zbus::connection::Builder::session()
+                .serve_at("/org/freedesktop/RealtimeKit1", MockRtkit)
+                .name("org.freedesktop.RealtimeKit1")
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(request_rtkit(111, 5), PriorityStatus::GrantedRtkit);
+        assert!(matches!(request_rtkit(222, 5),
+            PriorityStatus::NotGranted(reason) if reason.contains("AccessDenied")));
+    }
+
+    #[test]
+    #[ignore = "requires an absent private socket in scripts/test-alsa-reservation.sh"]
+    fn private_rtkit_offline() {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap();
+        assert!(address.ends_with("/absent-bus"));
+        assert!(matches!(
+            request_rtkit(111, 5),
+            PriorityStatus::NotGranted(_)
+        ));
     }
 }
