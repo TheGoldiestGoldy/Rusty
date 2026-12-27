@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | LV2 priority | `realtime.rs`, `studio_live_plugins.rs` | The LV2 worker is raised with the no-inherit flag, so a thread its plug-in starts later stays at normal priority | Working |
 | Priority query | `realtime.rs` | A thread raised with that flag now reads as real-time. RTKit raises threads that way | Working |
-| CI | `ci.yml`, `studio_plugin_lifecycle_tests.rs` | The test step grants the real-time permission the app uses, and fails if the priority tests would return early. Without it, two editor timing tests replied in 19 ms on a runner, over the 10.7 ms limit | Test only |
+| CI | `ci.yml`, `studio_plugin_lifecycle_tests.rs` | The test step grants the real-time permission the app uses, and fails if the priority tests would return early. Without it, two editor timing tests once replied in 19 ms on a runner, over the 10.7 ms limit; they had passed there before | Test only |
 | Limitations | `KNOWN_LIMITATIONS.md` | The LSP VST3 bundle now loads. Rusty lists only the first of its 199 plug-ins | Docs |
 
 ## 2. Current state and real screenshots
