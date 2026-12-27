@@ -311,7 +311,7 @@ fn ladder_export_respects_inverted_macro_values() {
     });
     track.racks.push(rack);
     studio.project.tracks = vec![track];
-    let manual = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    let patch_tail = studio.compiled_plugin_export_graph().unwrap().tail_frames;
     let control = &mut studio.project.tracks[0].racks[0].macros[0];
     control.value = 1.;
     control.mappings.push(MacroMapping {
@@ -319,15 +319,18 @@ fn ladder_export_respects_inverted_macro_values() {
         min: 1.,
         max: 0.,
     });
-    assert_eq!(
-        studio.compiled_plugin_export_graph().unwrap().tail_frames,
-        manual
-    );
+    let manual = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    assert!(manual < patch_tail);
     let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam {
         device_uid: 2,
         param: 0,
     });
-    lane.set_point(daw_core::MusicalTime::ZERO, 0.);
+    // The increase is smaller than the patch's unmapped release.
+    lane.set_point(daw_core::MusicalTime::ZERO, 0.9);
     studio.project.tracks[0].automation.push(lane);
-    assert!(studio.compiled_plugin_export_graph().unwrap().tail_frames > manual);
+    let automated = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    assert!(
+        manual < automated && automated < patch_tail,
+        "{manual} {automated} {patch_tail}"
+    );
 }

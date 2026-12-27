@@ -516,9 +516,15 @@ fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
 /// within their endpoints. Include inverted macro ranges in nested racks.
 fn ladder_automation_tail(project: &Project, rate: u32, channel: Option<u64>) -> u64 {
     use daw_core::native_params::ladder::tail_seconds;
-    fn macros(rack: &DeviceRack, track: &Track, uid: u64, values: &mut [f32]) {
+    fn macros(
+        rack: &DeviceRack,
+        track: &Track,
+        uid: u64,
+        manual: &mut [f32],
+        automated: &mut [Option<f32>],
+    ) {
         for child in rack.nested_racks() {
-            macros(child, track, uid, values);
+            macros(child, track, uid, manual, automated);
         }
         for (index, control) in rack.macros.iter().enumerate() {
             if control.mappings.is_empty() {
@@ -538,9 +544,14 @@ fn ladder_automation_tail(project: &Project, rate: u32, channel: Option<u64>) ->
             for m in rack.macro_destinations(index as u16) {
                 if let MacroTarget::Native { uid: id, param } = m.target
                     && id == uid
-                    && let Some(v) = values.get_mut(usize::from(param))
+                    && let Some(value) = manual.get_mut(usize::from(param))
                 {
-                    *v = v.max(m.map(lo)).max(m.map(hi));
+                    *value = m.map(control.value);
+                    if lo != hi {
+                        let peak = m.map(lo).max(m.map(hi));
+                        let max = &mut automated[usize::from(param)];
+                        *max = Some(max.map_or(peak, |v| v.max(peak)));
+                    }
                 }
             }
         }
@@ -556,7 +567,17 @@ fn ladder_automation_tail(project: &Project, rate: u32, channel: Option<u64>) ->
                 return;
             }
             let mut values = native_values_for(instrument, BuiltinKind::Ladder);
+            let mut mapped_peaks = vec![None; values.len()];
+            for rack in &track.racks {
+                macros(rack, track, instrument.uid, &mut values, &mut mapped_peaks);
+            }
+            // The graph applies saved macro values before reporting its tail.
             let before = tail_seconds(&values);
+            for (value, peak) in values.iter_mut().zip(mapped_peaks) {
+                if let Some(peak) = peak {
+                    *value = value.max(peak);
+                }
+            }
             for lane in export_lanes(track) {
                 if let AutomationTarget::DeviceParam { device_uid, param } = lane.target
                     && device_uid == instrument.uid
@@ -566,9 +587,6 @@ fn ladder_automation_tail(project: &Project, rate: u32, channel: Option<u64>) ->
                         *v = v.max(point.value);
                     }
                 }
-            }
-            for rack in &track.racks {
-                macros(rack, track, instrument.uid, &mut values);
             }
             extra = extra.max(tail_seconds(&values) - before);
         };

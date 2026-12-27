@@ -29,6 +29,7 @@ use std::sync::{
 use crate::instruments::Instrument;
 
 pub mod drums;
+mod june;
 mod ladder;
 mod mda_dx10;
 mod mda_epiano;
@@ -49,6 +50,7 @@ pub enum NativeKind {
     Piano,
     EPiano,
     Poly,
+    June,
     Fm,
     Tines,
     Ladder,
@@ -66,12 +68,13 @@ pub struct NativeCredit {
 const MDA_AUTHORS: &str = "Paul Kellett (mda), JUCE edition by Matthijs Hollemans";
 
 impl NativeKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Piano,
         Self::EPiano,
         Self::Poly,
         Self::Fm,
         Self::Tines,
+        Self::June,
         Self::Ladder,
     ];
 
@@ -80,6 +83,7 @@ impl NativeKind {
             Self::Piano => daw_core::PNO1_BANK,
             Self::EPiano => daw_core::EPN1_BANK,
             Self::Tines => daw_core::TINES73_BANK,
+            Self::June => daw_core::JUNE6_BANK,
             Self::Poly => daw_core::SYN1_BANK,
             Self::Fm => daw_core::FM1_BANK,
             Self::Ladder => daw_core::LDR3_BANK,
@@ -96,6 +100,7 @@ impl NativeKind {
             Self::Piano => "PNO-1",
             Self::EPiano => "EPN-1",
             Self::Tines => "Rusty Tines 73",
+            Self::June => "JUNE-6",
             Self::Poly => "SYN-1",
             Self::Fm => "FM-1",
             Self::Ladder => "LDR-3",
@@ -108,6 +113,7 @@ impl NativeKind {
             Self::Piano => "Acoustic piano",
             Self::EPiano => "Electric piano",
             Self::Tines => "Stage piano",
+            Self::June => "Six-voice polysynth",
             Self::Poly => "Analog poly synth",
             Self::Fm => "FM synth",
             Self::Ladder => "ladder synth",
@@ -117,6 +123,7 @@ impl NativeKind {
     pub const fn voices(self) -> usize {
         match self {
             Self::Piano | Self::EPiano | Self::Tines => 32,
+            Self::June => 6,
             Self::Poly | Self::Fm | Self::Ladder => 8,
         }
     }
@@ -137,6 +144,11 @@ impl NativeKind {
                 upstream: Some("mda ePiano"),
                 authors: MDA_AUTHORS,
                 licence: "MIT",
+            },
+            Self::June => NativeCredit {
+                upstream: None,
+                authors: "Rusty contributors",
+                licence: "GPL-3.0-or-later",
             },
             Self::Poly => NativeCredit {
                 upstream: Some("mda JX10"),
@@ -161,6 +173,7 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::SPECS,
             Self::EPiano => daw_core::native_params::epiano::SPECS,
             Self::Tines => daw_core::native_params::tines::SPECS,
+            Self::June => daw_core::native_params::june::SPECS,
             Self::Poly => daw_core::native_params::jx10::SPECS,
             Self::Fm => daw_core::native_params::dx10::SPECS,
             Self::Ladder => daw_core::native_params::ladder::SPECS,
@@ -172,6 +185,7 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::PRESETS,
             Self::EPiano => daw_core::native_params::epiano::PRESETS,
             Self::Tines => daw_core::native_params::tines::PRESETS,
+            Self::June => daw_core::native_params::june::PRESETS,
             Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
             Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
             Self::Ladder => daw_core::native_params::ladder::PRESETS,
@@ -215,6 +229,7 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::PAGES,
             Self::EPiano => daw_core::native_params::epiano::PAGES,
             Self::Tines => daw_core::native_params::tines::PAGES,
+            Self::June => daw_core::native_params::june::PAGES,
             Self::Poly => daw_core::native_params::jx10::PAGES,
             Self::Fm => daw_core::native_params::dx10::PAGES,
             Self::Ladder => daw_core::native_params::ladder::PAGES,
@@ -383,6 +398,7 @@ pub fn build_native_instrument(
         NativeKind::Piano => Box::new(mda_piano::MdaPiano::new(sample_rate, store)),
         NativeKind::Tines => Box::new(tines::Tines::new(sample_rate, store)),
         NativeKind::EPiano => Box::new(mda_epiano::MdaEPiano::new(sample_rate, store)),
+        NativeKind::June => Box::new(june::June::new(sample_rate, store)),
         NativeKind::Poly => Box::new(mda_jx10::MdaJx10::new(sample_rate, store)),
         NativeKind::Ladder => Box::new(ladder::Ladder::new(sample_rate, store)),
         NativeKind::Fm => Box::new(mda_dx10::MdaDx10::new(sample_rate, store)),
@@ -402,6 +418,7 @@ impl NativeKind {
             Self::Piano => 0.32,
             Self::EPiano => 0.6,
             Self::Tines => 0.51,
+            Self::June => 1.0,
             Self::Poly => 0.35,
             Self::Fm => 0.7,
             Self::Ladder => 0.65,
@@ -569,6 +586,12 @@ mod tests {
     fn every_device_plays_a4_at_440_hz() {
         for kind in NativeKind::ALL {
             let mut values = kind.default_values();
+            if kind == NativeKind::June {
+                use daw_core::native_params::june::*;
+                for index in [PITCH, SUB, NOISE, DRIFT, CHORUS] {
+                    values[index] = 0.0;
+                }
+            }
             if kind == NativeKind::Poly {
                 values[0] = 0.0; // oscillator 1 only, so the period is unambiguous
                 values[20] = 0.5; // no vibrato or PWM

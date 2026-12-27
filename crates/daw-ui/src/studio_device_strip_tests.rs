@@ -331,7 +331,12 @@ fn every_device_shows_its_whole_face_in_its_box() {
     for kind in daw_engine::NativeKind::ALL {
         assert_eq!(
             opened[kind.bank()],
-            kind.pages().len() + 1,
+            // JUNE-6 uses one fixed face and a dedicated full-panel editor.
+            if kind == daw_engine::NativeKind::June {
+                1
+            } else {
+                kind.pages().len() + 1
+            },
             "{}",
             kind.bank()
         );

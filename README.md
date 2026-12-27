@@ -39,6 +39,10 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 
 <br>
 
+## Rusty JUNE-6
+
+Pick [JUNE-6](docs/JUNE_6.md) in the synth library. Try **Velvet Dusk**, hold a chord and switch the stereo chorus between off, I and II. The six voices, eight original patches and full panel work without a plug-in or a sample download.
+
 ## What you can make with it
 
 <table>
@@ -72,7 +76,7 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 </tr>
 </table>
 
-**In the box:** a piano, an electric piano, an analogue-style synth, an FM synth and [LDR-3](docs/LDR_3.md), a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
+**In the box:** a piano, an electric piano, an analogue-style synth, an FM synth, [JUNE-6](docs/JUNE_6.md) and [LDR-3](docs/LDR_3.md), a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
 
 **In and out:** record audio over a loop and combine the best takes. Map a hardware controller, sync to a MIDI clock, or play external gear. Export WAV, FLAC, stems, MIDI, or MP3 when LAME is installed.
 

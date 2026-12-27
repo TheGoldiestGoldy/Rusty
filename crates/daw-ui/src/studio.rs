@@ -421,6 +421,8 @@ mod studio_lnf1;
 mod studio_instrument_sources;
 use studio_instrument_sources::*;
 
+#[path = "studio_june.rs"]
+mod studio_june;
 #[path = "studio_native_devices.rs"]
 mod studio_native_devices;
 use studio_native_devices::*;
@@ -588,6 +590,8 @@ use studio_mastering::*;
 #[path = "studio_mastering_assist.rs"]
 mod studio_mastering_assist;
 use studio_mastering_assist::*;
+#[path = "studio_mix_bindings.rs"]
+mod studio_mix_bindings;
 
 #[path = "studio_take_lanes.rs"]
 mod studio_take_lanes;
@@ -5449,6 +5453,7 @@ impl Studio {
                 self.show_devices = false;
             }
         }
+        self.june_window(ctx);
         self.plugin_windows_ui(ctx);
         self.plugin_manager_window(ctx);
         self.settings_window(ctx);

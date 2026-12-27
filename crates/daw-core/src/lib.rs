@@ -22,6 +22,7 @@ pub mod meter;
 pub mod midi_file;
 pub mod midi_map;
 pub mod migrate;
+pub mod mix_plan;
 pub mod model;
 pub mod multisampler;
 pub mod native_params;
@@ -68,8 +69,8 @@ pub use groove::{
 };
 pub use instruments::{
     BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,
-    LDR3_BANK, LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK,
-    TINES73_BANK, native_device, resolve_preset,
+    JUNE6_BANK, LDR3_BANK, LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS,
+    SYN1_BANK, TINES73_BANK, native_device, resolve_preset,
 };
 pub use mastering::{
     AppliedRecipe, MAX_SERIAL_EFFECTS, MasteringRecipe, MasteringRecipeDef, RecipeControlDef,

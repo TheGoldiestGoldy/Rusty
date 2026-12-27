@@ -1695,6 +1695,7 @@ mod tests {
             crate::PNO1_BANK,
             crate::EPN1_BANK,
             crate::SYN1_BANK,
+            crate::JUNE6_BANK,
             crate::FM1_BANK,
             crate::LDR3_BANK,
         ] {
@@ -1728,6 +1729,7 @@ mod tests {
             crate::PNO1_BANK,
             crate::EPN1_BANK,
             crate::SYN1_BANK,
+            crate::JUNE6_BANK,
             crate::FM1_BANK,
             crate::LDR3_BANK,
         ] {

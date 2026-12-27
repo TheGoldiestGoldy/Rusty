@@ -290,6 +290,10 @@ impl Studio {
             self.draw_native_picker(ui);
             return;
         };
+        if kind == BuiltinKind::June {
+            self.june_card(ui, track_id, &mut values, &preset_name);
+            return;
+        }
         let mut state = self
             .native_panels
             .get(&track_id)

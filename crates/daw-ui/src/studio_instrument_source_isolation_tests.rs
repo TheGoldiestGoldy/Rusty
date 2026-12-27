@@ -136,12 +136,14 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
     let mut fixtures: Vec<_> = daw_engine::NativeKind::ALL
         .into_iter()
         .map(|kind| {
+            let mut values = kind.default_values();
+            // The test renders only 100 ticks. Hear rate automation from
+            // the start instead of waiting for Soft Brass's delayed vibrato.
+            if kind == daw_engine::NativeKind::June {
+                values[daw_core::native_params::june::DELAY] = 0.0;
+            }
             (
-                BuiltinInstrument::native(
-                    kind.bank(),
-                    kind.presets()[0].name,
-                    kind.default_values(),
-                ),
+                BuiltinInstrument::native(kind.bank(), kind.presets()[0].name, values),
                 0,
                 60,
             )
