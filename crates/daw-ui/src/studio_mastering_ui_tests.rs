@@ -12,6 +12,45 @@ fn studio_with_master() -> Studio {
 }
 
 #[test]
+fn mix_mf01_locked_manual_apply_changes_nothing() {
+    for readonly in [false, true] {
+        let mut studio = studio_with_master();
+        if readonly {
+            studio.read_only = Some("newer project".into());
+        } else {
+            studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        }
+        let before = serde_json::to_vec(&studio.project).expect("serialize");
+        let revision = studio.history.revision();
+        let dirty = studio.dirty;
+        let undo_len = studio.history.undo_len();
+        assert!(!studio.apply_recipe_now(
+            MasteringRecipe::CleanFinish,
+            RecipeTarget::Master,
+            false,
+        ));
+        assert_eq!(
+            serde_json::to_vec(&studio.project).expect("serialize"),
+            before
+        );
+        assert_eq!(studio.history.revision(), revision);
+        assert_eq!(studio.dirty, dirty);
+        assert_eq!(studio.history.undo_len(), undo_len);
+        assert!(
+            studio
+                .insert_lock_reason()
+                .is_some_and(|reason| studio.status == reason)
+        );
+        // The same call succeeds once unlocked, so the lock caused the refusal.
+        studio.read_only = None;
+        studio.midi_take = None;
+        assert!(
+            studio.apply_recipe_now(MasteringRecipe::CleanFinish, RecipeTarget::Master, false,)
+        );
+    }
+}
+
+#[test]
 fn locked_library_explains_the_actual_reason_and_unlocks_after_the_take() {
     for tools in [false, true] {
         for readonly in [false, true] {
@@ -1471,6 +1510,135 @@ fn drop_apply_routes_bus_recipes_to_track_and_master_recipes_to_master_only() {
     assert_eq!(studio.project.master.effects.len(), 3);
     // Gap drops exclude recipe rows (see library_effect_drop_on); the
     // enclosing destination handles them.
+}
+
+#[test]
+fn mix_mf01_full_master_recipe_drop_changes_nothing() {
+    let recipe = MasteringRecipe::CleanFinish;
+    let target = RecipeTarget::Master;
+    let capacity = daw_core::MAX_SERIAL_EFFECTS;
+    let fits = capacity - recipe.def().modules.len();
+    let mut studio = studio_with_master();
+    // Build the fixture directly. No earlier recipe attempt may leave an error
+    // or dirty the project before the drop under test.
+    for uid in 0..capacity {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        effect.uid = 10_000 + uid as u64;
+        studio.project.master.effects.push(effect);
+    }
+    for count in [capacity, fits + 1] {
+        studio.project.master.effects.truncate(count);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.error = None;
+        assert!(!studio.dirty);
+        let before = studio.project.clone();
+        let revision = studio.history.revision();
+        let steps = studio.history.undo_len();
+        let refusal = daw_core::plan_recipe(&studio.project, target, recipe, true)
+            .expect_err("not enough space even after limiter replacement");
+        studio.apply_master_drop(LibraryItem::MasteringRecipe(recipe));
+        assert!(studio.mastering.pending.is_none());
+        assert_eq!(studio.project, before);
+        assert!(!studio.dirty);
+        assert_eq!(studio.history.undo_len(), steps);
+        assert_eq!(studio.history.revision(), revision);
+        assert_eq!(studio.error, Some(refusal));
+    }
+
+    // Removing one more EQ allows the whole recipe. Commit that removal
+    // separately so each undo must restore exactly one change.
+    let before = studio.project.clone();
+    studio.project.master.effects.pop().expect("last filler");
+    studio.error = None;
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
+    let steps = studio.history.undo_len();
+    let with_room = serde_json::to_vec(&studio.project).expect("serialize");
+    studio.apply_master_drop(LibraryItem::MasteringRecipe(recipe));
+    assert!(matches!(
+        studio.mastering.pending.take(),
+        Some(PendingMasteringApply::Recipe { recipe: requested, target: owner })
+            if requested == recipe && owner == target
+    ));
+    assert!(studio.error.is_none());
+    assert_eq!(
+        serde_json::to_vec(&studio.project).expect("serialize"),
+        with_room
+    );
+    assert!(studio.apply_recipe_now(recipe, target, false));
+    assert_eq!(studio.project.master.effects.len(), capacity);
+    assert_ne!(
+        serde_json::to_vec(&studio.project).expect("serialize"),
+        with_room
+    );
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
+    assert_eq!(studio.history.undo_len(), steps + 1);
+    studio.history_step(false);
+    assert_eq!(
+        serde_json::to_vec(&studio.project).expect("serialize"),
+        with_room
+    );
+    studio.history_step(false);
+    assert_eq!(
+        studio.project, before,
+        "the filler removal is its own undo step"
+    );
+}
+
+#[test]
+fn mix_mf01_master_variation_waits_until_the_take_ends() {
+    let mut donor = studio_with_master();
+    donor.request_recipe(MasteringRecipe::Punch, None);
+    let preset = daw_core::master_chain_preset(&donor.project.master.effects, "punch")
+        .expect("valid variation");
+    let mut studio = studio_with_master();
+    studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+    let before = studio.project.clone();
+    let revision = studio.history.revision();
+    let steps = studio.history.undo_len();
+    assert!(!studio.dirty && studio.mastering.pending.is_none());
+    studio.request_master_variation(preset.clone(), "punch".into(), None);
+    assert!(
+        studio.status.contains("finish the take"),
+        "{}",
+        studio.status
+    );
+    assert_eq!(studio.project, before);
+    assert!(!studio.dirty && studio.mastering.pending.is_none());
+    assert_eq!(studio.history.undo_len(), steps);
+    assert_eq!(studio.history.revision(), revision);
+
+    studio.midi_take = None;
+    studio.request_master_variation(preset, "punch".into(), None);
+    assert!(studio.dirty && studio.error.is_none());
+    assert_eq!(
+        studio.project.master.effects.len(),
+        donor.project.master.effects.len()
+    );
+    assert!(!studio.project.master.effects.is_empty());
+    for (actual, expected) in studio
+        .project
+        .master
+        .effects
+        .iter()
+        .zip(&donor.project.master.effects)
+    {
+        let mut expected = expected.clone();
+        expected.uid = actual.uid;
+        assert_eq!(*actual, expected);
+    }
+    let selection = studio.editor_selection();
+    studio
+        .history
+        .observe(&mut studio.project, selection, false);
+    assert_eq!(studio.history.undo_len(), steps + 1);
+    studio.history_step(false);
+    assert_eq!(studio.project, before);
 }
 
 #[test]
