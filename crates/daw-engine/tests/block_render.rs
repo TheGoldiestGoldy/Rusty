@@ -8,8 +8,9 @@ mod scenes;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::{BuiltinEffect, BuiltinEffectKind, CrossfadeCurve, SidechainConfig};
 use daw_engine::{
-    AudioGraph, ClipPlayback, EngineCommand, GraphBuilder, LaneClip, NodeSpec, ScheduledCommand,
-    Source, StereoFrame, create_engine, effects::EffectRack, parallel::RenderPool,
+    AudioGraph, ClipPlayback, EngineCommand, GraphBuilder, LaneClip, NativeKind, NativeParamStore,
+    NodeSpec, ScheduledCommand, Source, StereoFrame, build_native_instrument, create_engine,
+    effects::EffectRack, parallel::RenderPool,
 };
 use std::sync::Arc;
 
@@ -248,6 +249,46 @@ fn a_beat_with_instruments_effects_and_reverbs_matches_the_frame_path() {
         &scenes::start_commands().map(|command| at(0, command)),
         24_000,
     );
+}
+
+#[test]
+fn ladder_midi_and_release_match_across_callback_boundaries() {
+    let kind = NativeKind::Ladder;
+    let build = || {
+        let mut graph = GraphBuilder::new(RATE);
+        graph.add_node(NodeSpec::master(MASTER));
+        for node in [1, 2] {
+            let store = NativeParamStore::new(&kind.default_values());
+            let mut voice = NodeSpec::midi(node);
+            voice.source = Source::SoundFont {
+                instrument: build_native_instrument(kind, RATE, store),
+            };
+            graph.add_node(voice).route(node, MASTER, 1.0);
+        }
+        graph.build().unwrap()
+    };
+    let commands = [
+        at(0, EngineCommand::Play),
+        at(
+            29,
+            EngineCommand::NoteOn {
+                node: 1,
+                note: 60,
+                velocity: 100,
+            },
+        ),
+        at(
+            129,
+            EngineCommand::NoteOn {
+                node: 2,
+                note: 67,
+                velocity: 93,
+            },
+        ),
+        at(4053, EngineCommand::NoteOff { node: 1, note: 60 }),
+        at(4911, EngineCommand::NoteOff { node: 2, note: 67 }),
+    ];
+    assert_blocks_match("LDR-3 note edges", build, &commands, 8192);
 }
 
 #[test]

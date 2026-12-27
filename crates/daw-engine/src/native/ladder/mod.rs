@@ -3,7 +3,7 @@
 //! (4eb89e6, MIT, see ../LICENSE-rusted-moog.txt). Rusty supplies MIDI,
 //! scheduling, parameter mailboxes and project state. No standalone I/O.
 mod voice;
-use super::{Instrument, MAX_NATIVE_PARAMS, NativeParamHandle, ParamFeed};
+use super::{Instrument, MAX_NATIVE_PARAMS, NativeDevice, NativeParamHandle, ParamFeed};
 use daw_core::native_params::ladder as spec;
 use spec::choice;
 use std::f32::consts::TAU;
@@ -396,6 +396,10 @@ impl Ladder {
         (x * 0.8).tanh() * self.volume
     }
 }
+// Parameter polling, arpeggiation and metering already advance one sample
+// at a time inside `render`, independent of the length of the caller's span.
+impl NativeDevice for Ladder {}
+
 impl Instrument for Ladder {
     fn release_tail_frames(&self) -> u64 {
         (spec::tail_seconds(&self.feed.values) * self.rate).ceil() as u64
