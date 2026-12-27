@@ -577,9 +577,9 @@ impl Instrument for Tines {
                 }
                 self.hush = self.hush_frames();
             }
+            // Volume is a setting, not a gesture: MIDI RP-015 leaves it here.
             121 => {
                 self.pedal = 0;
-                self.volume = 1.;
                 self.wheel = 0.;
                 self.rpn = (127, 127);
                 self.bend_wheel = 0.;
@@ -608,10 +608,11 @@ impl Instrument for Tines {
     // Stop and Seek render nothing while stopped, and the engine declicks the
     // cut. Anything kept here would sound again at the next Play.
     fn reset_performance(&mut self) {
-        self.reset();
-    }
-    fn reset(&mut self) {
         self.clear();
         self.control_change(121, 0);
+    }
+    fn reset(&mut self) {
+        self.volume = 1.;
+        self.reset_performance();
     }
 }

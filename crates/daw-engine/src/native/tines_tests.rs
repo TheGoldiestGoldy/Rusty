@@ -230,6 +230,19 @@ fn tines_stop_leaves_nothing_to_resume_at_the_next_play() {
 }
 
 #[test]
+fn tines_seek_keeps_the_players_volume() {
+    let mut t = instrument(0);
+    t.control_change(7, 0);
+    t.all_notes_off();
+    t.reset_performance();
+    t.note_on(60, 100);
+    assert_eq!(peak(&render(&mut t, 4800)), 0.);
+    t.reset();
+    t.note_on(60, 100);
+    assert!(peak(&render(&mut t, 4800)) > 0.01);
+}
+
+#[test]
 fn tines_sound_off_while_silent_keeps_the_next_notes_spring() {
     let strike = |t: &mut Tines| {
         t.note_on(60, 100);
