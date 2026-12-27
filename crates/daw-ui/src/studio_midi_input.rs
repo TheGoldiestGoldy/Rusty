@@ -4275,9 +4275,9 @@ impl Studio {
             if self.midi_live.wake.attach(ctx) {
                 repaint::after(ctx, Duration::ZERO);
             }
-            // An unplugged port sends nothing, and clock pulses do not wake.
-            repaint::after(ctx, Duration::from_secs(1));
         }
+        // An unplugged port sends nothing, and clock pulses do not wake.
+        repaint::after(ctx, Duration::from_secs(1));
     }
 
     fn computer_keyboard_prefs(&self) -> ComputerKeyboardPrefs {
