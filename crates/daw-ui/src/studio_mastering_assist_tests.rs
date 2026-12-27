@@ -3514,6 +3514,46 @@ fn adv_q39_verify_renders_audible_candidate() {
 }
 
 #[test]
+fn adv_q39_stopping_comparison_retires_only_its_own_status() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    for (status, expected) in [
+        ("transport started", "transport started"),
+        (
+            "auditioning after at matched loudness",
+            "comparison stopped",
+        ),
+        (
+            "auditioning before at matched loudness",
+            "comparison stopped",
+        ),
+        (
+            "matched comparison ready. choose before or after.",
+            "comparison stopped",
+        ),
+    ] {
+        studio.mastering.assist.audition = Some(AssistAudition {
+            fingerprint: 0,
+            slot: 0,
+            recipe: MasteringRecipe::CleanFinish,
+            values: vec![],
+            output_rate: 48_000,
+            output_generation: studio.factory.previewer.output_generation(),
+            cancel: Arc::default(),
+            receiver: None,
+            frames: Some([Arc::from([]), Arc::from([])]),
+        });
+        studio.status = status.into();
+        studio.stop_mastering_assist_audition();
+        assert_eq!(studio.status, expected, "after stopping {status}");
+        assert!(studio.mastering.assist.audition.is_none());
+    }
+    // A settings change can discard the audition before the next UI poll.
+    studio.status = "matched comparison ready. choose before or after.".into();
+    studio.poll_mastering_assist_audition();
+    assert_eq!(studio.status, "comparison stopped");
+}
+
+#[test]
 fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.select_master();
@@ -3602,6 +3642,7 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
     studio.mastering.assist.input = input;
     studio.prepare_mastering_assist_audition(fingerprint, recipe);
     assert!(studio.mastering.assist.audition.is_some());
+    let library_request = studio.factory.previewer.output_generation().2;
     studio.factory.previewer.play_track(
         PathBuf::from("nonexistent-q39-handoff.wav"),
         None,
@@ -3610,6 +3651,10 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
         None,
         PreviewSoundHint::default(),
         None,
+    );
+    assert_ne!(
+        studio.factory.previewer.output_generation().2,
+        library_request
     );
     studio.poll_mastering_assist_audition();
     assert!(studio.mastering.assist.audition.is_none());

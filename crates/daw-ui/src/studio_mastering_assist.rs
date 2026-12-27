@@ -338,6 +338,11 @@ fn spawn_detached_assist_worker(
 }
 
 const PREPARING_COMPARISON: &str = "preparing the matched comparison…";
+const COMPARISON_READY: &str = "matched comparison ready. choose before or after.";
+const COMPARISON_PLAYBACK: [(&str, &str); 2] = [
+    ("before", "auditioning before at matched loudness"),
+    ("after", "auditioning after at matched loudness"),
+];
 
 type AuditionFrames = [Arc<[StereoFrame]>; 2];
 
@@ -1517,14 +1522,15 @@ impl Studio {
     }
 
     pub(super) fn stop_mastering_assist_audition(&mut self) {
-        let pending = self
-            .mastering
-            .assist
-            .audition
-            .take()
-            .is_some_and(|audition| audition.receiver.is_some());
-        if pending && self.status == PREPARING_COMPARISON {
+        self.mastering.assist.audition = None;
+        if self.status == PREPARING_COMPARISON {
             self.status = "comparison cancelled".into();
+        } else if self.status == COMPARISON_READY
+            || COMPARISON_PLAYBACK
+                .iter()
+                .any(|(_, playing)| self.status == *playing)
+        {
+            self.status = "comparison stopped".into();
         }
         self.factory.previewer.stop_guided_frames();
     }
@@ -1532,7 +1538,7 @@ impl Studio {
     pub(super) fn poll_mastering_assist_audition(&mut self) {
         let assist = &self.mastering.assist;
         let Some(audition) = assist.audition.as_ref() else {
-            self.factory.previewer.stop_guided_frames();
+            self.stop_mastering_assist_audition();
             return;
         };
         let (region, rate) = assist.input;
@@ -1572,7 +1578,7 @@ impl Studio {
                     audition.receiver = None;
                     audition.frames = Some(frames);
                 }
-                self.status = "matched comparison ready. choose before or after.".into();
+                self.status = COMPARISON_READY.into();
             }
             Err(error) => {
                 self.stop_mastering_assist_audition();
@@ -1697,7 +1703,7 @@ impl Studio {
             let audition = self.mastering.assist.audition.as_ref();
             if let Some(audition) = audition {
                 if let Some(frames) = audition.frames.as_ref() {
-                    for (label, pcm) in ["before", "after"].into_iter().zip(frames) {
+                    for ((label, playing), pcm) in COMPARISON_PLAYBACK.into_iter().zip(frames) {
                         if ui.small_button(label).help(
                             "PLAY MATCHED EXCERPT",
                             "audition the same passage at matched loudness without changing the mix.",
@@ -1706,7 +1712,7 @@ impl Studio {
                             self.status = match self.factory.previewer.play_guided_frames(
                                 Arc::clone(pcm), audition.output_rate,
                             ) {
-                                Ok(()) => format!("auditioning {label} at matched loudness"),
+                                Ok(()) => playing.into(),
                                 Err(error) => format!("comparison unavailable: {error}"),
                             };
                         }
