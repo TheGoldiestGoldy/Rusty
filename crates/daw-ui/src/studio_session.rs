@@ -405,18 +405,13 @@ impl Studio {
         if self.pending_performance_scene.is_some() {
             return None;
         }
-        let Some((scene, origin)) = self.session_scene else {
-            return None;
-        };
-        let Some(follow) = self
+        let (scene, origin) = self.session_scene?;
+        let follow = self
             .project
             .session
             .as_ref()
             .and_then(|session| session.scene_setting(scene))
-            .and_then(|setting| setting.follow)
-        else {
-            return None;
-        };
+            .and_then(|setting| setting.follow)?;
         let bars = i64::from(follow.bars().unwrap_or(1));
         let origin_tick = self
             .project

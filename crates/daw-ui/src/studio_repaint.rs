@@ -18,7 +18,6 @@ const SETTLE: Duration = Duration::from_millis(250);
 /// What this frame's requests depend on.
 #[derive(Clone, Copy)]
 struct Pace {
-    live: bool,
     away: bool,
     last_input: f64,
 }
@@ -29,7 +28,6 @@ fn pace_id() -> egui::Id {
 
 fn pace(ctx: &egui::Context) -> Pace {
     ctx.data(|data| data.get_temp(pace_id())).unwrap_or(Pace {
-        live: false,
         away: false,
         last_input: f64::NEG_INFINITY,
     })
@@ -54,7 +52,6 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     });
     let last_input = if input { now } else { pace(ctx).last_input };
     let pace = Pace {
-        live,
         away: minimized || !(focused || other_window),
         last_input,
     };
