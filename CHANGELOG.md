@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 27 December 2026 · Rack effects on compact screens
+
+- Scroll the rack’s add effect menu to reach the last effects when the full list would extend below the window.
+
 ## 27 December 2026 · Guided mastering
 
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
