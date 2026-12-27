@@ -258,7 +258,7 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
     args = [executable, mode, bundle, str(RATE)]
     if state is not None:
         args.append(state)
-    env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    env = {**os.environ, "RUSTY_LIVE_WORKER": "1", "RUSTY_VST3_TEST_GATE": str(gate)}
     if dynamic_latency:
         env["RUSTY_VST3_TEST_LATENCY"] = "1"
     if transport_echo:
@@ -331,7 +331,7 @@ def start_worker_socket_stderr(executable, bundle, gate, instrument, full, nonbl
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
     args = [executable, mode, bundle, str(RATE)]
-    env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    env = {**os.environ, "RUSTY_LIVE_WORKER": "1", "RUSTY_VST3_TEST_GATE": str(gate)}
     if instrument:
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:

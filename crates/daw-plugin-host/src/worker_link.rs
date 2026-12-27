@@ -34,6 +34,18 @@ pub enum MainReply {
     Notice(Notice),
 }
 
+/// Ask for real-time priority on the audio thread of a worker that serves
+/// playback. An export must not compete with playback. Shared memory carries
+/// playback only; pipes carry both, so there the bridge marks a live worker.
+pub fn raise_for_playback(shared_memory: bool) {
+    if shared_memory || std::env::var_os(daw_engine::live_plugin::LIVE_WORKER_ENV).is_some() {
+        let _ = daw_engine::realtime::request_realtime_for_tid(
+            daw_engine::realtime::current_kernel_tid(),
+            daw_engine::realtime::DEFAULT_RT_PRIORITY,
+        );
+    }
+}
+
 /// Wakes the main thread's poll loop (a self-pipe).
 #[derive(Clone)]
 pub struct Waker(Arc<OwnedFd>);
