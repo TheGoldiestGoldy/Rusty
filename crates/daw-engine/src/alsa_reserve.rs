@@ -12,7 +12,7 @@ use cpal::{DeviceId, HostId};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
-use zbus::blocking::{Connection, connection::Builder};
+use zbus::{Connection, block_on, connection::Builder};
 
 const INTERFACE: &str = "org.freedesktop.ReserveDevice1";
 /// Sound servers register at zero or below and only yield to a higher number.
@@ -112,6 +112,10 @@ fn capture_channels(stream: &str) -> Option<usize> {
         .max()
 }
 
+fn session_bus() -> zbus::Result<Connection> {
+    block_on(Builder::session().method_timeout(CALL_TIMEOUT).build())
+}
+
 /// Reserve the card behind a direct ALSA device. Software routes such as
 /// `default` need nothing, and a host without a session bus opens as before.
 /// An error means another program refused to give the card up.
@@ -128,7 +132,7 @@ pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
     if let Some(existing) = held.get(&index).and_then(Weak::upgrade) {
         return Ok(Some(existing));
     }
-    let Ok(bus) = Builder::session().and_then(|b| b.method_timeout(CALL_TIMEOUT).build()) else {
+    let Ok(bus) = session_bus() else {
         return Ok(None);
     };
     take_name(&bus, index)?;
@@ -141,18 +145,17 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
     let name = format!("{INTERFACE}.Audio{index}");
     let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
     let request = |flags: u32| -> Result<u32, String> {
-        bus.call_method(
+        block_on(bus.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "RequestName",
             &(name.as_str(), flags),
-        )
+        ))
         .and_then(|reply| reply.body().deserialize())
         .map_err(|error| format!("reserve sound card {index}: {error}"))
     };
-    bus.object_server()
-        .at(path.as_str(), Held)
+    block_on(bus.object_server().at(path.as_str(), Held))
         .map_err(|error| format!("reserve sound card {index}: {error}"))?;
     // Queue for the name, so that releasing it hands it straight to us.
     // WirePlumber asks for it again at once, and never reclaims the card if it
@@ -160,16 +163,15 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
     if matches!(request(0)?, PRIMARY_OWNER | ALREADY_OWNER) {
         return Ok(());
     }
-    let released: bool = bus
-        .call_method(
-            Some(name.as_str()),
-            path.as_str(),
-            Some(INTERFACE),
-            "RequestRelease",
-            &(PRIORITY),
-        )
-        .and_then(|reply| reply.body().deserialize())
-        .map_err(|error| format!("ask for sound card {index}: {error}"))?;
+    let released: bool = block_on(bus.call_method(
+        Some(name.as_str()),
+        path.as_str(),
+        Some(INTERFACE),
+        "RequestRelease",
+        &(PRIORITY),
+    ))
+    .and_then(|reply| reply.body().deserialize())
+    .map_err(|error| format!("ask for sound card {index}: {error}"))?;
     // Already ours through the queue, or replace a holder that waits for that.
     if released
         && matches!(
@@ -213,13 +215,57 @@ mod tests {
         assert_eq!(capture_channels("x\n\nPlayback:\n    Channels: 2\n"), None);
     }
 
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn reservation_outlives_its_creator_and_releases_on_another_thread() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        let reservation =
+            std::thread::spawn(|| reserve(&alsa("hw:CARD=95,DEV=0")).unwrap().unwrap())
+                .join()
+                .unwrap();
+
+        // Joining first leaves only the creator's runtime helper serving Held.
+        let observer = session_bus().unwrap();
+        let name = "org.freedesktop.ReserveDevice1.Audio95";
+        let released: bool = block_on(observer.call_method(
+            Some(name),
+            "/org/freedesktop/ReserveDevice1/Audio95",
+            Some(INTERFACE),
+            "RequestRelease",
+            &(PRIORITY + 1),
+        ))
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+        assert!(!released);
+        let has_owner = || -> bool {
+            block_on(observer.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &name,
+            ))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap()
+        };
+        assert!(has_owner());
+        drop(reservation);
+        let deadline = std::time::Instant::now() + CALL_TIMEOUT;
+        while has_owner() {
+            assert!(std::time::Instant::now() < deadline, "reservation leaked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Run against a private bus holding `tools/reserve-holder.py`.
     #[test]
     #[ignore = "requires a private session bus with a reservation holder"]
     fn a_holder_hands_over_and_a_refusal_is_reported() {
-        let bus = Builder::session()
-            .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
-            .unwrap();
+        let bus = session_bus().unwrap();
         take_name(&bus, 90).expect("the yielding holder releases card 90");
         assert!(
             take_name(&bus, 91)
@@ -239,31 +285,26 @@ mod tests {
     #[test]
     #[ignore = "requires a private session bus with a reservation holder"]
     fn an_eager_holder_gets_the_card_back() {
-        let connect = || {
-            Builder::session()
-                .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
-                .unwrap()
-        };
+        let connect = || session_bus().unwrap();
         let bus = connect();
         take_name(&bus, 94).expect("the eager holder releases card 94");
         // It asks for the card back while we still hold it.
         std::thread::sleep(Duration::from_millis(300));
-        let ours = bus.inner().unique_name().unwrap().to_string();
+        let ours = bus.unique_name().unwrap().to_string();
         drop(bus);
         let watcher = connect();
         let owner = || -> String {
-            watcher
-                .call_method(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    Some("org.freedesktop.DBus"),
-                    "GetNameOwner",
-                    &(format!("{INTERFACE}.Audio94").as_str()),
-                )
-                .unwrap()
-                .body()
-                .deserialize()
-                .unwrap()
+            block_on(watcher.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &(format!("{INTERFACE}.Audio94").as_str()),
+            ))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap()
         };
         // Both the disconnect and the reclaim happen on the bus's own time.
         std::thread::sleep(Duration::from_millis(500));

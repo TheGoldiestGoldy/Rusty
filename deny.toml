@@ -6,15 +6,10 @@ all-features = false
 # Check unmaintained advisories across the whole graph, not only direct
 # dependencies (cargo-deny >= 0.22 defaults to "workspace").
 unmaintained = "all"
-# OWNER REVIEW REQUIRED: the four ignores below are temporary engineering
-# mitigations, not approved exceptions. They keep the gate green only because
-# no patched release exists. Remove each when its remediation lands; revisit
-# all four at the next dependency refresh and before launch 34.
+# OWNER REVIEW REQUIRED: revisit the temporary ttf-parser mitigation at
+# the next dependency refresh and before launch 34. Remove it when fixed.
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): ttf-parser 0.25.1 is pulled by egui 0.33; no patched release exists. https://rustsec.org/advisories/RUSTSEC-2026-0192 https://github.com/harfbuzz/ttf-parser/issues/217 Remove when egui migrates to skrifa or another maintained parser." },
-    { id = "RUSTSEC-2026-0370", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zvariant 5 is pulled by the current zbus 5 device-recovery path. https://rustsec.org/advisories/RUSTSEC-2026-0370 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime path to zbus 6, test unplug/recovery, then remove." },
-    { id = "RUSTSEC-2026-0371", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zbus_names 4 is pulled by zbus 5. https://rustsec.org/advisories/RUSTSEC-2026-0371 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime device-recovery path to zbus 6, then remove." },
-    { id = "RUSTSEC-2026-0372", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zvariant_derive 5 is pulled by zbus 5. https://rustsec.org/advisories/RUSTSEC-2026-0372 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime device-recovery path to zbus 6, then remove." },
 ]
 
 [licenses]
