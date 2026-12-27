@@ -233,6 +233,7 @@ main > .hero { padding-top: 16px; }
 .device .key:disabled { opacity: .5; cursor: default; }
 .seq-controls { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 4px; }
 .seq-guide { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; font-size: 11px; color: var(--ash); margin: 0 0 4px; }
+.seq-status { display: flex; flex-wrap: wrap; column-gap: 8px; }
 .seq-scroll-keys { display: flex; flex-wrap: wrap; gap: 4px; }
 .seq-scroll { overflow-x: auto; max-width: 100%; padding: 1px 0 3px; scrollbar-color: var(--ash) var(--steel); overscroll-behavior-x: contain; }
 .seq {
