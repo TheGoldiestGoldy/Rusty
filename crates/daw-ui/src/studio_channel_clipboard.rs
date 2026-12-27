@@ -312,6 +312,7 @@ impl Studio {
         {
             self.session_input_channels.insert(copy.id, channels);
         }
+        self.copy_pending_plugin_values(source, &copy);
         copy.name = self.copy_name(&source.name);
         copy.armed = false;
         if copy.kind == TrackKind::Group {

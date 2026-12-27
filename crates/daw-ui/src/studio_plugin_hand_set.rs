@@ -178,6 +178,20 @@ impl KeptValues {
         self.0.clear();
     }
 
+    fn set(&mut self, track: u64, insert: &ClapLiveInsert, values: ByHand) {
+        if values.is_empty() {
+            return;
+        }
+        self.0.insert(
+            (track, insert.uid),
+            Kept {
+                bundle: insert.bundle.clone(),
+                classes: [insert.class_id.clone(), insert.class_id.clone()],
+                values,
+            },
+        );
+    }
+
     /// Take over the values that the project file being opened carried.
     pub(super) fn restore(&mut self, saved: Vec<PendingPluginValues>) {
         self.clear();
@@ -208,6 +222,19 @@ impl Studio {
         match self.running_insert(track, insert) {
             Some(runtime) => runtime.unsaved_values(),
             None => self.plugin_starts.kept.values(track, insert).to_vec(),
+        }
+    }
+
+    /// A copied channel sounds like its original, also where no saved state
+    /// holds the original's values yet.
+    pub(super) fn copy_pending_plugin_values(&mut self, source: &Track, copy: &Track) {
+        let mut originals = Vec::new();
+        visit_inserts(source, |insert| originals.push(insert));
+        let mut copies = Vec::new();
+        visit_inserts(copy, |insert| copies.push(insert));
+        for (original, copied) in originals.into_iter().zip(copies) {
+            let values = self.unsaved_plugin_values(source.id, original);
+            self.plugin_starts.kept.set(copy.id, copied, values);
         }
     }
 

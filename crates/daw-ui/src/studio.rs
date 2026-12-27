@@ -743,13 +743,16 @@ enum Detail {
     Mixer,
 }
 
-/// What File → New Project (or the demo entry) installs once unsaved work
-/// is protected.
+/// What replaces the open project once unsaved work is protected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NewProjectTarget {
     Blank,
     Demo,
     Template(TemplateEntry),
+    /// File → Open.
+    File(PathBuf),
+    /// File → Recover.
+    Autosave(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4105,7 +4108,7 @@ impl Studio {
             return;
         }
         self.choose_project_to_open(|studio, path| {
-            studio.load_project_path(path);
+            studio.new_project_request(NewProjectTarget::File(path));
         });
     }
 

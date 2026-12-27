@@ -123,7 +123,8 @@ A project saved through **Save As** (or a new project) uses a folder layout:
   <Name>.rusty      the versioned JSON document
   manifest.json     media identity for this project folder
   media/            collected recordings, bounces and imported audio
-  backups/          the original file, kept before a save changes its format version
+  backups/          the original file, kept before a save changes its format version;
+                    move it beside <Name>.rusty before opening it, so it finds its media
 ```
 
 Saving in place keeps an existing flat layout and its references. **File → Collect All and Save** copies every referenced file that lives outside the project folder into `media/`, rewrites those references to portable relative paths, and reports the asset count and copied bytes. A Save As asks whether to copy media; choosing **Keep external links** leaves references absolute. Collection never deletes or rewrites a source file, deduplicates identical content, and verifies each copied file before the project file is replaced.

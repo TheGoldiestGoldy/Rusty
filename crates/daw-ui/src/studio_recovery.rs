@@ -25,37 +25,20 @@ pub(super) enum AutosaveDue {
 
 /// Start of the folder name of work that has no project folder of its own.
 pub(super) const SESSION_FOLDER: &str = "session-";
-/// How many closed sessions keep such a folder.
-const CLOSED_SESSIONS_KEPT: usize = 20;
+
+/// Remove `dir` if it is a session folder with nothing in it. One that holds
+/// an autosave is never removed here: it may be the only copy of that work.
+pub(super) fn remove_empty_session_folder(dir: &Path) {
+    let own_name = dir.file_name().unwrap_or_default().to_string_lossy();
+    if own_name.starts_with(SESSION_FOLDER) {
+        // Fails for a folder that is not empty.
+        let _ = std::fs::remove_dir(dir);
+    }
+}
 
 fn new_session_id() -> u64 {
     use std::hash::BuildHasher;
     std::collections::hash_map::RandomState::new().hash_one(std::process::id())
-}
-
-/// Remove the oldest session folders that no window and no recovery offer
-/// needs. A folder with a lock file is open or unresolved, so it stays.
-fn prune_closed_sessions(root: &Path, own: &Path) {
-    let mut closed: Vec<_> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|item| {
-            item.file_type().is_ok_and(|kind| kind.is_dir())
-                && item
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(SESSION_FOLDER)
-        })
-        .map(|item| item.path())
-        .filter(|dir| dir != own && !dir.join("session.lock").exists())
-        .filter_map(|dir| Some((std::fs::metadata(&dir).ok()?.modified().ok()?, dir)))
-        .collect();
-    closed.sort();
-    let extra = closed.len().saturating_sub(CLOSED_SESSIONS_KEPT);
-    for (_, dir) in closed.drain(..extra) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 pub(super) struct RecoveryState {
@@ -91,6 +74,12 @@ pub(super) struct RecoveryState {
     values_in_file: Vec<PendingPluginValues>,
     /// The same for the newest autosave, and when that was last compared.
     values_in_autosave: Vec<PendingPluginValues>,
+    /// What the running autosave will hold once it has been written.
+    values_being_written: Vec<PendingPluginValues>,
+    /// The crashed session this song was recovered from. Its lock stays until
+    /// an autosave or a save holds the song again, so a second crash still
+    /// offers it.
+    recovered_from: Option<StaleSession>,
     values_compared: Instant,
     closing: Closing,
 }
@@ -114,6 +103,8 @@ impl Default for RecoveryState {
             seen_file: None,
             values_in_file: Vec::new(),
             values_in_autosave: Vec::new(),
+            values_being_written: Vec::new(),
+            recovered_from: None,
             values_compared: Instant::now(),
             closing: Closing::No,
         }
@@ -133,6 +124,7 @@ impl RecoveryState {
         self.seen_file = None;
         self.values_in_file.clear();
         self.values_in_autosave.clear();
+        self.recovered_from = None;
         self.closing = Closing::No;
     }
 
@@ -141,6 +133,11 @@ impl RecoveryState {
         self.state_root
             .clone()
             .unwrap_or_else(|| {
+                // A test that sets no root must not reach the real profile.
+                if cfg!(test) {
+                    let own = format!("rusty-test-state-{}", std::process::id());
+                    return std::env::temp_dir().join(own);
+                }
                 std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_default()
@@ -168,6 +165,7 @@ impl RecoveryState {
             && lock_is_ours(&previous)
         {
             let _ = std::fs::remove_file(previous.join("session.lock"));
+            remove_empty_session_folder(&previous);
         }
         // A lock someone else wrote (a live window, or a crashed one not yet
         // recovered or dismissed) is evidence, never ours to replace. The
@@ -187,6 +185,7 @@ impl RecoveryState {
             && lock_is_ours(&dir)
         {
             let _ = std::fs::remove_file(dir.join("session.lock"));
+            remove_empty_session_folder(&dir);
         }
     }
 
@@ -210,6 +209,7 @@ impl RecoveryState {
             Ok(path) => {
                 self.written.push(path);
                 self.autosaved_revision = revision;
+                self.values_in_autosave = std::mem::take(&mut self.values_being_written);
                 AutosavePoll::Saved
             }
             Err(error) => AutosavePoll::Failed(error),
@@ -240,8 +240,6 @@ impl RecoveryState {
             rx,
         });
         self.last_autosave = Instant::now();
-        // Without an app state root this would be the real user profile.
-        let root = self.state_root.is_some().then(|| self.autosaves_root());
         std::thread::spawn(move || {
             // Compact JSON: autosaves are for recovery, not for reading.
             let result = (|| {
@@ -272,11 +270,7 @@ impl RecoveryState {
                 crate::project_media::write_manifest_atomic(&autosave, &manifest)?;
                 write_autosave(&dir, &data, unix_now(), keep)
             })();
-            let saved = result.is_ok();
             let _ = tx.send(result);
-            if saved && let Some(root) = root {
-                prune_closed_sessions(&root, &dir);
-            }
         });
     }
 
@@ -358,8 +352,16 @@ impl RecoveryState {
         &self.values_in_autosave
     }
 
-    pub(super) fn set_values_in_autosave(&mut self, values: Vec<PendingPluginValues>) {
-        self.values_in_autosave = values;
+    pub(super) fn set_values_being_written(&mut self, values: Vec<PendingPluginValues>) {
+        self.values_being_written = values;
+    }
+
+    pub(super) fn set_recovered_from(&mut self, session: StaleSession) {
+        self.recovered_from = Some(session);
+    }
+
+    pub(super) fn take_recovered_from(&mut self) -> Option<StaleSession> {
+        self.recovered_from.take()
     }
 
     /// True every few seconds: a turned plug-in knob changes no history

@@ -134,6 +134,7 @@ fn a_repaired_autosave_still_requires_save_as() {
         "recovery must require Save As"
     );
     assert_eq!(fs::read(path).unwrap(), bytes);
+    finish_autosave(&mut studio);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -154,6 +155,17 @@ fn a_failed_atomic_save_leaves_the_target_and_no_temp_file() {
     atomic_save_project(&target, b"replacement").unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"replacement");
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Run frames until the autosave that recovery starts is on disk.
+pub(super) fn finish_autosave(studio: &mut Studio) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while studio.recovery.last_autosave_file().is_none() {
+        assert!(Instant::now() < deadline, "no autosave: {:?}", studio.error);
+        std::thread::sleep(Duration::from_millis(2));
+        studio.poll_autosave(&ctx);
+    }
 }
 
 // ---- session lock -----------------------------------------------------
@@ -445,6 +457,7 @@ fn recovery_save_as_never_overwrites_the_current_project_or_releases_its_live_lo
     assert_eq!(fs::read(&target).unwrap(), original);
     assert!(studio.recover_session_to(interrupted, &root.join("Safe.rusty")));
     studio.wait_for_save();
+    finish_autosave(&mut studio);
     assert_eq!(studio.project.name, "Sketch");
     assert!(root.join("Safe/Safe.rusty").is_file());
     assert_eq!(fs::read(target).unwrap(), original);
@@ -555,6 +568,9 @@ fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
     assert!(studio.error.is_none(), "{:?}", studio.error);
     assert_eq!(studio.project.name, "Stale song");
     assert_eq!(studio.project.tracks.len(), 2);
+    // Until the song is on disk again, a second crash must still offer it.
+    assert_eq!(read_session_lock(&stale), Some(stale_session.lock.clone()));
+    finish_autosave(&mut studio);
     assert!(!stale.join("session.lock").exists());
     assert!(stale.join("autosave-7000.rusty").is_file());
     // A live owner's lock is never removed on its behalf.
@@ -615,6 +631,7 @@ fn a_crash_leaves_a_lock_that_the_next_start_offers_for_recovery() {
     next.recover_session(&session);
     assert_eq!(next.project.tracks.len(), 2);
     assert!(autosave.is_file());
+    finish_autosave(&mut next);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1003,9 +1020,13 @@ fn a_foreign_lock_is_never_overwritten_or_deleted_by_this_window() {
     studio.write_own_lock();
     studio.recovery.release_own_lock();
     assert_eq!(read_session_lock(&dir).as_ref(), Some(&stale));
-    // Recovering removes exactly that lock, and the new lock survives it.
+    // Recovering keeps that lock until the song is in a new autosave, then
+    // removes exactly it, and the new lock survives.
     let session = studio.recovery.sessions()[0].clone();
     studio.recover_session(&session);
+    assert_eq!(read_session_lock(&dir).as_ref(), Some(&stale));
+    finish_autosave(&mut studio);
+    assert_eq!(list_autosaves(&studio.autosave_dir()).len(), 1);
     assert!(
         lock_is_ours(&studio.autosave_dir()),
         "recovery leaves this window's own lock"
@@ -1408,6 +1429,9 @@ fn the_sweep_keeps_media_a_pending_recovery_still_needs() {
     // Recovering loads the project with its media present.
     let mut next = studio_in(&root);
     next.recover_from(recovered);
+    let shown = next.error.clone();
+    finish_autosave(&mut next);
+    next.error = shown;
     // The fixture is not decodable audio, so only "unavailable" may be said.
     assert!(
         next.error

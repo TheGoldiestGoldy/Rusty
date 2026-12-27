@@ -827,8 +827,16 @@ impl Studio {
             && read_session_lock(&session.dir).as_ref() == Some(&session.lock)
         {
             let _ = std::fs::remove_file(session.dir.join("session.lock"));
+            remove_empty_session_folder(&session.dir);
         }
         self.write_own_lock();
+    }
+
+    /// The recovered song is on disk again, so its crashed session is settled.
+    fn settle_recovered_session(&mut self) {
+        if let Some(session) = self.recovery.take_recovered_from() {
+            self.release_stale_lock(&session);
+        }
     }
 
     /// Whether this save collects media into the project. A project made
@@ -869,13 +877,13 @@ impl Studio {
         }
         self.pending_empty_lane_seek = None;
         if self.audio_take_active() {
-            self.error = Some("finish the active take before starting a new project.".into());
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if self.project_save_in_progress() {
             return;
         }
-        if self.dirty {
+        if self.has_unsaved_work() {
             self.new_project_prompt = Some(target);
         } else {
             self.perform_new_project(target);
@@ -888,10 +896,9 @@ impl Studio {
         let Some(target) = self.pending_after_save.take() else {
             return;
         };
-        if self.dirty {
-            self.error = Some(
-                "new project cancelled: edits arrived while saving and are still unsaved.".into(),
-            );
+        if self.has_unsaved_work() {
+            self.error =
+                Some("not opened: edits arrived while saving and are still unsaved.".into());
             return;
         }
         self.perform_new_project(target);
@@ -900,7 +907,7 @@ impl Studio {
     pub(super) fn perform_new_project(&mut self, target: NewProjectTarget) {
         // A mapped record control can start a take while the modal is open.
         if self.audio_take_active() {
-            self.error = Some("finish the active take before starting a new project.".into());
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if self.project_save_in_progress() {
@@ -921,6 +928,12 @@ impl Studio {
                 if let Err(error) = self.instantiate_template(&template) {
                     self.error = Some(error);
                 }
+            }
+            NewProjectTarget::File(path) => {
+                self.load_project_path(path);
+            }
+            NewProjectTarget::Autosave(path) => {
+                self.recover_from(path);
             }
         }
     }
@@ -944,13 +957,18 @@ impl Studio {
             "save \"{}\" before opening {}?",
             self.project.name,
             match target {
-                NewProjectTarget::Blank => "a new project",
-                NewProjectTarget::Demo => "the demo song",
-                NewProjectTarget::Template(template) => &template.name,
+                NewProjectTarget::Blank => "a new project".into(),
+                NewProjectTarget::Demo => "the demo song".into(),
+                NewProjectTarget::Template(template) => template.name.clone(),
+                NewProjectTarget::File(path) => {
+                    let name = path.file_stem().unwrap_or_default();
+                    format!("\"{}\"", name.to_string_lossy())
+                }
+                NewProjectTarget::Autosave(_) => "the autosave".into(),
             }
         );
         let help = [
-            "save this project, then start the new one.",
+            "save this project, then open the other one.",
             "leave these edits unsaved. the recovery autosave stays on disk.",
         ];
         match ask_about_unsaved(ctx, "new_project_prompt", &question, help) {
@@ -1452,6 +1470,7 @@ impl Studio {
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
+                self.settle_recovered_session();
                 self.complete_pending_new_project();
                 self.close_after_save();
             }
@@ -1501,24 +1520,29 @@ impl Studio {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
-            AutosavePoll::Saved => self.write_own_lock(),
+            AutosavePoll::Saved => {
+                self.write_own_lock();
+                self.settle_recovered_session();
+            }
             AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
             AutosavePoll::Idle => {}
         }
-        if !self.dirty || self.audio_take_present() {
+        if self.audio_take_present() {
             return;
         }
-        let mut due = self.recovery.autosave_due(self.history.revision());
-        if matches!(due, AutosaveDue::Saved)
-            && self.recovery.compare_values_now()
-            && self.pending_plugin_values() != self.recovery.values_in_autosave()
-        {
-            due = if self.recovery.autosave_interval_over() {
-                AutosaveDue::Now
-            } else {
-                AutosaveDue::Wait
-            };
+        // Values can change without an edit: a knob in a plug-in's own window.
+        let values_changed = self.recovery.compare_values_now()
+            && self.pending_plugin_values() != self.recovery.values_in_autosave();
+        if !self.dirty && !values_changed {
+            return;
         }
+        let due = match self.recovery.autosave_due(self.history.revision()) {
+            AutosaveDue::Saved if values_changed && self.recovery.autosave_interval_over() => {
+                AutosaveDue::Now
+            }
+            AutosaveDue::Saved if values_changed => AutosaveDue::Wait,
+            due => due,
+        };
         match due {
             AutosaveDue::Saved => return,
             AutosaveDue::Wait => {
@@ -1538,12 +1562,19 @@ impl Studio {
         if !self.has_unsaved_work() {
             return false;
         }
-        // The song only holds what its plug-ins last reported.
-        self.capture_live_plugin_states(None);
         let limit = Duration::from_secs(10);
         let _ = self.recovery.wait_for_autosave(limit);
+        // First without asking the plug-ins: one that hangs could take longer
+        // than the desktop gives Rusty to close.
         self.start_autosave();
-        let written = self.recovery.wait_for_autosave(limit);
+        let mut written = self.recovery.wait_for_autosave(limit);
+        let (revision, values) = (self.history.revision(), self.pending_plugin_values());
+        self.capture_live_plugin_states(None);
+        self.history.sync(&mut self.project);
+        if self.history.revision() != revision || self.pending_plugin_values() != values {
+            self.start_autosave();
+            written = self.recovery.wait_for_autosave(limit).or(written);
+        }
         if written.is_none() {
             eprintln!("Rusty could not autosave the song before quitting");
         }
@@ -1551,6 +1582,7 @@ impl Studio {
         let Some(path) = written.or_else(|| self.recovery.last_autosave_file()) else {
             return false;
         };
+        self.settle_recovered_session();
         // The autosave may still play audio copied for a template.
         self.recovery.keep_instance_used_by(&path);
         true
@@ -1584,7 +1616,7 @@ impl Studio {
             .history
             .snapshot(&mut self.project)
             .with_pending_plugin_values(values.clone());
-        self.recovery.set_values_in_autosave(values);
+        self.recovery.set_values_being_written(values);
         let dir = self.autosave_dir();
         let keep = self.settings.autosave_keep;
         self.recovery
@@ -1607,7 +1639,7 @@ impl Studio {
     /// folder another running window owns is left out.
     fn recoverable_autosaves(&self) -> Vec<AutosaveEntry> {
         /// Each one is read completely for its preview.
-        const LISTED: usize = 20;
+        const LISTED: usize = 10;
         let unsaved = self.project_path.is_none();
         let key = self.project_path.as_ref().map_or_else(
             || self.project.name.clone(),
@@ -1651,6 +1683,8 @@ impl Studio {
         self.project_path = None; // Save As, don't overwrite recovery file accidentally.
         self.dirty = true;
         self.write_own_lock();
+        // At once, so that a crash before the first edit loses nothing.
+        self.start_autosave();
         self.status = format!("recovered {}; use save as to keep it", path.display());
         true
     }
@@ -1704,7 +1738,7 @@ impl Studio {
             });
         if let Some(path) = chosen {
             self.recovery.close_recover_list();
-            self.recover_from(path);
+            self.new_project_request(NewProjectTarget::Autosave(path));
         } else if !open {
             self.recovery.close_recover_list();
         }
@@ -1730,7 +1764,7 @@ impl Studio {
             return false;
         }
         if self.read_only.is_none() {
-            self.release_stale_lock(session);
+            self.recovery.set_recovered_from(session.clone());
         }
         true
     }
@@ -1790,7 +1824,7 @@ impl Studio {
         if self.read_only.is_some() {
             return true;
         }
-        self.release_stale_lock(session);
+        self.recovery.set_recovered_from(session.clone());
         self.start_save_with_media(target, true);
         true
     }

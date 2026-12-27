@@ -782,6 +782,8 @@ impl Boot {
             }
             self.studio
                 .settle_opened_file(loaded.stamp, loaded.read_only, &loaded.warnings);
+            // Now, not at handoff: a second window may open the song meanwhile.
+            self.studio.write_own_lock();
             self.detail(
                 stage,
                 if missing == 0 {

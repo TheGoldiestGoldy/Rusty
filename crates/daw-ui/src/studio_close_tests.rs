@@ -2,6 +2,7 @@
 // Closing the window: nothing unsaved is lost without an explicit discard.
 
 use super::*;
+use crate::studio::backup_tests::finish_autosave;
 
 fn root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rusty-close-{name}-{}", std::process::id()));
@@ -264,6 +265,7 @@ fn a_forced_close_keeps_values_of_a_plugin_that_is_not_running() {
 
     let mut next = unsaved_studio(&dir);
     assert!(next.recover_from(saved), "{:?}", next.error);
+    finish_autosave(&mut next);
     assert_eq!(next.pending_plugin_values(), values);
     assert!(next.project.pending_plugin_values.is_empty());
     fs::remove_dir_all(dir).unwrap();
@@ -289,5 +291,97 @@ fn a_save_holds_values_of_a_plugin_that_is_not_running() {
     assert!(next.load_project_path(song), "{:?}", next.error);
     assert_eq!(next.pending_plugin_values(), values);
     assert!(!next.has_unsaved_work(), "opening a song is no edit");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opening_or_recovering_another_song_asks_first() {
+    let dir = root("replace");
+    let other = dir.join("Other.rusty");
+    let project = Project::new("Other", Tempo::default());
+    fs::write(&other, daw_core::project_to_json(&project, true).unwrap()).unwrap();
+    for target in [
+        NewProjectTarget::File(other.clone()),
+        NewProjectTarget::Autosave(other.clone()),
+    ] {
+        let mut studio = unsaved_studio(&dir);
+        studio.project.name = "Mine".into();
+        studio.new_project_request(target.clone());
+        assert_eq!(studio.project.name, "Mine", "replaced without asking");
+        assert_eq!(studio.new_project_prompt, Some(target.clone()));
+        // Discard is the only answer that drops it unsaved.
+        let target = studio.new_project_prompt.take().unwrap();
+        studio.perform_new_project(target);
+        assert_eq!(studio.project.name, "Other", "{:?}", studio.error);
+        if studio.project_path.is_none() {
+            finish_autosave(&mut studio);
+        }
+
+        let mut saved = unsaved_studio(&dir);
+        saved.dirty = false;
+        saved.new_project_request(NewProjectTarget::File(other.clone()));
+        assert_eq!(saved.project.name, "Other", "nothing to ask about");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_new_project_asks_about_plugin_values_alone() {
+    let dir = root("values-new");
+    let mut studio = unsaved_studio(&dir);
+    let values = with_a_stopped_plugin(&mut studio);
+    assert!(!studio.dirty);
+    studio.new_project_request(NewProjectTarget::Blank);
+    assert_eq!(studio.new_project_prompt, Some(NewProjectTarget::Blank));
+    assert_eq!(studio.pending_plugin_values(), values);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_copied_channel_keeps_values_of_a_plugin_that_is_not_running() {
+    let dir = root("values-copy");
+    let mut studio = unsaved_studio(&dir);
+    let values = with_a_stopped_plugin(&mut studio);
+    let source = studio.project.tracks[0].clone();
+    let copy = studio.duplicate_of(&source);
+    let id = copy.id;
+    studio.project.tracks.push(copy);
+    let pending = studio.pending_plugin_values();
+    let copied = pending.iter().find(|entry| entry.track == id);
+    assert_eq!(copied.expect("the copy lost them").values, values[0].values);
+    assert!(pending.contains(&values[0]), "the original lost them");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_hanging_save_does_not_keep_the_window_for_ever() {
+    let dir = root("hanging");
+    let ctx = eg_test_context();
+    let mut studio = unsaved_studio(&dir);
+    let (_tx, rx) = autosave_mpsc::channel();
+    studio.save_job = Some(SaveJob {
+        path: dir.join("Song.rusty"),
+        revision: studio.history.revision(),
+        started: Instant::now(),
+        rx,
+    });
+    let commands = frame(&ctx, &mut studio, true, None);
+    assert!(told(&commands, egui::ViewportCommand::CancelClose));
+    studio.save_job.as_mut().unwrap().started -= Duration::from_secs(31);
+    let commands = frame(&ctx, &mut studio, true, None);
+    assert!(!told(&commands, egui::ViewportCommand::CancelClose));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn marker_keys_wait_behind_the_close_question() {
+    let dir = root("markers");
+    let ctx = eg_test_context();
+    let mut studio = unsaved_studio(&dir);
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    assert!(!marker_shortcuts_blocked(&studio, &ctx));
+    studio.recovery.set_closing(Closing::Asking);
+    assert!(marker_shortcuts_blocked(&studio, &ctx));
+    assert!(marker_external_keyboard_owner(&studio, &ctx));
     fs::remove_dir_all(dir).unwrap();
 }

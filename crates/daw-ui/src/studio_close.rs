@@ -101,8 +101,6 @@ impl Studio {
             Some("stop recording, then close rusty.")
         } else if self.export_job.is_some() {
             Some("an export is still running. wait for it or cancel it, then close rusty.")
-        } else if self.track_print_job.is_some() {
-            Some("a track is still printing. wait for it, then close rusty.")
         } else {
             None
         }
@@ -115,6 +113,16 @@ impl Studio {
             return false;
         }
         if self.edits_discarded() {
+            return true;
+        }
+        // A save that hangs, on a dead network folder say, must not keep the
+        // window for ever. Exiting still autosaves the song.
+        const PATIENCE: Duration = Duration::from_secs(30);
+        if self
+            .save_job
+            .as_ref()
+            .is_some_and(|job| job.started.elapsed() > PATIENCE)
+        {
             return true;
         }
         if matches!(self.recovery.closing(), Closing::Asking | Closing::Saving) {

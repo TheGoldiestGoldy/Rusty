@@ -7,6 +7,8 @@ A stand-in xvfb-run plays that part here, so this needs no X server.
 
 import importlib.util
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -51,6 +53,30 @@ class ExitCodeTests(unittest.TestCase):
         folder = Path(output.split("in ", 1)[1].splitlines()[0])
         self.assertNotEqual(folder, Path(tempfile.gettempdir()))
         self.assertFalse(folder.exists())
+
+    def test_a_program_gets_an_empty_home_of_its_own(self):
+        program = ('echo "home $HOME"; echo "files $(ls -A "$HOME" | wc -l)"; '
+                   'echo "config [$XDG_CONFIG_HOME] data [$XDG_DATA_HOME]"; echo "test result: ok."')
+        real = {"XDG_CONFIG_HOME": "/real/config", "XDG_DATA_HOME": "/real/data"}
+        with mock.patch.object(test_local, "ENV", {**test_local.ENV, **real}):
+            code, output = self.run_program(program, self.WORKS)
+        self.assertEqual(code, 0, output)
+        home = Path(output.split("home ", 1)[1].splitlines()[0])
+        self.assertNotEqual(home, Path.home())
+        self.assertFalse(home.exists(), "it goes when the program ends")
+        self.assertIn("files 0\n", output)
+        self.assertIn("config [] data []", output)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_the_real_home_is_read_only_apart_from_the_checkout(self):
+        def writable(place):
+            command = [*test_local.QUIET, "test", "-w", str(place)]
+            return subprocess.run(command, capture_output=True).returncode == 0
+
+        self.assertTrue(writable(test_local.ROOT))
+        places = [Path.home(), Path.home() / ".config", Path.home() / ".local/share/rustie"]
+        for place in filter(Path.is_dir, places):
+            self.assertFalse(writable(place), place)
 
     def test_a_failing_program_keeps_its_code(self):
         for wrapper in (self.WORKS, self.CLEANUP_FAILS, 'shift; "$@"; exit 0'):

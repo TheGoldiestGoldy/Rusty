@@ -8,12 +8,15 @@
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
-| Closing | `studio_close.rs`, `studio_persistence.rs`, `studio.rs` | Closing with unsaved work asks to save, discard or cancel. The window closes only after the save has really finished. It stays open when the save fails, and during a take, an export or a track print. | Working |
+| Closing | `studio_close.rs`, `studio_persistence.rs`, `studio.rs` | Closing with unsaved work asks to save, discard or cancel. The window closes only after the save has really finished. It stays open when the save fails, and during a take or an export. A save that hangs for 30 seconds no longer blocks it. | Working |
+| New, Open and Recover | `studio_persistence.rs`, `studio.rs` | The same question comes before any of them replaces a song with unsaved work, plug-in values included. | Working |
 | Forced close | `studio_persistence.rs` | When the desktop ends Rusty without the question, it autosaves and leaves the session lock, so the next start offers the work. | Working |
-| Autosaves | `studio_recovery.rs`, `studio_persistence.rs` | Unsaved work has a folder of its own per session. Rotation leaves a folder alone while it holds another session's lock. Folders from earlier versions are still found. | Working |
+| Autosaves | `studio_recovery.rs`, `studio_persistence.rs` | Unsaved work has a folder of its own per session. Rotation leaves a folder alone while it holds another session's lock. Folders from earlier versions are still found. Rusty deletes only its own empty folders, and a discarded session's own folder. | Working |
+| Recovery | `studio_recovery.rs`, `studio_persistence.rs` | A recovered song is autosaved at once. The crashed session keeps its lock until that autosave exists, so a second crash still offers the song. | Working |
 | Two windows | `studio_project_file.rs`, `studio_recovery.rs`, `studio_boot.rs` | A project that another live window holds opens read-only. Rusty asks before it replaces a file that something else changed, and checks again just before the write. | Working |
 | Older projects | `studio_project_file.rs`, `migrate.rs` | The first save that changes a file's format version copies the original into `backups/`. If that copy fails, the original is not replaced. | Working |
-| Plug-in values | `plugin_state.rs`, `model.rs`, `snapshot.rs`, `studio_plugin_hand_set.rs` | A value set by hand while its plug-in was not running is now in the project file, in autosaves and in templates. | Working |
+| Plug-in values | `plugin_state.rs`, `model.rs`, `snapshot.rs`, `studio_plugin_hand_set.rs` | A value set by hand while its plug-in was not running is now in the project file, in autosaves, in templates and in a copied channel. | Working |
+| Test runner | `scripts/test-local.py` | Tests get an empty home folder. In the real one they can write only to the checkout and the build folder. | Working |
 
 The UI files are in `crates/daw-ui/src/`, the others in `crates/daw-core/src/`.
 
@@ -50,7 +53,7 @@ A debug build in a private X server with its own home folder, software rendering
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,652 passed, 0 failed |
+| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,659 passed, 0 failed |
 | Clippy 1.97.0 | `-p daw-core -p daw-ui --all-targets -- -D warnings` | Passed |
 | Format, source layout, licences, script tests | The commands in `AGENTS.md` | Passed |
 | Engine, release and PipeWire tests | No engine source changed | Not run locally, hosted checks cover them |
@@ -61,11 +64,27 @@ A debug build in a private X server with its own home folder, software rendering
 
 Seven older tests said that a value set while the plug-in was not running must stay unsaved. They now say that the saved file holds it.
 
+### Independent review
+
+The first review, of `70d9d27`, asked for changes and was right to. It found that the clean-up of old session folders could delete recoverable songs, that a second crash right after a recovery left an empty offer, and that Open and Recover did not ask. It also found one weakened test. All of these are fixed with regression tests, and the test asserts both phases of the lock again.
+
+### Incident: test runs reached the owner's profile
+
+Tests that set no state folder used the real home folder, on `main` too. During this work:
+
+- Seven folders of test songs appeared in `~/.local/share/rustie/autosaves/`. The agent deleted them without asking the owner first, which it should not have done.
+- `~/.config/rustie/audio-buffer-frames` was rewritten during a test run and now holds 256. The value before is not known. It was left as it is.
+
+The full record is in the launch plan's `reference/2026-12-27-test-profile-incident.md`. The test runner now prevents this. A checksum of the whole profile before and after the full suite shows no change.
+
 ## 4. Known issues and limitations
 
 - A MIDI take or Session performance that a forced close cuts off is not turned into clips. A normal close is refused during a take.
 - Two windows that open the same file in the same instant can both open it for writing. The check before the second save then asks.
-- Killing the process cannot run any of this. The last autosave, at most about a minute old, is offered as before.
+- Session folders that hold an autosave are kept for good, at most five files each. Nothing clears them yet.
+- A backup in `backups/` finds its media only after it is moved beside the project file.
+- File → Recover reads up to ten autosaves on the interface thread for their previews. Before, it read five by default.
+- Killing the process cannot run any of this. That includes a logout that sends only a termination signal. The last autosave, at most about a minute old, is offered as before.
 
 ## 5. What remains: next priorities
 

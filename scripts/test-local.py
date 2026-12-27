@@ -7,7 +7,9 @@
     python3 scripts/test-local.py -p daw-ui -- midi  # only tests named so
 
 It builds once and runs up to three test programs side by side when xvfb-run
-can reserve a display, otherwise one at a time. Programs that pace audio work
+can reserve a display, otherwise one at a time. Each gets an empty home folder
+of its own. In the real one it can write only to this checkout and the build
+folder, so no test reaches your songs or settings. Programs that pace audio work
 against the clock (ALONE) run afterwards with no other test program. Each uses a private X server
 without access to sound devices or the desktop's sound server.
 Tests with a time limit can miss it under this load, so each failure runs once
@@ -37,7 +39,13 @@ ENV = {
     "RUSTY_REQUIRE_X11_TEST": "1",
     "RUSTY_EDITOR_TEST_USE_DISPLAY": "1",
 }
-QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}"]
+QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}",
+         "--ro-bind", str(Path.home()), str(Path.home())]
+# Some tests keep scratch folders here, inside the home folder.
+WRITABLE = (ROOT, Path(os.environ.get("CARGO_TARGET_DIR", SHARED / "target" if SHARED.is_dir() else ROOT / "target")))
+QUIET += [part for place in WRITABLE if place.is_dir() for part in ("--bind", str(place), str(place))]
+# These would lead back to the real folders although HOME is private.
+PROFILE = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
 AUTO_SERVER_LOCK = threading.Lock()
 # These time their own work against the audio clock in an unoptimized build,
 # so other test programs beside them make their worker threads fall behind.
@@ -71,6 +79,10 @@ def run(program, *arguments):
         # The tests leave files behind. Here they go when the program ends.
         temporary = Path(scratch, "tmp")
         temporary.mkdir()
+        home = Path(scratch, "home")
+        home.mkdir()
+        private = {name: value for name, value in ENV.items() if name not in PROFILE}
+        private.update(CARGO_MANIFEST_DIR=folder, TMPDIR=str(temporary), HOME=str(home))
         # xvfb-run can fail while it stops its X server, after the tests have
         # passed, so a shell inside it notes how the program itself ended.
         record = ["sh", "-c", '"$@"; echo $? > "$0"', str(status)]
@@ -87,8 +99,7 @@ def run(program, *arguments):
         command = [*QUIET, "xvfb-run", display_option, *record, executable, *arguments]
         with nullcontext() if reserves_display else AUTO_SERVER_LOCK:
             code = subprocess.run(
-                command, cwd=folder, env={**ENV, "CARGO_MANIFEST_DIR": folder, "TMPDIR": str(temporary)},
-                stdout=output, stderr=output
+                command, cwd=folder, env=private, stdout=output, stderr=output
             ).returncode
         # With nothing noted the program never ran to an end: always a failure.
         code = int(status.read_text()) if status.is_file() and status.stat().st_size else code or 1
