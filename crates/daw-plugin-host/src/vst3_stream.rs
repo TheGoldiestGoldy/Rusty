@@ -703,10 +703,7 @@ fn audio_loop(
         sidechain_inputs,
         diagnostics,
     } = config;
-    let _ = daw_engine::realtime::request_realtime_for_tid(
-        daw_engine::realtime::current_kernel_tid(),
-        daw_engine::realtime::DEFAULT_RT_PRIORITY,
-    );
+    crate::worker_link::raise_for_playback(shm.is_some());
     let inputs = if instrument {
         0
     } else if sidechain_inputs {

@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 27 December 2026 · Exports stay out of playback's way
+
+- Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
+
 ## 26 December 2026 · Rusty Tines 73
 
 - Play Jeffrey Learman’s jRhodes3d stereo recordings in a new native instrument. Six presets and sixteen automatable controls cover touch, tone, damper response, amp drive, stereo tremolo and spring reverb. The keyboard responds to where you strike each key. Existing EPN-1 projects keep their original sound.
