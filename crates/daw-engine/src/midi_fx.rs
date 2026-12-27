@@ -543,8 +543,25 @@ impl MidiFxChain {
         )
     }
 
-    /// The graph calls this once for each rendered sample, after that sample's
-    /// input/automation commands and before the instrument's audio sample.
+    /// Arp ticks and parameter ramps still observe each individual frame.
+    pub(crate) fn needs_frame_updates(&self) -> bool {
+        self.devices[..self.len].iter().flatten().any(|device| {
+            device.active_ramps != 0 || (device.enabled && device.kind == MidiEffectKind::Arp)
+        })
+    }
+
+    /// The next queued event on an event-only chain.
+    pub(crate) fn next_event_frame(&self) -> u64 {
+        self.pending[..self.pending_len]
+            .iter()
+            .flatten()
+            .map(|event| event.at)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The graph calls this after a frame's input commands and before
+    /// sampling the instrument. Event-only chains can skip empty frames.
     pub fn process_frame(&mut self, frame: u64, out: &mut MidiFxEventBuffer) {
         // Process already scheduled releases/strums before this frame's arp
         // ticks. Stable equal-time order keeps a release ahead of a retrigger.

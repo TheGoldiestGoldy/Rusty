@@ -396,3 +396,102 @@ fn session_clips_match_the_frame_path() {
         24_000,
     );
 }
+
+#[test]
+fn session_notes_strums_and_rack_events_land_on_their_original_samples() {
+    use daw_core::{
+        Clip, ClipKind, MidiClip, MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PPQ, TempoMap,
+        device_rack::{DeviceRack, RackChain, RackInstrument, RackKind},
+    };
+    use daw_engine::{
+        MidiFxChain,
+        session::{SessionClock, SessionLane, SessionVoice},
+    };
+
+    let note = |pitch, start, duration| MidiNote {
+        pitch,
+        start: MusicalTime::from_ticks(start),
+        duration: MusicalTime::from_ticks(duration),
+        velocity: 113,
+        muted: false,
+        expression: None,
+        step: Default::default(),
+    };
+    let clip = Clip {
+        id: 1,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ / 4),
+        kind: ClipKind::Midi(MidiClip::new(vec![
+            note(48, 3, 53),
+            note(53, 56, 71),
+            note(56, 151, 30),
+        ])),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    };
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    for routed in [false, true] {
+        assert_blocks_match(
+            if routed { "rack strum" } else { "direct strum" },
+            || {
+                let mut node = if routed {
+                    NodeSpec::rack_midi(1)
+                } else {
+                    NodeSpec::midi(1)
+                };
+                let mut chord = MidiEffect::new(MidiEffectKind::Chord);
+                chord.params[7] = 2.3;
+                node.midi_fx = Some(Box::new(MidiFxChain::from_effects(&[chord], 13)));
+                node.session = Some(SessionLane::new(
+                    Arc::clone(&clock),
+                    0,
+                    vec![SessionVoice::new(&clip)],
+                    Some((1, 0)),
+                ));
+                let mut graph = GraphBuilder::new(RATE);
+                graph.add_node(node).add_node(NodeSpec::master(MASTER));
+                let output = if routed {
+                    let mut chain = RackChain::new(1);
+                    chain.instrument = Some(RackInstrument::Sine);
+                    let rack = DeviceRack {
+                        uid: 3,
+                        kind: RackKind::Instrument,
+                        selector: 0,
+                        chains: vec![chain],
+                        macros: Default::default(),
+                    };
+                    graph
+                        .add_instrument_rack(
+                            1,
+                            &rack,
+                            &mut |_, id| Ok(NodeSpec::midi(id)),
+                            &mut |_, _| unreachable!(),
+                        )
+                        .unwrap()
+                        .output
+                } else {
+                    1
+                };
+                graph.route(output, MASTER, 1.0);
+                graph.build().unwrap()
+            },
+            &[
+                at(0, EngineCommand::Play),
+                at(
+                    507,
+                    EngineCommand::NoteOn {
+                        node: 1,
+                        note: 60,
+                        velocity: 90,
+                    },
+                ),
+                at(1043, EngineCommand::NoteOff { node: 1, note: 60 }),
+            ],
+            18_000,
+        );
+    }
+}

@@ -337,20 +337,26 @@ impl BlockJob {
                 }
                 return false;
             }
+            if source.len() > 1
+                && drum_taps.is_empty()
+                && midi_output == NONE
+                && node
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| !session.has_replay())
+                && node
+                    .midi_fx
+                    .as_deref()
+                    .is_none_or(|chain| !chain.needs_frame_updates())
+            {
+                let linked = midi_input.map(|link| (link, &*self.midi_rack_blocks.add(link.block)));
+                self.render_event_spans(node, first, source, gates, linked);
+                return true;
+            }
             for (offset, (source, gate_out)) in source.iter_mut().zip(gates).enumerate() {
                 let at = first + offset;
                 let project_frame = self.start + at as u64;
-                let (gate, lane_audio) = match &mut node.session {
-                    Some(session) if self.with_audio => session.advance(
-                        project_frame,
-                        self.sample_rate,
-                        &mut node.source,
-                        &mut node.effects,
-                        &mut node.midi_fx,
-                    ),
-                    Some(_) => (0.0, StereoFrame::ZERO),
-                    None => (1.0, StereoFrame::ZERO),
-                };
+                let (gate, lane_audio) = self.advance_session(node, project_frame);
                 node.process_midi_frame(
                     self.midi_start.saturating_add(at as u64),
                     self.sample_rate,
@@ -383,6 +389,84 @@ impl BlockJob {
                 *gate_out = gate;
             }
             true
+        }
+    }
+
+    fn advance_session(&self, node: &mut NodeSpec, frame: u64) -> (f32, StereoFrame) {
+        match &mut node.session {
+            Some(session) if self.with_audio => session.advance(
+                frame,
+                self.sample_rate,
+                &mut node.source,
+                &mut node.effects,
+                &mut node.midi_fx,
+            ),
+            Some(_) => (0.0, StereoFrame::ZERO),
+            None => (1.0, StereoFrame::ZERO),
+        }
+    }
+
+    /// Dispatch the first frame of each event span in the same order as the
+    /// frame path, then render the instrument with no intervening MIDI.
+    fn render_event_spans(
+        &self,
+        node: &mut NodeSpec,
+        first: usize,
+        source: &mut [StereoFrame],
+        gates: &mut [f32],
+        linked: Option<(MidiRackLink, &MidiRackBlock)>,
+    ) {
+        let render =
+            self.with_audio || node.kind == NodeKind::MidiTrack || node.source.is_live_input();
+        let limit = first + source.len();
+        let mut at = first;
+        while at < limit {
+            let frame = self.start + at as u64;
+            let midi = self.midi_start.saturating_add(at as u64);
+            let (gate, lane_audio) = self.advance_session(node, frame);
+            node.process_midi_frame(midi, self.sample_rate);
+            gates[at - first] = if let Some((link, block)) = linked {
+                link.deliver(block, node, at, self.sample_rate) * gate
+            } else {
+                gate
+            };
+
+            let mut end = limit;
+            if self.with_audio
+                && let Some(lane) = &node.session
+            {
+                let left = lane.next_event_frame().saturating_sub(frame).max(1);
+                end = end.min(at + left.min((end - at) as u64) as usize);
+            }
+            if let Some(chain) = &node.midi_fx {
+                let left = chain.next_event_frame().saturating_sub(midi).max(1);
+                end = end.min(at + left.min((end - at) as u64) as usize);
+            }
+            if let Some((link, block)) = linked {
+                end = link.next_event(block, at + 1, end);
+            }
+            let frames = &mut source[at - first..end - first];
+            if render && frames.len() == 1 {
+                frames[0] = node.source.sample(frame, self.sample_rate);
+            } else if render {
+                node.source.render(frame, self.sample_rate, frames);
+            }
+            frames[0].add(lane_audio);
+            for (offset, sample) in frames.iter_mut().enumerate().skip(1) {
+                let (gate, lane_audio) = match &mut node.session {
+                    Some(lane) if self.with_audio => {
+                        lane.advance_audio(frame + offset as u64, self.sample_rate, &node.source)
+                    }
+                    _ => (gate, StereoFrame::ZERO),
+                };
+                gates[at + offset - first] = if let Some((link, block)) = linked {
+                    link.gate_at(block, at + offset) * gate
+                } else {
+                    gate
+                };
+                sample.add(lane_audio);
+            }
+            at = end;
         }
     }
 
