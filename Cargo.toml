@@ -7,6 +7,7 @@ members = [
     "crates/daw-plugin-host",
     "crates/daw-plugin-host/tests/fixtures/rusty-test-clap",
     "crates/daw-stretch",
+    "crates/daw-tines-pcm",
     "crates/daw-ui",
 ]
 
@@ -19,6 +20,11 @@ rust-version = "1.89"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 daw-core = { path = "crates/daw-core" }
+
+# Embedded sample data only. Optimising it costs over 6 GB of compiler memory
+# and gains nothing.
+[profile.release.package.daw-tines-pcm]
+opt-level = 0
 
 [patch.crates-io]
 cpal = { path = "third_party/cpal" }

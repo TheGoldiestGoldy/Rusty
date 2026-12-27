@@ -425,6 +425,12 @@ use studio_instrument_sources::*;
 mod studio_native_devices;
 use studio_native_devices::*;
 
+#[path = "studio_tines.rs"]
+mod studio_tines;
+
+#[path = "studio_audition_keys.rs"]
+mod studio_audition_keys;
+
 #[path = "studio_drum_rack.rs"]
 mod studio_drum_rack;
 use studio_drum_rack::*;
@@ -5439,11 +5445,7 @@ impl Studio {
         self.plugin_windows_ui(ctx);
         self.plugin_manager_window(ctx);
         self.settings_window(ctx);
-        if !self.show_devices
-            && let Some(note) = self.keyboard_mouse_note.take()
-        {
-            self.stop_audition_note(note);
-        }
+        self.release_unclaimed_audition_key(ctx);
         self.midi_fx_editor.stop_hidden_previews();
         self.finish_hover_help(ctx);
         if self.view != View::Arrangement

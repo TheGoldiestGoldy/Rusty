@@ -15,6 +15,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | `daw-core` | Project, tracks, clips, time, presets, file formats and migration | Know about audio devices or the interface |
 | `daw-engine` | The audio graph, instruments, effects, devices, recording and export rendering | Block, allocate or log in the callback |
 | `daw-stretch` | Time stretching | |
+| `daw-tines-pcm` | The decoded Tines 73 recordings, built without optimisation; used by `daw-engine` | Hold code |
 | `daw-plugin-host` | A separate program that runs CLAP, VST3 and LV2 plug-ins, so that their crashes stay outside Rusty | Trust what a plug-in sends |
 | `daw-ui` | The `daw-ui` program: interface, saving, recording control, plug-in management | Wait on the interface thread |
 
