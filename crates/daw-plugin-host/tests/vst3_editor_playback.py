@@ -21,6 +21,9 @@ from pathlib import Path
 RATE = 48_000
 DEADLINE = 512 / RATE
 BLOCK = 128
+PROTOCOL_VERSION = 6
+STATE_PART_BYTES = 256 * 1024
+MAX_STATE_BYTES = 16 * 1024 * 1024
 CONTROL = 128
 STATE = 1
 PARAMS = 2
@@ -34,7 +37,7 @@ MIDI_PACKET_BYTES = 2 + 4096 * 4
 
 
 def encode_midi_events(events):
-    """Encode (offset, note, velocity, channel, kind) records into the v5 packet."""
+    """Encode (offset, note, velocity, channel, kind) records into the live packet."""
     assert len(events) <= 4096, "the live protocol carries at most 4096 events"
     packet = bytearray(MIDI_PACKET_BYTES)
     struct.pack_into("<H", packet, 0, len(events))
@@ -74,7 +77,7 @@ def editor_command(kind):
 SHARED = False
 
 class SharedRing:
-    # Version 5 fixed wire geometry, independently checked against the worker.
+    # Fixed wire geometry, independently checked against the worker.
     # The sidechain region follows the parameter packet and is always present.
     midi_at = 1128
     midi_bytes = 2 + 4096 * 4
@@ -91,7 +94,7 @@ class SharedRing:
         self.ready = os.eventfd(0, os.EFD_CLOEXEC)
         self.done = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         self.map = mmap.mmap(self.fd, 0)
-        struct.pack_into("<7I", self.map, 0, 0x31485352, 5, RATE, 2, BLOCK, 3, self.slot_bytes)
+        struct.pack_into("<7I", self.map, 0, 0x31485352, PROTOCOL_VERSION, RATE, 2, BLOCK, 3, self.slot_bytes)
         self.sequence = 0
         self.sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 6) for fd in (self.fd, self.ready, self.done)]
 
@@ -138,13 +141,31 @@ class Worker:
         self.output = process.stdout.fileno()
         ready = read_exact(self.output, 16 + 32)
         assert ready[:4] == b"WPRT", ready[:4]
-        assert struct.unpack_from("<I", ready, 4)[0] == 5
-        self.latency, self.tail = struct.unpack_from("<II", ready, 8)
+        version, self.latency, self.tail = struct.unpack_from("<III", ready, 4)
+        assert version == PROTOCOL_VERSION, f"worker sent version {version}, expected {PROTOCOL_VERSION}"
         sized(self.output)  # Parameter list.
+        self.state_data = bytearray()
+        self.state_left = None
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
         self.notice_records = []
         self.stderr = None
+
+    def state_part(self):
+        left, = struct.unpack("<I", read_exact(self.output, 4))
+        if self.state_left is None:
+            assert left <= MAX_STATE_BYTES, left
+        else:
+            assert left == self.state_left, (left, self.state_left)
+        count = min(left, STATE_PART_BYTES)
+        self.state_data.extend(read_exact(self.output, count))
+        if left > count:
+            self.state_left = left - count
+            return None
+        state = bytes(self.state_data)
+        self.state_data.clear()
+        self.state_left = None
+        return state
 
     def midi_packet(self, note_on, midi_events):
         if not self.instrument:
@@ -189,7 +210,7 @@ class Worker:
             state = None
             if flags & 4:
                 assert read_exact(self.output, 1) == b"\1"
-                state = sized(self.output)
+                state = self.state_part()
         else:
             self.process.stdin.write(packet)
             self.process.stdin.flush()
@@ -198,7 +219,7 @@ class Worker:
             pcm = struct.unpack(f"<{BLOCK*2}f", read_exact(self.output, BLOCK*8)) if not control else ()
             if status & TIMING:
                 self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
-            state = sized(self.output) if status & STATE else None
+            state = self.state_part() if status & STATE else None
             report = sized(self.output) if status & REPORT else None
         if not control:
             took = time.monotonic() - start
@@ -251,7 +272,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0, large_state=False):
     assert not (capture_stderr and full_stderr)
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
@@ -259,6 +280,8 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
     if state is not None:
         args.append(state)
     env = {**os.environ, "RUSTY_LIVE_WORKER": "1", "RUSTY_VST3_TEST_GATE": str(gate)}
+    if large_state:
+        env["RUSTY_VST3_TEST_LARGE_STATE"] = "1"
     if dynamic_latency:
         env["RUSTY_VST3_TEST_LATENCY"] = "1"
     if transport_echo:
@@ -1177,7 +1200,7 @@ def release(directory, operation):
 
 def check_case(executable, bundle, directory, instrument):
     directory.mkdir()
-    with start_worker(executable, bundle, directory, instrument) as worker:
+    with start_worker(executable, bundle, directory, instrument, large_state=True) as worker:
         worker.wet(0.5, note_on=True)
         for _ in range(20):
             arm(directory, "attach")
@@ -1215,6 +1238,7 @@ def check_case(executable, bundle, directory, instrument):
         release(directory, "state")
         # Poll only the control protocol, as the app does after stopping.
         state = wait_for("state snapshot", lambda: worker.exchange()[1])
+        assert len(state) > STATE_PART_BYTES, "fixture did not exercise a multipart reply"
         path = directory / "captured.state"
         path.write_bytes(state)
         print(
@@ -1226,16 +1250,16 @@ def check_case(executable, bundle, directory, instrument):
         assert worker.late == worker.substitutions == 0
 
     with start_worker(
-        executable, bundle, directory, instrument, path, expected_exit=None
+        executable, bundle, directory, instrument, path, expected_exit=None, large_state=True
     ) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
         wait_for_editor("restored worker editor opening", worker, lambda: worker.wet(0.5, gain))
         worker.process.kill()
         worker.process.wait(timeout=4)
-    with start_worker(executable, bundle, directory, instrument, path) as worker:
+    with start_worker(executable, bundle, directory, instrument, path, large_state=True) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
         wait_for_editor("editor reopening after crash", worker, lambda: worker.wet(0.5, gain))
-    print("  owner-thread formatting and save, state restore, and crash/reopen passed", flush=True)
+    print("  owner-thread formatting, multipart state restore, and crash/reopen passed", flush=True)
 
 
 def check_latency(executable, bundle, directory):

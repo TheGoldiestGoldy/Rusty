@@ -21,6 +21,13 @@ static OWNER: OnceLock<std::thread::ThreadId> = OnceLock::new();
 // class this stands in for the component/controller message connection.
 static REQUESTED_LATENCY: AtomicU32 = AtomicU32::new(0);
 
+// The editor harness exercises a state bigger than one worker reply.
+static STATE_PADDING: [u8; 256 * 1024 + 37] = [0x61; 256 * 1024 + 37];
+
+fn large_state_enabled() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_LARGE_STATE").is_some()
+}
+
 fn fixture_observe_enabled() -> bool {
     std::env::var_os("RUSTY_VST3_TEST_OBSERVE").is_some()
 }
@@ -716,6 +723,21 @@ impl IComponentTrait for GainProcessor {
         let Some(gain) = read_gain(state) else {
             return kResultFalse;
         };
+        if large_state_enabled() {
+            // SAFETY: read_gain already checked the same live stream pointer.
+            let stream = unsafe { ComRef::from_raw(state) }.unwrap();
+            let mut buffer = [0u8; 1024];
+            for chunk in STATE_PADDING.chunks(buffer.len()) {
+                let mut count = 0;
+                // SAFETY: the buffer has room for all requested bytes.
+                let result = unsafe {
+                    stream.read(buffer.as_mut_ptr().cast(), chunk.len() as i32, &mut count)
+                };
+                if result != kResultOk || count as usize != chunk.len() || &buffer[..chunk.len()] != chunk {
+                    return kResultFalse;
+                }
+            }
+        }
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
         #[cfg(feature = "single-component")]
         self.controller.gain.set(gain);
@@ -739,6 +761,10 @@ impl IComponentTrait for GainProcessor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let bytes = observed.encode();
             return unsafe { write_bytes(state, &bytes) };
+        }
+        if large_state_enabled() {
+            // SAFETY: write_gain used the same live state stream above.
+            return unsafe { write_bytes(state, &STATE_PADDING) };
         }
         kResultOk
     }
