@@ -4,6 +4,12 @@
 
 - The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early hi-hat count-in and tightens two shots.
 
+
+## 26 December 2026 · More grooves in the website drum rack
+
+- Groove shuffles at least 16 patterns for each time signature. The rack shows the pattern name, and 6/8 includes a slow blues backbeat.
+- Space starts and stops the rack while you're working in it. Enter edits a focused step.
+
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
 - LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. VST3 effects were already protected from this. So were CLAP effects, except on the backup connection Rusty uses when it can't set up shared memory; that one is protected now too.
