@@ -1,10 +1,10 @@
 # Rustie Agent Report: 27 December 2026 / Tines 73 integration
 
-> **Status:** Implemented and locally verified. Not pushed, merged or installed. Physical listening, MIDI and latency are not tested.
+> **Status:** Implemented and locally verified, delivered as a draft pull request. Not merged or installed. Physical listening, MIDI and latency are not tested.
 > **Workspace:** `~/Projects/Rusty-wt/tines-73`, branch `feature/tines-73-integration`
 > **Agent and date:** Claude Code, 26–27 December 2026
 
-The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` up to `a1bcc4f`. The only conflicts were in `CHANGELOG.md` and `README.md`. The work was interrupted twice: the computer rebooted during the first run, and the second run ran out of memory while compiling (see below).
+The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` up to `74b8557`. The only conflicts were in `CHANGELOG.md` and `README.md`. The work was interrupted twice: the computer rebooted during the first run, and the second run ran out of memory while compiling (see below). At the owner's request it then also fixes a keyboard bug that was already on `main`.
 
 ## 1. What I implemented
 
@@ -15,6 +15,7 @@ The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` u
 | Restrikes and controls | `daw-engine/src/native/tines.rs` | A restruck key replaces its ringing voice. All Sound Off fades over 50 ms instead of cutting. Volume and width changes glide. The track's pitch-bend range now works. Stop and Seek clear the instrument, as delivered, but now keep the player's volume. | Working |
 | CPU and first strike | same | Decaying filter and attack states go to zero instead of staying subnormal. A helper thread reads the recordings in when the first instrument is created. | Working |
 | Library text | `daw-engine/src/native/mod.rs` | "Stage electric piano" was cut off; now "Stage piano". | Working |
+| Held on-screen keys | `daw-ui/src/studio_audition_keys.rs` and its tests, `studio.rs`, `studio_instruments.rs`, `studio_lnf1.rs`, `studio_tines.rs` | With the Devices window closed, a key held in the Channel was released at the end of each frame, on PNO-1, EPN-1, SYN-1, FM-1, LNF-1 and SoundFont. Tines 73 had its own exception. Now the keyboard holding the note claims it each frame, and only an unclaimed note is released. A second view of the keyboard no longer cuts it either. | Working |
 | Tests | `native/tines_tests.rs`, `daw-ui/src/studio_tines_tests.rs` | Twelve tests: the behaviour above, plus duplicate, two instances, export and undo/redo. | Working |
 | Docs, credit and captures | `docs/TINES_73.md`, `docs/BUILTIN_INSTRUMENTS.md`, `docs/CODEBASE_MAP.md`, `CHANGELOG.md`, `tools/content/write_third_party_content.py`, `docs/agent-reports/tines-73-integration/` | Behaviour, the new crate and fresh captures. The recording credit in `THIRD_PARTY_CONTENT.md` is now generated, so regeneration keeps it. | Done |
 
@@ -60,14 +61,19 @@ Rust 1.97.0, as CI uses, unless noted.
 | Tines interface tests | `cargo test --locked -p daw-ui -- tines` | 6 passed |
 | Audio callback | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 1 ignored |
 | Scripts and content | unit tests, source layout, licence compliance, both notice generators `--check` | 92 passed; all checks passed |
-| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `bd2a525` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
+| Held keys, before the fix | the new `audition_keys` tests on `7c8610d` | All 3 failed: cut on PNO-1, LNF-1 and SoundFont, and by a second view. Tines 73 held. |
+| Held keys, after the fix | `python3 scripts/test-local.py -p daw-ui -- audition_keys tines keyboard` | 42 passed |
+| All interface tests, `a3e4491` | `python3 scripts/test-local.py -p daw-ui` | 1972 passed, 0 failed |
+| Clippy and scripts, `a3e4491` | clippy, script unit tests, source layout as above | Passed; 92 script tests |
+| Held key in the running app | Release build, Devices closed, PNO-1 C4 recorded from the null sink | The key stayed lit. After one second it read -40 dB, against -88 dB for a short tap. |
+| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `a3e4491` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
 | Project | `daw-ui --check-project Tines-73.rusty` | Valid |
 | App UI | Release build before the review fixes, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window. The fixes changed no interface code. |
 | Audio output | Null sink only | Not tested: nobody has listened |
 
-After the review fixes, `main` moved by plug-in host changes (`a1bcc4f`). On that merge I ran clippy, the release build and the project check, not the plug-in tests.
+After the review fixes, `main` moved by plug-in host changes (`a1bcc4f`). On that merge I ran clippy, the release build and the project check, not the plug-in tests. It later moved by website and progress-chart changes (`74b8557`).
 
-An independent read-only review of `2e7ca0c` returned REQUEST_CHANGES with seven findings. All are fixed; one was a regression of mine, where Stop kept voices that returned at the next Play. The recheck approved `2493fcd` and noted that Seek reset the keyboard's volume, which `bd2a525` fixes. After that fix I ran the Tines engine tests, the audio-callback tests, clippy and the release build.
+An independent read-only review of `2e7ca0c` returned REQUEST_CHANGES with seven findings. All are fixed; one was a regression of mine, where Stop kept voices that returned at the next Play. The recheck approved `2493fcd` and noted that Seek reset the keyboard's volume, which `bd2a525` fixes. After that fix I ran the Tines engine tests, the audio-callback tests, clippy and the release build. The reviewer then approved `7c8610d`, and after the keyboard fix and merge, `a3e4491`, with no findings.
 
 With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretch/tests/golden.rs`, and seven plug-in host tests cannot find their fixture library. Neither file is touched here.
 
@@ -78,7 +84,9 @@ With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretc
 - Stealing a voice past 32 leaves a small step under the new note's attack (second difference up to 0.022, against 0.011 at the 99.9th percentile of the same passage).
 - A key struck immediately after the first Tines 73 is created can still wait for the disk, as can a strike after the system has evicted the pages.
 - Not tried in the running app: drag and drop, racks, user presets, MIDI recording, the typing keyboard, the floating editor, reduced motion, other display scales, installation. Some have automated coverage; none of that is a hands-on check.
-- Outside this change, from the reviewer's reading only and not reproduced: with the Devices window closed, other built-ins' channel-strip keyboard notes may be released every frame.
+- Held keys were tried by hand only on PNO-1. LNF-1, SoundFont and Tines 73 are covered by tests, and the SoundFont test uses a missing bank, so no SoundFont was heard.
+- Dragging across keys or changing octave while a key is held has no test; the reviewer checked both by reading.
+- Changing tracks while a key is held leaves the first track's note sounding until the button comes up, as before.
 
 ## 5. What remains: next priorities
 
@@ -88,10 +96,10 @@ With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretc
 
 ## 6. Git state and deliverables
 
-- Branch `feature/tines-73-integration`. Release code at `bd2a525cb879`; this report's commit follows it.
-- Committed: yes. Pushed: no. No pull request.
-- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `5008fe6fa968aa9f852a0605f9ab6c9466a5be8dbd5f14e15c44dfa8324dcab1`; `daw-plugin-host` `aa2631fa60bdb6e64153b29067eb9746fe0cd1f1e35b457d8ac6155fd350afe3`; WAV `40237d049558bd371526cd7b7c19eaab6adc28b46747b9d24dca0fee1b83eb96`.
-- Storage after the work: 49.6 of 70 GB. My first full test run took it to 76 GB; the owner's cleanup timer and tool brought it back.
+- Branch `feature/tines-73-integration`. Release code at `a3e4491da89b`; this report's commit follows it.
+- Committed: yes. Draft pull request on `TheGoldiestGoldy/Rusty`. Not merged.
+- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `1e38207779b0fd0c41d8cae461064a85c86e64f0c4c542264b91e9a0b6596c35`; `daw-plugin-host` `aa2631fa60bdb6e64153b29067eb9746fe0cd1f1e35b457d8ac6155fd350afe3`; WAV `40237d049558bd371526cd7b7c19eaab6adc28b46747b9d24dca0fee1b83eb96`.
+- Storage stayed within 70 GB after cleanup. My first full test run took it to 76 GB; the owner's cleanup timer and tool brought it back.
 - The captures show only the instrument. No private paths or credentials were added.
 
 ## 7. Next-agent handoff
