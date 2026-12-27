@@ -42,6 +42,13 @@ EMBEDDED_ASSETS = [
 ]
 NON_CARGO_COMPONENTS = [
     {
+        "component": "jRhodes3d stereo recordings by Jeffrey Learman (Rusty Tines 73)",
+        "licence": "CC-BY-4.0",
+        "linkage": "Stereo FLAC samples decoded losslessly to 16-bit PCM and embedded in Rusty. CC0 mapping adapted for the native player and effects.",
+        "source": "https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0",
+        "notice": "crates/daw-engine/assets/tines/LICENSE",
+    },
+    {
         "component": "mda Piano, ePiano, JX10 and DX10 ports and sample tables",
         "licence": "MIT",
         "linkage": "Ported/vendored source and two sample tables compiled into rusty",
@@ -253,7 +260,7 @@ def build(meta: dict) -> tuple[str, str, list[str]]:
         "",
         "Where a crate is offered under a choice of licences (\"A OR B\"), Rusty",
         "redistributes it under any one of them; all published texts are kept.",
-        "No third-party plug-in, SoundFont bank or sample library is distributed.",
+        "See part 2 for the embedded jRhodes3d recordings and mda sample tables.",
         "",
         "",
         "PART 1. ASSETS EMBEDDED IN THE BINARY",
@@ -271,7 +278,7 @@ def build(meta: dict) -> tuple[str, str, list[str]]:
     lines += [
         "System libraries below are dynamically linked and supplied by the Linux",
         "distribution; they are not copied into Rusty's repository or binaries.",
-        "The vendored mda component is included and its notice text is reproduced.",
+        "The jRhodes3d and mda notices are reproduced below.",
         "",
     ]
     for component in NON_CARGO_COMPONENTS:
@@ -327,7 +334,7 @@ def build(meta: dict) -> tuple[str, str, list[str]]:
         "## Non-Cargo source and system interfaces",
         "",
         "System libraries are resolved dynamically from the Linux distribution and are not bundled. "
-        "The mda source/tables are vendored into the binary with their MIT notice.",
+        "The binary embeds the mda tables (MIT) and jRhodes3d recordings (CC BY 4.0).",
         "",
         "| Component | Licence | Linkage | Upstream |",
         "|---|---|---|---|",

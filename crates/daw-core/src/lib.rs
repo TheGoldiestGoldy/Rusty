@@ -65,8 +65,8 @@ pub use groove::{
 };
 pub use instruments::{
     BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,
-    LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK, native_device,
-    resolve_preset,
+    LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK, TINES73_BANK,
+    native_device, resolve_preset,
 };
 pub use mastering::{
     AppliedRecipe, MAX_SERIAL_EFFECTS, MasteringRecipe, MasteringRecipeDef, RecipeControlDef,

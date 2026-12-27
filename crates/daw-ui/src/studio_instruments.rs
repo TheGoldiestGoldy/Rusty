@@ -651,11 +651,8 @@ impl Studio {
             }
         }
 
-        if self.keyboard_mouse_note.map(|(_, note)| note) != mouse_note {
-            if let Some(previous) = self.keyboard_mouse_note.take() {
-                self.stop_audition_note(previous);
-            }
-            self.keyboard_mouse_note = mouse_note.and_then(|note| self.start_audition_note(note));
+        if let Some(note) = mouse_note {
+            self.hold_audition_key(ui.ctx(), note, 100);
         }
     }
 
@@ -679,11 +676,6 @@ impl Studio {
             if let Some(note) = self.keyboard_held.remove(&key) {
                 self.stop_audition_note(note);
             }
-        }
-        if (!rack_visible || !ctx.input(|input| input.focused))
-            && let Some(note) = self.keyboard_mouse_note.take()
-        {
-            self.stop_audition_note(note);
         }
         if !active {
             return;
