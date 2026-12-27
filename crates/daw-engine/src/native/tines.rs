@@ -48,8 +48,8 @@ fn correlation(zone: usize, layer: usize) -> f32 {
 
 type Pair = [f32; 2];
 
-/// Rusty's audio threads keep subnormals, which are slow on many processors,
-/// so decaying filter states have to be put to rest by hand.
+/// Puts a decaying filter state to rest, so that a silent voice can be told
+/// from a sounding one.
 fn settle(x: f32) -> f32 {
     if x.abs() < 1e-18 { 0. } else { x }
 }

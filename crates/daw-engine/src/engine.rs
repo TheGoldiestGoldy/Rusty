@@ -2909,13 +2909,12 @@ impl RenderEngine {
         let job = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
-        pool.begin_block(len, self.graph.sample_rate());
-        for (depth, level) in self.graph.levels().iter().enumerate() {
+        for level in self.graph.levels() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
                 // only read earlier levels, all finished; the graph is not
                 // touched otherwise until `run_level` returns.
-                unsafe { pool.run_level(&job, level, depth) };
+                unsafe { pool.run_level(&job, level) };
             } else {
                 for &index in level {
                     // SAFETY: as above, on this thread alone.
@@ -3309,7 +3308,6 @@ impl RenderEngine {
         mut latency: Option<&mut [u64]>,
         apply_monitor: bool,
     ) {
-        let _flush = crate::denormal::FlushDenormals::new();
         if channels == 0 {
             data.fill(0.0);
             return;

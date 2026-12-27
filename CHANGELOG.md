@@ -1,9 +1,9 @@
 # Rusty changelog
 
-## 27 December 2026 · Silence costs nothing extra
+## 27 December 2026 · Less work between audio buffers
 
-- Tracks that fall silent no longer cost more processor time than tracks that play. Equalisers and meters kept calculating with numbers far too small to hear.
-- Playback uses only as many processor cores as the song needs to stay on time, and calls the others when a passage gets heavier. Small songs run on one core.
+- Render workers stop spinning when the audio callback finishes. They still wake when the next block needs them.
+- EQ3 clears inaudible filter tails after its input falls silent.
 - When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
 
 ## 27 December 2026 · D-Bus reliability
