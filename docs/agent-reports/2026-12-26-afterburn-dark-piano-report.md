@@ -5,7 +5,7 @@
 The homepage film cuts away from the clip placement earlier and advances the
 breakbeat recording to avoid a held moment. Its piano feature uses the Dark
 Piano factory preset, compressor and stereo hall. The build-up hi-hats at
-31–32.73 seconds are removed. The original film and project remain available.
+31–32.73 seconds are removed. The original mix and editable project remain available.
 
 ## 2. Source and observations
 
@@ -24,7 +24,7 @@ site checks passed. English captions remain available.
 
 The reviewed media asset is `site/media/afterburn-film.mp4`, SHA-256
 `d1fb9bc37f48358f7fdef9e1892946ef541e32220ad7c263a6c5380bea26d8ca`.
-The tested film commit is `0d672ff2090dcdf5cfc5bc0b3b5a5c1e39f9b08e`.
+The film asset was added in commit `0c0db277a9181aa28dda2b305e43aefbed108a70`. The previous film remains in the repository at base commit `74b85574709a72dfa1f0399c8c124aece5395811`.
 The reviewer independently checked the media hash, audio packets, preset
 parameters, note removal and local test logs. Playback and caption cues for
 both videos were verified in Chromium at 1366×800. The local handoff retains

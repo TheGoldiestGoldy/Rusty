@@ -1,14 +1,12 @@
 # Rusty changelog
 
-## 26 December 2026 · Afterburn piano and timing
-
-- The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early build-up hi-hats and tightens two shots.
-
-
-
 ## 27 December 2026 · Exports stay out of playback's way
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
+
+## 26 December 2026 · Afterburn piano and timing
+
+- The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early build-up hi-hats and tightens two shots.
 
 ## 26 December 2026 · More grooves in the website drum rack
 
