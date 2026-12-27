@@ -1,10 +1,5 @@
 # Rusty changelog
 
-## 27 December 2026 · Less work per audio callback
-
-- Render clips, instruments and native effects in batches, preserving the exact sample positions of notes, launches and automation. Idle samplers and provably silent routes stop doing unnecessary work while audible tails and delay compensation continue.
-- Native graph edits crossfade in batches without stopping playback. Master meters keep reading the same wet and dry signals.
-
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
@@ -23,6 +18,11 @@
 ## 27 December 2026 · Exports stay out of playback's way
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
+
+## 27 December 2026 · Less work per audio callback
+
+- Render clips, instruments and native effects in batches, preserving the exact sample positions of notes, launches and automation. Idle samplers and provably silent routes stop doing unnecessary work while audible tails and delay compensation continue.
+- Native graph edits crossfade in batches without stopping playback. Master meters keep reading the same wet and dry signals.
 
 ## 26 December 2026 · Afterburn piano and timing
 
