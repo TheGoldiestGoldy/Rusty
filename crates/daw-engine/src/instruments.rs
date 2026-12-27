@@ -109,6 +109,7 @@ pub trait Instrument: Send + fmt::Debug {
 /// use the same conversion as the UI. Arrays are sized once off the callback.
 #[derive(Debug)]
 pub struct AutomatedInstrument {
+    minimum_tail: u64,
     uid: u64,
     inner: Box<dyn Instrument>,
     infos: Vec<daw_core::params::DeviceParamInfo>,
@@ -123,6 +124,16 @@ impl AutomatedInstrument {
         spec: &daw_core::BuiltinInstrument,
         inner: Box<dyn Instrument>,
     ) -> Box<dyn Instrument> {
+        Self::with_tail(spec, inner, 0)
+    }
+
+    /// During export, a later automation point can request a longer release
+    /// than the manual setting at graph construction. Prepare this off-thread.
+    pub fn with_tail(
+        spec: &daw_core::BuiltinInstrument,
+        inner: Box<dyn Instrument>,
+        minimum_tail: u64,
+    ) -> Box<dyn Instrument> {
         if spec.uid == 0 || spec.native_device().is_none() {
             return inner;
         }
@@ -134,6 +145,7 @@ impl AutomatedInstrument {
         }
         let len = infos.len();
         Box::new(Self {
+            minimum_tail,
             uid: spec.uid,
             inner,
             infos,
@@ -183,7 +195,7 @@ impl AutomatedInstrument {
 
 impl Instrument for AutomatedInstrument {
     fn release_tail_frames(&self) -> u64 {
-        self.inner.release_tail_frames()
+        self.minimum_tail.max(self.inner.release_tail_frames())
     }
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
@@ -1250,7 +1262,7 @@ mod native_automation_tests {
                 MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
             )),
         ));
-        assert_eq!(devices.len(), 9);
+        assert_eq!(devices.len(), NativeKind::ALL.len() + 4);
         let mut slots = 0;
         for (spec, inner) in devices {
             let mut voice = AutomatedInstrument::wrap(&spec, inner);
