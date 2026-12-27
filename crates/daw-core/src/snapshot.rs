@@ -361,6 +361,17 @@ impl ProjectSnapshot {
         }
     }
 
+    /// This snapshot with the values that only a file carries.
+    pub fn with_pending_plugin_values(
+        mut self,
+        values: Vec<crate::plugin_state::PendingPluginValues>,
+    ) -> Self {
+        if self.meta.pending_plugin_values != values {
+            Arc::make_mut(&mut self.meta).pending_plugin_values = values;
+        }
+        self
+    }
+
     /// Snapshot `project`, reusing every part of `self` that is unchanged.
     /// Returns `None` when nothing changed. Compares by value but allocates
     /// only for tracks (and project settings) that differ.

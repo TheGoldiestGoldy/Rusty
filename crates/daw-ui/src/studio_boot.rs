@@ -273,6 +273,8 @@ pub(super) struct LoadedProject {
     pub(super) read_only: Option<String>,
     /// Non-fatal repairs made while opening (dropped dead SAMPLER layers).
     pub(super) warnings: Vec<String>,
+    /// The file as it was before it was read.
+    pub(super) stamp: Option<FileStamp>,
 }
 
 /// Decoded-file counter shared with the project worker for the detail line.
@@ -778,23 +780,8 @@ impl Boot {
                 self.seq.fail(stage, error);
                 return;
             }
-            if let Some(reason) = loaded.read_only {
-                let mut shown = reason.clone();
-                for warning in &loaded.warnings {
-                    shown.push(' ');
-                    shown.push_str(warning);
-                }
-                self.studio.error = Some(shown);
-                self.studio.read_only = Some(reason);
-            } else if !loaded.warnings.is_empty() {
-                self.studio.error = Some(loaded.warnings.join(" "));
-            }
-            if (self.studio.read_only.is_some() || !loaded.warnings.is_empty())
-                && let Some(notice) = self.studio.plugin_permission_notice()
-            {
-                let shown = self.studio.error.take().unwrap_or_default();
-                self.studio.error = Some(format!("{shown} {notice}"));
-            }
+            self.studio
+                .settle_opened_file(loaded.stamp, loaded.read_only, &loaded.warnings);
             self.detail(
                 stage,
                 if missing == 0 {
@@ -1176,6 +1163,7 @@ pub(super) fn load_project_for_boot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
+    let stamp = FileStamp::of(&path);
     let (project, read_only, warnings) = Studio::read_project_file(&path)
         .map_err(|error| format!("could not open {name}: {error}"))?;
     // A damaged manifest must never stop a project from opening. Without a
@@ -1204,6 +1192,7 @@ pub(super) fn load_project_for_boot(
         counter.done.fetch_add(1, Ordering::Relaxed);
     }
     Ok(LoadedProject {
+        stamp,
         read_only,
         warnings,
         path,

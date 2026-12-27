@@ -573,8 +573,8 @@ fn a_window_writes_its_own_lock_and_a_clean_exit_releases_it() {
     assert!(dir.join("session.lock").is_file());
     // Our own live lock is not offered back to us at startup.
     assert!(scan_sessions(&studio.recovery.autosaves_root()).is_empty());
-    // Renaming the project moves the lock instead of leaving a stale one.
-    studio.project.name = "Renamed".into();
+    // Saving the song moves the lock instead of leaving a stale one.
+    studio.project_path = Some(root.join("Renamed.rusty"));
     studio.write_own_lock();
     assert!(!dir.join("session.lock").exists());
     assert!(studio.autosave_dir().join("session.lock").is_file());
@@ -1006,7 +1006,11 @@ fn a_foreign_lock_is_never_overwritten_or_deleted_by_this_window() {
     // Recovering removes exactly that lock, and the new lock survives it.
     let session = studio.recovery.sessions()[0].clone();
     studio.recover_session(&session);
-    assert!(lock_is_ours(&dir), "recovery leaves this window's own lock");
+    assert!(
+        lock_is_ours(&studio.autosave_dir()),
+        "recovery leaves this window's own lock"
+    );
+    assert!(!dir.join("session.lock").exists());
     assert!(dir.join("autosave-4000.rusty").is_file());
     fs::remove_dir_all(root).unwrap();
 }
@@ -1344,6 +1348,7 @@ fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
 
     // Without a take, or once dismissed, no lock is left.
     fs::remove_file(dir.join("session.lock")).unwrap();
+    studio.dirty = false;
     studio.write_own_lock();
     studio.close_session(false);
     assert!(!dir.join("session.lock").exists());

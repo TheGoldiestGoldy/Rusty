@@ -144,7 +144,7 @@ fn quitting_a_saved_song_writes_no_autosave_and_releases_the_lock() {
     studio.write_own_lock();
     let lock = studio.autosave_dir().join("session.lock");
     assert!(lock.is_file());
-    assert!(!studio.autosave_take_before_exit());
+    assert!(!studio.autosave_before_exit());
     studio.close_session(true);
     assert!(!lock.exists());
     assert!(list_autosaves(&studio.autosave_dir()).is_empty());
@@ -157,7 +157,7 @@ fn moving_the_lock_removes_only_the_lock_this_window_left_behind() {
     let mut studio = studio_in(&dir);
     studio.write_own_lock();
     let first = studio.autosave_dir();
-    studio.project.name = "Renamed".into();
+    studio.project_path = Some(dir.join("Renamed.rusty"));
     studio.write_own_lock();
     let second = studio.autosave_dir();
     assert_ne!(first, second);
@@ -207,5 +207,114 @@ fn the_template_dialog_names_the_song_or_lists_the_templates() {
     assert_eq!(ui.entries.len(), 1);
     assert_eq!(ui.entries[0].slug, "Drums");
     assert_eq!(studio.templates.scans(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn song_bytes(studio: &Studio) -> Vec<u8> {
+    daw_core::project_to_json(&studio.project, false).unwrap()
+}
+
+#[test]
+fn unsaved_songs_with_one_name_never_share_an_autosave_folder() {
+    let dir = root("own-folder");
+    let mut first = studio_in(&dir);
+    let second = studio_in(&dir);
+    assert_eq!(first.project.name, second.project.name);
+    let folder = first.autosave_dir();
+    assert_ne!(folder, second.autosave_dir());
+    first.project.name = "Renamed".into();
+    assert_eq!(first.autosave_dir(), folder, "one session, one folder");
+    assert!(first.install_unsaved_project(Studio::empty_project()));
+    assert_ne!(first.autosave_dir(), folder, "the next song starts its own");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_crashed_sessions_autosaves_survive_later_work_on_the_same_song() {
+    let dir = root("crashed-song");
+    let mut studio = studio_in(&dir);
+    studio.project_path = Some(dir.join("Song.rusty"));
+    let crashed = studio.autosave_dir();
+    let bytes = song_bytes(&studio);
+    for written in [100, 200, 300] {
+        write_autosave(&crashed, &bytes, written, 5).unwrap();
+    }
+    let lock = session(crashed.clone(), "Song").lock;
+    fs::write(crashed.join("session.lock"), lock.to_json().to_string()).unwrap();
+
+    let own = studio.autosave_dir();
+    assert_ne!(own, crashed);
+    write_autosave(&crashed, &bytes, 400, 1).unwrap();
+    assert_eq!(
+        list_autosaves(&crashed).len(),
+        4,
+        "rotation removed evidence"
+    );
+    studio.write_own_lock();
+    assert!(lock_is_ours(&own));
+    // Dismissing hides the offer for this run only.
+    studio.recovery.refresh_sessions();
+    studio.recovery.remove_session(0);
+    studio.recovery.refresh_sessions();
+    assert!(
+        studio
+            .recovery
+            .sessions()
+            .iter()
+            .any(|s| s.dir == crashed && s.can_recover())
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recover_lists_folders_from_before_sessions_had_their_own() {
+    let dir = root("legacy-folder");
+    let mut studio = studio_in(&dir);
+    let bytes = song_bytes(&studio);
+    let folders = studio.recovery.autosaves_root();
+    let name = studio.project.name.clone();
+    write_autosave(&folders.join(autosave_folder(&name, &name)), &bytes, 100, 5).unwrap();
+    write_autosave(&folders.join("session-00000000000000ff"), &bytes, 200, 5).unwrap();
+    // Another window is still working in this one.
+    let live = folders.join("session-00000000000000aa");
+    write_autosave(&live, &bytes, 300, 5).unwrap();
+    let mut lock = session(live.clone(), "Live").lock;
+    lock.pid = std::os::unix::process::parent_id();
+    lock.start_time = process_start_time(lock.pid).unwrap();
+    fs::write(live.join("session.lock"), lock.to_json().to_string()).unwrap();
+
+    studio.recover_autosave();
+    let written: Vec<u64> = studio
+        .recovery
+        .recover_list()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.written)
+        .collect();
+    assert_eq!(written, [200, 100]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_old_closed_session_folders_are_cleared() {
+    let dir = root("prune");
+    let folder = |name: String| {
+        let path = dir.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let locked = folder("session-locked".into());
+    fs::write(locked.join("session.lock"), b"any lock").unwrap();
+    let project = folder("Song-0123456789abcdef".into());
+    let own = folder("session-own".into());
+    for index in 0..CLOSED_SESSIONS_KEPT + 3 {
+        folder(format!("session-{index:03}"));
+    }
+    prune_closed_sessions(&dir, &own);
+    assert!(locked.is_dir() && project.is_dir() && own.is_dir());
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        CLOSED_SESSIONS_KEPT + 3
+    );
     fs::remove_dir_all(dir).unwrap();
 }

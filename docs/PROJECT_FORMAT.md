@@ -109,7 +109,10 @@ state_blob?, created }`:
 - Native projects use the `.rusty` extension. They still contain the same versioned JSON.
 - Save and autosave take a `ProjectSnapshot` on the UI thread (tracks are shared through `Arc`; only tracks changed since the last undo check are copied) and serialize and write it on a background thread. Writes stay atomic: temporary file, `sync_all`, `rename`. Quitting waits for a running save.
 - The main save is pretty JSON (readable diffs, about 23 ms and 10.6 MB for an 80-track, 50,000-note test project in a release build). Autosaves are compact JSON (about 6 ms and 3.6 MB for the same project).
-- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.rusty`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them with their age. Failed autosaves leave the project revision eligible for a later retry.
+- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.rusty` for a saved project and to `autosaves/session-<random id>/` for unsaved work, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them with their age. Failed autosaves leave the project revision eligible for a later retry.
+
+- `pending_plugin_values` lists plug-in parameters that were set by hand while no worker ran, so that no saved plug-in state holds them: track, insert, plug-in, and parameter id with value. The next start of that plug-in gets them, and the state saved after it replaces them. The list is absent when empty. A Rusty from before 27 December 2026 ignores it.
+- Rusty compares the project file with what it last read or wrote before replacing it, and asks when something else has changed it.
 
 ### Project folders, media manifest and relinking
 
@@ -120,7 +123,7 @@ A project saved through **Save As** (or a new project) uses a folder layout:
   <Name>.rusty      the versioned JSON document
   manifest.json     media identity for this project folder
   media/            collected recordings, bounces and imported audio
-  backups/          reserved for project-local backup files
+  backups/          the original file, kept before a save changes its format version
 ```
 
 Saving in place keeps an existing flat layout and its references. **File → Collect All and Save** copies every referenced file that lives outside the project folder into `media/`, rewrites those references to portable relative paths, and reports the asset count and copied bytes. A Save As asks whether to copy media; choosing **Keep external links** leaves references absolute. Collection never deletes or rewrites a source file, deduplicates identical content, and verifies each copied file before the project file is replaced.

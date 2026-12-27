@@ -44,6 +44,22 @@ fn default_version() -> u16 {
     PLUGIN_STATE_VERSION
 }
 
+/// Values set by hand that a plug-in's saved state does not hold, because no
+/// worker was running to take them. The next start of the plug-in gets them.
+/// Only files carry this; the app keeps the values beside the open project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingPluginValues {
+    pub track: u64,
+    /// The insert's uid in that track.
+    pub insert: u64,
+    /// The values are for this plug-in only.
+    pub bundle: std::path::PathBuf,
+    #[serde(default)]
+    pub class_id: String,
+    /// Parameter id and value.
+    pub values: Vec<(u32, f64)>,
+}
+
 impl PluginStateBlob {
     /// Build a validated blob from raw worker output.
     pub fn from_bytes(

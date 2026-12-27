@@ -203,6 +203,14 @@ use studio_persistence::*;
 mod studio_recovery;
 use studio_recovery::*;
 
+#[path = "studio_close.rs"]
+mod studio_close;
+use studio_close::*;
+
+#[path = "studio_project_file.rs"]
+mod studio_project_file;
+use studio_project_file::*;
+
 #[path = "studio_templates.rs"]
 mod studio_templates;
 use studio_templates::*;
@@ -4079,6 +4087,10 @@ impl Studio {
             self.error = Some(error);
             return;
         }
+        if let Some(now) = self.changed_on_disk(&path) {
+            self.ask_to_replace_changed_file(path, copy_media, now);
+            return;
+        }
         self.capture_live_plugin_states(None);
         let copy_media = copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
         self.start_save_with_media(path, copy_media);
@@ -4116,6 +4128,7 @@ impl Studio {
             return false;
         }
         self.midi_close_outputs();
+        let stamp = FileStamp::of(&path);
         let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -4150,26 +4163,8 @@ impl Studio {
         if !self.install_project(path, project, media, missing) {
             return false;
         }
+        self.settle_opened_file(stamp, read_only, &warnings);
         self.write_own_lock();
-        if let Some(reason) = read_only {
-            let mut shown = reason.clone();
-            for warning in &warnings {
-                shown.push(' ');
-                shown.push_str(warning);
-            }
-            if let Some(notice) = self.plugin_permission_notice() {
-                shown.push(' ');
-                shown.push_str(&notice);
-            }
-            self.error = Some(shown);
-            self.read_only = Some(reason);
-        } else if !warnings.is_empty() {
-            let warnings = warnings.join(" ");
-            self.error = Some(match self.error.take() {
-                Some(error) => format!("{error} {warnings}"),
-                None => warnings,
-            });
-        }
         true
     }
 
@@ -4273,7 +4268,7 @@ impl Studio {
     fn install_project_at(
         &mut self,
         path: Option<PathBuf>,
-        project: Project,
+        mut project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
     ) -> bool {
@@ -4368,6 +4363,7 @@ impl Studio {
         self.publish_os_drop_generation();
         self.library.pad_load.cancel_pending();
         self.library.hot_swap = None;
+        let pending = std::mem::take(&mut project.pending_plugin_values);
         self.history = ProjectHistory::new(&project);
         self.recovery.reset_for_project(self.history.revision());
         self.read_only = None;
@@ -4393,7 +4389,9 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_plugin_controls.clear();
-        self.plugin_starts.kept.clear();
+        self.plugin_starts.kept.restore(pending);
+        let pending = self.pending_plugin_values();
+        self.recovery.set_values_in_file(pending);
         self.pending_live_adoptions.clear();
         self.planned_live_adoptions.clear();
         self.media = media;
@@ -4833,7 +4831,7 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.new_project_prompt.is_some() {
+        if self.asks_about_unsaved_work() {
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -5172,6 +5170,7 @@ impl Studio {
         self.sessions_window(ctx);
         self.template_window(ctx);
         self.new_project_window(ctx);
+        self.close_window(ctx);
         self.history_panel(ctx);
         self.mastering_windows(ctx);
         self.missing_media_window(ctx);
@@ -5525,6 +5524,7 @@ impl Studio {
         } else {
             self.poll_save(ctx);
         }
+        self.poll_close(ctx);
         // Clear cached pad drop geometry when no drum rack rendered this pass.
         self.finish_drum_rack_frame(ctx);
     }

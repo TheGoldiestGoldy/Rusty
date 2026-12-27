@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 27 December 2026 · Your work survives closing
+
+- Closing Rusty with unsaved work asks whether to save, discard or cancel. If the desktop closes Rusty anyway, the next start offers the work.
+- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
+- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
+- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
+- The first save of a project from an older Rusty keeps the original file in the project's `backups` folder.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
