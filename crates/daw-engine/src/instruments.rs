@@ -51,6 +51,10 @@ pub trait Instrument: Send + fmt::Debug {
     fn channel_pressure(&mut self, _value: u8) {}
     fn all_notes_off(&mut self);
     fn reset(&mut self);
+    /// Additional frames to reserve for a released instrument on song export.
+    fn release_tail_frames(&self) -> u64 {
+        0
+    }
     /// Audio thread, at a live graph swap: whether this instrument may move
     /// into the replacement graph instead of the freshly built one.
     fn carries_over(&self) -> bool {
@@ -178,6 +182,9 @@ impl AutomatedInstrument {
 }
 
 impl Instrument for AutomatedInstrument {
+    fn release_tail_frames(&self) -> u64 {
+        self.inner.release_tail_frames()
+    }
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
         self.inner.effective_native_parameter(param)
@@ -1243,7 +1250,7 @@ mod native_automation_tests {
                 MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
             )),
         ));
-        assert_eq!(devices.len(), 8);
+        assert_eq!(devices.len(), 9);
         let mut slots = 0;
         for (spec, inner) in devices {
             let mut voice = AutomatedInstrument::wrap(&spec, inner);

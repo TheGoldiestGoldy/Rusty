@@ -6,6 +6,7 @@ pub mod epiano;
 pub mod jx10;
 pub mod piano;
 pub mod presets;
+pub mod tines;
 
 /// How a normalized parameter is shown to the user.
 pub type ParamFormatter = fn(f32) -> String;
@@ -36,6 +37,7 @@ pub struct NativePage {
 /// native device. The slice position is its stable parameter index.
 pub fn for_bank(bank: &str) -> Option<(&'static [NativeParamSpec], &'static [f32])> {
     match bank {
+        crate::TINES73_BANK => Some((tines::SPECS, tines::DEFAULT_VALUES)),
         crate::PNO1_BANK => Some((piano::SPECS, piano::DEFAULT_VALUES)),
         crate::EPN1_BANK => Some((epiano::SPECS, epiano::DEFAULT_VALUES)),
         crate::SYN1_BANK => Some((jx10::SPECS, jx10::DEFAULT_VALUES)),
@@ -47,6 +49,7 @@ pub fn for_bank(bank: &str) -> Option<(&'static [NativeParamSpec], &'static [f32
 /// The same factory presets used by the engine and device editor.
 pub fn presets_for_bank(bank: &str) -> Option<&'static [NativePreset]> {
     match bank {
+        crate::TINES73_BANK => Some(tines::PRESETS),
         crate::PNO1_BANK => Some(piano::PRESETS),
         crate::EPN1_BANK => Some(epiano::PRESETS),
         crate::SYN1_BANK => Some(presets::JX10_PRESETS),
@@ -99,6 +102,21 @@ fn fmt_bipolar(value: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tines_presets_and_reset_values_cover_sixteen_controls() {
+        let bank = "rusty-tines-73";
+        assert_eq!(crate::native_device(bank).unwrap().name, "Rusty Tines 73");
+        let presets = presets_for_bank(bank).unwrap();
+        assert_eq!(presets.len(), 6);
+        for preset in presets {
+            assert_eq!(preset.values.len(), 16);
+            for (i, &v) in preset.values.iter().enumerate() {
+                assert_eq!(param_info(bank, preset.name, i).unwrap().default, v);
+            }
+            assert!(param_info(bank, preset.name, 16).is_none());
+        }
+    }
 
     #[test]
     fn native_metadata_has_stable_indices_and_first_preset_defaults() {

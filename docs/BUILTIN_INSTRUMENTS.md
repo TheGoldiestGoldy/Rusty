@@ -1,6 +1,6 @@
 # Built-in instruments
 
-Rusty ships four playable instruments and eleven drum kits that need no SoundFont, plug-in or sample download. They appear at the top of the Library's **Instr** category under **BUILT-IN INSTRUMENTS**, and on the **Devices → Built-in** tab.
+Rusty ships five playable instruments and eleven drum kits that need no SoundFont, plug-in or sample download. They appear at the top of the Library's **Instr** category under **BUILT-IN INSTRUMENTS**, and on the **Devices → Built-in** tab.
 
 ![SYN-1 panel](screenshots/builtin-syn1-panel.png)
 
@@ -8,6 +8,7 @@ Rusty ships four playable instruments and eleven drum kits that need no SoundFon
 |---|---|---|---|---|
 | **PNO-1** acoustic piano | Sampled piano, 15 keygroups, velocity-sensitive, stereo spread | 8 | 32 | mda Piano (MIT) |
 | **EPN-1** electric piano | Tine electric piano with tremolo/auto-pan and overdrive | 5 | 32 | mda ePiano (MIT) |
+| **Rusty Tines 73** stage piano | Recorded electric piano with tremolo, drive and spring reverb; its own [guide](TINES_73.md) | 6 | 32 | jRhodes3d by Jeffrey Learman (CC BY 4.0) |
 | **SYN-1** analog poly synth | Two-oscillator poly synth with resonant filter, glide and mono modes | 52 | 8 | mda JX10 (MIT) |
 | **FM-1** FM synth | Two-operator FM with modulator envelope and vibrato | 32 | 8 | mda DX10 (MIT) |
 | **Drum kits** Boom, Punch, Tight, Dust, Steel, Studio Rock, Tape Room, Dry Break, Live House | 16 synthesised pads in GM order (notes 36 to 51) for the Drum Rack | 9 kits | 16 pads | Original Rusty code |
