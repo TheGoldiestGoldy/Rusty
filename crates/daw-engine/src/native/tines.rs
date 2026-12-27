@@ -48,8 +48,7 @@ fn correlation(zone: usize, layer: usize) -> f32 {
 
 type Pair = [f32; 2];
 
-/// Puts a decaying filter state to rest, so that a silent voice can be told
-/// from a sounding one.
+/// Snap tiny decaying filter state to zero before it becomes subnormal.
 fn settle(x: f32) -> f32 {
     if x.abs() < 1e-18 { 0. } else { x }
 }
