@@ -59,6 +59,9 @@ fn adv_q39_rebuilding_never_adds_a_forbidden_limiter() {
     };
     for rejected in kinds {
         let kept = without_rejected(proposal.clone(), &[rejected]);
+        // Every recipe here limits, so the rebuild must leave no chain at all.
+        assert_eq!(kept.suggestions.len(), 2);
+        assert!(kept.untouched_only());
         for chain in kept.conservative.iter().chain(kept.alternate.iter()) {
             assert!(!recipe_has_limiter(chain.recipe));
         }

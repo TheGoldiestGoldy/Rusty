@@ -3548,6 +3548,10 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
         .expect("verified settings");
     let (fingerprint, recipe) = (verdict.fingerprint, verdict.recipe);
     studio.prepare_mastering_assist_audition(fingerprint, recipe);
+    assert_eq!(
+        studio.factory.previewer.rate, 0,
+        "output setup must wait for worker completion"
+    );
     for _ in 0..2_000 {
         studio.poll_mastering_assist_audition();
         if studio
@@ -3906,6 +3910,113 @@ fn adv_q39_limiterless_mix_cannot_approve_flat_topped_export_or_cross_projects()
     );
     studio.project_generation += 1;
     assert!(studio.mastering_assist_output_lines().is_empty());
+}
+
+#[test]
+fn adv_q39_guided_playback_keeps_the_library_loop_preference() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let previewer = &mut studio.factory.previewer;
+    previewer.test_stream_ready = true;
+    previewer.set_loop(true);
+    let open = previewer.guided_output_worker();
+    let output = std::thread::spawn(open).join().unwrap().unwrap();
+    let rate = output.rate;
+    previewer.adopt_guided_output(output);
+    let frames: Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.0,
+            right: 0.0
+        };
+        16
+    ]
+    .into();
+    previewer.play_guided_frames(frames, rate).unwrap();
+    assert!(previewer.looping);
+    assert!(
+        !previewer
+            .shared
+            .looping
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    previewer.set_loop(true);
+    assert!(
+        !previewer
+            .shared
+            .looping
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    previewer.stop_guided_frames();
+    assert!(previewer.looping);
+    assert!(
+        previewer
+            .shared
+            .looping
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn adv_q39_scan_is_refused_when_rate_or_sources_change_in_flight() {
+    for change_rate in [true, false] {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.start_mastering_assist_range(0, 48_000, 48_000, false, 48_000);
+        assert!(
+            studio.mastering.assist.receiver.is_some(),
+            "{}",
+            studio.status
+        );
+        if change_rate {
+            studio.sample_rate = 44_100;
+        } else {
+            studio.project_path = Some(PathBuf::from("another.rusty"));
+        }
+        for _ in 0..2_000 {
+            studio.poll_mastering_assist();
+            if studio.mastering.assist.receiver.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            studio.mastering.assist.receiver.is_none(),
+            "{}",
+            studio.status
+        );
+        assert!(
+            studio.mastering.assist.result.is_none(),
+            "{}",
+            studio.status
+        );
+        assert!(
+            studio.status.contains("sources changed"),
+            "{}",
+            studio.status
+        );
+    }
+}
+
+#[test]
+fn adv_q39_region_scan_is_never_an_output_baseline() {
+    use daw_core::mastering_assist::Measurements;
+    let mut studio = Studio::with_sample_rate(48_000);
+    let region = Measurements {
+        integrated_lufs: Some(-14.0),
+        region: true,
+        ..Measurements::default()
+    };
+    studio.mastering.assist.output_generation = studio.project_generation;
+    studio.mastering.assist.applied_output_baseline =
+        Some((studio.project_generation, region, 0.0));
+    studio.mastering.assist.output = Some(Measurements::default());
+    let notes = studio.mastering_assist_output_lines();
+    assert!(
+        notes.iter().any(|n| n.contains("comparison uncertain")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.starts_with("comparison baseline")),
+        "{notes:?}"
+    );
 }
 
 #[test]

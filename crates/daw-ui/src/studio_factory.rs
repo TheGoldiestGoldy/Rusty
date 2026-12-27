@@ -1100,6 +1100,18 @@ fn fill_preview_block(
     true
 }
 
+pub(super) struct GuidedOutput {
+    pub(super) rate: u32,
+    opened: Option<OpenedOutput>,
+}
+
+struct OpenedOutput {
+    stream: Option<cpal::Stream>,
+    shared: Arc<PreviewShared>,
+    error: Arc<std::sync::atomic::AtomicU64>,
+    generation: u64,
+}
+
 pub(super) struct SamplePreviewer {
     pub(super) stream: Option<cpal::Stream>,
     pub(super) rate: u32,
@@ -1243,12 +1255,56 @@ impl SamplePreviewer {
         Ok(())
     }
 
-    /// Reuse the library output stream for a guided mastering excerpt.
-    /// The requesting control must establish a current render and resample
-    /// on the worker before calling `play_guided_frames`.
-    pub(super) fn guided_output_rate(&mut self) -> Result<u32, String> {
-        self.ensure_stream()?;
-        Ok(self.rate)
+    pub(super) fn output_generation(&self) -> (u64, u64) {
+        (self.clear_generation, self.stream_generation)
+    }
+
+    /// Snapshot only the open rate or an instruction to open a private
+    /// stream on the comparison worker. No driver calls on the UI thread.
+    pub(super) fn guided_output_worker(
+        &self,
+    ) -> impl FnOnce() -> Result<GuidedOutput, String> + Send + use<> {
+        let rate = self.stream.as_ref().map(|_| self.rate);
+        let generation = self.stream_generation;
+        #[cfg(test)]
+        let test_stream_ready = self.test_stream_ready;
+        move || {
+            if let Some(rate) = rate {
+                return Ok(GuidedOutput { rate, opened: None });
+            }
+            let mut worker = Self::default();
+            worker.stream_generation = generation;
+            #[cfg(test)]
+            {
+                worker.test_stream_ready = test_stream_ready;
+            }
+            worker.ensure_stream()?;
+            Ok(GuidedOutput {
+                rate: worker.rate,
+                opened: Some(OpenedOutput {
+                    stream: worker.stream.take(),
+                    shared: Arc::clone(&worker.shared),
+                    error: Arc::clone(&worker.stream_error),
+                    generation: worker.stream_generation,
+                }),
+            })
+        }
+    }
+
+    /// The caller checks the output generation before receiving a stream,
+    /// so a competing library request always wins.
+    pub(super) fn adopt_guided_output(&mut self, output: GuidedOutput) {
+        if let Some(opened) = output.opened {
+            debug_assert!(self.stream.is_none());
+            let volume = self.shared.volume_bits.load(Ordering::Relaxed);
+            opened.shared.volume_bits.store(volume, Ordering::Relaxed);
+            opened.shared.looping.store(self.looping, Ordering::Relaxed);
+            self.shared = opened.shared;
+            self.stream = opened.stream;
+            self.stream_generation = opened.generation;
+            self.stream_error = opened.error;
+            self.rate = output.rate;
+        }
     }
 
     pub(super) fn play_guided_frames(
@@ -1264,7 +1320,8 @@ impl SamplePreviewer {
             return Err("audition output is unavailable".into());
         }
         self.forget_item();
-        self.set_loop(false);
+        // The excerpt plays once. `looping` keeps the user's choice for `stop`.
+        self.shared.looping.store(false, Ordering::Relaxed);
         let old = std::mem::replace(
             &mut *self.shared.playback.lock().unwrap(),
             PreviewPlayback {
@@ -1401,6 +1458,7 @@ impl SamplePreviewer {
             // takeover by a library preview or a project replacement.
             let previous = std::mem::take(&mut *self.shared.playback.lock().unwrap());
             drop(previous);
+            self.shared.looping.store(self.looping, Ordering::Relaxed);
         } else {
             self.shared.stop();
         }
@@ -1516,7 +1574,9 @@ impl SamplePreviewer {
 
     pub(super) fn set_loop(&mut self, looping: bool) {
         self.looping = looping;
-        self.shared.looping.store(looping, Ordering::Relaxed);
+        self.shared
+            .looping
+            .store(looping && !self.guided_playback, Ordering::Relaxed);
     }
 
     fn loop_enabled(&self) -> bool {

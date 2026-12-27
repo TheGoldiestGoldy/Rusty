@@ -3231,8 +3231,15 @@ impl AudioGraph {
         &self.levels
     }
 
-    pub(crate) fn master_reduction_db(&self, uid: u64) -> Option<f32> {
-        self.nodes[self.master].effects.current_reduction_db(uid)
+    pub(crate) fn trace_master_reduction(&mut self, uid: u64) {
+        self.nodes[self.master].effects.trace_reduction(uid);
+    }
+
+    pub(crate) fn master_reduction_trace(
+        &self,
+        uid: u64,
+    ) -> Option<&crate::effects::ReductionTrace> {
+        self.nodes[self.master].effects.reduction_trace(uid)
     }
 
     /// Copy the master's output of the block last run through a [`BlockJob`].

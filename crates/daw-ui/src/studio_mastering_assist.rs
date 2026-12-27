@@ -189,13 +189,13 @@ impl ValidatedScanInputs {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl FnMut(f32),
     ) -> Result<daw_core::mastering_assist::Measurements, String> {
-        let (compiled, schedule, ids) = self.build_render(passage, candidate, cancel)?;
+        let (mut compiled, schedule, ids) = self.build_render(passage, candidate, cancel)?;
         let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
             passage.rate,
             passage.song_frames,
             passage.region,
         );
-        pass.monitor_candidate(ids);
+        pass.monitor_candidate(ids, &mut compiled.graph);
         measure_render(
             compiled,
             &schedule,
@@ -339,14 +339,17 @@ fn spawn_detached_assist_worker(
 
 type AuditionFrames = [Arc<[StereoFrame]>; 2];
 
+type PreparedComparison = Result<(AuditionFrames, GuidedOutput), String>;
+
 struct AssistAudition {
     fingerprint: u64,
     slot: usize,
     recipe: MasteringRecipe,
     values: Vec<f32>,
     output_rate: u32,
+    output_generation: (u64, u64),
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    receiver: Option<std::sync::mpsc::Receiver<Result<AuditionFrames, String>>>,
+    receiver: Option<std::sync::mpsc::Receiver<PreparedComparison>>,
     frames: Option<AuditionFrames>,
 }
 
@@ -1186,6 +1189,19 @@ impl Studio {
                 self.mastering.assist.observe(current);
             }
             Some(Ok(measurements)) => {
+                let sources_changed = self.sample_rate != rate
+                    || self
+                        .mastering
+                        .assist
+                        .captured_scan
+                        .as_ref()
+                        .is_some_and(|captured| !self.mastering_scan_sources_match(&captured.0));
+                if sources_changed {
+                    self.mastering.assist.cancel();
+                    self.mastering.assist.result = None;
+                    self.status = "the mix sources changed. analyse again.".into();
+                    return;
+                }
                 if !self
                     .mastering
                     .assist
@@ -1514,6 +1530,7 @@ impl Studio {
         if self.playing
             || self.mastering_capture_active()
             || !self.master_selected()
+            || self.factory.previewer.output_generation() != audition.output_generation
             || current != audition.fingerprint
             || assist.slot != audition.slot
             || !assist.can_apply(current)
@@ -1537,8 +1554,11 @@ impl Studio {
             }
         };
         match result {
-            Ok(frames) => {
+            Ok((frames, output)) => {
+                self.factory.previewer.adopt_guided_output(output);
                 if let Some(audition) = self.mastering.assist.audition.as_mut() {
+                    audition.output_generation = self.factory.previewer.output_generation();
+                    audition.output_rate = self.factory.previewer.rate;
                     audition.receiver = None;
                     audition.frames = Some(frames);
                 }
@@ -1577,21 +1597,23 @@ impl Studio {
         passage.start = start;
         let capture = Arc::clone(capture);
         let slot = assist.slot;
-        let output_rate = match self.factory.previewer.guided_output_rate() {
-            Ok(rate) => rate,
-            Err(error) => {
-                self.status = format!("comparison unavailable: {error}");
-                return;
-            }
-        };
+        let output_generation = self.factory.previewer.output_generation();
+        let open = self.factory.previewer.guided_output_worker();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let render_cancel = Arc::clone(&cancel);
         let render_values = values.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        // A rendezvous keeps device ownership with the worker until the UI
+        // has checked freshness. Cancelled streams are dropped on the worker.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
         std::thread::spawn(move || {
             let result = (|| {
                 let (frames, trims) =
                     capture.audition_pcm(passage, recipe, &render_values, &render_cancel)?;
+                if render_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(ASSIST_CANCELLED.into());
+                }
+                let output = open()?;
+                let output_rate = output.rate;
                 daw_engine::audio_file::check_chunked_resampler_workspace(
                     passage.rate,
                     output_rate,
@@ -1626,7 +1648,7 @@ impl Studio {
                 if render_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(ASSIST_CANCELLED.into());
                 }
-                Ok(adjusted.map(Arc::from))
+                Ok((adjusted.map(Arc::from), output))
             })();
             let _ = sender.send(result);
         });
@@ -1635,7 +1657,8 @@ impl Studio {
             slot,
             recipe,
             values,
-            output_rate,
+            output_rate: 0,
+            output_generation,
             cancel,
             receiver: Some(receiver),
             frames: None,
@@ -1916,15 +1939,22 @@ impl Studio {
             .applied_output_baseline
             .as_ref()
             .filter(|(generation, _, _)| *generation == self.project_generation);
-        let ceiling = baseline.map_or(ASSIST_OUTPUT_CEILING_DBFS, |(_, _, ceiling)| *ceiling);
+        // A region scan covers less than the exported file, so it cannot judge it.
+        let full_song = baseline.filter(|(_, before, _)| !before.region);
+        let ceiling = full_song.map_or(ASSIST_OUTPUT_CEILING_DBFS, |(_, _, ceiling)| *ceiling);
         let mut notes = assist_output_file_notes(
             output,
             ceiling,
             self.mastering_assist_export_note().is_some(),
         );
-        if let Some((_, before, _)) = baseline {
+        if let Some((_, before, _)) = full_song {
             notes.push("comparison baseline: scan before the last guided apply".into());
             notes.extend(assist_output_verdict(before, output, ceiling));
+        } else if baseline.is_some() {
+            notes.push(
+                "comparison uncertain: last apply used a region. analyse the full song first."
+                    .into(),
+            );
         }
         notes
     }

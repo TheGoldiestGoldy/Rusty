@@ -169,30 +169,24 @@ fn adv_q39_offline_meter_isolates_candidate_from_existing_master_processors() {
     let mut monitored = MeasurePass::new(RATE, 48_000, false);
     let mut unrelated = MeasurePass::new(RATE, 48_000, false);
     let mut interrupted = MeasurePass::new(RATE, 48_000, false);
-    interrupted.monitor_candidate(vec![42]);
+    let mut graph = builder.build().unwrap();
+    interrupted.monitor_candidate(vec![42], &mut graph);
     let mut missing = MeasurePass::new(RATE, 48_000, false);
-    missing.monitor_candidate(vec![999]);
-    monitored.monitor_candidate(vec![42]);
-    unrelated.monitor_candidate(vec![43]);
-    crate::offline::render_offline_observed(
-        builder.build().unwrap(),
-        48_000,
-        &[],
-        false,
-        |block, graph| {
-            if monitored.frames() == 0 {
-                assert!(missing.push_rendered(block, Some(graph)).is_err());
-            }
-            if interrupted.frames() / 12000
-                != (interrupted.frames() + (block.len() / 2) as u64) / 12000
-            {
-                interrupted.push_rendered(&[0.0, 0.0], None)?;
-            }
-            interrupted.push_rendered(block, Some(graph))?;
-            monitored.push_rendered(block, Some(graph))?;
-            unrelated.push_rendered(block, Some(graph))
-        },
-    )
+    missing.monitor_candidate(vec![999], &mut graph);
+    monitored.monitor_candidate(vec![42], &mut graph);
+    unrelated.monitor_candidate(vec![43], &mut graph);
+    crate::offline::render_offline_observed(graph, 48_000, &[], false, |block, graph| {
+        if monitored.frames() == 0 {
+            assert!(missing.push_rendered(block, Some(graph)).is_err());
+        }
+        if interrupted.frames() / 12000 != (interrupted.frames() + (block.len() / 2) as u64) / 12000
+        {
+            interrupted.push_rendered(&[0.0, 0.0], None)?;
+        }
+        interrupted.push_rendered(block, Some(graph))?;
+        monitored.push_rendered(block, Some(graph))?;
+        unrelated.push_rendered(block, Some(graph))
+    })
     .unwrap();
     assert!(monitored.finish().reduction_frames >= 19_200);
     assert_eq!(unrelated.finish().reduction_frames, 0);
@@ -253,4 +247,69 @@ fn adv_q39_offline_dynamics_report_attenuation_after_telemetry_reset() {
         let db = rack.current_reduction_db(42).unwrap();
         assert!(db > 3.0, "{kind:?} measured {db} dB");
     }
+}
+
+#[test]
+fn adv_q39_reduction_trace_keeps_sub_block_runs_and_ignores_preroll() {
+    use crate::effects::ReductionTrace;
+    let mut trace = ReductionTrace::default();
+    for _ in 0..crate::offline::OFFLINE_BLOCK {
+        trace.push(12.0);
+    }
+    for value in [0.0, 5.0, 8.0, 9.0, 0.1, 0.0] {
+        trace.push(value);
+    }
+    // A block-end reading reports zero. The first six frames in the ring
+    // have wrapped and only the requested tail belongs to the passage.
+    let mut run = 0;
+    let mut longest = 0;
+    trace.count_tail(6, &mut run, &mut longest).unwrap();
+    assert_eq!((run, longest), (0, 3));
+    for value in [3.0, 4.0, 5.0] {
+        trace.push(value);
+    }
+    trace.count_tail(3, &mut run, &mut longest).unwrap();
+    assert_eq!((run, longest), (2, 3));
+    for value in [6.0, 7.0, 0.0] {
+        trace.push(value);
+    }
+    trace.count_tail(3, &mut run, &mut longest).unwrap();
+    assert_eq!((run, longest), (0, 4));
+    trace.push(f32::NAN);
+    assert!(trace.count_tail(1, &mut run, &mut longest).is_err());
+}
+
+#[test]
+fn adv_q39_measure_tail_inter_sample_over_matches_export() {
+    let mut samples = vec![0.0; 4096];
+    for (i, pair) in samples[4032..].chunks_exact_mut(2).enumerate() {
+        pair[1] = if i % 4 < 2 { 0.5 } else { -0.5 };
+    }
+    let m = measure(&samples, &AtomicBool::new(false)).unwrap();
+    assert!(m.true_peak_dbfs > db(0.65), "{m:?}");
+    assert_eq!(m.sample_peak_dbfs, db(0.5));
+}
+
+#[test]
+fn adv_q39_measure_short_term_includes_quiet_time() {
+    let mut samples = tones(0.6, &[(1000.0, 0.4)]);
+    samples.resize(6 * RATE as usize, 0.0);
+    let m = measure(&samples, &AtomicBool::new(false)).unwrap();
+    assert!(f64::from(m.short_term_high_lufs.unwrap()) < m.integrated_lufs.unwrap() - 5.0);
+    samples.truncate(samples.len() - 2);
+    assert!(
+        measure(&samples, &AtomicBool::new(false))
+            .unwrap()
+            .short_term_high_lufs
+            .is_none()
+    );
+}
+
+#[test]
+fn adv_q39_measure_crest_ignores_relatively_gated_quiet_passages() {
+    let mut samples = tones(4.0, &[(1000.0, 0.4)]);
+    let loud = measure(&samples, &AtomicBool::new(false)).unwrap();
+    samples.extend(tones(16.0, &[(1000.0, 0.001)]));
+    let padded = measure(&samples, &AtomicBool::new(false)).unwrap();
+    assert!((loud.crest_db - padded.crest_db).abs() < 0.3);
 }

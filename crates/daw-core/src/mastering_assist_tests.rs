@@ -83,99 +83,129 @@ fn adv_q39_unverifiable_or_exhausted_candidate_is_never_verified() {
 }
 
 #[test]
-fn adv_q39_region_or_mismatched_reference_comparison_is_uncertain() {
-    let full = base();
-    let reference = base();
-    let ok = compare_reference(&full, &reference);
-    assert!(!ok.iter().any(|l| l.contains("uncertain")));
-    let region = Measurements {
-        region: true,
-        ..base()
-    };
+fn adv_q39_partial_reference_or_sparse_tone_marks_uncertainty() {
+    let mut reference = base();
+    reference.region = true;
+    let lines = compare_reference(&base(), &reference);
     assert!(
-        compare_reference(&region, &reference)
+        lines
             .iter()
-            .any(|l| l.contains("region preview"))
+            .any(|l| l.contains("reference covers only part"))
     );
-    let short = Measurements {
-        analysed_frames: 48_000 * 10,
-        ..base()
-    };
-    assert!(
-        compare_reference(&full, &short)
-            .iter()
-            .any(|l| l.contains("lengths differ"))
-    );
+    reference.region = false;
+    reference.tonal_windows = MIN_GATED_WINDOWS - 1;
+    let lines = compare_reference(&base(), &reference);
+    assert!(lines.iter().any(|l| l.contains("too few loud passages")));
+    assert!(lines.iter().any(|l| l.starts_with("loudness:")));
+    assert_eq!(lines.len(), 2);
 }
 
 #[test]
-fn adv_q39_silent_input_is_untouched_with_no_gain() {
-    let proposal = analyse(&Measurements::default(), MasterContext::default());
+fn adv_q39_too_few_measured_windows_prevent_moves_even_with_loudness() {
+    let mut m = base();
+    m.low_minus_mid_db = 12.0;
+    m.gated_windows = MIN_GATED_WINDOWS - 1;
+    let proposal = analyse(&m, MasterContext::default());
     assert!(proposal.suggestions.is_empty());
     assert!(proposal.untouched_only());
-    assert!(!proposal.notes.is_empty());
+    assert!(proposal.notes.iter().any(|n| n.contains("too short")));
 }
 
 #[test]
-fn adv_q39_low_heavy_is_bounded_explained_and_repeatable() {
+fn adv_q39_low_excess_requires_crossing_both_cutoffs() {
     let mut m = base();
-    m.low_minus_mid_db = 10.0;
-    let first = analyse(&m, MasterContext::default());
-    let second = analyse(&m, MasterContext::default());
-    assert_eq!(first, second);
-    assert!(first.suggestions.len() <= MAX_SUGGESTIONS);
-    let low = first
-        .suggestions
-        .iter()
-        .find(|s| s.kind == SuggestionKind::LowExcess)
-        .expect("low suggestion");
-    assert!(low.reason.contains("10.0"));
-    let chain = first.conservative.expect("candidate");
-    let def = chain.recipe.def();
-    assert_eq!(chain.values.len(), def.controls.len());
-    for (value, control) in chain.values.iter().zip(def.controls) {
-        assert!(*value >= control.min.min(control.max) && *value <= control.max.max(control.min));
+    m.low_minus_mid_db = LOW_MINUS_MID_MAX_DB;
+    m.tonal_windows = MIN_GATED_WINDOWS;
+    assert!(analyse(&m, MasterContext::default()).untouched_only());
+    m.low_minus_mid_db += 0.1;
+    let proposal = analyse(&m, MasterContext::default());
+    assert_eq!(proposal.suggestions[0].kind, SuggestionKind::LowExcess);
+    assert!(proposal.conservative.is_some());
+    m.tonal_windows -= 1;
+    assert!(analyse(&m, MasterContext::default()).untouched_only());
+}
+
+#[test]
+fn adv_q39_dark_and_harsh_are_mutually_exclusive() {
+    for (db, kind) in [
+        (-30.0, SuggestionKind::DarkTop),
+        (4.0, SuggestionKind::HarshTop),
+    ] {
+        let mut m = base();
+        m.high_minus_mid_db = db;
+        let proposal = analyse(&m, MasterContext::default());
+        assert_eq!(proposal.suggestions.len(), 1);
+        assert_eq!(proposal.suggestions[0].kind, kind);
     }
 }
 
 #[test]
-fn adv_q39_spectrally_different_inputs_differ() {
-    let mut dark = base();
-    dark.high_minus_mid_db = -30.0;
-    let mut low = base();
-    low.low_minus_mid_db = 10.0;
-    let a = analyse(&dark, MasterContext::default());
-    let b = analyse(&low, MasterContext::default());
-    assert_ne!(a.suggestions[0].kind, b.suggestions[0].kind);
-}
-
-#[test]
-fn adv_q39_controlled_master_gets_no_limiter_or_drive() {
+fn adv_q39_controlled_audio_alone_prevents_limiter() {
     let mut m = base();
-    m.crest_db = 6.0;
-    m.sample_peak_dbfs = -0.6;
-    m.low_minus_mid_db = 10.0;
-    let ctx = MasterContext {
-        existing_limiter: true,
-        existing_dynamics: true,
-    };
+    m.crest_db = 7.9;
+    m.sample_peak_dbfs = -0.5;
+    m.low_minus_mid_db = 9.0;
+    let ctx = MasterContext::default();
     assert_eq!(bounded_drive_db(&m, ctx), 0.0);
     let proposal = analyse(&m, ctx);
-    for chain in [&proposal.conservative, &proposal.alternate]
-        .into_iter()
-        .flatten()
-    {
-        assert!(!recipe_has_limiter(chain.recipe));
-    }
+    assert!(proposal.untouched_only());
+    assert!(
+        proposal
+            .notes
+            .iter()
+            .any(|n| n.contains("already controlled"))
+    );
 }
 
 #[test]
-fn adv_q39_clipped_input_gets_no_drive_and_warning() {
+fn adv_q39_clipped_input_is_never_offered_a_limiter() {
     let mut m = base();
     m.clipped_runs = 4;
-    assert_eq!(bounded_drive_db(&m, MasterContext::default()), 0.0);
+    m.low_minus_mid_db = 10.0;
+    m.high_minus_mid_db = -30.0;
     let proposal = analyse(&m, MasterContext::default());
-    assert!(proposal.notes.iter().any(|n| n.contains("clipped")));
+    assert_eq!(proposal.suggestions.len(), 2);
+    assert!(proposal.untouched_only());
+    assert!(proposal.notes.iter().any(|n| n.contains("clipped mix")));
+    let rebuilt = without_rejected(proposal, &[SuggestionKind::LowExcess]);
+    assert!(rebuilt.untouched_only());
+}
+
+// Coverage for the bound: four moves trigger at once and only three are kept.
+#[test]
+fn adv_q39_simultaneous_triggers_stop_at_the_suggestion_bound() {
+    let mut m = base();
+    m.low_minus_mid_db = 10.0;
+    m.high_minus_mid_db = 4.0;
+    m.sample_peak_dbfs = -0.2;
+    m.crest_db = 20.0;
+    let proposal = analyse(&m, MasterContext::default());
+    assert_eq!(proposal.suggestions.len(), MAX_SUGGESTIONS);
+    let kinds: Vec<_> = proposal.suggestions.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            SuggestionKind::LowExcess,
+            SuggestionKind::HarshTop,
+            SuggestionKind::PeakControl,
+        ]
+    );
+}
+
+#[test]
+fn adv_q39_a_single_clipped_run_disables_peak_control() {
+    let mut m = base();
+    m.sample_peak_dbfs = 0.0;
+    let ctx = MasterContext::default();
+    assert_eq!(
+        analyse(&m, ctx).suggestions[0].kind,
+        SuggestionKind::PeakControl
+    );
+    m.clipped_runs = 1;
+    let proposal = analyse(&m, ctx);
+    assert_eq!(bounded_drive_db(&m, ctx), 0.0);
+    assert!(proposal.suggestions.is_empty());
+    assert!(proposal.untouched_only());
 }
 
 #[test]
@@ -199,62 +229,37 @@ fn adv_q39_rejecting_one_move_rebuilds_the_surviving_chain() {
 }
 
 #[test]
-fn adv_q39_rejected_suggestion_removes_its_chain() {
+fn adv_q39_rejecting_two_moves_is_idempotent() {
     let mut m = base();
-    m.low_minus_mid_db = 10.0;
+    m.low_minus_mid_db = 9.0;
+    m.high_minus_mid_db = -30.0;
     let proposal = analyse(&m, MasterContext::default());
-    assert!(proposal.conservative.is_some());
-    let kept = without_rejected(proposal, &[SuggestionKind::LowExcess]);
-    assert!(
-        kept.suggestions
-            .iter()
-            .all(|s| s.kind != SuggestionKind::LowExcess)
-    );
-    for chain in [&kept.conservative, &kept.alternate].into_iter().flatten() {
-        assert!(
-            kept.suggestions
-                .iter()
-                .any(|s| s.kind.recipe() == chain.recipe)
-        );
-    }
-    if kept.suggestions.is_empty() {
-        assert!(kept.untouched_only());
-        assert!(kept.notes.iter().any(|n| n.contains("rejected")));
-    }
-    let same = analyse(&m, MasterContext::default());
-    assert_eq!(
-        without_rejected(analyse(&m, MasterContext::default()), &[]),
-        same
-    );
+    assert_eq!(proposal.suggestions.len(), 2);
+    let rejected = [SuggestionKind::LowExcess, SuggestionKind::DarkTop];
+    let kept = without_rejected(proposal, &rejected);
+    assert!(kept.untouched_only());
+    assert!(kept.suggestions.is_empty());
+    assert_eq!(without_rejected(kept.clone(), &rejected), kept);
 }
 
 #[test]
-fn adv_q39_verify_backoff_is_bounded_and_explained() {
+fn adv_q39_backoff_only_beyond_crest_tolerance() {
     let before = base();
     let mut hit = base();
-    hit.crest_db = before.crest_db - 5.0;
-    let (drive, notes) = verify_backoff(2.0, &hit, &before, -1.0);
-    assert!((drive - 1.5).abs() < 1e-6);
+    hit.crest_db -= VERIFY_MAX_CREST_LOSS_DB;
+    assert_eq!(verify_backoff(0.25, &hit, &before, -1.0).0, 0.25);
+    hit.crest_db -= 0.01;
+    let (drive, notes) = verify_backoff(0.25, &hit, &before, -1.0);
+    assert_eq!(drive, 0.0);
     assert!(notes.iter().any(|n| n.contains("transients")));
-    let (zero, notes) = verify_backoff(0.0, &hit, &before, -1.0);
-    assert_eq!(zero, 0.0);
-    assert!(notes.iter().any(|n| n.contains("integrity")));
-    let (same, ok) = verify_backoff(1.0, &before, &before, -1.0);
-    assert_eq!(same, 1.0);
-    assert!(ok[0].contains("verified"));
-    let mut loud = base();
-    loud.sample_peak_dbfs = 0.0;
-    let (_, peak) = verify_backoff(1.0, &loud, &before, -1.0);
-    assert!(peak.iter().any(|n| n.contains("dBFS, not true peak")));
 }
 
 #[test]
-fn adv_q39_reference_match_is_attenuation_only() {
-    let (mix, reference) = match_trims_db(-14.0, -20.02);
-    assert!(mix <= 0.0 && reference == 0.0);
-    assert!((mix + 6.02).abs() < 0.02);
-    let (mix, reference) = match_trims_db(-20.0, -14.0);
-    assert!(mix == 0.0 && reference < 0.0);
+fn adv_q39_equal_or_broken_reference_is_untrimmed() {
+    for level in [-12.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        assert_eq!(match_trims_db(-12.0, level), (0.0, 0.0));
+        assert_eq!(match_trims_db(level, -12.0), (0.0, 0.0));
+    }
 }
 
 #[test]

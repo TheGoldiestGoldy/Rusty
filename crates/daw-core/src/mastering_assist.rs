@@ -388,7 +388,8 @@ pub fn analyse(m: &Measurements, ctx: MasterContext) -> Proposal {
     }
     suggestions.truncate(MAX_SUGGESTIONS);
     let drive = bounded_drive_db(m, ctx);
-    let skip_limiters = ctx.existing_limiter || controlled;
+    // A limiter's default drive adds gain, which clipped input must not get.
+    let skip_limiters = ctx.existing_limiter || controlled || m.clipped_runs > 0;
     let recipes = chain_recipes(&suggestions, skip_limiters);
     if suggestions.is_empty() {
         notes.push(
@@ -396,7 +397,9 @@ pub fn analyse(m: &Measurements, ctx: MasterContext) -> Proposal {
                 .into(),
         );
     } else if recipes.is_empty() {
-        let why = if ctx.existing_limiter {
+        let why = if m.clipped_runs > 0 {
+            "every matching chain would limit a clipped mix; fix the source instead"
+        } else if ctx.existing_limiter {
             "every matching chain would add a second limiter; adjust tracks or the existing chain instead"
         } else {
             "every matching chain would limit an already controlled mix; adjust tracks instead"
