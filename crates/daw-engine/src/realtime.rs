@@ -44,7 +44,12 @@ pub fn query_thread_scheduler(tid: i32) -> PriorityStatus {
     // SAFETY: Linux syscall only queries scheduler associated with known live TID.
     let policy = unsafe { libc::sched_getscheduler(tid) };
     // The kernel reports the no-inherit flag as part of the policy.
-    match policy & !libc::SCHED_RESET_ON_FORK {
+    let policy = if policy < 0 {
+        policy
+    } else {
+        policy & !libc::SCHED_RESET_ON_FORK
+    };
+    match policy {
         libc::SCHED_FIFO | libc::SCHED_RR => PriorityStatus::AlreadyRealtime { scheduler: policy },
         _ => PriorityStatus::NotGranted(format!("scheduler policy {policy}")),
     }
@@ -54,8 +59,9 @@ pub fn request_realtime_for_tid(tid: i32, priority: i32) -> PriorityStatus {
     request(tid, priority, libc::SCHED_FIFO)
 }
 
-/// Like [`request_realtime_for_tid`], for a thread that runs code Rusty does
-/// not own: threads it starts afterwards keep normal priority.
+/// Like [`request_realtime_for_tid`], but threads that `tid` starts afterwards
+/// keep normal priority. For an LV2 worker's main thread, raised from outside
+/// around the plug-in's own code.
 pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> PriorityStatus {
     request(tid, priority, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK)
 }
