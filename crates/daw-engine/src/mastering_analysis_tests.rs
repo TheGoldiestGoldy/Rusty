@@ -213,3 +213,44 @@ fn adv_q39_preview_skips_a_silent_intro_and_uses_the_same_scan_clock() {
         scan.audition_offset
     );
 }
+
+#[test]
+fn adv_q39_offline_dynamics_report_attenuation_after_telemetry_reset() {
+    use daw_core::{
+        model::{BuiltinEffect, BuiltinEffectKind as Kind},
+        params::EffectParam as P,
+    };
+    for (kind, hz, controls) in [
+        (
+            Kind::Compressor,
+            440.0,
+            [(P::Threshold, -30.0), (P::Ratio, 4.0)],
+        ),
+        (Kind::Glue, 440.0, [(P::Threshold, -30.0), (P::Ratio, 4.0)]),
+        (
+            Kind::DeEss,
+            10_000.0,
+            [(P::Threshold, -30.0), (P::DeEssRange, 10.0)],
+        ),
+        (
+            Kind::Multiband,
+            60.0,
+            [(P::MbLowAbove, -22.0), (P::MbLowAboveRatio, 4.0)],
+        ),
+    ] {
+        let mut effect = BuiltinEffect::new(kind);
+        effect.uid = 42;
+        for (param, value) in controls {
+            effect.set_param_value(param as u16, value);
+        }
+        let mut rack = crate::effects::EffectRack::prepare(&[effect], RATE);
+        assert_eq!(rack.current_reduction_db(42), Some(0.0));
+        for n in 0..RATE {
+            let x = 0.8 * (std::f32::consts::TAU * hz * n as f32 / RATE as f32).sin();
+            rack.process(crate::graph::StereoFrame { left: x, right: x });
+        }
+        rack.take_gain_reduction_db();
+        let db = rack.current_reduction_db(42).unwrap();
+        assert!(db > 3.0, "{kind:?} measured {db} dB");
+    }
+}

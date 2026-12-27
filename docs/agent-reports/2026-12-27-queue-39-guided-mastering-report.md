@@ -31,17 +31,19 @@ The unchanged scan selects a passage of up to eight seconds with the most active
 | Updated UI layout | 159 focused UI tests passed, including mastering and guided tests. Workspace Clippy passed again. Xvfb smoke confirmed scroll, Verify, Apply, and Undo. |
 | Earlier isolated export smoke | Measured a four-second reference and decoded the demo export with normalization off at −22.5 dBFS sample peak and −28.0 LUFS. The WAV exports with and without the reference were byte-identical (1,728,068 bytes each, SHA-256 `3a244d710ae5d16f4bad17f486925ea691413b46b821747911d84f64c4e05fb8`). This covers the native demo only. |
 | First repair checkpoint | 192 focused tests passed, including anti-phase audio, over-range float audio, project reload, post-Apply output checks and achieved loudness. |
+| Native-rate checkpoint | 202 focused tests, 3,610 workspace tests and 92 script tests passed. Strict workspace Clippy passed. Release callback tests passed with 99 passed and 1 ignored. |
+| Revised demo smoke | In Xvfb, the bass-only demo showed a low-confidence recommendation. Verify reported −35.1 dBFS and −39.9 LUFS. After Apply, a separate 96 kHz fixture with a single full-scale sample showed a ceiling discrepancy against the −1.0 dBFS limit. |
 | Physical output and listening | Not tested. |
 
 ## 4. Known limits
 
 The guided renderer explicitly refuses projects whose active external plug-ins, hardware MIDI destinations, or unsupported spatial devices cannot be reproduced from the captured input. Existing project playback and normal export still use their usual entry points. Wider processor coverage requires faithful saved-state capture and isolated worker parity. Listening acceptance remains open.
 
-Guided measurements use each decoded file's own rate. They support fixed-rate mono and stereo audio from 8 to 384 kHz. Ordinary imports retain project-rate conversion. A regression exposed a full-scale sample in a 96 kHz export that read as −10.04 dBFS after conversion to a 48 kHz project. The output check must catch the original peak.
+The exported-file check uses the native rate for fixed-rate mono and stereo files from 8 to 384 kHz. Reference comparison uses the project rate so the same frequency split applies to both sides. Ordinary imports retain project-rate conversion. A regression exposed a full-scale sample in a 96 kHz export that read as −10.04 dBFS after conversion to a 48 kHz project. The output check must catch the original peak.
 
 ## 5. Remaining verification
 
-Review the exact tested head privately before publishing a scoped PR. The earlier workspace and running-app results precede private review repairs. Refresh checks against the revised candidate. Exercise the installed workflow and listening acceptance separately under the applicable owner gates.
+Review the exact tested head privately before publishing a scoped PR. The native-rate checks precede the follow-up for limiterless ceilings and project changes. Refresh checks against the revised candidate. Exercise the installed workflow and listening acceptance separately under the applicable owner gates.
 
 ## 6. Git state and deliverables
 

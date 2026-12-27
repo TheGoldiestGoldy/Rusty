@@ -593,7 +593,7 @@ fn breaches(achieved: &Measurements, before: &Measurements, ceiling: f32) -> (bo
     let crest_loss = before.crest_db - achieved.crest_db;
     (
         before.integrated_lufs.is_some() && crest_loss > VERIFY_MAX_CREST_LOSS_DB,
-        achieved.sample_peak_dbfs > ceiling + 0.05,
+        achieved.sample_peak_dbfs > (ceiling + 0.05).min(0.0),
         achieved.reduction_frames > 0
             && achieved.reduction_frames >= (u64::from(achieved.sample_rate) * 2).div_ceil(5),
     )
@@ -652,14 +652,14 @@ pub fn verify_candidate(
 
 /// Peak limit a rendered candidate is judged against. A chain with a limiter
 /// must respect its own ceiling. A chain without one cannot pull peaks down,
-/// so it must only not raise a mix that already peaks above that ceiling.
+/// so allow an existing hot mix up to full scale but never above it.
 pub fn verification_ceiling_dbfs(
     has_limiter: bool,
     ceiling_dbfs: f32,
     before: &Measurements,
 ) -> f32 {
     if !has_limiter && ceiling_dbfs.is_finite() && before.sample_peak_dbfs.is_finite() {
-        ceiling_dbfs.max(before.sample_peak_dbfs)
+        ceiling_dbfs.max(before.sample_peak_dbfs).min(0.0)
     } else {
         ceiling_dbfs
     }

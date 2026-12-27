@@ -43,7 +43,7 @@ mod assist_reference_ingest_tests {
     fn adv_q39_ui_unreadable_reference_error_hides_path() {
         let flag = std::sync::atomic::AtomicBool::new(false);
         let path = std::path::Path::new("/nonexistent/q39-private-ref.wav");
-        let error = assist_measure_file(path, &flag).expect_err("missing file");
+        let error = assist_measure_file(path, Some(48_000), &flag).expect_err("missing file");
         assert!(!error.contains("q39-private"));
     }
 
@@ -3767,6 +3767,57 @@ fn adv_q39_conservative_and_alternate_keep_their_own_strength_at_zero_drive() {
     state.strength = 0.5;
     assert_eq!(state.candidate_strength(0), 0.25);
     assert_eq!(state.candidate_strength(1), 0.5);
+    use daw_core::mastering_assist::*;
+    let recipe = MasteringRecipe::BassControl;
+    let suggestion = Suggestion {
+        kind: SuggestionKind::LowExcess,
+        title: "bass",
+        reason: "low end".into(),
+        tradeoff: "weight",
+        confidence: Confidence::High,
+        amount: 0.6,
+    };
+    let build = |strength| {
+        candidate_values(
+            recipe,
+            std::slice::from_ref(&suggestion),
+            0.0,
+            strength,
+            &[],
+        )
+    };
+    state.result = Some((
+        7,
+        Measurements {
+            integrated_lufs: Some(-14.0),
+            ..Default::default()
+        },
+    ));
+    let verdict = Verification::Verified {
+        drive_db: 0.0,
+        notes: vec![],
+    };
+    for slot in 0..=1 {
+        state.select_slot(slot);
+        let values = build(state.candidate_strength(slot));
+        state.record_verification(7, recipe, &values, &verdict);
+        assert_eq!(state.verified_values(7, recipe), Some(values));
+    }
+    let alternate = state.verified_values(7, recipe).unwrap();
+    state.select_slot(0);
+    let conservative = state.verified_values(7, recipe).unwrap();
+    assert!(distinct_assist_settings(
+        recipe,
+        &conservative,
+        recipe,
+        &alternate
+    ));
+    assert!(!distinct_assist_settings(
+        recipe,
+        &build(0.0),
+        recipe,
+        &build(0.0)
+    ));
 }
 
 #[test]
@@ -3802,6 +3853,14 @@ fn adv_q39_output_peak_uses_file_samples_even_at_another_project_rate() {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let reference = assist_measure_file(
+        &path,
+        Some(48_000),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(reference.sample_rate, 48_000);
+    assert_eq!(reference.analysed_frames, 48_000);
     std::fs::remove_file(path).unwrap();
     let output = studio
         .mastering
@@ -3818,4 +3877,45 @@ fn adv_q39_output_peak_uses_file_samples_even_at_another_project_rate() {
             .any(|text| text.contains("ceiling discrepancy"))
     );
     assert!(studio.mastering.assist.reference.is_none());
+}
+
+#[test]
+fn adv_q39_limiterless_mix_cannot_approve_flat_topped_export_or_cross_projects() {
+    use daw_core::mastering_assist::{Measurements, verification_ceiling_dbfs};
+    let mut studio = Studio::with_sample_rate(48_000);
+    let before = Measurements {
+        integrated_lufs: Some(-10.0),
+        sample_peak_dbfs: 2.9,
+        ..Measurements::default()
+    };
+    let ceiling = verification_ceiling_dbfs(false, -1.0, &before);
+    assert_eq!(ceiling, 0.0);
+    studio.mastering.assist.applied_output_baseline =
+        Some((studio.project_generation, before.clone(), ceiling));
+    studio.mastering.assist.output = Some(Measurements {
+        sample_peak_dbfs: 0.0,
+        clipped_runs: 1,
+        ..before
+    });
+    let notes = studio.mastering_assist_output_lines();
+    assert!(notes.iter().any(|n| n.contains("flat top")), "{notes:?}");
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("verified") || n.contains("drive reduced"))
+    );
+    studio.project_generation += 1;
+    assert!(studio.mastering_assist_output_lines().is_empty());
+}
+
+#[test]
+fn adv_q39_inflight_output_is_discarded_on_project_change() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.start_mastering_assist_output("not-used.wav".into());
+    let (send, receive) = std::sync::mpsc::channel();
+    studio.mastering.assist.reference_job.as_mut().unwrap().1 = receive;
+    send.send(Ok(Default::default())).unwrap();
+    studio.project_generation += 1;
+    studio.poll_mastering_assist_reference();
+    assert!(studio.mastering.assist.output.is_none());
 }

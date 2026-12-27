@@ -395,6 +395,8 @@ pub(super) struct AssistState {
     applied_output_baseline: Option<(u64, daw_core::mastering_assist::Measurements, f32)>,
     /// True when the running local measurement targets the output file, not the reference.
     job_is_output: bool,
+    measurement_generation: u64,
+    output_generation: u64,
     /// Rendered candidates that passed verification, oldest first and bounded.
     verdicts: Vec<VerifiedCandidate>,
     /// Candidate slot that `verdicts` belongs to: 0 conservative, 1 alternate.
@@ -462,6 +464,8 @@ impl Default for AssistState {
             output_entry: String::new(),
             applied_output_baseline: None,
             job_is_output: false,
+            measurement_generation: 0,
+            output_generation: 0,
             verdicts: Vec::new(),
             slot: 0,
             parked: Default::default(),
@@ -920,6 +924,15 @@ const ASSIST_CANCELLED: &str = "analysis cancelled";
 /// Sample-peak ceiling the output file is checked against, in dBFS.
 const ASSIST_OUTPUT_CEILING_DBFS: f32 = -1.0;
 
+fn distinct_assist_settings(
+    first: MasteringRecipe,
+    values: &[f32],
+    other: MasteringRecipe,
+    alternate: &[f32],
+) -> bool {
+    first != other || values != alternate
+}
+
 /// Flags for a decoded output file measurement, labelled as the output file
 /// rather than the service preview. Ceilings are sample-peak dBFS.
 fn assist_output_file_notes(
@@ -928,6 +941,12 @@ fn assist_output_file_notes(
     export_normalizes: bool,
 ) -> Vec<String> {
     let mut notes = Vec::new();
+    if output.clipped_runs > 0 {
+        notes.push(format!(
+            "output file: {} possible clipped flat tops. check the export level.",
+            output.clipped_runs
+        ));
+    }
     let Some(loudness) = output.integrated_lufs else {
         notes.push("output file: silent or too short to measure".to_string());
         return notes;
@@ -938,7 +957,7 @@ fn assist_output_file_notes(
     ));
     if !ceiling_dbfs.is_finite() || !output.sample_peak_dbfs.is_finite() {
         notes.push("output file: ceiling not checked, a value is not a number".to_string());
-    } else if output.sample_peak_dbfs > ceiling_dbfs + 0.05 {
+    } else if output.sample_peak_dbfs > (ceiling_dbfs + 0.05).min(0.0) {
         notes.push(format!(
             "ceiling discrepancy: output file peaks {:.1} dBFS above the {ceiling_dbfs:.1} dBFS ceiling",
             output.sample_peak_dbfs
@@ -965,11 +984,32 @@ fn assist_output_verdict(
     if !ceiling_dbfs.is_finite() || !output.sample_peak_dbfs.is_finite() {
         return vec!["output file check: not checked, a value is not a number".to_string()];
     }
-    let (_, notes) = daw_core::mastering_assist::verify_backoff(0.0, output, before, ceiling_dbfs);
+    // This is a read-only check on a finished file. No drive was changed.
+    let mut notes = Vec::new();
+    let loss = before.crest_db - output.crest_db;
+    if !loss.is_finite() {
+        notes.push("output file check: crest could not be measured".into());
+    } else if before.integrated_lufs.is_some()
+        && loss > daw_core::mastering_assist::VERIFY_MAX_CREST_LOSS_DB
+    {
+        notes.push(format!(
+            "output file check: transients lost {loss:.1} dB of crest"
+        ));
+    }
+    if output.sample_peak_dbfs > (ceiling_dbfs + 0.05).min(0.0) {
+        notes.push(format!(
+            "output file check: sample peak exceeds the {ceiling_dbfs:.1} dBFS ceiling"
+        ));
+    }
+    if output.clipped_runs > 0 {
+        notes.push("output file check: inspect the flat tops before delivery".into());
+    }
+    if notes.is_empty() {
+        notes.push(format!(
+            "output file check: verified within the {ceiling_dbfs:.1} dBFS ceiling"
+        ));
+    }
     notes
-        .into_iter()
-        .map(|note| format!("output file check: {note}"))
-        .collect()
 }
 
 /// Analyse a disposable offline render of the current mix (existing inserts
@@ -1331,8 +1371,12 @@ impl Studio {
         };
         let alternate = proposal.alternate.as_ref().filter(|alternate| {
             proposal.conservative.as_ref().is_none_or(|first| {
-                first.recipe != alternate.recipe
-                    || build_values(first, 0) != build_values(alternate, 1)
+                distinct_assist_settings(
+                    first.recipe,
+                    &build_values(first, 0),
+                    alternate.recipe,
+                    &build_values(alternate, 1),
+                )
             })
         });
         if alternate.is_none() && self.mastering.assist.slot != 0 {
@@ -1398,7 +1442,13 @@ impl Studio {
                 self.mastering.assist.candidate_strength(slot),
                 &[],
             );
-            self.mastering_assist_override_controls(ui, chain.recipe, &suggested);
+            let checked = self.mastering.assist.verified_values(current, chain.recipe);
+            let displayed = if changed {
+                &suggested
+            } else {
+                checked.as_ref().unwrap_or(&suggested)
+            };
+            self.mastering_assist_override_controls(ui, chain.recipe, displayed);
         }
         if changed || overrides != self.mastering.assist.overrides {
             self.mastering.assist.forget_verdicts();
@@ -1699,6 +1749,9 @@ impl Studio {
             .map(|(_, measured)| measured.clone());
         self.project = candidate;
         self.finish_applied_recipe(applied);
+        if self.mastering.assist.job_is_output {
+            self.cancel_mastering_assist_reference();
+        }
         self.mastering.assist.output = None;
         self.mastering.assist.applied_output_baseline = before.map(|before| {
             let ceiling = daw_core::mastering_assist::verification_ceiling_dbfs(
@@ -1852,7 +1905,11 @@ fn insert_assist_recipe(
 impl Studio {
     fn mastering_assist_output_lines(&self) -> Vec<String> {
         let assist = &self.mastering.assist;
-        let Some(output) = assist.output.as_ref() else {
+        let Some(output) = assist
+            .output
+            .as_ref()
+            .filter(|_| assist.output_generation == self.project_generation)
+        else {
             return Vec::new();
         };
         let baseline = assist
@@ -1990,11 +2047,12 @@ fn assist_passage_note(
 /// Decode a local file and measure it in memory. Errors never name the file.
 fn assist_measure_file(
     path: &std::path::Path,
+    reference_rate: Option<u32>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<daw_core::mastering_assist::Measurements, String> {
     let mut pass = None;
     let mut interleaved = Vec::new();
-    let decoded = daw_engine::audio_file::decode_native_chunks(path, |rate, stereo| {
+    let mut measure = |rate: u32, stereo: &[StereoFrame]| {
         // Bound time-based meter buffers before trusting file metadata.
         if !(8_000..=384_000).contains(&rate) {
             return Err(daw_engine::audio_file::AudioLoadError::InvalidSampleRate);
@@ -2011,7 +2069,15 @@ fn assist_measure_file(
         })
         .push(&interleaved);
         Ok(())
-    });
+    };
+    // Match reference filter responses at the mix rate. Never resample a
+    // finished file before checking its actual sample peaks.
+    let decoded = match reference_rate {
+        Some(rate) => {
+            daw_engine::audio_file::decode_to_chunks(path, rate, |block| measure(rate, block))
+        }
+        None => daw_engine::audio_file::decode_native_chunks(path, measure),
+    };
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ASSIST_CANCELLED.into());
     }
@@ -2025,25 +2091,29 @@ impl Studio {
     /// Measure a local reference on a worker. The path moves into the worker
     /// and is dropped after decoding; it is never stored, shown or logged.
     fn start_mastering_assist_reference(&mut self, path: std::path::PathBuf) {
+        self.start_assist_measurement(path, Some(self.sample_rate));
+        self.status = "measuring the local reference in memory…".into();
+    }
+
+    fn start_assist_measurement(&mut self, path: std::path::PathBuf, reference_rate: Option<u32>) {
         self.cancel_mastering_assist_reference();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&cancel);
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = assist_measure_file(&path, &flag);
+            let outcome = assist_measure_file(&path, reference_rate, &flag);
             drop(path);
             let _ = sender.send(outcome);
         });
         self.mastering.assist.reference_job = Some((cancel, receiver));
-        self.mastering.assist.job_is_output = false;
-        self.status = "measuring the local reference in memory…".into();
+        self.mastering.assist.measurement_generation = self.project_generation;
+        self.mastering.assist.job_is_output = reference_rate.is_none();
     }
 
     /// Measure a decoded exported file on a worker. Only numbers are kept; the path is never stored.
     fn start_mastering_assist_output(&mut self, path: std::path::PathBuf) {
         self.mastering.assist.output = None;
-        self.start_mastering_assist_reference(path);
-        self.mastering.assist.job_is_output = true;
+        self.start_assist_measurement(path, None);
         self.status = "measuring the exported file in memory…".into();
     }
 
@@ -2057,8 +2127,13 @@ impl Studio {
         let Some((cancel, receiver)) = self.mastering.assist.reference_job.take() else {
             return;
         };
+        if self.mastering.assist.measurement_generation != self.project_generation {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         match receiver.try_recv() {
             Ok(Ok(measured)) if self.mastering.assist.job_is_output => {
+                self.mastering.assist.output_generation = self.project_generation;
                 self.mastering.assist.output = Some(measured);
                 self.status = "output file measured in memory; see the output file lines".into();
             }
