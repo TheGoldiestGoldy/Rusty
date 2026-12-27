@@ -957,10 +957,14 @@ pub(super) fn prepare_live_plugin_with_transport(
             if !offline {
                 use daw_engine::realtime::{
                     DEFAULT_RT_PRIORITY, current_kernel_tid, request_realtime_for_tid,
+                    request_realtime_without_inheritance,
                 };
                 let _ = request_realtime_for_tid(current_kernel_tid(), DEFAULT_RT_PRIORITY);
                 if is_lv2 {
-                    let _ = request_realtime_for_tid(child.id() as i32, DEFAULT_RT_PRIORITY);
+                    let _ = request_realtime_without_inheritance(
+                        child.id() as i32,
+                        DEFAULT_RT_PRIORITY,
+                    );
                 }
             }
             if let Some(mut shm) = shm {

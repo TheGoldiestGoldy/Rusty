@@ -43,6 +43,12 @@ pub fn query_thread_scheduler(tid: i32) -> PriorityStatus {
     }
     // SAFETY: Linux syscall only queries scheduler associated with known live TID.
     let policy = unsafe { libc::sched_getscheduler(tid) };
+    // The kernel reports the no-inherit flag as part of the policy.
+    let policy = if policy < 0 {
+        policy
+    } else {
+        policy & !libc::SCHED_RESET_ON_FORK
+    };
     match policy {
         libc::SCHED_FIFO | libc::SCHED_RR => PriorityStatus::AlreadyRealtime { scheduler: policy },
         _ => PriorityStatus::NotGranted(format!("scheduler policy {policy}")),
@@ -50,6 +56,17 @@ pub fn query_thread_scheduler(tid: i32) -> PriorityStatus {
 }
 
 pub fn request_realtime_for_tid(tid: i32, priority: i32) -> PriorityStatus {
+    request(tid, priority, libc::SCHED_FIFO)
+}
+
+/// Like [`request_realtime_for_tid`], but threads that `tid` starts afterwards
+/// keep normal priority. For an LV2 worker's main thread, raised from outside
+/// around the plug-in's own code.
+pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> PriorityStatus {
+    request(tid, priority, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK)
+}
+
+fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     if tid <= 0 {
         return PriorityStatus::Unavailable;
     }
@@ -65,7 +82,7 @@ pub fn request_realtime_for_tid(tid: i32, priority: i32) -> PriorityStatus {
     };
     // SAFETY: scheduling points to a valid struct, tid is a live Linux thread ID.
     // Crucially this call occurs on the control thread, NOT the RT audio callback.
-    if unsafe { libc::sched_setscheduler(tid, libc::SCHED_FIFO, &scheduling) } == 0 {
+    if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0 {
         return PriorityStatus::GrantedDirect;
     }
 

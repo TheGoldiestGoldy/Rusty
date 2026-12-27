@@ -544,7 +544,8 @@ fn bridge_of(pid: u32) -> i32 {
         .expect("the thread that started the worker")
 }
 
-/// Whether this account may use real-time priority at all.
+/// Whether this account may use real-time priority at all. CI grants it and
+/// sets `RUSTY_REQUIRE_RT_TEST`, so the tests cannot pass there by returning.
 fn may_use_real_time() -> bool {
     let allowed = std::thread::spawn(|| {
         let tid = realtime::current_kernel_tid();
@@ -553,6 +554,10 @@ fn may_use_real_time() -> bool {
     })
     .join()
     .unwrap();
+    assert!(
+        allowed || std::env::var_os("RUSTY_REQUIRE_RT_TEST").is_none(),
+        "real-time priority is required for this test"
+    );
     if !allowed {
         eprintln!("skipped: this account may not use real-time priority");
     }
@@ -577,6 +582,13 @@ fn assert_priorities(insert: &ClapLiveInsert, offline: bool, force_pipe: bool) {
         _ => thread_of(pid, "rusty-clap-audi"),
     };
     assert_eq!(is_real_time(audio), !offline, "worker of {what}");
+    // Rusty raises an LV2 worker from outside, around the plug-in's code, so a
+    // thread the plug-in starts afterwards must not inherit the priority.
+    if !offline && insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
+        // SAFETY: only reads the scheduling policy of a live process.
+        let policy = unsafe { libc::sched_getscheduler(audio) };
+        assert_ne!(policy & libc::SCHED_RESET_ON_FORK, 0, "worker of {what}");
+    }
     drop(effect);
     runtime.bridge.join().unwrap();
 }
