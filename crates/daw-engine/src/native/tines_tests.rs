@@ -130,9 +130,9 @@ fn worst_step(pcm: &[f32]) -> f32 {
 }
 
 #[test]
-fn tines_crossfades_do_not_swell_between_velocity_layers() {
-    // Neighbouring recordings are nearly in phase, so summing them with
-    // equal-power gains used to lift the middle of a crossfade by 3 dB.
+fn tines_crossfades_stay_between_their_layers() {
+    // Neighbouring recordings range from unrelated to nearly in phase. One
+    // fixed gain law swells for some pairs or dips for others.
     let level = |key, velocity| {
         let mut t = instrument(0);
         t.note_on(key, velocity);
@@ -142,9 +142,11 @@ fn tines_crossfades_do_not_swell_between_velocity_layers() {
     };
     for key in ROOTS {
         for (soft, middle, hard) in [(25, 42, 60), (61, 72, 84), (85, 94, 103), (104, 111, 119)] {
-            let ends = level(key, soft).max(level(key, hard));
-            let swell = 20. * (level(key, middle) / ends).log10();
+            let (a, mixed, b) = (level(key, soft), level(key, middle), level(key, hard));
+            let swell = 20. * (mixed / a.max(b)).log10();
             assert!(swell < 1., "key {key} velocity {middle} swells {swell} dB");
+            let dip = 20. * (mixed / a.min(b)).log10();
+            assert!(dip > -1., "key {key} velocity {middle} dips {dip} dB");
         }
     }
 }
@@ -169,7 +171,7 @@ fn tines_repeated_note_with_pedal_keeps_its_level_and_frees_voices() {
 }
 
 #[test]
-fn tines_volume_stop_and_sound_off_do_not_step() {
+fn tines_volume_and_sound_off_do_not_step() {
     let ringing = || {
         let mut t = instrument(3);
         for key in [48, 55, 60, 64] {
@@ -180,10 +182,9 @@ fn tines_volume_stop_and_sound_off_do_not_step() {
     };
     let steady = worst_step(&render(&mut ringing(), 4800));
     type Gesture = (&'static str, fn(&mut Tines));
-    let actions: [Gesture; 4] = [
+    let actions: [Gesture; 3] = [
         ("volume", |t| t.control_change(7, 20)),
         ("wheel", |t| t.control_change(1, 127)),
-        ("stop", |t| t.reset_performance()),
         ("sound off", |t| t.control_change(120, 0)),
     ];
     for (name, act) in actions {
@@ -213,6 +214,56 @@ fn tines_all_sound_off_silences_held_notes_and_the_spring() {
     assert!(peak(&render(&mut t, 48000)) < 1e-4);
     t.note_on(60, 100);
     assert!(peak(&render(&mut t, 4800)) > 0.01);
+}
+
+#[test]
+fn tines_stop_leaves_nothing_to_resume_at_the_next_play() {
+    let mut t = instrument(5);
+    for key in [48, 55, 60, 64] {
+        t.note_on(key, 110);
+    }
+    render(&mut t, 24000);
+    // What the graph does on Stop and Seek.
+    t.all_notes_off();
+    t.reset_performance();
+    assert_eq!(peak(&render(&mut t, 48000)), 0.);
+}
+
+#[test]
+fn tines_sound_off_while_silent_keeps_the_next_notes_spring() {
+    let strike = |t: &mut Tines| {
+        t.note_on(60, 100);
+        render(t, 24000)
+    };
+    let mut silenced = instrument(5);
+    silenced.control_change(120, 0);
+    assert_eq!(strike(&mut silenced), strike(&mut instrument(5)));
+}
+
+#[test]
+fn tines_held_notes_stay_out_of_subnormals() {
+    let mut t = instrument(0);
+    t.note_on(29, 110);
+    render(&mut t, 48000 * 9);
+    let voice = t.voices.iter().flatten().next().expect("still held");
+    assert_eq!(voice.attack, 0.);
+    assert!(voice.low.iter().all(|x| *x == 0. || x.is_normal()));
+}
+
+#[test]
+fn tines_follows_the_tracks_bend_range() {
+    let mut t = instrument(0);
+    t.pitch_bend(16383);
+    assert!((t.action.bend - 2f64.powf(2. / 12.)).abs() < 1e-3);
+    for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+        t.control_change(controller, value);
+    }
+    assert!((t.action.bend - 2.).abs() < 1e-3);
+    // Stop rests the wheel and keeps the configured range.
+    t.reset_performance();
+    assert_eq!(t.action.bend, 1.);
+    t.pitch_bend(0);
+    assert!((t.action.bend - 0.5).abs() < 1e-3);
 }
 
 #[test]

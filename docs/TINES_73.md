@@ -24,9 +24,9 @@ Drag a knob, hold Shift for fine changes or double-click to return to its preset
 
 The drawings show settings. The hammer and damper respond to the on-screen and typing keyboards. The speaker and level drawings show control positions, not meters.
 
-Striking a key that still rings, with or without the pedal, replaces its sound instead of adding a second copy. All Sound Off (CC120) fades everything, including the spring, within a twentieth of a second. Stop releases the notes and lets the tail ring out.
+Striking a key that still rings, with or without the pedal, replaces its sound instead of adding a second copy. All Sound Off (CC120) fades everything, including the spring, within a twentieth of a second. Transport Stop silences the instrument, including its tail.
 
-The instrument plays A0–C8 with up to 32 simultaneous voices. A MIDI keyboard can send sustain (CC64, including partial damping), volume (CC7), extra width (CC1), pitch bend (±2 semitones) and the six factory programs (0–5). Program changes affect playback locally. Use preset buttons to store the starting sound with the project.
+The instrument plays A0–C8 with up to 32 simultaneous voices. A MIDI keyboard can send sustain (CC64, including partial damping), volume (CC7), extra width (CC1), pitch bend (±2 semitones) and the six factory programs (0–5). The track's pitch-bend range replaces the ±2 semitones. Program changes affect playback locally. Use preset buttons to store the starting sound with the project.
 
 Full-song exports reserve four seconds for the damper and spring, including presets that start dry because automation may turn the spring up. Exact time ranges keep the selected length. The stereo output stays linear up to 0.8 full scale and softens peaks above that point to keep loud chords below full scale.
 
@@ -34,7 +34,7 @@ Full-song exports reserve four seconds for the damper and spring, including pres
 
 Samples from [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) by **Jeffrey Learman** under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Learman recorded his 1977 Rhodes Mark I Stage 73. The stereo patch includes subtle doubling. Reduce width to zero for the mono sum. Rusty uses the full-length stereo set, adapts the CC0 mapping and supplies its own effects. See [the source record](../crates/daw-engine/assets/tines/README.md) and [the author's licence](../crates/daw-engine/assets/tines/LICENSE).
 
-Cargo decodes 65 FLAC recordings into one read-only table of 75 regions. This adds about 150 MiB of PCM to a linked player, shared by every track. The first Tines 73 instrument in a session reads the table into memory on a helper thread, so the first strikes don't wait for the disk. No plug-in, SoundFont, network connection or external sample directory is needed at runtime. The Library's separate cue previews use the normal native preview generator.
+Cargo decodes 65 FLAC recordings into one read-only table of 75 regions. This adds about 150 MiB of PCM to a linked player, shared by every track. The first Tines 73 instrument in a session reads the table into memory on a helper thread, so strikes normally don't wait for the disk. No plug-in, SoundFont, network connection or external sample directory is needed at runtime. The Library's separate cue previews use the normal native preview generator.
 
 The table lives in the `daw-tines-pcm` crate, which the workspace builds without optimisation. Keep it that way: optimising a library that embeds this much data needs over 6 GB of compiler memory.
 

@@ -40,6 +40,12 @@ fn sample(zone: usize, layer: usize) -> &'static [u8] {
     &PCM[offset(i)..offset(i + 4)]
 }
 
+/// How alike a region and the one a layer above it are, measured at build time.
+fn correlation(zone: usize, layer: usize) -> f32 {
+    let i = 75 * 8 + (layer * 15 + zone) * 4;
+    f32::from_le_bytes(PCM[i..i + 4].try_into().unwrap())
+}
+
 type Pair = [f32; 2];
 
 /// Rusty's audio threads keep subnormals, which are slow on many processors,
@@ -105,6 +111,13 @@ impl Voice {
         let blend = LAYERS
             .get(band)
             .map_or(0., |&(lo, hi)| ((v - lo) / (hi - lo)).max(0.));
+        // Neighbouring layers are anything from unrelated to almost the same
+        // wave. Scale the pair so the power holds steady across a crossfade.
+        let rest = 1. - blend;
+        let alike = correlation(zone, band);
+        let norm = (rest * rest + blend * blend + 2. * alike * rest * blend)
+            .sqrt()
+            .recip();
         let damp_seconds = match zone {
             0..=2 => 0.5,
             3..=6 => 0.4,
@@ -114,16 +127,13 @@ impl Voice {
         let velocity = touch.powf(3.0 * p[VELOCITY]);
         Self {
             layers: [
-                // Neighbouring layers record the same tine and are nearly in
-                // phase, so their gains add to one. Equal-power gains would
-                // lift the middle of a crossfade by 3 dB.
                 Layer {
                     bytes: sample(zone, band),
-                    gain: (1. - blend) / 32768.,
+                    gain: rest * norm / 32768.,
                 },
                 Layer {
                     bytes: sample(zone, (band + 1).min(4)),
-                    gain: blend / 32768.,
+                    gain: blend * norm / 32768.,
                 },
             ],
             key,
@@ -176,10 +186,10 @@ impl Voice {
             self.knock *= piano.knock_decay;
         }
         for (x, lo) in frame.iter_mut().zip(&mut self.low) {
-            *lo += piano.filter * (*x - *lo);
+            *lo = settle(*lo + piano.filter * (*x - *lo));
             *x = (*x + (*x - *lo) * self.attack * piano.bell) * self.env + noise;
         }
-        self.attack *= piano.attack_decay;
+        self.attack = settle(self.attack * piano.attack_decay);
         self.env *= piano.decay;
         if !self.down {
             self.env *= 1. - self.damping * piano.damper;
@@ -297,11 +307,15 @@ pub(super) struct Tines {
     pedal: u8,
     volume: f32,
     wheel: f32,
+    // The pitch wheel from -1 to 1, its range in semitones and the RPN that
+    // the next data entry addresses.
+    bend_wheel: f64,
+    bend_range: u8,
+    rpn: (u8, u8),
     // What is heard now, gliding towards the two controllers above.
     volume_now: f32,
     wheel_now: f32,
     phase: f32,
-    pulse: f32,
     amp: [Amp; 2],
     eq: Eq,
     tank: [Spring; 2],
@@ -343,10 +357,12 @@ impl Tines {
             pedal: 0,
             volume: 1.,
             wheel: 0.,
+            bend_wheel: 0.,
+            bend_range: 2,
+            rpn: (127, 127),
             volume_now: 1.,
             wheel_now: 0.,
             phase: 0.,
-            pulse: 0.,
             amp: Default::default(),
             eq: Eq {
                 low: pole(rate, 230.),
@@ -360,6 +376,10 @@ impl Tines {
             tail: 0,
             hush: 0,
         }
+    }
+
+    fn retune(&mut self) {
+        self.action.bend = 2f64.powf(self.bend_wheel * f64::from(self.bend_range) / 12.);
     }
 
     // Long enough for the choked voices to end before the spring is emptied.
@@ -377,7 +397,6 @@ impl Tines {
         self.tail = 0;
         self.hush = 0;
         self.phase = 0.;
-        self.pulse = 0.;
         self.smooth.copy_from_slice(&self.feed.values[..16]);
     }
 
@@ -422,9 +441,7 @@ impl Tines {
         let mid = 0.5 * (mix[0] + mix[1]);
         let side = 0.5 * (mix[0] - mix[1]);
         let width = (2. * p[WIDTH] + self.wheel_now).min(2.);
-        // Glided, so that restarting the phase at Stop cannot click.
-        glide(&mut self.pulse, self.phase.sin() * p[TREMOLO], self.slew);
-        let pulse = self.pulse;
+        let pulse = self.phase.sin() * p[TREMOLO];
         self.phase += TAU * hz(p[SPEED]) / self.rate;
         if self.phase >= TAU {
             self.phase -= TAU;
@@ -535,15 +552,26 @@ impl Instrument for Tines {
         }
     }
     fn pitch_bend(&mut self, value: u16) {
-        self.action.bend = 2f64.powf((f64::from(value.min(16383)) - 8192.) / (8192. * 6.));
+        self.bend_wheel = (f64::from(value.min(16383)) - 8192.) / 8192.;
+        self.retune();
     }
     fn control_change(&mut self, controller: u8, value: u8) {
         let v = f32::from(value.min(127)) / 127.;
         match controller {
             1 => self.wheel = v,
+            // Data entry for RPN 0 sets the pitch-bend range.
+            6 if self.rpn == (0, 0) => {
+                self.bend_range = value.min(48);
+                self.retune();
+            }
             7 => self.volume = v * v,
             64 => self.pedal = value,
-            120 => {
+            98 | 99 => self.rpn = (127, 127),
+            100 => self.rpn.1 = value,
+            101 => self.rpn.0 = value,
+            // On a silent instrument there is nothing to fade, and a fade
+            // left pending would eat the next note's spring.
+            120 if self.tail > 0 || self.voices.iter().any(Option::is_some) => {
                 for voice in self.voices.iter_mut().flatten() {
                     voice.choke();
                 }
@@ -553,7 +581,9 @@ impl Instrument for Tines {
                 self.pedal = 0;
                 self.volume = 1.;
                 self.wheel = 0.;
-                self.action.bend = 1.;
+                self.rpn = (127, 127);
+                self.bend_wheel = 0.;
+                self.retune();
             }
             123 => self.all_notes_off(),
             _ => {}
@@ -575,10 +605,10 @@ impl Instrument for Tines {
             voice.lift();
         }
     }
-    // Stop and Seek have already released the notes. Restart only the tremolo,
-    // so a repeated passage sounds the same and the tail is not cut off.
+    // Stop and Seek render nothing while stopped, and the engine declicks the
+    // cut. Anything kept here would sound again at the next Play.
     fn reset_performance(&mut self) {
-        self.phase = 0.;
+        self.reset();
     }
     fn reset(&mut self) {
         self.clear();

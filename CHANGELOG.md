@@ -3,6 +3,7 @@
 ## 26 December 2026 · Rusty Tines 73
 
 - Play Jeffrey Learman’s jRhodes3d stereo recordings in a new native instrument. Six presets and sixteen automatable controls cover touch, tone, damper response, amp drive, stereo tremolo and spring reverb. The keyboard responds to where you strike each key. Existing EPN-1 projects keep their original sound.
+- Choosing a built-in instrument for a track now switches off a plug-in instrument on that track, so you hear the one you chose.
 
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
