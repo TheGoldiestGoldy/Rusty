@@ -215,7 +215,7 @@ impl ValidatedScanInputs {
         recipe: MasteringRecipe,
         values: &[f32],
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<([Arc<[StereoFrame]>; 2], [f32; 2]), String> {
+    ) -> Result<(AuditionFrames, [f32; 2]), String> {
         const AUDITION_SECONDS: u64 = 8;
         passage.frames = passage
             .frames
@@ -354,6 +354,12 @@ impl Drop for AssistAudition {
     }
 }
 
+type MeasurementJob = (
+    Arc<std::sync::atomic::AtomicBool>,
+    std::sync::mpsc::Receiver<Result<daw_core::mastering_assist::Measurements, String>>,
+);
+type VerifiedValues = Result<Option<Vec<f32>>, String>;
+
 pub(super) struct AssistState {
     pub(super) generation: u64,
     pub(super) phase: AssistPhase,
@@ -374,10 +380,7 @@ pub(super) struct AssistState {
     /// are kept: no path, no audio, and nothing is saved or rendered.
     pub(super) reference: Option<daw_core::mastering_assist::Measurements>,
     /// Running local reference measurement: cancel flag and result channel.
-    reference_job: Option<(
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-        std::sync::mpsc::Receiver<Result<daw_core::mastering_assist::Measurements, String>>,
-    )>,
+    reference_job: Option<MeasurementJob>,
     /// Session-only text entry; cleared as soon as measuring starts.
     reference_entry: String,
     /// Suggestions the user rejected; kept across rescans, session-only.
@@ -728,10 +731,7 @@ impl AssistState {
 
     /// Poll the stored verification once. A pending run is kept, a finished
     /// one is consumed, and a cancelled or replaced one is dropped unread.
-    fn poll_verify_run(
-        &mut self,
-        current: u64,
-    ) -> Option<(MasteringRecipe, Result<Option<Vec<f32>>, String>)> {
+    fn poll_verify_run(&mut self, current: u64) -> Option<(MasteringRecipe, VerifiedValues)> {
         let run = self.verify_run.take()?;
         let live = self
             .verify_cancel
@@ -971,21 +971,21 @@ fn assist_output_verdict(
 fn spawn_assist_worker(
     compiled: PluginExportGraph,
     schedule: ArrangementSchedule,
-    start: u64,
-    frames: u64,
-    rate: u32,
-    region: bool,
-    song_frames: u64,
+    passage: ScanPassage,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::sync::mpsc::Receiver<AssistMessage> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(rate, song_frames, region);
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
+            passage.rate,
+            passage.song_frames,
+            passage.region,
+        );
         let rendered = measure_render(
             compiled,
             &schedule,
-            start,
-            frames,
+            passage.start,
+            passage.frames,
             &cancel,
             &mut pass,
             |fraction| {
@@ -1034,19 +1034,6 @@ fn measure_render(
 }
 
 impl Studio {
-    /// Compile a fresh export graph for `candidate` without keeping it in the
-    /// project. It uses the export builder and its plug-in gate. The live
-    /// project is put back on success and on error, with no history entry.
-    fn mastering_assist_candidate_graph(
-        &mut self,
-        candidate: daw_core::model::Project,
-    ) -> Result<PluginExportGraph, String> {
-        let live = std::mem::replace(&mut self.project, candidate);
-        let compiled = self.compiled_plugin_export_graph();
-        self.project = live;
-        compiled
-    }
-
     /// Fingerprint of the current project and analysis input. Any edit,
     /// project switch, range or rate change produces a different value.
     fn mastering_assist_fingerprint(&self, region: Option<(u64, u64)>, rate: u32) -> u64 {
@@ -1270,7 +1257,7 @@ impl Studio {
         let mut toggled = None;
         for suggestion in &full.suggestions {
             let rejected = self.mastering.assist.rejected.contains(&suggestion.kind);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let state = if rejected { " (rejected)" } else { "" };
                 ui.label(egui::RichText::new(format!(
                     "{}{} — {} (tradeoff: {})",
@@ -1321,7 +1308,7 @@ impl Studio {
         }
         let mut chosen = None;
         let mut verify_slot = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (slot, chain) in [proposal.conservative.as_ref(), proposal.alternate.as_ref()]
                 .into_iter().enumerate()
             {

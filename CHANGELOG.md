@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 27 December 2026 · Guided mastering
+
+- Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
+- Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports.
+- Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
+
 ## 26 December 2026 · More grooves in the website drum rack
 
 - Groove shuffles at least 16 patterns for each time signature. The rack shows the pattern name, and 6/8 includes a slow blues backbeat.

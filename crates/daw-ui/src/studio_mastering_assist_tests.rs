@@ -1804,8 +1804,10 @@ fn adv_q39_newer_verify_run_cancels_the_older_one() {
 
 #[test]
 fn adv_q39_output_check_never_passes_non_finite_limits() {
-    let mut output = daw_core::mastering_assist::Measurements::default();
-    output.integrated_lufs = Some(-14.0);
+    let mut output = daw_core::mastering_assist::Measurements {
+        integrated_lufs: Some(-14.0),
+        ..Default::default()
+    };
     let before = daw_core::mastering_assist::Measurements::default();
     for (peak, ceiling) in [(0.0, f32::NAN), (0.0, f32::INFINITY), (f32::NAN, -1.0)] {
         output.sample_peak_dbfs = peak;
@@ -2057,7 +2059,7 @@ fn adv_q39_real_render_refuses_a_cancelled_token_at_a_nonzero_start() {
             &mut pass,
             |_| {},
         );
-        (outcome, pass.frames() as u64)
+        (outcome, pass.frames())
     };
     // Positive control: the same region renders through the export path.
     let compiled = studio.compiled_plugin_export_graph().expect("export graph");
@@ -2088,11 +2090,14 @@ fn adv_q39_real_worker_reports_once_and_refuses_when_cancelled() {
         let receiver = super::spawn_assist_worker(
             compiled,
             schedule,
-            4_800,
-            9_600,
-            48_000,
-            true,
-            48_000,
+            ScanPassage {
+                generation: 1,
+                start: 4_800,
+                frames: 9_600,
+                rate: 48_000,
+                region: true,
+                song_frames: 48_000,
+            },
             Arc::new(AtomicBool::new(cancelled)),
         );
         loop {
@@ -2144,11 +2149,14 @@ fn adv_q39_non_finite_settings_never_reach_the_verify_render() {
     let receiver = super::spawn_assist_worker(
         compiled,
         schedule,
-        4_800,
-        9_600,
-        48_000,
-        true,
-        48_000,
+        ScanPassage {
+            generation: 1,
+            start: 4_800,
+            frames: 9_600,
+            rate: 48_000,
+            region: true,
+            song_frames: 48_000,
+        },
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     let mut before = loop {
@@ -2192,11 +2200,14 @@ fn adv_q39_cancelled_worker_never_yields_measurements() {
         let receiver = super::spawn_assist_worker(
             compiled,
             schedule,
-            4_800,
-            9_600,
-            48_000,
-            true,
-            48_000,
+            ScanPassage {
+                generation: 1,
+                start: 4_800,
+                frames: 9_600,
+                rate: 48_000,
+                region: true,
+                song_frames: 48_000,
+            },
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(cancelled)),
         );
         let mut successes = 0_usize;
@@ -3360,18 +3371,34 @@ fn adv_q39_verify_button_refuses_without_a_usable_scan() {
 }
 
 #[test]
-fn adv_q39_candidate_graph_build_restores_the_live_project() {
-    let mut studio = Studio::with_sample_rate(48_000);
+fn adv_q39_candidate_graph_build_does_not_change_the_live_project() {
+    let studio = Studio::with_sample_rate(48_000);
     let before = serde_json::to_vec(&studio.project).expect("serialize");
     let revision = studio.history.revision();
+    let inputs = studio.capture_scan_inputs(48_000).unwrap();
     let mut candidate = studio.project.clone();
-    candidate.tracks.clear();
-    // Control: the candidate must differ, or restoring proves nothing.
+    let recipe = MasteringRecipe::CleanFinish;
+    let values = daw_core::mastering_assist::candidate_values(recipe, &[], 2.0, 1.0, &[]);
+    insert_assist_recipe(&mut candidate, recipe, &values).unwrap();
     assert_ne!(serde_json::to_vec(&candidate).expect("serialize"), before);
-
-    let compiled = studio.mastering_assist_candidate_graph(candidate);
-
-    assert!(compiled.is_ok(), "{}", studio.status);
+    let passage = ScanPassage {
+        generation: 1,
+        start: 0,
+        frames: 48_000,
+        rate: 48_000,
+        region: false,
+        song_frames: 48_000,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (graph, _) = inputs
+        .build_render(passage, Some((recipe, &values)), &cancel)
+        .unwrap();
+    discard_plugin_export(graph);
+    assert!(
+        inputs
+            .build_render(passage, Some((recipe, &[])), &cancel)
+            .is_err()
+    );
     assert_eq!(studio.history.revision(), revision);
     assert_eq!(
         serde_json::to_vec(&studio.project).expect("serialize"),
@@ -3665,5 +3692,28 @@ fn adv_q39_detached_scan_and_candidate_render_the_same_nonzero_range() {
     assert!(candidate.integrated_lufs.is_some());
     assert_ne!(clean.sample_peak_dbfs, candidate.sample_peak_dbfs);
     assert_eq!(studio.graph_compiles, build_count);
+    assert_eq!(serde_json::to_vec(&studio.project).unwrap(), before);
+}
+
+#[test]
+fn adv_q39_external_processors_are_reported_without_starting_workers() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project.tracks[0]
+        .live_inserts
+        .push(daw_core::model::ClapLiveInsert {
+            uid: 1,
+            bundle: PathBuf::from("/nonexistent/unsupported.clap"),
+            class_id: String::new(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        });
+    let before = serde_json::to_vec(&studio.project).unwrap();
+    studio.start_mastering_assist_range(0, 48_000, 48_000, false, 48_000);
+    assert!(studio.status.contains("plug-ins"), "{}", studio.status);
+    assert!(studio.mastering.assist.result.is_none());
+    assert!(studio.mastering.assist.receiver.is_none());
+    assert!(studio.live_plugin_runtimes.is_empty());
     assert_eq!(serde_json::to_vec(&studio.project).unwrap(), before);
 }

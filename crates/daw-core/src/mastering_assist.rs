@@ -364,21 +364,23 @@ pub fn analyse(m: &Measurements, ctx: MasterContext) -> Proposal {
             0.0,
         ));
     }
-    if !ctx.existing_dynamics && !controlled && m.crest_db > 18.0 {
-        if let (Some(high), Some(low)) = (m.short_term_high_lufs, m.short_term_low_lufs) {
-            suggestions.push(suggestion(
-                SuggestionKind::GentleGlue,
-                "Gentle glue",
-                format!(
-                    "crest {:.1} dB and short-term range {:.1} LU; integrated {integrated:.1} LUFS",
-                    m.crest_db,
-                    high - low
-                ),
-                "reduces dynamics; quiet passages get relatively louder",
-                Confidence::Low,
-                0.25,
-            ));
-        }
+    if !ctx.existing_dynamics
+        && !controlled
+        && m.crest_db > 18.0
+        && let (Some(high), Some(low)) = (m.short_term_high_lufs, m.short_term_low_lufs)
+    {
+        suggestions.push(suggestion(
+            SuggestionKind::GentleGlue,
+            "Gentle glue",
+            format!(
+                "crest {:.1} dB and short-term range {:.1} LU; integrated {integrated:.1} LUFS",
+                m.crest_db,
+                high - low
+            ),
+            "reduces dynamics; quiet passages get relatively louder",
+            Confidence::Low,
+            0.25,
+        ));
     }
     suggestions.truncate(MAX_SUGGESTIONS);
     let drive = bounded_drive_db(m, ctx);
