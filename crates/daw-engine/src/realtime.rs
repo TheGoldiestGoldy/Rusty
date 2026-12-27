@@ -87,8 +87,9 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     }
 
     // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.
-    let result = zbus::blocking::Connection::system().and_then(|connection| {
-        connection
+    let result = zbus::block_on(async {
+        zbus::Connection::system()
+            .await?
             .call_method(
                 Some("org.freedesktop.RealtimeKit1"),
                 "/org/freedesktop/RealtimeKit1",
@@ -96,6 +97,7 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
                 "MakeThreadRealtime",
                 &(tid as u64, requested as u32),
             )
+            .await
             .map(|_| ())
     });
     match result {

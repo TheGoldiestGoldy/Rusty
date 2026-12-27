@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 27 December 2026 · D-Bus reliability
+
+- Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
+
 ## 27 December 2026 · Guided mastering
 
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
