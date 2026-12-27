@@ -385,3 +385,59 @@ fn a_failed_autosave_of_plugin_values_is_tried_again() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recover_lists_the_newest_song_of_every_unsaved_session() {
+    let dir = root("every-session");
+    let mut studio = studio_in(&dir);
+    let bytes = song_bytes(&studio);
+    let folders = studio.recovery.autosaves_root();
+    let old = folders.join("session-00000000000000aa");
+    write_autosave(&old, &bytes, 100, 5).unwrap();
+    for (name, from) in [("bb", 1_000), ("cc", 2_000), ("dd", 3_000)] {
+        let folder = folders.join(format!("session-00000000000000{name}"));
+        for second in 0..5 {
+            write_autosave(&folder, &bytes, from + second, 5).unwrap();
+        }
+    }
+    studio.recover_autosave();
+    let list = studio.recovery.recover_list().unwrap();
+    assert_eq!(list.len(), 10);
+    assert_eq!(list[0].written, 3_004);
+    assert_eq!(list[9].written, 100, "the oldest session was pushed out");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn autosaves_wait_while_the_question_is_about_one_of_them() {
+    let dir = root("chosen");
+    let mut studio = studio_in(&dir);
+    studio.dirty = true;
+    studio.recovery.forget_autosaved_revision();
+    studio.recovery.last_autosave -= Duration::from_secs(120);
+    let ctx = egui::Context::default();
+    studio.new_project_prompt = Some(NewProjectTarget::Autosave(dir.join("a.rusty")));
+    studio.poll_autosave(&ctx);
+    assert!(studio.recovery.autosave_job.is_none());
+    studio.new_project_prompt = None;
+    studio.poll_autosave(&ctx);
+    assert!(studio.recovery.autosave_job.is_some());
+    finish_autosave(&mut studio);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_autosave_after_a_recovery_is_tried_again() {
+    let dir = root("recover-retry");
+    let mut studio = studio_in(&dir);
+    let song = write_autosave(&dir.join("old"), &song_bytes(&studio), 100, 5).unwrap();
+    assert!(studio.recover_from(song));
+    // As if that autosave had failed: nothing holds the song yet.
+    studio.recovery.autosave_job = None;
+    let revision = studio.history.revision();
+    assert!(!matches!(
+        studio.recovery.autosave_due(revision),
+        AutosaveDue::Saved
+    ));
+    let _ = fs::remove_dir_all(dir);
+}

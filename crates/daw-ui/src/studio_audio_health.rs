@@ -14,6 +14,11 @@ const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const JACK_ROUTE_PROBE_INTERVAL: Duration = Duration::from_millis(400);
 
 pub(super) fn audio_buffer_path() -> PathBuf {
+    // A test that sets no folder must not reach the real settings.
+    if cfg!(test) {
+        let own = format!("rusty-test-config-{}", std::process::id());
+        return std::env::temp_dir().join(own).join("audio-buffer-frames");
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()

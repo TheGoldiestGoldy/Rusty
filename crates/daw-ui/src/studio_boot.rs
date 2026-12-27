@@ -1622,6 +1622,10 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let AppPhase::Loading(boot) = &mut self.phase {
+            // Nothing was edited yet, so there is nothing to offer next time.
+            boot.studio.recovery.release_own_lock();
+        }
         // A Save still running on its thread finishes before the app quits.
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.computer_keyboard_release_all();

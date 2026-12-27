@@ -337,19 +337,55 @@ fn a_new_project_asks_about_plugin_values_alone() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn values_of_other_channels(studio: &Studio, original: u64) -> Vec<Vec<(u32, f64)>> {
+    let pending = studio.pending_plugin_values().into_iter();
+    pending
+        .filter(|entry| entry.track != original)
+        .map(|entry| entry.values)
+        .collect()
+}
+
 #[test]
-fn a_copied_channel_keeps_values_of_a_plugin_that_is_not_running() {
+fn a_copied_channel_keeps_the_plugin_values_of_the_moment_it_was_copied() {
     let dir = root("values-copy");
     let mut studio = unsaved_studio(&dir);
-    let values = with_a_stopped_plugin(&mut studio);
-    let source = studio.project.tracks[0].clone();
-    let copy = studio.duplicate_of(&source);
-    let id = copy.id;
-    studio.project.tracks.push(copy);
-    let pending = studio.pending_plugin_values();
-    let copied = pending.iter().find(|entry| entry.track == id);
-    assert_eq!(copied.expect("the copy lost them").values, values[0].values);
-    assert!(pending.contains(&values[0]), "the original lost them");
+    let mut values = with_a_stopped_plugin(&mut studio);
+    let id = studio.project.tracks[0].id;
+    let copied = values[0].values.clone();
+    studio.duplicate_channel(id);
+    assert_eq!(
+        values_of_other_channels(&studio, id),
+        std::slice::from_ref(&copied)
+    );
+
+    let mut studio = unsaved_studio(&dir);
+    with_a_stopped_plugin(&mut studio);
+    studio.copy_channel(id);
+    // Turned after the copy: the original's business.
+    values[0].values = vec![(7, 0.1)];
+    studio.plugin_starts.kept.restore(values.clone());
+    studio.paste_channel(None);
+    assert_eq!(values_of_other_channels(&studio, id), [copied]);
+    assert!(studio.pending_plugin_values().contains(&values[0]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_channel_pasted_into_another_song_takes_none_of_its_plugin_values() {
+    let dir = root("values-paste");
+    let mut studio = unsaved_studio(&dir);
+    let mut values = with_a_stopped_plugin(&mut studio);
+    let id = studio.project.tracks[0].id;
+    // Copied while its state holds everything.
+    studio.plugin_starts.kept.restore(Vec::new());
+    studio.copy_channel(id);
+    // Another version of the song: same ids, and a knob turned there.
+    let other = studio.project.clone();
+    assert!(studio.install_unsaved_project(other));
+    values[0].values = vec![(7, 0.1)];
+    studio.plugin_starts.kept.restore(values);
+    studio.paste_channel(None);
+    assert_eq!(values_of_other_channels(&studio, id), Vec::<Vec<_>>::new());
     fs::remove_dir_all(dir).unwrap();
 }
 

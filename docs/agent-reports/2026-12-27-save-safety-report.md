@@ -53,7 +53,7 @@ A debug build in a private X server with its own home folder, software rendering
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,659 passed, 0 failed |
+| Tests of the changed crates | `test-local.py -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` | 2,664 passed, 0 failed |
 | Clippy 1.97.0 | `-p daw-core -p daw-ui --all-targets -- -D warnings` | Passed |
 | Format, source layout, licences, script tests | The commands in `AGENTS.md` | Passed |
 | Engine, release and PipeWire tests | No engine source changed | Not run locally, hosted checks cover them |
@@ -67,6 +67,8 @@ Seven older tests said that a value set while the plug-in was not running must s
 ### Independent review
 
 The first review, of `70d9d27`, asked for changes and was right to. It found that the clean-up of old session folders could delete recoverable songs, that a second crash right after a recovery left an empty offer, and that Open and Recover did not ask. It also found one weakened test. All of these are fixed with regression tests, and the test asserts both phases of the lock again.
+
+The second review, of `aad840e`, confirmed those repairs and found two new faults in them. Closing the loading window left a lock, so the next start offered an old autosave. A pasted channel took plug-in values from the moment of the paste, or from another song, instead of the moment of the copy. Both are fixed with regression tests, and so are its four smaller findings.
 
 ### Incident: test runs reached the owner's profile
 
@@ -83,7 +85,8 @@ The full record is in the launch plan's `reference/2026-12-27-test-profile-incid
 - Two windows that open the same file in the same instant can both open it for writing. The check before the second save then asks.
 - Session folders that hold an autosave are kept for good, at most five files each. Nothing clears them yet.
 - A backup in `backups/` finds its media only after it is moved beside the project file.
-- File → Recover reads up to ten autosaves on the interface thread for their previews. Before, it read five by default.
+- File → Recover reads up to ten autosaves on the interface thread for their previews. Before, it read five by default. With more than ten unsaved sessions, the oldest are not listed.
+- Plain `cargo test` does not isolate the home folder. Only `scripts/test-local.py` does.
 - Killing the process cannot run any of this. That includes a logout that sends only a termination signal. The last autosave, at most about a minute old, is offered as before.
 
 ## 5. What remains: next priorities

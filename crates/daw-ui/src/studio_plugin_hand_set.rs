@@ -225,17 +225,48 @@ impl Studio {
         }
     }
 
-    /// A copied channel sounds like its original, also where no saved state
-    /// holds the original's values yet.
-    pub(super) fn copy_pending_plugin_values(&mut self, source: &Track, copy: &Track) {
-        let mut originals = Vec::new();
-        visit_inserts(source, |insert| originals.push(insert));
-        let mut copies = Vec::new();
-        visit_inserts(copy, |insert| copies.push(insert));
-        for (original, copied) in originals.into_iter().zip(copies) {
-            let values = self.unsaved_plugin_values(source.id, original);
-            self.plugin_starts.kept.set(copy.id, copied, values);
+    /// The values that the states in `track`, a copy of a channel made just
+    /// now, do not hold yet: one list per plug-in, in order.
+    pub(super) fn values_beside_states(&self, track: &Track) -> Vec<ByHand> {
+        let mut saved = HashMap::new();
+        for original in self
+            .project
+            .tracks
+            .iter()
+            .filter(|other| other.id == track.id)
+        {
+            visit_inserts(original, |insert| {
+                saved.insert(insert.uid, &insert.state);
+            });
         }
+        let mut lists = Vec::new();
+        visit_inserts(track, |insert| {
+            let mut values = self.unsaved_plugin_values(track.id, insert);
+            // A state taken for this copy holds all but what the plug-in has
+            // not processed. An older value could undo a preset in it.
+            if saved
+                .get(&insert.uid)
+                .is_some_and(|state| **state != insert.state)
+                && let Some(runtime) = self.running_insert(track.id, insert)
+            {
+                let untaken = runtime.control.untaken_params();
+                values.retain(|(id, _)| untaken.contains(id));
+            }
+            lists.push(values);
+        });
+        lists
+    }
+
+    /// `track` is a new copy of the channel that `lists` came from.
+    pub(super) fn keep_copied_values(&mut self, track: &Track, lists: &[ByHand]) {
+        let mut lists = lists.iter();
+        visit_inserts(track, |insert| {
+            if let Some(values) = lists.next() {
+                self.plugin_starts
+                    .kept
+                    .set(track.id, insert, values.clone());
+            }
+        });
     }
 
     /// Every value that no saved state holds, the way a project file carries it.

@@ -1527,7 +1527,14 @@ impl Studio {
             AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
             AutosavePoll::Idle => {}
         }
-        if self.audio_take_present() {
+        // The question is about one of these files; rotation must not take it.
+        let choosing = |target: &Option<NewProjectTarget>| {
+            matches!(target, Some(NewProjectTarget::Autosave(_)))
+        };
+        if self.audio_take_present()
+            || choosing(&self.new_project_prompt)
+            || choosing(&self.pending_after_save)
+        {
             return;
         }
         // Values can change without an edit: a knob in a plug-in's own window.
@@ -1663,10 +1670,17 @@ impl Studio {
                 !read_session_lock(dir)
                     .is_some_and(|lock| lock.pid != std::process::id() && lock_is_live(&lock))
             })
-            .flat_map(|dir| list_autosave_files(&dir))
+            .flat_map(|dir| {
+                let mut files = list_autosave_files(&dir);
+                files.sort_by_key(|entry| std::cmp::Reverse(entry.written));
+                files.into_iter().enumerate()
+            })
             .collect();
-        list.sort_by_key(|entry| std::cmp::Reverse(entry.written));
+        // The newest of every session first, so that none is pushed out.
+        list.sort_by_key(|(age, entry)| (*age > 0, std::cmp::Reverse(entry.written)));
         list.truncate(LISTED);
+        let mut list: Vec<_> = list.into_iter().map(|(_, entry)| entry).collect();
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.written));
         for entry in &mut list {
             entry.preview = read_autosave_preview(&entry.path);
         }
@@ -1683,7 +1697,9 @@ impl Studio {
         self.project_path = None; // Save As, don't overwrite recovery file accidentally.
         self.dirty = true;
         self.write_own_lock();
-        // At once, so that a crash before the first edit loses nothing.
+        // At once, so that a crash before the first edit loses nothing, and
+        // again in a minute if that fails.
+        self.recovery.forget_autosaved_revision();
         self.start_autosave();
         self.status = format!("recovered {}; use save as to keep it", path.display());
         true

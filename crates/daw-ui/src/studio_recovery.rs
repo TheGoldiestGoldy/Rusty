@@ -379,6 +379,11 @@ impl RecoveryState {
         self.last_autosave.elapsed() >= Duration::from_secs(60)
     }
 
+    /// No autosave holds the open song, whatever its revision.
+    pub(super) fn forget_autosaved_revision(&mut self) {
+        self.autosaved_revision = u64::MAX;
+    }
+
     pub(super) fn closing(&self) -> Closing {
         self.closing
     }

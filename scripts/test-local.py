@@ -9,7 +9,8 @@
 It builds once and runs up to three test programs side by side when xvfb-run
 can reserve a display, otherwise one at a time. Each gets an empty home folder
 of its own. In the real one it can write only to this checkout and the build
-folder, so no test reaches your songs or settings. Programs that pace audio work
+folder, so no test run this way reaches your songs or settings. Plain `cargo test` has
+no such protection. Programs that pace audio work
 against the clock (ALONE) run afterwards with no other test program. Each uses a private X server
 without access to sound devices or the desktop's sound server.
 Tests with a time limit can miss it under this load, so each failure runs once
@@ -111,6 +112,16 @@ def run(program, *arguments):
         return code, printed
 
 
+def documentation():
+    """Compile and run the documentation tests, with a private home as well."""
+    tools = {"CARGO_HOME": Path.home() / ".cargo", "RUSTUP_HOME": Path.home() / ".rustup"}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        env = {name: value for name, value in ENV.items() if name not in PROFILE}
+        env.update({name: os.environ.get(name, str(place)) for name, place in tools.items()}, HOME=home)
+        command = [*QUIET, "cargo", "test", "--locked", "--doc", "--workspace", "-q"]
+        return subprocess.run(command, cwd=ROOT, env=env).returncode
+
+
 def run_all(programs, *arguments):
     """Run up to three programs side by side, then each of ALONE by itself."""
     alone = [program for program in programs if Path(program[0]).name.rsplit("-", 1)[0] in ALONE]
@@ -157,7 +168,7 @@ def main():
                 passed += 1
                 print(f"passed alone: {name}")
     if packages == ["--workspace"] and not filters:
-        if subprocess.run(["cargo", "test", "--locked", "--doc", "--workspace", "-q"], cwd=ROOT, env=ENV).returncode:
+        if documentation():
             broken.append("documentation tests")
     print(f"{passed} passed, {len(broken)} failed", *broken, sep="\n  ")
     check_storage()
