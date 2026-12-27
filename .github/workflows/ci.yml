@@ -117,7 +117,13 @@ jobs:
           mkdir -p "$fixture/Contents/x86_64-linux"
           ln -s "$PWD/target/debug/librusty_slow_view_fixture.so" "$fixture/Contents/x86_64-linux/fixture.so"
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
-          RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked vst3_workers_have_real_time_priority_for_playback_only -- --ignored --nocapture
+          # The runner's account has no real-time permission; grant it for these two.
+          (
+            sudo prlimit --pid "$BASHPID" --rtprio=20:20
+            export RUSTY_REQUIRE_RT_TEST=1
+            RUSTY_REQUIRE_LV2_TEST=1 cargo test -p daw-ui --locked live_plugin_threads_have_real_time -- --nocapture
+            RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked vst3_workers_have_real_time_priority_for_playback_only -- --ignored --nocapture
+          )
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
           RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_FEEDBACK=1 RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" RUSTY_EDITOR_TEST_USE_DISPLAY=1 xvfb-run -a -e /dev/stderr cargo test -p daw-ui --locked a_vst3_editors_edit_picks_its_parameter_for_automation -- --ignored --nocapture
       - name: Audio thread allocation guard (release build)

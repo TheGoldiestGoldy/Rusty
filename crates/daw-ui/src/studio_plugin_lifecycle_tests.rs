@@ -544,7 +544,8 @@ fn bridge_of(pid: u32) -> i32 {
         .expect("the thread that started the worker")
 }
 
-/// Whether this account may use real-time priority at all.
+/// Whether this account may use real-time priority at all. CI grants it and
+/// sets `RUSTY_REQUIRE_RT_TEST`, so the tests cannot pass there by returning.
 fn may_use_real_time() -> bool {
     let allowed = std::thread::spawn(|| {
         let tid = realtime::current_kernel_tid();
@@ -553,6 +554,10 @@ fn may_use_real_time() -> bool {
     })
     .join()
     .unwrap();
+    assert!(
+        allowed || std::env::var_os("RUSTY_REQUIRE_RT_TEST").is_none(),
+        "real-time priority is required for this test"
+    );
     if !allowed {
         eprintln!("skipped: this account may not use real-time priority");
     }
