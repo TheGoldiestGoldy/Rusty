@@ -3202,6 +3202,7 @@ impl Studio {
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
         record_performance: bool,
     ) {
+        self.stop_mastering_assist_audition();
         self.pending_empty_lane_seek = None;
         if self.session_performance.is_some() {
             self.error = Some("finish the arrangement recording before starting playback".into());
@@ -5151,6 +5152,7 @@ impl Studio {
         self.poll_native_samples(ctx);
         self.poll_sampler_swap(ctx);
         self.poll_factory(ctx);
+        self.poll_mastering_assist_audition();
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();

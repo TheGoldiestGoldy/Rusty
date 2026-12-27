@@ -3446,6 +3446,83 @@ fn adv_q39_verify_renders_audible_candidate() {
 }
 
 #[test]
+fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.select_master();
+    studio.factory.previewer.test_stream_ready = true;
+    studio.start_mastering_assist_range(24_000, 96_000, 48_000, true, 192_000);
+    for _ in 0..2_000 {
+        studio.poll_mastering_assist();
+        if studio.mastering.assist.receiver.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (_, measured) = studio.mastering.assist.result.as_mut().expect("real scan");
+    assert!(measured.integrated_lufs.is_some(), "{}", studio.status);
+    // Supply proposal evidence only. Both audition sides still render actual audio.
+    measured.gated_windows = 8;
+    measured.tonal_windows = 8;
+    measured.low_minus_mid_db = 10.0;
+    studio.start_mastering_assist_verify();
+    for _ in 0..2_000 {
+        studio.poll_mastering_assist_verify();
+        if studio.mastering.assist.verify_run.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let verdict = studio
+        .mastering
+        .assist
+        .verdicts
+        .last()
+        .expect("verified settings");
+    let (fingerprint, recipe) = (verdict.fingerprint, verdict.recipe);
+    studio.prepare_mastering_assist_audition(fingerprint, recipe);
+    for _ in 0..2_000 {
+        studio.poll_mastering_assist_audition();
+        if studio
+            .mastering
+            .assist
+            .audition
+            .as_ref()
+            .is_none_or(|a| a.receiver.is_none())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let audition = studio
+        .mastering
+        .assist
+        .audition
+        .as_ref()
+        .expect(&studio.status);
+    let [before, after] = audition.frames.as_ref().expect(&studio.status);
+    assert_eq!(before.len(), 96_000);
+    assert_eq!(after.len(), before.len());
+    let integrated = |pcm: &[StereoFrame]| {
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(48_000, 192_000, true);
+        for frame in pcm {
+            pass.push(&[frame.left, frame.right]);
+        }
+        pass.finish().integrated_lufs.expect("measurable excerpt")
+    };
+    assert!((integrated(before) - integrated(after)).abs() <= 0.1);
+    studio
+        .factory
+        .previewer
+        .play_guided_frames(Arc::clone(after), audition.output_rate)
+        .unwrap();
+    assert!(studio.factory.previewer.is_playing());
+    studio.mastering.assist.input = (Some((30_000, 96_000)), 48_000);
+    studio.poll_mastering_assist_audition();
+    assert!(studio.mastering.assist.audition.is_none());
+    assert!(!studio.factory.previewer.is_playing());
+}
+
+#[test]
 fn adv_q39_studio_cancel_then_retry_publishes_only_the_retry() {
     let mut studio = Studio::with_sample_rate(48_000);
     let before = serde_json::to_vec(&studio.project).expect("serialize");

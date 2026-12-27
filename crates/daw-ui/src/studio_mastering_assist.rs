@@ -189,6 +189,92 @@ impl ValidatedScanInputs {
         cancel: &std::sync::atomic::AtomicBool,
         progress: impl FnMut(f32),
     ) -> Result<daw_core::mastering_assist::Measurements, String> {
+        let (compiled, schedule) = self.build_render(passage, candidate, cancel)?;
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
+            passage.rate,
+            passage.song_frames,
+            passage.region,
+        );
+        measure_render(
+            compiled,
+            &schedule,
+            passage.start,
+            passage.frames,
+            cancel,
+            &mut pass,
+            progress,
+        )?;
+        Ok(pass.finish())
+    }
+
+    /// Capture the same bounded excerpt from the unchanged and candidate graphs.
+    /// The caller must pass the exact candidate vector that already verified.
+    fn audition_pcm(
+        &self,
+        mut passage: ScanPassage,
+        recipe: MasteringRecipe,
+        values: &[f32],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<([Arc<[StereoFrame]>; 2], [f32; 2]), String> {
+        const AUDITION_SECONDS: u64 = 8;
+        passage.frames = passage
+            .frames
+            .min(u64::from(passage.rate) * AUDITION_SECONDS);
+        let render = |candidate| {
+            let (compiled, schedule) = self.build_render(passage, candidate, cancel)?;
+            let mut measure = daw_engine::mastering_analysis::MeasurePass::new(
+                passage.rate,
+                passage.song_frames,
+                true,
+            );
+            let mut frames = Vec::with_capacity(passage.frames as usize);
+            stream_export(
+                compiled,
+                &schedule,
+                passage.start,
+                passage.frames,
+                true,
+                |samples| {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(ASSIST_CANCELLED.into());
+                    }
+                    if samples.iter().any(|sample| !sample.is_finite()) {
+                        return Err("audition contains unusable audio samples".into());
+                    }
+                    measure.push(samples);
+                    frames.extend(samples.chunks_exact(2).map(|pair| StereoFrame {
+                        left: pair[0],
+                        right: pair[1],
+                    }));
+                    Ok(())
+                },
+            )?;
+            let loudness = measure
+                .finish()
+                .integrated_lufs
+                .filter(|lufs| lufs.is_finite())
+                .ok_or("audition needs measurable sound in both excerpts")?;
+            Ok::<_, String>((frames, loudness))
+        };
+        let (before, before_lufs) = render(None)?;
+        let (after, after_lufs) = render(Some((recipe, values)))?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || before.len() as u64 != passage.frames
+            || after.len() as u64 != passage.frames
+        {
+            return Err("audition did not capture the complete excerpt".into());
+        }
+        let (before_trim, after_trim) =
+            daw_core::mastering_assist::match_trims_db(before_lufs, after_lufs);
+        Ok(([before.into(), after.into()], [before_trim, after_trim]))
+    }
+
+    fn build_render(
+        &self,
+        passage: ScanPassage,
+        candidate: Option<(MasteringRecipe, &[f32])>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(PluginExportGraph, ArrangementSchedule), String> {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ASSIST_CANCELLED.into());
         }
@@ -229,21 +315,7 @@ impl ValidatedScanInputs {
         }
         let compiled = offline.compiled_plugin_export_graph()?;
         let schedule = offline.arrangement_schedule_with_routes(&offline.offline_routes);
-        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
-            passage.rate,
-            passage.song_frames,
-            passage.region,
-        );
-        measure_render(
-            compiled,
-            &schedule,
-            passage.start,
-            passage.frames,
-            cancel,
-            &mut pass,
-            progress,
-        )?;
-        Ok(pass.finish())
+        Ok((compiled, schedule))
     }
 }
 
@@ -260,6 +332,26 @@ fn spawn_detached_assist_worker(
         let _ = sender.send(AssistMessage::Done(result));
     });
     receiver
+}
+
+type AuditionFrames = [Arc<[StereoFrame]>; 2];
+
+struct AssistAudition {
+    fingerprint: u64,
+    slot: usize,
+    recipe: MasteringRecipe,
+    values: Vec<f32>,
+    output_rate: u32,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    receiver: Option<std::sync::mpsc::Receiver<Result<AuditionFrames, String>>>,
+    frames: Option<AuditionFrames>,
+}
+
+impl Drop for AssistAudition {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(super) struct AssistState {
@@ -307,6 +399,7 @@ pub(super) struct AssistState {
     /// Result channel of the running verification and the input it was started for.
     verify_run: Option<VerifyRun>,
     verification_notes: Vec<String>,
+    audition: Option<AssistAudition>,
 }
 
 /// Verdicts set aside while another candidate slot is current, with the scan
@@ -355,6 +448,7 @@ impl Default for AssistState {
             verify_cancel: None,
             verify_run: None,
             verification_notes: Vec::new(),
+            audition: None,
             reference_entry: String::new(),
             rejected: Vec::new(),
             output: None,
@@ -461,6 +555,7 @@ impl AssistState {
         + Send
         + 'static,
     ) {
+        self.audition = None;
         self.verification_notes.clear();
         if let Some(old) = self.verify_cancel.take() {
             old.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -509,6 +604,7 @@ impl AssistState {
 
     /// Stop only the verification render. The scan and earlier verdicts stay.
     fn cancel_verify(&mut self) {
+        self.audition = None;
         self.verification_notes.clear();
         if let Some(token) = self.verify_cancel.take() {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -682,6 +778,7 @@ impl AssistState {
 
     /// Cancel is non-destructive: it only sets the flag and drops the job.
     pub(super) fn cancel(&mut self) {
+        self.audition = None;
         self.verification_notes.clear();
         self.captured_scan = None;
         if self.passage.take().is_some() {
@@ -734,6 +831,7 @@ impl AssistState {
             _ => false,
         };
         if changed && self.phase != AssistPhase::Idle {
+            self.audition = None;
             self.verification_notes.clear();
             self.captured_scan = None;
             self.passage = None;
@@ -774,6 +872,7 @@ impl AssistState {
 
     /// An edited control makes earlier and running verifications out of date.
     fn drop_verification(&mut self) {
+        self.audition = None;
         self.verification_notes.clear();
         if let Some(flag) = self.verify_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1248,6 +1347,18 @@ impl Studio {
                 }
             }
         });
+        let active = if self.mastering.assist.slot == 0 {
+            &proposal.conservative
+        } else {
+            &proposal.alternate
+        };
+        if allowed
+            && verify_slot.is_none()
+            && chosen.is_none()
+            && let Some(chain) = active
+        {
+            self.mastering_assist_audition_row(ui, current, chain.recipe);
+        }
         let mut strength = self.mastering.assist.strength;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("strength").font(eg_mono(8.5)).color(EG_ASH));
@@ -1306,6 +1417,191 @@ impl Studio {
             Ok(None) => format!("{name}: no setting passed the checks. your mix is unchanged."),
             Err(reason) => format!("{name}: {reason}. your mix is unchanged."),
         };
+    }
+
+    pub(super) fn stop_mastering_assist_audition(&mut self) {
+        self.mastering.assist.audition = None;
+        self.factory.previewer.stop_guided_frames();
+    }
+
+    pub(super) fn poll_mastering_assist_audition(&mut self) {
+        let assist = &self.mastering.assist;
+        let Some(audition) = assist.audition.as_ref() else {
+            self.factory.previewer.stop_guided_frames();
+            return;
+        };
+        let (region, rate) = assist.input;
+        let current = self.mastering_assist_fingerprint(region, rate);
+        if self.playing
+            || self.mastering_capture_active()
+            || !self.master_selected()
+            || current != audition.fingerprint
+            || assist.slot != audition.slot
+            || !assist.can_apply(current)
+            || !assist.is_verified(current, audition.recipe, Some(&audition.values))
+            || !assist
+                .captured_scan
+                .as_ref()
+                .is_some_and(|capture| self.mastering_scan_sources_match(&capture.0))
+        {
+            self.stop_mastering_assist_audition();
+            return;
+        }
+        let Some(receiver) = &audition.receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("comparison worker stopped".into())
+            }
+        };
+        match result {
+            Ok(frames) => {
+                if let Some(audition) = self.mastering.assist.audition.as_mut() {
+                    audition.receiver = None;
+                    audition.frames = Some(frames);
+                }
+                self.status = "matched comparison ready. choose before or after.".into();
+            }
+            Err(error) => {
+                self.stop_mastering_assist_audition();
+                self.status = format!("comparison unavailable: {error}");
+            }
+        }
+    }
+
+    fn prepare_mastering_assist_audition(&mut self, current: u64, recipe: MasteringRecipe) {
+        self.stop_mastering_assist_audition();
+        let assist = &self.mastering.assist;
+        let (Some(values), Some(passage), Some(capture)) = (
+            assist.verified_values(current, recipe),
+            assist.passage,
+            assist.captured_scan.as_ref(),
+        ) else {
+            return;
+        };
+        let capture = Arc::clone(capture);
+        let slot = assist.slot;
+        let output_rate = match self.factory.previewer.guided_output_rate() {
+            Ok(rate) => rate,
+            Err(error) => {
+                self.status = format!("comparison unavailable: {error}");
+                return;
+            }
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let render_cancel = Arc::clone(&cancel);
+        let render_values = values.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let (frames, trims) =
+                    capture.audition_pcm(passage, recipe, &render_values, &render_cancel)?;
+                daw_engine::audio_file::check_chunked_resampler_workspace(
+                    passage.rate,
+                    output_rate,
+                )
+                .map_err(|error| error.to_string())?;
+                let mut adjusted = [Vec::new(), Vec::new()];
+                for (index, input) in frames.iter().enumerate() {
+                    if render_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(ASSIST_CANCELLED.into());
+                    }
+                    adjusted[index] = daw_engine::audio_file::resample_band_limited(
+                        input,
+                        passage.rate,
+                        output_rate,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let gain = 10.0_f32.powf(trims[index] / 20.0);
+                    for frame in &mut adjusted[index] {
+                        frame.left *= gain;
+                        frame.right *= gain;
+                    }
+                }
+                let peak = adjusted.iter().flatten().fold(0.0_f32, |peak, frame| {
+                    peak.max(frame.left.abs()).max(frame.right.abs())
+                });
+                if peak > 1.0 {
+                    for frame in adjusted.iter_mut().flatten() {
+                        frame.left /= peak;
+                        frame.right /= peak;
+                    }
+                }
+                if render_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(ASSIST_CANCELLED.into());
+                }
+                Ok(adjusted.map(Arc::from))
+            })();
+            let _ = sender.send(result);
+        });
+        self.mastering.assist.audition = Some(AssistAudition {
+            fingerprint: current,
+            slot,
+            recipe,
+            values,
+            output_rate,
+            cancel,
+            receiver: Some(receiver),
+            frames: None,
+        });
+        self.status = "preparing the matched comparison…".into();
+    }
+
+    fn mastering_assist_audition_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: u64,
+        recipe: MasteringRecipe,
+    ) {
+        if self.playing || self.mastering_capture_active() || !self.master_selected() {
+            return;
+        }
+        if self
+            .mastering
+            .assist
+            .verified_values(current, recipe)
+            .is_none()
+        {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let audition = self.mastering.assist.audition.as_ref();
+            if let Some(audition) = audition {
+                if let Some(frames) = audition.frames.as_ref() {
+                    for (label, pcm) in ["before", "after"].into_iter().zip(frames) {
+                        if ui.small_button(label).help(
+                            "PLAY MATCHED EXCERPT",
+                            "audition the same passage at matched loudness without changing the mix.",
+                        ).clicked() {
+                            self.factory.previewer.set_volume(self.factory.volume);
+                            self.status = match self.factory.previewer.play_guided_frames(
+                                Arc::clone(pcm), audition.output_rate,
+                            ) {
+                                Ok(()) => format!("auditioning {label} at matched loudness"),
+                                Err(error) => format!("comparison unavailable: {error}"),
+                            };
+                        }
+                    }
+                } else {
+                    ui.label(egui::RichText::new("preparing comparison…").font(eg_mono(8.5)).color(EG_ASH));
+                    ui.ctx().request_repaint();
+                }
+                if ui.small_button("stop").help(
+                    "STOP COMPARISON",
+                    "stop the preview and discard the temporary comparison audio.",
+                ).clicked() {
+                    self.stop_mastering_assist_audition();
+                }
+            } else if ui.small_button("compare").help(
+                "PREPARE COMPARISON",
+                "render a short matched-loudness comparison of the verified settings.",
+            ).clicked() {
+                self.prepare_mastering_assist_audition(current, recipe);
+            }
+        });
     }
 
     /// Publish the same checked device settings the offline renderer used.

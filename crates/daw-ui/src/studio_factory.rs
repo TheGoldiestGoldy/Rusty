@@ -1109,6 +1109,7 @@ pub(super) struct SamplePreviewer {
     pub(super) peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
     pub(super) track: Option<PreviewTrack>,
     pub(super) looping: bool,
+    guided_playback: bool,
     /// Stream error generation (0 means no pending failure; generation+1
     /// identifies the failed stream). A stale callback from an earlier stream
     /// cannot fail a newer audition.
@@ -1157,6 +1158,7 @@ impl Default for SamplePreviewer {
             peaks: None,
             track: None,
             looping: false,
+            guided_playback: false,
             stream_error: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stream_generation: 0,
             error: None,
@@ -1239,6 +1241,50 @@ impl SamplePreviewer {
         self.rate = rate;
         self.stream = Some(stream);
         Ok(())
+    }
+
+    /// Reuse the library output stream for a guided mastering excerpt.
+    /// The requesting control must establish a current render and resample
+    /// on the worker before calling `play_guided_frames`.
+    pub(super) fn guided_output_rate(&mut self) -> Result<u32, String> {
+        self.ensure_stream()?;
+        Ok(self.rate)
+    }
+
+    pub(super) fn play_guided_frames(
+        &mut self,
+        frames: Arc<[StereoFrame]>,
+        output_rate: u32,
+    ) -> Result<(), String> {
+        if output_rate != self.rate || frames.is_empty() {
+            return Err("audition output changed; prepare the comparison again".into());
+        }
+        #[cfg(not(test))]
+        if self.stream.is_none() {
+            return Err("audition output is unavailable".into());
+        }
+        self.forget_item();
+        self.set_loop(false);
+        let old = std::mem::replace(
+            &mut *self.shared.playback.lock().unwrap(),
+            PreviewPlayback {
+                frames: Some(frames),
+                position: 0,
+                playing: true,
+            },
+        );
+        drop(old);
+        self.guided_playback = true;
+        self.error = None;
+        Ok(())
+    }
+
+    /// The guided owner can stop its own playback without stopping a newer
+    /// library audition that has already taken the output stream.
+    pub(super) fn stop_guided_frames(&mut self) {
+        if self.guided_playback {
+            self.forget_item();
+        }
     }
 
     /// Start a named preview. The previous voice is stopped and its work
@@ -1332,6 +1378,7 @@ impl SamplePreviewer {
     }
 
     pub(super) fn stop(&mut self) {
+        let guided = std::mem::take(&mut self.guided_playback);
         self.loading = None;
         self.last_completion = None;
         if let Some(token) = self.current_cancel.take() {
@@ -1349,7 +1396,14 @@ impl SamplePreviewer {
         if self.stream_error.swap(0, Ordering::AcqRel) == self.stream_generation.wrapping_add(1) {
             self.drop_stream();
         }
-        self.shared.stop();
+        if guided {
+            // Retire temporary audition audio off the callback, including on
+            // takeover by a library preview or a project replacement.
+            let previous = std::mem::take(&mut *self.shared.playback.lock().unwrap());
+            drop(previous);
+        } else {
+            self.shared.stop();
+        }
     }
 
     /// Stop the previous audition and resolve a raw fallback mapping on the
