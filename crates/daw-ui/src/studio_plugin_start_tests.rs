@@ -2065,6 +2065,29 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
 }
 
 #[test]
+fn saving_after_stop_captures_a_parked_plugins_latest_state() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_pair(&folder, &clap);
+        studio.computer_keyboard = false;
+        studio.project.tracks[1].armed = false;
+        move_level(&studio, 1, 0, 0.6);
+        studio.stop_playback();
+        assert!(studio.driver.is_none());
+        assert!(studio.parked_driver.is_some());
+        let file = saved_file(&mut studio, &folder);
+        assert_level(
+            saved_level(&file.tracks[0].live_inserts[0]),
+            0.6,
+            "parked worker",
+        );
+        assert!(!studio.has_unsaved_work(), "{:?}", studio.error);
+    });
+    assert!(ran);
+}
+
+#[test]
 fn a_save_names_the_plugin_whose_state_it_could_not_read() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
         use_fake_worker();

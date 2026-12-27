@@ -1591,7 +1591,7 @@ impl Studio {
         self.start_autosave();
         let mut written = self.recovery.wait_for_autosave(limit);
         let (revision, values) = (self.history.revision(), self.pending_plugin_values());
-        self.capture_live_plugin_states(None);
+        self.capture_plugin_states_for_save();
         self.history.sync(&mut self.project);
         if self.history.revision() != revision || self.pending_plugin_values() != values {
             self.start_autosave();

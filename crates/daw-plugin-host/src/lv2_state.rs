@@ -390,6 +390,10 @@ pub fn encode(
     ports: &[(String, f32)],
     urids: &dyn UridTable,
 ) -> Result<Vec<u8>, String> {
+    // Do not save a blob that this worker would refuse when reopening it.
+    if entries.len() > MAX_ENTRIES || files.len() > MAX_FILES || ports.len() > MAX_ENTRIES {
+        return Err("LV2 state has too many entries, files or port values".into());
+    }
     let atom_urid = urids.map(sys::LV2_ATOM__URID);
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC_V3);
@@ -611,6 +615,34 @@ mod tests {
         );
         assert_eq!(data.files, files);
         assert_eq!(data.ports, ports);
+    }
+
+    #[test]
+    fn captured_state_cannot_exceed_the_restore_count_limits() {
+        let table = Table::new(0, &[]);
+        let key = table.map("urn:key");
+        let type_ = table.map("urn:type");
+        let mut entries: Vec<_> = (0..MAX_ENTRIES)
+            .map(|_| StateEntry {
+                key,
+                type_,
+                flags: 3,
+                value: vec![7; 256],
+            })
+            .collect();
+        let saved = encode(&entries, &[], &[], &table).unwrap();
+        assert_eq!(decode(&saved, &table).unwrap().entries.len(), MAX_ENTRIES);
+        entries.push(StateEntry {
+            key,
+            type_,
+            flags: 3,
+            value: vec![7; 256],
+        });
+        assert!(encode(&entries, &[], &[], &table).is_err());
+        let files = vec![("state.bin".into(), vec![7]); MAX_FILES + 1];
+        assert!(encode(&[], &files, &[], &table).is_err());
+        let ports = vec![("gain".into(), 1.0); MAX_ENTRIES + 1];
+        assert!(encode(&[], &[], &ports, &table).is_err());
     }
 
     #[test]

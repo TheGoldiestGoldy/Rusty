@@ -3985,10 +3985,18 @@ impl Studio {
         Ok((effect, control, runtime))
     }
 
-    /// Returns what could not be captured. Its earlier state is kept.
-    fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) -> Vec<String> {
+    fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
         if self.driver.is_some() {
-            self.capture_running_plugin_states(track_filter)
+            self.capture_running_plugin_states(track_filter);
+        }
+    }
+
+    /// Returns what could not be captured. Its earlier state is kept.
+    fn capture_plugin_states_for_save(&mut self) -> Vec<String> {
+        // Stop parks the stream but leaves the plug-ins and their current
+        // settings alive. The bridge can capture them without audio packets.
+        if self.current_audio_driver().is_some() {
+            self.capture_running_plugin_states(None)
         } else {
             Vec::new()
         }
@@ -4100,7 +4108,7 @@ impl Studio {
             self.ask_to_replace_changed_file(path, copy_media, now);
             return;
         }
-        let uncaptured = self.capture_live_plugin_states(None);
+        let uncaptured = self.capture_plugin_states_for_save();
         let copy_media = copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
         self.start_save_with_media(path, copy_media);
         if let Some(job) = &mut self.save_job {

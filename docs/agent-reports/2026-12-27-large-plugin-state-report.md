@@ -19,7 +19,8 @@ The existing save-error surface now names the plug-in. It was checked by reading
 ## 3. Verification
 
 - Before implementation: three focused regressions failed as intended on the 256 KiB build: maximum size, undo accounting for racks, and a dead plug-in incorrectly clearing unsaved state.
-- After implementation: 156 isolated project and app cases and four engine protocol cases passed. The host profile fingerprints did not change. The CLAP fixture moved the maximum-size state while audio stayed wet on shared-memory and pipe transports.
+- After implementation: 156 isolated project and app cases and four engine protocol cases passed. The CLAP fixture moved the maximum-size state while audio stayed wet on shared-memory and pipe transports. It verifies audio and state correctness, not a hardware deadline.
+- Private review found three gaps. Saving after Stop could miss a parked plug-in's current state; a missing continuation could block later captures; and the LV2 writer could exceed its own reader's count limits. The three regressions failed before those repairs. After repair, 103 focused app and worker cases passed. Profile fingerprints did not change.
 - Scoped Clippy with `--all-targets --locked -- -D warnings`, Rust formatting, source layout and licensing all passed.
 - Not tested: running desktop app, real audio hardware, third-party plug-ins with large states, large-state transfer through real VST3 and LV2 plug-ins.
 

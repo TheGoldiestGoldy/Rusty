@@ -171,6 +171,44 @@ fn a_worker_that_stops_halfway_is_given_up_on() {
 }
 
 #[test]
+fn a_late_state_continuation_cannot_keep_the_bridge_waiting() {
+    use daw_engine::live_shm::STATE_SAVED_MARKER;
+    use daw_engine::plugin_state_parts::STATE_PART_BYTES;
+
+    let completed = [false, true].map(|shared| {
+        let (_effect, plugin) = live_plugin_pair();
+        let control = plugin.control();
+        let (mut app, mut child) = UnixStream::pair().unwrap();
+        app.set_nonblocking(true).unwrap();
+        let write = std::thread::spawn(move || {
+            let frame = vec![3; STATE_PART_BYTES];
+            if shared {
+                child.write_all(&[STATE_SAVED_MARKER]).unwrap();
+            }
+            child
+                .write_all(&((STATE_PART_BYTES + 1) as u32).to_le_bytes())
+                .unwrap();
+            child.write_all(&frame).unwrap();
+            child
+        });
+        let mut pending = Some(PendingState::new(1));
+        assert!(if shared {
+            deliver_shm_state(&mut app, &control, &mut pending)
+        } else {
+            read_reply_trailers(&mut app, 1, &control, WAIT, &mut pending)
+        });
+        let _child = write.join().unwrap();
+        assert!(pending.is_some());
+        std::thread::sleep(STATE_TIMEOUT);
+        // Even a well-formed control reply without state must not extend
+        // the transaction or make the bridge accept a future capture.
+        let live = read_reply_trailers(&mut app, 0, &control, WAIT, &mut pending);
+        (live, pending.is_some())
+    });
+    assert_eq!(completed, [(false, false); 2], "pipe and shared memory");
+}
+
+#[test]
 fn reply_audio_is_always_finite() {
     let mut bytes = Vec::new();
     for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5] {
