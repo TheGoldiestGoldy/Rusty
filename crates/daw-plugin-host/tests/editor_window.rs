@@ -162,6 +162,10 @@ static WET_STATE: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn spawn_from(mut command: Command, display: &str) -> Worker {
+    // A second worker of one test must not inherit the priority asked below.
+    let normal = libc::sched_param { sched_priority: 0 };
+    // SAFETY: changes only the calling thread, with a valid parameter.
+    unsafe { libc::sched_setscheduler(0, libc::SCHED_OTHER, &normal) };
     let mut child = command
         .arg("stream-clap-effect")
         .arg(fixture_clap())
@@ -169,6 +173,7 @@ fn spawn_from(mut command: Command, display: &str) -> Worker {
         .arg(RATE.to_string())
         .arg(&*WET_STATE)
         .env("DISPLAY", display)
+        .env(daw_engine::live_plugin::LIVE_WORKER_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -184,6 +189,12 @@ fn spawn_from(mut command: Command, display: &str) -> Worker {
     let mut list = vec![0_u8; u32::from_le_bytes(length) as usize];
     output.read_exact(&mut list).unwrap();
     decode_param_list(&list).unwrap();
+    // The app's bridge thread waits for replies at real-time priority, so the
+    // thread that times them here does too.
+    let _ = daw_engine::realtime::request_realtime_for_tid(
+        daw_engine::realtime::current_kernel_tid(),
+        daw_engine::realtime::DEFAULT_RT_PRIORITY,
+    );
     Worker {
         child,
         input,
