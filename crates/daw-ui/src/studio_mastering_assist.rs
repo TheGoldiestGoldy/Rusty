@@ -1535,6 +1535,16 @@ impl Studio {
         self.factory.previewer.stop_guided_frames();
     }
 
+    /// Offer the comparison again after its excerpt ends. Other messages stay.
+    pub(super) fn report_mastering_assist_preview_end(&mut self) {
+        if COMPARISON_PLAYBACK
+            .iter()
+            .any(|(_, playing)| self.status == *playing)
+        {
+            self.status = COMPARISON_READY.into();
+        }
+    }
+
     pub(super) fn poll_mastering_assist_audition(&mut self) {
         let assist = &self.mastering.assist;
         let Some(audition) = assist.audition.as_ref() else {
@@ -1560,19 +1570,6 @@ impl Studio {
             return;
         }
         let Some(receiver) = &audition.receiver else {
-            if COMPARISON_PLAYBACK
-                .iter()
-                .any(|(_, playing)| self.status == *playing)
-                && self
-                    .factory
-                    .previewer
-                    .shared
-                    .playback
-                    .try_lock()
-                    .is_ok_and(|playback| !playback.playing)
-            {
-                self.status = COMPARISON_READY.into();
-            }
             return;
         };
         let result = match receiver.try_recv() {

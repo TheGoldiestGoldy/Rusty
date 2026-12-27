@@ -3644,11 +3644,18 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
             .play_guided_frames(Arc::clone(pcm), rate)
             .unwrap();
         studio.status = message.into();
+        studio.poll_factory(&egui::Context::default());
         studio.poll_mastering_assist_audition();
         assert_eq!(studio.status, message);
         studio.factory.previewer.shared.render(&mut output, 2);
         assert!(!studio.factory.previewer.is_playing());
+        studio.poll_factory(&egui::Context::default());
+        // A silent callback can acquire the playback lock between the two UI polls.
+        // Completion must not depend on getting a second frame or a second lock.
+        let shared = Arc::clone(&studio.factory.previewer.shared);
+        let callback = shared.playback.lock().unwrap();
         studio.poll_mastering_assist_audition();
+        drop(callback);
         assert_eq!(studio.status, expected);
         assert!(
             studio

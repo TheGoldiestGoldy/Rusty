@@ -3390,6 +3390,10 @@ impl Studio {
         if previewer.is_active() {
             return;
         }
+        if previewer.guided_playback {
+            self.report_mastering_assist_preview_end();
+            return;
+        }
         let playing = previewer
             .track()
             .and_then(|track| track.presentation.as_ref())
