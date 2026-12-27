@@ -594,7 +594,7 @@ fn sixty_four_mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
 }
 
 #[test]
-fn eighty_native_instrument_lanes_chase_and_ramp_without_allocations() {
+fn native_instrument_lanes_chase_and_ramp_without_allocations() {
     use daw_core::BuiltinInstrument;
     use daw_engine::instruments::AutomatedInstrument;
     use daw_engine::{
@@ -686,6 +686,7 @@ fn eighty_native_instrument_lanes_chase_and_ramp_without_allocations() {
         builder.add_node(source).route(node, 100, 1.0);
         let count = match spec.bank.as_str() {
             daw_core::TINES73_BANK => 16,
+            daw_core::JUNE6_BANK => daw_core::native_params::june::COUNT as u16,
             daw_core::DRUM_RACK_BANK => 12,
             daw_core::MULTISAMPLER_BANK => 4,
             _ => 8,
@@ -712,7 +713,7 @@ fn eighty_native_instrument_lanes_chase_and_ramp_without_allocations() {
         ));
         events.push((600, EngineCommand::NoteOff { node, note: 60 }));
     }
-    assert_eq!(curves.len(), 80);
+    assert_eq!(curves.len(), 80 + daw_core::native_params::june::COUNT);
     let mut graph = builder.build().unwrap();
     graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
         events, curves,

@@ -191,6 +191,90 @@ pub(super) struct InstrumentSources<'a> {
 }
 
 impl InstrumentSources<'_> {
+    /// Reserve the longest reachable release through both track and clip
+    /// automation. Arrangement MIDI has CC, pressure and bend, but no program
+    /// changes. A live program change is handled by the running instrument.
+    pub(super) fn wrap_native(
+        &self,
+        track: &Track,
+        device: &BuiltinInstrument,
+        instrument: Box<dyn daw_engine::instruments::Instrument>,
+        live: bool,
+    ) -> Box<dyn daw_engine::instruments::Instrument> {
+        use daw_core::native_params::june;
+        use daw_engine::instruments::AutomatedInstrument;
+        if live || device.bank != daw_core::JUNE6_BANK {
+            return AutomatedInstrument::wrap(device, instrument);
+        }
+        let mut release = instrument
+            .manual_native_parameter(june::RELEASE)
+            .unwrap_or(0.0);
+        let mut envelope = instrument
+            .manual_native_parameter(june::GATE)
+            .unwrap_or(0.0)
+            < 0.5;
+        let clips = track
+            .clips
+            .iter()
+            .flat_map(|clip| clip.envelopes.iter().map(|env| &env.lane));
+        let mut reserve = |param: u16, value: f32| match param as usize {
+            june::RELEASE => release = release.max(value),
+            june::GATE => envelope |= value < 0.5,
+            _ => {}
+        };
+        // The graph applies static macros after the voice is constructed.
+        // Include their values now, so a held Gate setting on one macro and
+        // an automated Release on another contribute to the same estimate.
+        fn saved_macros(rack: &DeviceRack, device_uid: u64, reserve: &mut impl FnMut(u16, f32)) {
+            for (index, control) in rack.macros.iter().enumerate() {
+                if control.mappings.is_empty() {
+                    continue;
+                }
+                for dest in rack.macro_destinations(index as u16) {
+                    if let MacroTarget::Native { uid, param } = dest.target
+                        && uid == device_uid
+                    {
+                        reserve(param, dest.map(control.value));
+                    }
+                }
+            }
+            for child in rack.nested_racks() {
+                saved_macros(child, device_uid, reserve);
+            }
+        }
+        for rack in &track.racks {
+            saved_macros(rack, device.uid, &mut reserve);
+        }
+        for lane in track
+            .automation
+            .iter()
+            .chain(clips)
+            .filter(|l| l.enabled && !l.points.is_empty())
+        {
+            let AutomationTarget::DeviceParam { device_uid, param } = lane.target else {
+                continue;
+            };
+            if device_uid == device.uid {
+                for point in &lane.points {
+                    reserve(param, point.value);
+                }
+            } else if let Some(rack) = track.racks.iter().find_map(|r| r.rack(device_uid)) {
+                // Include both endpoints of a macro, even when its range is
+                // reversed or another macro in a nested rack is in between.
+                for dest in rack.macro_destinations(param) {
+                    if let MacroTarget::Native { uid, param } = dest.target
+                        && uid == device.uid
+                    {
+                        reserve(param, dest.min);
+                        reserve(param, dest.max);
+                    }
+                }
+            }
+        }
+        let tail = june::tail_frames(self.sample_rate as f32, release, envelope);
+        AutomatedInstrument::with_tail(device, instrument, tail)
+    }
+
     pub(super) fn build_rack_instrument(
         &mut self,
         track: &Track,
@@ -230,9 +314,7 @@ impl InstrumentSources<'_> {
                 node.source = match source {
                     Source::SoundFont { instrument } if device.native_device().is_some() => {
                         Source::SoundFont {
-                            instrument: daw_engine::instruments::AutomatedInstrument::wrap(
-                                device, instrument,
-                            ),
+                            instrument: self.wrap_native(track, device, instrument, enable_live),
                         }
                     }
                     source => source,

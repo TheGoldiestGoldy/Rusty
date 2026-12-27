@@ -254,6 +254,9 @@ pub const TINES73_BANK: &str = "rusty-tines-73";
 pub const SYN1_BANK: &str = "rusty-syn-1";
 pub const FM1_BANK: &str = "rusty-fm-1";
 
+/// Original six-voice JUNE-6 synthesiser.
+pub const JUNE6_BANK: &str = "rusty-june-6";
+
 /// Every native instrument device, in Library order.
 pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
     NativeDeviceInfo {
@@ -273,6 +276,12 @@ pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
         name: "SYN-1",
         category: InstrumentCategory::ClassicSynths,
         summary: "Two-oscillator analog poly synth with 52 patches. Port of mda JX10 (MIT).",
+    },
+    NativeDeviceInfo {
+        bank: JUNE6_BANK,
+        name: "JUNE-6",
+        category: InstrumentCategory::ClassicSynths,
+        summary: "Six-voice polysynth with pulse width modulation, resonant filter and stereo chorus.",
     },
     NativeDeviceInfo {
         bank: FM1_BANK,
@@ -336,7 +345,7 @@ pub struct BuiltinInstrument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drum_rack: Option<crate::drum_rack::DrumRackState>,
     /// Normalized 0..=1 parameters of a Rusty native device (PNO-1, EPN-1,
-    /// SYN-1, FM-1). `preset` holds the factory preset name it started from.
+    /// SYN-1, FM-1, JUNE-6). `preset` holds the factory preset name it started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_params: Option<Vec<f32>>,
     /// SAMPLER settings. Only set when `bank` is `SAMPLER_BANK`.
