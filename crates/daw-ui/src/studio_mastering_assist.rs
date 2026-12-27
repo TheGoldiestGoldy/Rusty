@@ -306,6 +306,7 @@ pub(super) struct AssistState {
     verify_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Result channel of the running verification and the input it was started for.
     verify_run: Option<VerifyRun>,
+    verification_notes: Vec<String>,
 }
 
 /// Verdicts set aside while another candidate slot is current, with the scan
@@ -353,6 +354,7 @@ impl Default for AssistState {
             reference_job: None,
             verify_cancel: None,
             verify_run: None,
+            verification_notes: Vec::new(),
             reference_entry: String::new(),
             rejected: Vec::new(),
             output: None,
@@ -459,6 +461,7 @@ impl AssistState {
         + Send
         + 'static,
     ) {
+        self.verification_notes.clear();
         if let Some(old) = self.verify_cancel.take() {
             old.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -506,6 +509,7 @@ impl AssistState {
 
     /// Stop only the verification render. The scan and earlier verdicts stay.
     fn cancel_verify(&mut self) {
+        self.verification_notes.clear();
         if let Some(token) = self.verify_cancel.take() {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -543,6 +547,12 @@ impl AssistState {
             }
         };
         self.record_verification(scanned, recipe, values.as_deref().unwrap_or(&[]), &verdict);
+        use daw_core::mastering_assist::Verification;
+        self.verification_notes = match verdict {
+            Verification::Verified { notes, .. }
+            | Verification::Retry { notes, .. }
+            | Verification::Failed { notes } => notes,
+        };
         Ok(values.filter(|values| self.is_verified(current, recipe, Some(values))))
     }
 
@@ -672,6 +682,7 @@ impl AssistState {
 
     /// Cancel is non-destructive: it only sets the flag and drops the job.
     pub(super) fn cancel(&mut self) {
+        self.verification_notes.clear();
         self.captured_scan = None;
         if self.passage.take().is_some() {
             self.result = None;
@@ -723,6 +734,7 @@ impl AssistState {
             _ => false,
         };
         if changed && self.phase != AssistPhase::Idle {
+            self.verification_notes.clear();
             self.captured_scan = None;
             self.passage = None;
             self.receiver = None;
@@ -762,6 +774,7 @@ impl AssistState {
 
     /// An edited control makes earlier and running verifications out of date.
     fn drop_verification(&mut self) {
+        self.verification_notes.clear();
         if let Some(flag) = self.verify_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1202,6 +1215,11 @@ impl Studio {
         let (region, rate) = self.mastering.assist.input;
         let current = self.mastering_assist_fingerprint(region, rate);
         let allowed = !busy && fingerprint == current && self.mastering.assist.can_apply(current);
+        if fingerprint == current && self.mastering.assist.can_apply(current) {
+            for note in &self.mastering.assist.verification_notes {
+                ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+            }
+        }
         let mut chosen = None;
         let mut verify_slot = None;
         ui.horizontal(|ui| {
@@ -1281,7 +1299,10 @@ impl Studio {
         };
         let name = recipe.def().name;
         self.status = match outcome {
-            Ok(Some(_)) => format!("{name}: settings checked. apply when ready."),
+            Ok(Some(_)) => match self.mastering.assist.verification_notes.last() {
+                Some(note) => format!("{name}: settings checked. {note}"),
+                None => format!("{name}: settings checked. apply when ready."),
+            },
             Ok(None) => format!("{name}: no setting passed the checks. your mix is unchanged."),
             Err(reason) => format!("{name}: {reason}. your mix is unchanged."),
         };

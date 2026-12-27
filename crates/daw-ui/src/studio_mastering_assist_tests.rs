@@ -3433,6 +3433,11 @@ fn adv_q39_verify_renders_audible_candidate() {
         "{}",
         studio.status
     );
+    assert!(
+        studio.status.contains("dBFS"),
+        "verification should report the measured sample peak: {}",
+        studio.status
+    );
     assert_eq!(studio.history.revision(), revision);
     assert_eq!(
         serde_json::to_vec(&studio.project).expect("serialize"),
