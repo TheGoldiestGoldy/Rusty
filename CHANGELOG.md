@@ -11,6 +11,11 @@
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
 
+## 27 December 2026 · Rusty JUNE-6
+
+- Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.
+- Loading a built-in instrument bypasses the previous instrument plug-in and keeps the track effects. Song export includes the JUNE-6 release, including changes written to automation.
+
 ## 27 December 2026 · Exports stay out of playback's way
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.

@@ -52,10 +52,9 @@ fn mix_mf01_assist_insert_refuses_stale_key() {
     let chain = chain();
     let start = Studio::with_sample_rate(48_000).project.clone();
     let before = serde_json::to_vec(&start).expect("serialize");
-    let key = |content, region, sample_rate| ScanKey {
-        scope: Scope::new(RecipeTarget::Master, region).expect("scope"),
-        content,
-        sample_rate,
+    let key = |content, region, sample_rate| {
+        let scope = Scope::new(RecipeTarget::Master, region).expect("scope");
+        ScanKey::new(scope, content, sample_rate).expect("valid scan")
     };
     for current in [
         key(8, None, 48_000),

@@ -1,26 +1,40 @@
 # Queue 59 · Bind existing services
 
-**Status** Local software candidate, 27 December 2026. Sonnet wrote the initial change. The coordinator repaired the tests and documentation after Opus preflight. Private review and hosted checks are separate.
+**Status** Local software verification, 27 December 2026. Independent review, hosted checks and installed qualification are recorded separately.
 
 ## 1. What changed
 
-Manual and guided mastering share the existing recipe planner and apply operation. The scan key records the target, optional frame range, content fingerprint and sample rate. A pending edit is observed before scanning or comparing a result. A take blocks application before history changes. A different rate or a changed preview invalidates the plan.
+Manual and guided mastering share the existing recipe planner and apply operation. The scan key records the target, optional frame range, content fingerprint and sample rate. The constructor rejects zero Hz and stores the rate in a private nonzero field. A pending edit is observed before scanning or comparing a result. A take blocks application before history changes. A different rate or a changed preview invalidates the plan.
 
 The registry describes 20 intended destinations and access modes. All 20 tools remain incomplete and hidden. The change adds no renderer, audio callback, visible tool, project field or dependency.
 
 ## 2. Observable evidence
 
-On the repaired source tree `fe343f1184a448b83089ef927b51b7b911600a9f`, 53 automated checks passed. The drop test exercises a full eight-device master, a master one slot short of the recipe, a confirmed insertion with exactly enough space, and two independent undo steps. The saved-project comparison checks decoded float samples in a fresh Studio. No screenshots or physical listening evidence are claimed.
+On source tree `4082dff3e8d5d46c2c1e801fc292c1e91cf2e202`, 54 automated checks passed. The drop test covers a full eight-device master, one slot too few, a confirmed insertion with exactly enough space, and two independent undo steps. The variation test compares every effect in order, disregarding only regenerated IDs. The saved-project comparison checks decoded float samples in a fresh Studio.
 
 ## 3. Verification
 
-| Check | Result before private review |
+The following command runs 19 core and 26 UI tests prefixed with `mix_mf01_` plus nine existing workflow tests.
+
+```bash
+python3 scripts/test-local.py -p daw-core -p daw-ui -- mix_mf01_ \
+    mixing_and_mastering_browser_is_searchable_and_keyboard_can_insert \
+    hidden_recipe_and_effect_rows_cannot_be_inserted_by_keyboard \
+    drop_apply_routes_bus_recipes_to_track_and_master_recipes_to_master_only \
+    library_drop_acceptance_matches_recipe_destinations \
+    full_frame_recipe_insertion_and_os_drop_remain_independent \
+    adv_q39_studio_cancel_real_scan_refuses_late_result \
+    adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale \
+    adv_q39_ui_gain_shifted_reference_is_matched_by_attenuation_only \
+    mastered_export_matches_playback_and_the_final_file_is_measured_after_resampling_dither
+```
+
+| Check | Result |
 |---|---|
-| `python3 scripts/test-local.py -p daw-core -p daw-ui -- mix_mf01_` plus nine upstream workflow filters | 53 passed together. The focused set contains 19 core and 25 UI checks. |
-| Temporary refusal regressions, restored before testing | Marking a refusal dirty failed the drop and both assisted take tests. Omitting the capacity error failed the drop test. |
-| `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed after renaming the nested test module. |
-| Source layout, license compliance and script tests | Passed. 92 script tests ran. |
-| Full workspace, release callback gate and hosted CI | Tracked separately against the committed head. |
+| Focused command above | 54 passed, 0 failed. |
+| Refusal and variation regressions | A zero-rate key passed validation before the fix. Deliberately changing the enabled state of one effect failed the new comparison even with the same chain length. The mutation was removed. |
+| Earlier refusal mutations, restored before testing | Marking a refusal dirty failed the drop and both assisted take tests. Omitting the capacity error failed the drop test. |
+| Formatting, strict Clippy, workspace tests, release callback checks, script tests, layout and license compliance | See the verification record for the exact commit in [PR #412](https://github.com/TheGoldiestGoldy/Rusty/pull/412). |
 | Installed application, audio hardware and listening | Not tested. |
 
 ## 4. Limits
@@ -33,7 +47,7 @@ Verify the committed head against current main, run the full suite and obtain in
 
 ## 6. Git state and deliverables
 
-The local branch is `advanced/q59-current-main` in `q59-current-main`, based on `8b653f53036a72bc332fb828e3ce1bac4331f603`. The source tree above precedes this report. The commit containing this report identifies the candidate. At report preparation no PR had been opened.
+[PR #412](https://github.com/TheGoldiestGoldy/Rusty/pull/412) targets main. The focused run used the source tree before updating this report.
 
 - Core files under `crates/daw-core/src/` are `lib.rs`, `mix_plan.rs` and `mix_plan_tests.rs`.
 - UI files under `crates/daw-ui/src/` are `studio.rs`, `studio_mastering.rs`, `studio_mastering_assist.rs`, `studio_mastering_assist_tests.rs`, `studio_mastering_assist_mix_tests.rs`, `studio_mastering_ui_tests.rs`, `studio_mix_bindings.rs` and `studio_mix_bindings_tests.rs`.
@@ -41,4 +55,4 @@ The local branch is `advanced/q59-current-main` in `q59-current-main`, based on 
 
 ## 7. Next-agent handoff
 
-Read `studio_mix_bindings.rs` and the launch plan's `evidence/MF01/bindings.md`. The local test log is `engineering/diagnostics/59-current-extended-fe343f1184a448b83089ef927b51b7b911600a9f.log`. Use the existing offline renderer and the guarded insert routes. Keep the parked writer checkout intact. Inspect the exact committed diff and test evidence before publication.
+Read `studio_mix_bindings.rs` for the shared service map. Construct keys with `ScanKey::new` and handle `Refusal::InvalidSampleRate`. Use the existing offline renderer and guarded insert routes. Repeat the focused command and verify the installed manual and guided workflows separately.

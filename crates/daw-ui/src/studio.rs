@@ -421,6 +421,8 @@ mod studio_lnf1;
 mod studio_instrument_sources;
 use studio_instrument_sources::*;
 
+#[path = "studio_june.rs"]
+mod studio_june;
 #[path = "studio_native_devices.rs"]
 mod studio_native_devices;
 use studio_native_devices::*;
@@ -5444,6 +5446,7 @@ impl Studio {
                 self.show_devices = false;
             }
         }
+        self.june_window(ctx);
         self.plugin_windows_ui(ctx);
         self.plugin_manager_window(ctx);
         self.settings_window(ctx);

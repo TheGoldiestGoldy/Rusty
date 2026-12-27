@@ -91,8 +91,8 @@
 //!   refuses empty and overflowing regions, but does not compare a region with
 //!   the project length
 //! - `mix_plan::ScanKey`; `content` is an opaque fingerprint and `sample_rate`
-//!   is in Hz; same fixture; equality only, so the caller must build the current
-//!   key from current values
+//!   is in Hz. ScanKey::new rejects zero Hz. The caller must supply the current
+//!   values when checking an earlier scan.
 //! - `mix_plan::Plan`; one edit and its previewed `RecipePlan`;
 //!   `mix_plan_tests.rs`; recipe edits only
 //! - `apply_mastering_assist_chain`; the master chain of one verified scan;
@@ -118,11 +118,11 @@ pub(super) fn master_scan_key(
     region: Option<(u64, u64)>,
     sample_rate: u32,
 ) -> Result<ScanKey, Refusal> {
-    Ok(ScanKey {
-        scope: Scope::new(RecipeTarget::Master, region)?,
+    ScanKey::new(
+        Scope::new(RecipeTarget::Master, region)?,
         content,
         sample_rate,
-    })
+    )
 }
 
 #[cfg(test)]

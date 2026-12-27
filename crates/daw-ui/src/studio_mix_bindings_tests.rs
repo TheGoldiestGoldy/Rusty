@@ -19,3 +19,8 @@ fn mix_mf01_master_scan_key_changes_with_each_input() {
         Err(Refusal::InvalidRange)
     );
 }
+
+#[test]
+fn mix_mf01_master_scan_rejects_zero_rate() {
+    assert_eq!(master_scan_key(7, None, 0), Err(Refusal::InvalidSampleRate));
+}

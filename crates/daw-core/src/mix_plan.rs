@@ -19,6 +19,7 @@ pub enum Refusal {
     WrongDestination,
     Incomplete,
     InvalidRange,
+    InvalidSampleRate,
     /// The scan no longer describes the project or its input.
     Stale,
     Planner(String),
@@ -195,7 +196,24 @@ impl Scope {
 pub struct ScanKey {
     pub scope: Scope,
     pub content: u64,
-    pub sample_rate: u32,
+    sample_rate: std::num::NonZeroU32,
+}
+
+impl ScanKey {
+    /// A scan needs a positive sample rate in Hz.
+    pub fn new(scope: Scope, content: u64, sample_rate: u32) -> Result<Self, Refusal> {
+        let sample_rate =
+            std::num::NonZeroU32::new(sample_rate).ok_or(Refusal::InvalidSampleRate)?;
+        Ok(Self {
+            scope,
+            content,
+            sample_rate,
+        })
+    }
+
+    pub fn sample_rate(self) -> u32 {
+        self.sample_rate.get()
+    }
 }
 
 /// Plan a recipe with the existing planner.

@@ -93,11 +93,12 @@ fn mix_mf01_manifest_scopes_grant_no_write_permission() {
 #[test]
 fn mix_mf01_plan_refuses_scope_for_another_target() {
     let project = recipe_project();
-    let key = ScanKey {
-        scope: Scope::new(RecipeTarget::Track(7), None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(
+        Scope::new(RecipeTarget::Track(7), None).expect("valid scope"),
+        1,
+        48_000,
+    )
+    .expect("key");
     let edit = Edit::Recipe {
         target: RecipeTarget::Master,
         recipe: MasteringRecipe::CleanFinish,
@@ -189,12 +190,14 @@ fn mix_mf01_scope_refuses_empty_and_overflowing_regions() {
 
 #[test]
 fn mix_mf01_scan_key_changes_with_each_component() {
+    let master = Scope::new(RecipeTarget::Master, None).expect("valid scope");
+    assert_eq!(ScanKey::new(master, 1, 0), Err(Refusal::InvalidSampleRate));
+    assert_eq!(
+        ScanKey::new(master, 1, 48_000).expect("key").sample_rate(),
+        48_000
+    );
     let scope = |target, range| Scope::new(target, range).expect("valid scope");
-    let key = ScanKey {
-        scope: scope(RecipeTarget::Track(7), None),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(scope(RecipeTarget::Track(7), None), 1, 48_000).expect("key");
     for other in [
         ScanKey {
             scope: scope(RecipeTarget::Track(8), None),
@@ -205,10 +208,7 @@ fn mix_mf01_scan_key_changes_with_each_component() {
             ..key
         },
         ScanKey { content: 2, ..key },
-        ScanKey {
-            sample_rate: 44_100,
-            ..key
-        },
+        ScanKey::new(key.scope, key.content, 44_100).expect("other rate"),
     ] {
         assert_ne!(other, key);
     }
@@ -220,11 +220,7 @@ fn mix_mf01_plan_with_changed_key_is_refused() {
     let target = RecipeTarget::Master;
     let mut project = recipe_project();
     let scope = |target, region| Scope::new(target, region).expect("valid scope");
-    let key = ScanKey {
-        scope: scope(target, None),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(scope(target, None), 1, 48_000).expect("key");
     let planned = Plan {
         key,
         edit: Edit::Recipe {
@@ -245,10 +241,7 @@ fn mix_mf01_plan_with_changed_key_is_refused() {
             ..key
         },
         ScanKey { content: 2, ..key },
-        ScanKey {
-            sample_rate: 44_100,
-            ..key
-        },
+        ScanKey::new(key.scope, key.content, 44_100).expect("other rate"),
     ] {
         assert!(matches!(
             planned.apply(&mut project, current),
@@ -266,11 +259,12 @@ fn mix_mf01_plan_with_changed_key_is_refused() {
 #[test]
 fn mix_mf01_plan_altered_after_preview_is_refused() {
     let mut project = recipe_project();
-    let key = ScanKey {
-        scope: Scope::new(RecipeTarget::Master, None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(
+        Scope::new(RecipeTarget::Master, None).expect("valid scope"),
+        1,
+        48_000,
+    )
+    .expect("key");
     let edit = |target, recipe| Edit::Recipe {
         target,
         recipe,
@@ -294,11 +288,12 @@ fn mix_mf01_plan_altered_after_preview_is_refused() {
 #[test]
 fn mix_mf01_changed_project_with_same_key_is_stale() {
     let mut project = recipe_project();
-    let key = ScanKey {
-        scope: Scope::new(RecipeTarget::Track(1), None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(
+        Scope::new(RecipeTarget::Track(1), None).expect("valid scope"),
+        1,
+        48_000,
+    )
+    .expect("key");
     let edit = Edit::Recipe {
         target: RecipeTarget::Track(1),
         recipe: MasteringRecipe::DrumGlue,
@@ -326,11 +321,7 @@ fn mix_mf01_reordered_tracks_keep_the_planned_owner() {
         .tracks
         .push(crate::Track::new(2, "Bass", crate::TrackKind::Midi));
     let target = RecipeTarget::Track(1);
-    let key = ScanKey {
-        scope: Scope::new(target, None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(Scope::new(target, None).expect("valid scope"), 1, 48_000).expect("key");
     let edit = Edit::Recipe {
         target,
         recipe: MasteringRecipe::DrumGlue,
@@ -485,11 +476,7 @@ fn mix_mf01_legacy_mixed_plugins_reopen_unchanged() {
 fn mix_mf01_removed_track_after_planning_is_refused() {
     let mut project = recipe_project();
     let target = RecipeTarget::Track(project.tracks[0].id);
-    let key = ScanKey {
-        scope: Scope::new(target, None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(Scope::new(target, None).expect("valid scope"), 1, 48_000).expect("key");
     let edit = Edit::Recipe {
         target,
         recipe: MasteringRecipe::DrumGlue,
@@ -550,11 +537,7 @@ fn mix_mf01_master_capacity_and_reorder_after_planning() {
     assert_eq!(exact.master.effects.len(), room + added);
 
     // A master that filled up after planning is refused at apply.
-    let key = ScanKey {
-        scope: Scope::new(target, None).expect("valid scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key = ScanKey::new(Scope::new(target, None).expect("valid scope"), 1, 48_000).expect("key");
     let planned = Plan::new(&master_with(room), key, edit).expect("plan");
     let mut grown = master_with(room + 1);
     let before = bytes(&grown);
@@ -596,11 +579,8 @@ fn mix_mf01_removed_limiter_cannot_redirect_replacement() {
     limiter.uid = 7_001;
     project.master.effects.push(limiter.clone());
     let target = RecipeTarget::Master;
-    let key = ScanKey {
-        scope: Scope::new(target, None).expect("master scope"),
-        content: 1,
-        sample_rate: 48_000,
-    };
+    let key =
+        ScanKey::new(Scope::new(target, None).expect("master scope"), 1, 48_000).expect("key");
     let edit = Edit::Recipe {
         target,
         recipe: MasteringRecipe::CleanFinish,

@@ -1621,6 +1621,17 @@ fn mix_mf01_master_variation_waits_until_the_take_ends() {
         donor.project.master.effects.len()
     );
     assert!(!studio.project.master.effects.is_empty());
+    for (actual, expected) in studio
+        .project
+        .master
+        .effects
+        .iter()
+        .zip(&donor.project.master.effects)
+    {
+        let mut expected = expected.clone();
+        expected.uid = actual.uid;
+        assert_eq!(*actual, expected);
+    }
     let selection = studio.editor_selection();
     studio
         .history
