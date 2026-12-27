@@ -33,6 +33,80 @@ fn tines_factory_edits_round_trip_and_reach_live_handle() {
 }
 
 #[test]
+fn tines_copies_undo_and_export_with_the_project() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let first = 77;
+    studio.project.tracks = vec![Track::new(first, "keys", TrackKind::Midi)];
+    studio.selected_track = Some(first);
+    studio.assign_native_device(BuiltinKind::Tines, 3);
+    assert!(
+        studio.create_midi_clip_span(first, 0, daw_core::PPQ * 4),
+        "{:?}",
+        studio.error
+    );
+    let clip = &mut studio.project.track_mut(first).unwrap().clips[0];
+    let ClipKind::Midi(midi) = &mut clip.kind else {
+        unreachable!()
+    };
+    midi.notes = vec![daw_core::MidiNote {
+        expression: None,
+        step: Default::default(),
+        pitch: 60,
+        start: daw_core::MusicalTime::from_ticks(0),
+        duration: daw_core::MusicalTime::from_ticks(daw_core::PPQ),
+        velocity: 100,
+        muted: false,
+    }];
+    let export = |studio: &mut Studio| {
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut compiled = studio.compiled_plugin_export_graph().unwrap();
+        compiled
+            .graph
+            .set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let mut pcm = Vec::new();
+        daw_engine::render_offline(compiled.graph, 24_000, &[], |chunk| {
+            pcm.extend_from_slice(chunk);
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        pcm
+    };
+    let loudest = |pcm: &[f32]| pcm.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+    let one = loudest(&export(&mut studio));
+    assert!(one > 0.01, "{one}");
+
+    // The interface records an edit after each frame; do the same here.
+    let observe = |studio: &mut Studio| {
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+    };
+    observe(&mut studio);
+    studio.duplicate_channel(first);
+    observe(&mut studio);
+    let tines = |studio: &Studio| -> Vec<Vec<f32>> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .filter_map(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == daw_core::TINES73_BANK)
+            .map(|instrument| native_values_for(instrument, BuiltinKind::Tines))
+            .collect()
+    };
+    assert_eq!(tines(&studio), vec![PRESETS[3].values.to_vec(); 2]);
+    // Two instruments share the recordings and both reach the mix.
+    let two = loudest(&export(&mut studio));
+    assert!(two > one * 1.5, "one {one}, two {two}");
+
+    studio.history_step(false);
+    assert_eq!(tines(&studio).len(), 1, "{:?}", studio.error);
+    studio.history_step(true);
+    assert_eq!(tines(&studio).len(), 2, "{:?}", studio.error);
+}
+
+#[test]
 fn tines_pages_render_without_labels_or_motion() {
     let ctx = eg_test_context();
     ctx.style_mut(|s| s.animation_time = 0.);
