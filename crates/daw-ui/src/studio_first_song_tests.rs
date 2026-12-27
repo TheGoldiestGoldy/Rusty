@@ -301,6 +301,7 @@ fn a_failed_save_keeps_the_project_and_drops_the_pending_new() {
         revision: studio.history.revision(),
         started: std::time::Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     };
     studio.finish_save(job, Err("disk full".into()));
     assert_eq!(studio.pending_after_save, None);
@@ -322,6 +323,7 @@ fn a_disconnected_save_drops_the_pending_new_project() {
         revision: studio.history.revision(),
         started: std::time::Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     });
 
     studio.poll_save(&eg_test_context());
@@ -343,6 +345,7 @@ fn open_request_during_save_keeps_the_originating_project() {
         revision: studio.history.revision(),
         started: std::time::Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     });
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     assert!(!studio.load_project_path(original.with_file_name("other.rusty")));

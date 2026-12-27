@@ -38,7 +38,7 @@ const _: () = assert!(
 /// Version of the isolated plug-in worker wire protocol. Shared-memory
 /// geometry and the startup handshake both carry this version; bump it
 /// whenever either changes incompatibly.
-pub const LIVE_WORKER_PROTOCOL_VERSION: u32 = 5;
+pub const LIVE_WORKER_PROTOCOL_VERSION: u32 = 6;
 /// Startup handshake marker. Its first byte is deliberately not the legacy
 /// unversioned readiness marker, so an old app rejects a new worker before
 /// sending any block and a new app rejects a legacy worker before reading a
@@ -2685,7 +2685,7 @@ mod live_worker_protocol_tests {
         let ready = encode_worker_ready(timing);
         assert_eq!(decode_worker_ready(&ready), Ok(timing));
         assert_eq!(ready[..4], LIVE_WORKER_READY_MAGIC);
-        assert_eq!(LIVE_WORKER_PROTOCOL_VERSION, 5);
+        assert_eq!(LIVE_WORKER_PROTOCOL_VERSION, 6);
         assert_ne!(LIVE_WORKER_READY_MAGIC[0], b'R');
 
         // A legacy readiness prefix begins with b'R' and is not 16 bytes.
@@ -2701,7 +2701,7 @@ mod live_worker_protocol_tests {
         wrong[4..8].copy_from_slice(&3_u32.to_le_bytes());
         let error = decode_worker_ready(&wrong).unwrap_err();
         assert!(error.contains("version 3"), "{error}");
-        assert!(error.contains("version 5"), "{error}");
+        assert!(error.contains("version 6"), "{error}");
     }
 }
 

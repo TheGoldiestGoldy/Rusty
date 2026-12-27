@@ -5,18 +5,77 @@
 //! stored as hex so the project remains ordinary JSON, and every read is
 //! validated before it can be handed back to a plugin worker. A malformed or
 //! oversized blob is rejected without touching clips, routing or other devices.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::Arc;
 
 /// Current on-disk representation version. Bump only with a migration.
 pub const PLUGIN_STATE_VERSION: u16 = 1;
 /// Hard upper bound for a single plugin state blob (raw bytes, before hex).
-/// Large sample libraries are never embedded here; states above this limit are
-/// reported and skipped instead of inflating or corrupting a project.
-pub const MAX_PLUGIN_STATE_BYTES: usize = 262_144;
+/// Everything between a plug-in and the project file uses this one limit. A
+/// larger state is refused and reported instead of inflating a project.
+pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const FORMAT_CLAP: &str = "clap";
 pub const FORMAT_VST3: &str = "vst3";
 pub const FORMAT_LV2: &str = "lv2";
+
+/// The text of a saved state. The project, its undo steps and running saves
+/// share one copy, so a clone copies no bytes. In JSON it is a plain string.
+#[derive(Clone)]
+pub struct StateText(Arc<str>);
+
+impl Default for StateText {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
+}
+
+impl std::ops::Deref for StateText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for StateText {
+    fn from(text: &str) -> Self {
+        Self(Arc::from(text))
+    }
+}
+
+impl From<String> for StateText {
+    fn from(text: String) -> Self {
+        Self(Arc::from(text))
+    }
+}
+
+impl PartialEq for StateText {
+    fn eq(&self, other: &Self) -> bool {
+        // History compares on every edit; a shared text needs no reading.
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for StateText {}
+
+impl std::fmt::Debug for StateText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "StateText({} characters)", self.0.len())
+    }
+}
+
+impl Serialize for StateText {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for StateText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
 
 /// Opaque, plugin-owned state serialized into a project file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +96,7 @@ pub struct PluginStateBlob {
     pub sample_rate: u32,
     /// Lower-case hex of the raw plugin state bytes.
     #[serde(default)]
-    pub data_hex: String,
+    pub data_hex: StateText,
 }
 
 fn default_version() -> u16 {
@@ -83,7 +142,7 @@ impl PluginStateBlob {
             format,
             plugin_uid: plugin_uid.into(),
             sample_rate,
-            data_hex: hex_encode(data),
+            data_hex: hex_encode(data).into(),
         })
     }
 
@@ -134,12 +193,14 @@ impl PluginStateBlob {
 
 fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = Vec::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+        out.extend_from_slice(&[
+            DIGITS[usize::from(byte >> 4)],
+            DIGITS[usize::from(byte & 0x0f)],
+        ]);
     }
-    out
+    String::from_utf8(out).expect("hex digits are ASCII")
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
@@ -207,5 +268,25 @@ mod tests {
         assert_eq!(blob.version, PLUGIN_STATE_VERSION);
         assert!(blob.format.is_empty());
         assert!(blob.decode(FORMAT_CLAP).is_err());
+    }
+
+    #[test]
+    fn a_state_of_sixteen_mebibytes_round_trips() {
+        let raw: Vec<u8> = (0..16 * 1024 * 1024).map(|at| (at % 251) as u8).collect();
+        let blob = PluginStateBlob::from_bytes(FORMAT_CLAP, "id", 48_000, &raw).unwrap();
+        assert!(blob.decode(FORMAT_CLAP).unwrap() == raw);
+    }
+
+    #[test]
+    fn a_copied_state_shares_its_text_and_stays_a_json_string() {
+        let blob = PluginStateBlob::from_bytes(FORMAT_CLAP, "id", 48_000, b"ok").unwrap();
+        let copy = blob.clone();
+        assert!(std::ptr::eq(blob.data_hex.as_ptr(), copy.data_hex.as_ptr()));
+        let json = serde_json::to_value(&blob).unwrap();
+        assert_eq!(json["data_hex"], "6f6b");
+        assert_eq!(
+            serde_json::from_value::<PluginStateBlob>(json).unwrap(),
+            blob
+        );
     }
 }

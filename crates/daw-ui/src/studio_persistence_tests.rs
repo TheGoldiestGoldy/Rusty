@@ -399,3 +399,20 @@ fn missing_external_media_relinks_by_hash_or_skips_silently() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_save_without_a_plugins_latest_state_is_written_but_stays_unsaved() {
+    let dir = media_test_dir("uncaptured");
+    let path = dir.join("Song.rusty");
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.dirty = true;
+    studio.start_save(path.clone());
+    studio.save_job.as_mut().unwrap().uncaptured = vec!["Synth on Keys: worker stopped".into()];
+    studio.pending_after_save = Some(NewProjectTarget::Blank);
+    studio.wait_for_save();
+    assert!(path.is_file());
+    assert_eq!(studio.project_path.as_deref(), Some(path.as_path()));
+    assert!(studio.dirty, "the file lacks the plug-in's settings");
+    assert!(studio.error.as_deref().unwrap().contains("Synth on Keys"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

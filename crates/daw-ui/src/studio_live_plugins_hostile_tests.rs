@@ -91,7 +91,7 @@ fn a_damaged_reply_is_refused_or_bounded() {
         let Some((&status, trailers)) = bytes.split_first() else {
             return false;
         };
-        let mut pending = Some(1);
+        let mut pending = Some(PendingState::new(1));
         let whole =
             read_reply_trailers(&mut worker(trailers), status, &control, WAIT, &mut pending);
         check(&control);
@@ -118,7 +118,7 @@ fn a_damaged_state_or_handshake_reply_is_refused_or_bounded() {
     let control = plugin.control();
     let mut state = vec![daw_engine::live_shm::STATE_SAVED_MARKER];
     sized(&mut state, b"native state");
-    let mut pending = Some(1);
+    let mut pending = Some(PendingState::new(1));
     assert!(deliver_shm_state(
         &mut worker(&state),
         &control,
@@ -142,7 +142,7 @@ fn a_damaged_state_or_handshake_reply_is_refused_or_bounded() {
             bytes
         },
         |bytes| {
-            let mut pending = Some(1);
+            let mut pending = Some(PendingState::new(1));
             deliver_shm_state(&mut worker(bytes), &control, &mut pending);
             assert!(pending.is_none(), "the save is always answered");
             let _ = read_live_worker_ready(&mut worker(bytes), WAIT);
@@ -180,4 +180,49 @@ fn reply_audio_is_always_finite() {
     decode_reply_audio(&bytes, &mut frames);
     assert_eq!((frames[0].left, frames[0].right), (0.0, 0.0));
     assert_eq!((frames[1].left, frames[1].right), (0.0, 0.5));
+}
+
+#[test]
+fn a_large_state_arrives_over_several_replies() {
+    use daw_engine::plugin_state_parts::{OutgoingState, STATE_PART_BYTES};
+    let (_effect, plugin) = live_plugin_pair();
+    let control = plugin.control();
+    let saved: Vec<u8> = (0..3 * STATE_PART_BYTES - 5)
+        .map(|at| (at % 251) as u8)
+        .collect();
+    let (mut app, mut held) = UnixStream::pair().unwrap();
+    app.set_nonblocking(true).unwrap();
+    let mut outgoing = OutgoingState::new(saved.clone()).unwrap();
+    let writer = std::thread::spawn(move || {
+        loop {
+            let mut part = Vec::new();
+            let last = outgoing.write_part(&mut part);
+            held.write_all(&part).unwrap();
+            if last {
+                return held;
+            }
+        }
+    });
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| control.capture_state(Duration::from_secs(5)));
+        let mut pending = None;
+        while !claim_state_request(&control, &mut pending) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut replies = 0;
+        while pending.is_some() {
+            let wait = Duration::from_secs(5);
+            assert!(read_reply_trailers(
+                &mut app,
+                1,
+                &control,
+                wait,
+                &mut pending
+            ));
+            replies += 1;
+        }
+        assert_eq!(replies, 3);
+        assert!(save.join().unwrap().unwrap() == saved);
+    });
+    drop(writer.join().unwrap());
 }

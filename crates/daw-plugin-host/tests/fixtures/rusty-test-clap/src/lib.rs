@@ -11,7 +11,8 @@
 //!
 //! State (save/load) holds Level, Follower and Mode. Bytes after those come
 //! back unchanged in the next save, so a test can move a state of any size
-//! through a worker. Mode 3 saves one byte more than it loaded.
+//! through a worker. Mode 3 saves one byte more than it loaded. With
+//! `RUSTY_TEST_CLAP_NO_STATE` set it has no state extension at all.
 //!
 //! Editor (launch 03): an embedded X11 GUI that is one 320x200 child window.
 //! `create` deliberately takes 50 ms, like a heavy real editor, so a test
@@ -1279,7 +1280,7 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
     let id = unsafe { CStr::from_ptr(id) };
     if id == CLAP_EXT_PARAMS {
         &PARAMS_EXT as *const _ as *const c_void
-    } else if id == CLAP_EXT_STATE {
+    } else if id == CLAP_EXT_STATE && std::env::var_os("RUSTY_TEST_CLAP_NO_STATE").is_none() {
         &STATE_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI {
         &GUI_EXT as *const _ as *const c_void

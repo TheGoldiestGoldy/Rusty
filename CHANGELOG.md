@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 27 December 2026 · Large plug-in settings are saved
+
+- A plug-in can keep up to 16 MiB of settings in a project. Before, Rusty could not save more than 256 KiB.
+- When a plug-in stops answering, saving names it and keeps the project marked unsaved. Before, the project counted as saved without the plug-in's latest settings.
+- Undo counts the settings of plug-ins inside racks towards its memory limit.
+
 ## 27 December 2026 · Your work survives closing
 
 - Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.

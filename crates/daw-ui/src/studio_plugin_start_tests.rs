@@ -1053,7 +1053,6 @@ fn assert_level(found: Option<f64>, expected: f64, what: &str) {
     );
 }
 
-/// Save as the Save command does and read the file back.
 /// The file holds `level`, in the plug-in's state or beside it.
 fn assert_file_keeps(file: &Project, level: f64) {
     let beside = file
@@ -1065,6 +1064,7 @@ fn assert_file_keeps(file: &Project, level: f64) {
     assert_level(beside.or_else(|| project_level(file)), level, "the file");
 }
 
+/// Save as the Save command does and read the file back.
 fn saved_file(studio: &mut Studio, folder: &Folder) -> Project {
     let path = folder.0.join("saved.rusty");
     studio.save_project_to(path.clone(), Some(false));
@@ -2062,4 +2062,66 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
         });
         assert!(ran);
     }
+}
+
+#[test]
+fn a_save_names_the_plugin_whose_state_it_could_not_read() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_pair(&folder, &clap);
+        let runtime = studio
+            .live_plugin_runtimes
+            .values()
+            .find(|runtime| runtime.uid == 42)
+            .unwrap();
+        let pid = runtime.pid.load(Ordering::Relaxed);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        wait_until("the bridge outlived its worker", || {
+            runtime.bridge.is_finished()
+        });
+        let file = saved_file(&mut studio, &folder);
+        let other = saved_level(&file.tracks[0].live_inserts[1]);
+        assert_level(other, 0.2, "the other");
+        assert!(studio.dirty, "a lost state was called saved");
+        let error = studio.error.as_deref().unwrap();
+        assert!(error.contains("pair on Audio"), "{error}");
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_plugin_that_keeps_no_state_leaves_a_saved_song_saved_with_its_values() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+        let bundle = folder.bundle(
+            "stateless",
+            &format!(
+                "shift 2; RUSTY_TEST_CLAP_NO_STATE=1 exec '{worker}' \"$mode\" '{}' \"$@\"",
+                clap.display()
+            ),
+        );
+        let mut plugin = insert(bundle);
+        plugin.uid = 42;
+        let mut studio = studio_with(vec![plugin]);
+        studio.backend = Backend::Alsa;
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        let control = studio.plugin_control(1, 0).expect("a live plug-in");
+        control.set_param(7, 0.9);
+        studio.wait_for_param_echo(&control);
+        for _ in 0..2 {
+            let file = saved_file(&mut studio, &folder);
+            assert_eq!(file.tracks[0].live_inserts[0].state, None);
+            assert_file_keeps(&file, 0.9);
+            assert!(!studio.has_unsaved_work(), "{:?}", studio.error);
+        }
+        studio.stop_playback();
+    });
+    assert!(ran);
 }
