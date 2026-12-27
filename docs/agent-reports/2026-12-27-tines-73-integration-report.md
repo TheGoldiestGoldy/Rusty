@@ -4,19 +4,19 @@
 > **Workspace:** `~/Projects/Rusty-wt/tines-73`, branch `feature/tines-73-integration`
 > **Agent and date:** Claude Code, 26–27 December 2026
 
-The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` up to `1bc07f1`. The only conflicts were in `CHANGELOG.md` and `README.md`. The work was interrupted twice: the computer rebooted during the first run, and the second run ran out of memory while compiling (see below).
+The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` up to `a1bcc4f`. The only conflicts were in `CHANGELOG.md` and `README.md`. The work was interrupted twice: the computer rebooted during the first run, and the second run ran out of memory while compiling (see below).
 
 ## 1. What I implemented
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Build memory | `crates/daw-tines-pcm/`, `Cargo.toml`, `daw-engine/Cargo.toml`, `native/tines.rs` | The decoded recordings moved to a data-only crate built without optimisation. An optimised library that embeds them needs about 6.5 GB of compiler memory; the release unit-test build went past the 8 GB sandbox limit. Its peak is now 1.4 GB. | Working |
-| Velocity layers | `daw-engine/src/native/tines.rs` | Linear crossfades instead of equal-power ones, which swelled by up to about 3 dB. Output trim 0.43 → 0.51 keeps four-note chords at velocity 96 near -6 dBFS. | Working |
-| Restrikes and stops | same | A restruck key replaces its ringing voice. All Sound Off fades over 50 ms instead of cutting. Volume, width and tremolo restarts glide. Stop keeps the released tail. | Working |
-| CPU and first strike | same | Decaying filter states go to zero instead of staying subnormal. A helper thread reads the recordings in when the first instrument is created. | Working |
+| Velocity layers | `daw-engine/src/native/tines.rs`, `daw-tines-pcm/build.rs` | The equal-power crossfade swelled by up to about 3 dB. Each pair of layers now has its correlation measured at build time, and the gains hold the power steady. Output trim 0.43 → 0.51 keeps four-note chords at velocity 96 near -6 dBFS. | Working |
+| Restrikes and controls | `daw-engine/src/native/tines.rs` | A restruck key replaces its ringing voice. All Sound Off fades over 50 ms instead of cutting. Volume and width changes glide. The track's pitch-bend range now works. Stop and Seek clear the instrument, as delivered. | Working |
+| CPU and first strike | same | Decaying filter and attack states go to zero instead of staying subnormal. A helper thread reads the recordings in when the first instrument is created. | Working |
 | Library text | `daw-engine/src/native/mod.rs` | "Stage electric piano" was cut off; now "Stage piano". | Working |
-| Tests | `native/tines_tests.rs`, `daw-ui/src/studio_tines_tests.rs` | Seven tests: the defects above, plus duplicate, two instances, export and undo/redo. | Working |
-| Docs and captures | `docs/TINES_73.md`, `docs/CODEBASE_MAP.md`, `CHANGELOG.md`, `docs/agent-reports/tines-73-integration/` | Behaviour, the new crate and fresh captures. | Done |
+| Tests | `native/tines_tests.rs`, `daw-ui/src/studio_tines_tests.rs` | Eleven tests: the behaviour above, plus duplicate, two instances, export and undo/redo. | Working |
+| Docs, credit and captures | `docs/TINES_73.md`, `docs/BUILTIN_INSTRUMENTS.md`, `docs/CODEBASE_MAP.md`, `CHANGELOG.md`, `tools/content/write_third_party_content.py`, `docs/agent-reports/tines-73-integration/` | Behaviour, the new crate and fresh captures. The recording credit in `THIRD_PARTY_CONTENT.md` is now generated, so regeneration keeps it. | Done |
 
 The bank ID, 16 control indices, six presets and their values, 75 regions and 32-voice limit are unchanged. The licence file was restored byte for byte from the pinned upstream revision (one trailing space differed).
 
@@ -35,16 +35,16 @@ Measured on the integrated engine:
 
 | Measure | Result |
 | --- | --- |
-| First 128-frame block, recordings not in memory (48 kHz budget 2.67 ms) | 2.2–10.7 ms, 1–2 disk page faults |
+| First 128-frame block, recordings not in memory (48 kHz budget 2.67 ms) | 4.7–12.0 ms, 1–2 disk page faults |
 | The same, 1.5 s after the instrument is created | 0.02–0.07 ms, no disk page faults |
-| 32 held voices, mean of one core at 44.1 / 48 / 96 kHz | 2.6% / 2.8% / 5.6% |
-| Worst block, 32 to 1024 frames | 18% (96 kHz, 32 frames) |
+| 32 held voices, mean of one core at 44.1 / 48 / 96 kHz | 2.7% / 2.9% / 5.7% |
+| Worst block, 32 to 1024 frames | 17% (96 kHz, 32 frames) |
 | 16 restrikes of one key | peak varies by at most 0.1 dB |
 | Largest loudness rise per velocity step above 20 | 0.64 dB |
 | Preset loudness spread on one phrase | 3.9 dB (1977 Original quietest, Dreamy Rhodes loudest) |
-| Mono fold-down loss by preset | 0.1–2.0 dB |
+| Mono fold-down loss by preset | 0.1–2.1 dB |
 
-The comparison WAV rendered from the plain merge was byte-identical to the supplied one. With the fixes, section peaks are -6.78, -5.71, -6.35, -6.11, -4.20 and -4.79 dBFS (supplied: -5.38, -5.28, -5.94, -5.01, -5.69, -5.55). Section RMS moves between -1.1 and +1.3 dB. No sample reaches full scale.
+The comparison WAV rendered from the plain merge was byte-identical to the supplied one. With the fixes, section peaks are -6.51, -5.64, -6.12, -5.68, -4.20 and -4.81 dBFS (supplied: -5.38, -5.28, -5.94, -5.01, -5.69, -5.55). Section RMS moves between -0.9 and +1.3 dB. No sample reaches full scale.
 
 ## 3. Verification
 
@@ -54,24 +54,30 @@ Rust 1.97.0, as CI uses, unless noted.
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Rust tests | `python3 scripts/test-local.py` (debug symbols off) | 3441 passed, 0 failed. Three plug-in editor tests passed only on the runner's solo retry. One integration test was added afterwards and is in the row below. |
+| Rust tests, before review | `python3 scripts/test-local.py` (debug symbols off) | 3441 passed, 0 failed. Three plug-in editor tests passed only on the runner's solo retry. |
+| Engine tests, after review fixes | `cargo test --locked -p daw-engine --lib` | 667 passed, 11 ignored |
 | Tines interface tests | `cargo test --locked -p daw-ui -- tines` | 6 passed |
 | Audio callback | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 1 ignored |
-| Scripts and content | unit tests, source layout, licence compliance, notices `--check` | 92 passed; all checks passed |
-| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `caeb076` | Passed. `daw-ui` 209.5 MB, about 157 MB of it recordings. Later commits change tests and docs only. |
+| Scripts and content | unit tests, source layout, licence compliance, both notice generators `--check` | 92 passed; all checks passed |
+| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `f9acba3` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
 | Project | `daw-ui --check-project Tines-73.rusty` | Valid |
-| App UI | Release build, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window |
+| App UI | Release build before the review fixes, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window. The fixes changed no interface code. |
 | Audio output | Null sink only | Not tested: nobody has listened |
+
+After the review fixes, `main` moved by plug-in host changes (`a1bcc4f`). On that merge I ran clippy, the release build and the project check, not the plug-in tests.
+
+An independent read-only review of `2e7ca0c` returned REQUEST_CHANGES with seven findings. All are fixed; one was a regression of mine, where Stop kept voices that returned at the next Play. The recheck's verdict is given with the handoff.
 
 With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretch/tests/golden.rs`, and seven plug-in host tests cannot find their fixture library. Neither file is touched here.
 
 ## 4. Known issues and limitations
 
-- Some of the recorded velocity layers are quieter than the softer layer below them. A harder strike can sound up to 3.1 dB quieter (4.4 dB before the crossfade fix). I left the recordings' balance alone.
+- Some recorded velocity layers are quieter than the softer layer below them. A harder strike can sound up to 2.5 dB quieter (4.4 dB as delivered). I left the recordings' balance alone.
 - Preset loudness differs by up to 3.9 dB. I left the preset values alone.
-- Stealing a voice past 32 leaves a small step (second difference 0.018 against 0.004 for a free voice), under the new note's attack.
+- Stealing a voice past 32 leaves a small step under the new note's attack (second difference up to 0.022, against 0.011 at the 99.9th percentile of the same passage).
 - A key struck immediately after the first Tines 73 is created can still wait for the disk, as can a strike after the system has evicted the pages.
 - Not tried in the running app: drag and drop, racks, user presets, MIDI recording, the typing keyboard, the floating editor, reduced motion, other display scales, installation. Some have automated coverage; none of that is a hands-on check.
+- Outside this change, from the reviewer's reading only and not reproduced: with the Devices window closed, other built-ins' channel-strip keyboard notes may be released every frame.
 
 ## 5. What remains: next priorities
 
@@ -81,10 +87,10 @@ With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretc
 
 ## 6. Git state and deliverables
 
-- Branch `feature/tines-73-integration`. Release code at `caeb07670333aa6425959753695c41969208cf96`; this report's commit follows it.
+- Branch `feature/tines-73-integration`. Release code at `f9acba39a77c`; this report's commit follows it.
 - Committed: yes. Pushed: no. No pull request.
-- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `db14f5ce15c64cc4d67a5025699dfbfc2f138f6db92f77e1ea714d998bf2ca02`; `daw-plugin-host` `51f70e4337002e41b197735dae9766fb8ee852ccdebe15469f6e4bd55aa5366a`; WAV `9dc0de7d8529b87b59684fc2e5fca9b63fc719aa40feebc19b02f0bb160bfce2`.
-- Storage after the work: 58.6 of 70 GB. My first full test run took it to 76 GB; the owner's cleanup timer and tool brought it back.
+- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `88e60bb5d42fd788c0e651043705b77d65c8c937081de1bacd69293da4a8fadf`; `daw-plugin-host` `d1db1b174210108041b76d9d6f1c8131a15dd4f46ed7d33253204d1928bdc2a9`; WAV `40237d049558bd371526cd7b7c19eaab6adc28b46747b9d24dca0fee1b83eb96`.
+- Storage after the work: 49.6 of 70 GB. My first full test run took it to 76 GB; the owner's cleanup timer and tool brought it back.
 - The captures show only the instrument. No private paths or credentials were added.
 
 ## 7. Next-agent handoff
