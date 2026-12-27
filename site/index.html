@@ -17,7 +17,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=drum-rack-3">
+<link rel="stylesheet" href="style.css?v=grooves-1">
 <link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
@@ -172,14 +172,17 @@
       </div>
       <div class="seq-wrap">
         <div class="seq-controls">
-          <button type="button" class="key ember" id="playBtn">▶ play</button>
-          <button type="button" class="key" id="presetBtn">groove</button>
+          <button type="button" class="key ember" id="playBtn" aria-keyshortcuts="Space" title="Space starts or stops playback in the drum rack.">▶ play</button>
+          <button type="button" class="key" id="presetBtn" title="Load a random groove for the selected time signature.">groove</button>
           <button type="button" class="key" id="clearBtn">clear</button>
           <button type="button" class="key" id="undoBtn" disabled>undo</button>
           <button type="button" class="key" id="fxSend" aria-pressed="false">send to fx</button>
         </div>
         <div class="seq-guide">
-          <span id="stepCount">16 steps</span>
+          <div class="seq-status">
+            <span id="stepCount">16 steps</span>
+            <span id="grooveName" role="status"></span>
+          </div>
           <div class="seq-scroll-keys">
             <button type="button" class="key small" id="seqLanes" aria-controls="seq" aria-pressed="false">all voices</button>
             <label class="seq-resolution" for="seqResolution">grid
@@ -199,6 +202,7 @@
     </div>
   </div>
   <p class="device-foot">Play pads with numpad <kbd>1</kbd>–<kbd>9</kbd> or <kbd>Q W E</kbd> <kbd>A S D</kbd> <kbd>Z X C</kbd>. All 16 pads work with a click, tap or keyboard focus.<br>
+      <kbd>Space</kbd> starts or stops the sequencer in the rack. <kbd>Enter</kbd> edits a focused step.<br>
       Recorded kits (CC0) · <a href="https://shop.karoryfer.com/pages/free-big-rusty-drums">Big Rusty Drums by Karoryfer Samples</a> · <a href="https://versilian-studios.com/virtuosity-drums/">Virtuosity Drums by Versilian Studios and Karoryfer Samples, played by Austin McMahon</a>.</p>
 </section>
 
@@ -373,7 +377,8 @@
 </footer>
 
 <script src="drum-levels.js?v=drum-rack-2"></script>
-<script src="drums.js?v=drum-rack-2"></script>
+<script src="drum-grooves.js?v=grooves-1"></script>
+<script src="drums.js?v=grooves-1"></script>
 <script src="fx.js?v=faces-1"></script>
 <script src="site.js?v=faces-1"></script>
 </body>

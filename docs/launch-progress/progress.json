@@ -1,6 +1,6 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "26 DEC 2026 15:58  /  LISBON",
+  "asof": "27 DEC 2026 00:47  /  LISBON",
   "note": "Q07: core piano editing and exact pitch-wheel controls merged; desktop delivery, trimmed-note semantics, saved clip and owner acceptance open. Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: exact current sweep and repaired-patch boundaries verified; physical listening open. Q18: measured factory gain and cold-start fix verified; 287/290 offline pass, three random-layer cases, runtime limits and listening open. Q12: owner approved 75% after installed search, reopen and X verification; full owner desktop acceptance remains open. Q03: tested buffer refusal rollback merged; real backend reopen, physical calibration and owner acceptance open. Q13: STEP/piano history and overdub guard repairs merged; native gestures/playback and owner acceptance open. Q14: tempo bounds, dual-view restore and STEP pad bounds tested; full control matrix and installed desktop acceptance open. Q15: 96 kHz virtual-route 512-frame preference and exact release controls verified; physical AIR and high-load deadline open. Q19: remaining-case matrix and compact arrow repair merged; integrated desktop/owner gates open.",
   "groups": [
     [
@@ -285,8 +285,19 @@
           "id": "11",
           "desc": "Verify plug-in lifecycle under load",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              42,
+              75
+            ]
+          ],
+          "unscored": false,
+          "evidence": "27 Dec: #399 and #401 merged (main at a1bcc4f); hosted checks and independent review passed; installed build a1bcc4f5a480 opened on a private display with a disposable profile. Fixture and local-plug-in tests cover 20 editor cycles, crash and reopen, touch-to-arm, largest state and playback under load. Open: owner listening on real hardware under load, CLAP editor on the normal desktop, and a vendor VST3 editor (none loaded).",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/399",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/401",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-26-queue-11-plugin-lifecycle-report.md"
+          ]
         },
         {
           "id": "12",
@@ -1800,6 +1811,11 @@
       "26 DEC 15:58 · DESKTOP HARDENING",
       "#c5a5cc",
       "2026-12-26T15:58:45+00:00"
+    ],
+    [
+      "27 DEC 00:47 · Q11 PLUG-IN LOAD",
+      "#8fbfb0",
+      "2026-12-27T00:47:03+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1842,14 +1858,13 @@
     "#64c7b9",
     "#72b7ce",
     "#a4c4a0",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17"
+    "#b7a7dd",
+    "#9dbbd1",
+    "#c5a5cc",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    39,
-    40,
-    41
+    42
   ],
-  "rendered_at": "2026-12-26T16:00:42.935839+00:00"
+  "rendered_at": "2026-12-27T00:50:19.442801+00:00"
 }

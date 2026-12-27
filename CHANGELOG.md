@@ -6,6 +6,11 @@
 - Choosing a built-in instrument for a track now switches off a plug-in instrument on that track, so you hear the one you chose.
 - Held keys on the on-screen keyboards in the Channel sound for as long as you hold them. Before, PNO-1, EPN-1, SYN-1, FM-1, LNF-1 and SoundFont keys cut off at once unless the Devices window was open.
 
+## 26 December 2026 · More grooves in the website drum rack
+
+- Groove shuffles at least 16 patterns for each time signature. The rack shows the pattern name, and 6/8 includes a slow blues backbeat.
+- Space starts and stops the rack while you're working in it. Enter edits a focused step.
+
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
 - LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. VST3 effects were already protected from this. So were CLAP effects, except on the backup connection Rusty uses when it can't set up shared memory; that one is protected now too.
