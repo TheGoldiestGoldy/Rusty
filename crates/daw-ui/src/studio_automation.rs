@@ -1513,6 +1513,7 @@ impl Studio {
         // Release the instrument at the song/print boundary, preserving the
         // envelopes and echo in the tail. Playback has no such boundary.
         if let Some(end) = end {
+            let mut release_nodes = HashSet::new();
             for track in &self.project.tracks {
                 if track.kind != TrackKind::Midi || track.frozen.is_some() {
                     continue;
@@ -1525,9 +1526,28 @@ impl Studio {
                     rack.visit_native_instruments(&mut |i| ladder |= i.bank == daw_core::LDR3_BANK);
                 }
                 if ladder && let Ok(node) = Self::track_midi_node(track.id) {
+                    release_nodes.insert(node);
                     commands.push((end, EngineCommand::AllNotesOff { node }));
                 }
             }
+            // The print range excludes its end. Same-frame note starts sort
+            // after AllNotesOff and would restart the held chord in the tail.
+            commands.retain(|(frame, command)| {
+                if *frame < end {
+                    return true;
+                }
+                match command {
+                    EngineCommand::NoteOn { node, .. }
+                    | EngineCommand::MidiFxNoteOn { node, .. }
+                    | EngineCommand::MidiFxMemberNoteOn { node, .. }
+                    | EngineCommand::LiveMidi {
+                        node,
+                        message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(..),
+                        ..
+                    } => !release_nodes.contains(node),
+                    _ => true,
+                }
+            });
         }
         ArrangementSchedule::new(commands, curves).with_setup(self.pitch_bend_range_setup())
     }

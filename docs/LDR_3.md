@@ -4,7 +4,7 @@ In the instrument library, search for **walnut bass** and drag the patch onto a 
 
 ## Play it
 
-Try holding a low note and turning **cutoff**. The green ladder moves right as the sound gets brighter. **Resonance** raises the orange climber on the peak. **Contour** sets the direction and depth of the filter envelope. **Tracking** changes the strength of the sweep with pitch, so it needs an envelope or filter modulation to be audible.
+Try holding a low note and turning **cutoff**. The green ladder moves right as the sound gets brighter. **Resonance** raises the green peak and the orange climber on top. The small amber steps show tracking. **Contour** sets the direction and depth of the filter envelope. **Tracking** changes the strength of the sweep with pitch, so it needs an envelope or filter modulation to be audible.
 
 The curve illustrates the controls. While playing, the ladder follows the newest sounding voice in the last rendering instance. The eight lights count its voices, including releases. The display is not a spectrum analyser or a sum of every clip.
 

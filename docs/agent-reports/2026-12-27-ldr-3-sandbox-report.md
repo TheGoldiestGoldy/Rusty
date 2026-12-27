@@ -2,6 +2,8 @@
 
 **Integration update** After the sandbox checks below, I integrated main at `dee9c93a` with the zbus 6.9.0 fix from #411. I kept both changelog entries and regenerated the third-party notices. Cargo-deny 0.22.2 passed advisories, bans, licences and sources on the combined tree. This resolves the dependency blocker recorded below. See the pull request for the final hosted checks. Installation and owner listening remain separate.
 
+**PR #413 review** GitHub passed all three workflows on `c4d689a9`, including the full suite, allocation and warp gates. Follow-up tests reproduced same-pitch release, CC120, LFO timing, repeated noise, missing octave labels and three export issues on that revision. The follow-up changes preserve the original playback and bounce checks, add a note at the exclusive print boundary and check separate stems, group routing and inverted macros. The diagnostic measurements below predate the change to the noise seed. See [the pull request](https://github.com/TheGoldiestGoldy/Rusty/pull/413) for checks on the final revision.
+
 **Status at the time of sandbox testing** Local implementation, pending integration and owner acceptance.
 
 **Workspace** Isolated worktree `/workspace/LDR-3` on `codex/ldr-3-sandbox`.
@@ -41,7 +43,7 @@ Debug Rusty in Xvfb with a private PulseAudio null sink and a generated project.
 | Repo | `python3 -m unittest discover -s scripts/tests`, source layout, base limits, licence compliance and generated notices | 92 Python tests passed. Layout, limits, licences and notices passed. |
 | Workflow | CI-pinned actionlint and `ruby scripts/check-action-pins.rb` | Both passed. Hosted jobs not tested. |
 | Build and app | `cargo build -p daw-ui --locked` under Rust 1.97.0 | Built and ran the debug UI. Rebuilt source 0e2d97c3 and verified held C4 and the corrected triangle in the app. Release UI build and installation not tested. |
-| Audio | Record 48 kHz null sink while holding C4 | Nonzero stereo signal with peak 0.3631. Debug logs reported callback gaps during concurrent builds. Real output, monitoring latency and listening not tested. |
+| Audio | Record 48 kHz null sink while holding C4 | Nonzero output with aggregate peak 0.3631. Debug logs reported callback gaps during concurrent builds. Real output, monitoring latency and listening not tested. |
 
 The sandbox supplied missing LV2 and Lilv development files privately. The test runner used an outer bubblewrap namespace to provide empty sound and runtime mount points. No host sound settings changed. The debug app used `RUST_MIN_STACK=16777216` after a default-stack boot attempt overflowed on the audio startup thread.
 

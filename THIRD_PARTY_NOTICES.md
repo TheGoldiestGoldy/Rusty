@@ -41,7 +41,7 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 ## LDR-3 ladder synthesizer (MIT)
 
-Adapted from [rusted-moog](https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493) by gpasquero, copyright 2026. See the [complete MIT notice](crates/daw-engine/src/native/LICENSE-rusted-moog.txt). Rusty adapts the DSP for host sample rates, single-frame processing, bounded note storage and native automation. The 37 normalized factory patches retain their upstream order. Walnut bass is an additional variation. The panel is original to Rusty.
+Adapted from [rusted-moog](https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493) by gpasquero, copyright 2026. See the [complete MIT notice](THIRD_PARTY_LICENSES.txt). Rusty adapts the DSP for host sample rates, single-frame processing, bounded note storage and native automation. The 37 normalized factory patches retain their upstream order. Walnut bass is an additional variation. The panel is original to Rusty.
 
 ## Built-in instruments: mda plug-ins (MIT)
 

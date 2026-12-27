@@ -144,6 +144,10 @@ fn ladder_export_follows_automated_release_and_echo() {
     studio.assign_native_device(BuiltinKind::Ladder, 0);
     let id = studio.selected_track.unwrap();
     let uid = studio.instrument_key(id).unwrap().1;
+    studio
+        .project
+        .tracks
+        .push(Track::new(999, "unrelated", TrackKind::Audio));
     let manual = studio.compiled_plugin_export_graph().unwrap().tail_frames;
     for (param, value) in [(27, 0.75), (44, 0.5), (45, 0.75)] {
         let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam {
@@ -155,6 +159,25 @@ fn ladder_export_follows_automated_release_and_echo() {
     }
     let automated = studio.compiled_plugin_export_graph().unwrap().tail_frames;
     assert!(automated > 48_000 * 50, "{manual} to {automated}");
+    assert_eq!(
+        studio
+            .compiled_plugin_export_channel(Some(999))
+            .unwrap()
+            .tail_frames,
+        manual
+    );
+    studio
+        .project
+        .tracks
+        .push(Track::new(998, "group", TrackKind::Group));
+    studio.project.track_mut(id).unwrap().group_id = Some(998);
+    assert_eq!(
+        studio
+            .compiled_plugin_export_channel(Some(998))
+            .unwrap()
+            .tail_frames,
+        automated
+    );
 }
 
 #[test]
@@ -182,7 +205,7 @@ fn ladder_hold_plays_through_note_off_and_releases_at_the_export_boundary() {
     v[40] = 1.;
     v[41] = 1.; // hold
     studio.set_native_values(id, &v, None);
-    assert!(studio.create_midi_clip_span(id, 0, daw_core::PPQ * 2));
+    assert!(studio.create_midi_clip_span(id, 0, daw_core::PPQ * 4));
     let clip = &mut studio.project.track_mut(id).unwrap().clips[0];
     let ClipKind::Midi(midi) = &mut clip.kind else {
         unreachable!()
@@ -196,8 +219,20 @@ fn ladder_hold_plays_through_note_off_and_releases_at_the_export_boundary() {
         velocity: 100,
         muted: false,
     }];
+    // A second note sits exactly on the exclusive end of the print.
+    let mut boundary = midi.notes[0].clone();
+    boundary.start = daw_core::MusicalTime::from_ticks(daw_core::PPQ * 2);
+    boundary.pitch = 67;
     let end = 48_000;
-    for offline in [false, true] {
+    assert_eq!(studio.tick_to_frame(boundary.start.ticks()), end);
+    for (offline, add_boundary) in [(false, false), (true, false), (true, true)] {
+        if add_boundary {
+            let ClipKind::Midi(midi) = &mut studio.project.track_mut(id).unwrap().clips[0].kind
+            else {
+                unreachable!()
+            };
+            midi.notes.push(boundary.clone());
+        }
         let mut compiled = studio.compiled_plugin_export_graph().unwrap();
         let schedule = if offline {
             studio.export_schedule_ending_at(end)
@@ -229,4 +264,70 @@ fn ladder_hold_plays_through_note_off_and_releases_at_the_export_boundary() {
             assert!(tail > 0.01, "playback lost the latch at {tail}");
         }
     }
+}
+
+#[test]
+fn ladder_keyboard_labels_each_visible_octave() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48000);
+    studio.assign_native_device(BuiltinKind::Ladder, 37);
+    studio.keyboard_octave = 3;
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| studio.draw_native_device(ui));
+    });
+    for label in ["C6", "C7", "C8"] {
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn ladder_export_respects_inverted_macro_values() {
+    use daw_core::device_rack::MacroMapping;
+    let mut studio = Studio::with_sample_rate(48000);
+    let mut track = Track::new(1, "keys", TrackKind::Midi);
+    let mut rack = DeviceRack {
+        uid: 2,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![daw_core::device_rack::RackChain::new(3)],
+        macros: Default::default(),
+    };
+    let mut patch = BuiltinInstrument::native(
+        daw_core::LDR3_BANK,
+        "Init",
+        BuiltinKind::Ladder.default_values(),
+    );
+    patch.uid = 4;
+    rack.chains[0].instrument = Some(RackInstrument::Native(Box::new(patch)));
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument_rack: Some(2),
+        ..Default::default()
+    });
+    track.racks.push(rack);
+    studio.project.tracks = vec![track];
+    let manual = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    let control = &mut studio.project.tracks[0].racks[0].macros[0];
+    control.value = 1.;
+    control.mappings.push(MacroMapping {
+        target: MacroTarget::Native { uid: 4, param: 27 },
+        min: 1.,
+        max: 0.,
+    });
+    assert_eq!(
+        studio.compiled_plugin_export_graph().unwrap().tail_frames,
+        manual
+    );
+    let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam {
+        device_uid: 2,
+        param: 0,
+    });
+    lane.set_point(daw_core::MusicalTime::ZERO, 0.);
+    studio.project.tracks[0].automation.push(lane);
+    assert!(studio.compiled_plugin_export_graph().unwrap().tail_frames > manual);
 }

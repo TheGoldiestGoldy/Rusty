@@ -210,6 +210,7 @@ pub(super) struct Ladder {
     age: u64,
     meter_clock: u8,
     keys: u128,
+    presses: [u32; 128],
     pedal: bool,
     latched: u128,
     velocity: u8,
@@ -238,6 +239,7 @@ impl Ladder {
             age: 0,
             meter_clock: 0,
             keys: 0,
+            presses: [0; 128],
             pedal: false,
             latched: 0,
             velocity: 100,
@@ -325,6 +327,22 @@ impl Ladder {
         }
         self.arp.phase += self.patch.step;
     }
+    // MIDI All Sound Off stops the voices and their effects, keeping CC state.
+    fn silence(&mut self) {
+        let pedal = self.pedal;
+        self.all_notes_off();
+        self.pedal = pedal;
+        self.voices = Default::default();
+        self.age = 0;
+        self.meter_clock = 0;
+        self.feed
+            .store
+            .ladder_meter
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.phase = 0.;
+        self.chorus.reset();
+        self.delay.reset();
+    }
     fn pedal_up(&mut self) {
         self.pedal = false;
         self.latched = 0;
@@ -408,6 +426,8 @@ impl Instrument for Ladder {
             return self.note_off(note);
         }
         let bit = 1_u128 << note;
+        let count = &mut self.presses[usize::from(note)];
+        *count = count.saturating_add(1);
         self.velocity = vel.min(127);
         if self.patch.order == 0 {
             self.trigger(note, self.velocity)
@@ -429,6 +449,11 @@ impl Instrument for Ladder {
         }
         let bit = 1_u128 << note;
         if self.keys & bit == 0 {
+            return;
+        }
+        let count = &mut self.presses[usize::from(note)];
+        *count -= 1;
+        if *count > 0 {
             return;
         }
         self.keys &= !bit;
@@ -458,7 +483,7 @@ impl Instrument for Ladder {
             101 => self.rpn.0 = value,
             64 if value >= 64 => self.pedal = true,
             64 => self.pedal_up(),
-            120 => self.reset(),
+            120 => self.silence(),
             121 => {
                 self.pedal_up();
                 self.pitch_bend(8192);
@@ -477,6 +502,7 @@ impl Instrument for Ladder {
     }
     fn all_notes_off(&mut self) {
         self.keys = 0;
+        self.presses.fill(0);
         self.latched = 0;
         self.pedal = false;
         self.last = None;
@@ -486,22 +512,57 @@ impl Instrument for Ladder {
         }
     }
     fn reset(&mut self) {
-        self.all_notes_off();
-        self.voices = Default::default();
-        self.age = 0;
-        self.meter_clock = 0;
-        self.feed
-            .store
-            .ladder_meter
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.phase = 0.;
+        self.silence();
+        self.pedal = false;
         self.wheel = 0.;
         self.pitch_bend(8192);
         self.rpn = (127, 127);
-        self.chorus.reset();
-        self.delay.reset();
     }
     fn reset_performance(&mut self) {
         self.reset()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn synth() -> Ladder {
+        Ladder::new(
+            48000.,
+            super::super::NativeParamStore::new(spec::PRESETS[0].values),
+        )
+    }
+
+    #[test]
+    fn ladder_overlaps_release_only_after_last_note_off() {
+        for arp in [false, true] {
+            let mut s = synth();
+            s.patch.order = usize::from(arp);
+            s.note_on(60, 110);
+            s.note_on(60, 120);
+            s.note_off(60);
+            assert!(s.voices.iter().any(Voice::gated) || s.arp.chord != 0);
+            s.note_off(60);
+            assert!(!s.voices.iter().any(Voice::gated) && s.arp.chord == 0);
+            s.note_on(60, 110);
+            s.all_notes_off();
+            s.note_on(60, 110);
+            s.note_off(60);
+            assert_eq!(s.keys, 0);
+        }
+    }
+
+    #[test]
+    fn ladder_all_sound_off_preserves_controllers() {
+        let mut s = synth();
+        s.pitch_bend(15000);
+        s.control_change(1, 127);
+        s.control_change(64, 127);
+        s.note_on(60, 100);
+        s.control_change(120, 0);
+        assert_eq!(s.sample(), 0.);
+        assert!(s.pedal && s.wheel == 1. && s.wheel_position == 15000);
+        s.reset();
+        assert!(!s.pedal && s.wheel == 0. && s.wheel_position == 8192);
     }
 }

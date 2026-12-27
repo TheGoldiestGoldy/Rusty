@@ -156,7 +156,10 @@ impl Voice {
             target: freq,
             freq: from.unwrap_or(freq),
             lfo: phase,
-            seed: 0x1234_5678,
+            // Decorrelate unison retriggers but reproduce every offline render.
+            seed: ((age as u32).wrapping_mul(0x9e37_79b9)
+                ^ u32::from(note).wrapping_mul(0x85eb_ca6b))
+            .max(1),
             ..Self::default()
         };
         self.amp.stage = Stage::Attack;
@@ -205,11 +208,11 @@ impl Voice {
                 }
                 _ => 4. * (self.lfo - 0.5).abs() - 1.,
             };
-            self.lfo = (self.lfo + p.inc).fract();
             wave * depth
         } else {
             0.
         };
+        self.lfo = (self.lfo + p.inc).fract();
         self.freq += (self.target - self.freq) * p.glide_coeff;
         let pitch = if p.dest == 1 { lfo.exp2() } else { 1. };
         let step = self.freq * p.inv_rate * bend * pitch;
@@ -269,5 +272,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ladder_lfo_keeps_time_at_zero_depth() {
+        let mut values = [0.; super::super::MAX_NATIVE_PARAMS];
+        values[33] = 0.5;
+        let patch = Patch::new(48000., &values);
+        let mut v = Voice::default();
+        v.start(60, 100, 1, None, true);
+        v.sample(&patch, Tables::get(), 1., 0.);
+        v.start(62, 100, 2, None, false);
+        assert_eq!(v.lfo, patch.inc);
+    }
+
+    #[test]
+    fn ladder_noise_varies_by_trigger_and_is_repeatable() {
+        let noise = |note, age| {
+            let mut v = Voice::default();
+            v.start(note, 100, age, None, false);
+            v.noise(false)
+        };
+        assert_ne!(noise(60, 1), noise(60, 2));
+        assert_ne!(noise(60, 1), noise(61, 1));
+        assert_eq!(noise(60, 1), noise(60, 1));
     }
 }

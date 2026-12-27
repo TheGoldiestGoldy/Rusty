@@ -407,11 +407,11 @@ impl Studio {
                     EG_BONE
                 },
             );
-            if n == 60 {
+            if n.is_multiple_of(12) {
                 text(
                     p,
                     r.center_bottom() - Vec2::new(0., 7.),
-                    "C4",
+                    &format!("C{}", i16::from(n / 12) - 1),
                     eg_mono(9.),
                     EG_GRAPHITE,
                 );
