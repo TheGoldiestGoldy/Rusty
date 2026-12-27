@@ -1,6 +1,8 @@
 # Rusty agent report · 27 December 2026 · LDR-3
 
-**Status** Sandbox implementation, pending integration and owner acceptance.
+**Integration update** After the sandbox checks below, I integrated main at `dee9c93a` with the zbus 6.9.0 fix from #411. I kept both changelog entries and regenerated the third-party notices. Cargo-deny 0.22.2 passed advisories, bans, licences and sources on the combined tree. This resolves the dependency blocker recorded below. See the pull request for the final hosted checks. Installation and owner listening remain separate.
+
+**Status at the time of sandbox testing** Local implementation, pending integration and owner acceptance.
 
 **Workspace** Isolated worktree `/workspace/LDR-3` on `codex/ldr-3-sandbox`.
 
@@ -49,7 +51,7 @@ The port intentionally differs from upstream in filter feedback, timing, arpeggi
 
 ## 5. What remains
 
-1. **P0.** Integrate a reviewed base fix for zbus (patched from 6.9.0, outside the existing 5.x range) and rerun the dependency gate. Repeat the full suite in one environment with LV2 headers and lv2.pc discoverable. Repeat the release warp command on a quiet runner and require all three workloads to pass. Check live callback stability at target buffer sizes.
+1. **P0.** Repeat the full suite in one environment with LV2 headers and lv2.pc discoverable. Repeat the release warp command on a quiet runner and require all three workloads to pass. Check live callback stability at target buffer sizes.
 2. **P1.** Compare Glass Bell, Metal FM, walnut bass and high pitches with level matching. Check sustain, rapid retriggers, arpeggiator Hold at the song end, long automated delay tails, freeze/print, nested racks, focus loss and old projects. Require owner acceptance of sound and layout.
 3. **P2.** Check collapsed and narrow layouts, scaling and offscreen cost. Capture any remaining differences with the preferred theme and hardware.
 
