@@ -292,7 +292,7 @@
             ]
           ],
           "unscored": false,
-          "evidence": "27 Dec: #399 and #401 merged at a1bcc4f; hosted checks and independent review passed; installed build a1bcc4f5a480 opened on a private display with a disposable profile. Fixture and local-plug-in tests cover 20 editor cycles, crash and reopen, touch-to-arm, largest state and playback under load. Open: owner listening on real hardware under load, CLAP editor on the normal desktop, and a vendor VST3 editor (none loaded).",
+          "evidence": "27 Dec: #399 and #401 merged (main at a1bcc4f); hosted checks and independent review passed; installed build a1bcc4f5a480 opened on a private display with a disposable profile. Fixture and local-plug-in tests cover 20 editor cycles, crash and reopen, touch-to-arm, largest state and playback under load. Open: owner listening on real hardware under load, CLAP editor on the normal desktop, and a vendor VST3 editor (none loaded).",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/399",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/401",
@@ -1866,5 +1866,5 @@
   "ember_session_indexes": [
     42
   ],
-  "rendered_at": "2026-12-27T00:47:03.843600+00:00"
+  "rendered_at": "2026-12-27T00:50:19.442801+00:00"
 }
