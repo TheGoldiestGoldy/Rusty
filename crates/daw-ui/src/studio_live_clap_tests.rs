@@ -296,10 +296,16 @@ fn worker_handshake_rejects_legacy_and_mismatched_versions_before_writing() {
 }
 
 /// Compile the in-tree LV2 fixture bundle with the system compiler. `None`
-/// (with a printed reason) when the tools or the worker binary are absent.
+/// when the tools or the worker binary are absent, unless
+/// `RUSTY_REQUIRE_LV2_TEST` says they must be there, as CI does.
 pub(in crate::studio) fn lv2_fixture() -> Option<(PathBuf, PathBuf)> {
     static FIXTURE: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
-    FIXTURE.get_or_init(build_lv2_fixture).clone()
+    let built = FIXTURE.get_or_init(build_lv2_fixture).clone();
+    assert!(
+        built.is_some() || std::env::var_os("RUSTY_REQUIRE_LV2_TEST").is_none(),
+        "the required LV2 fixture could not be built"
+    );
+    built
 }
 
 fn build_lv2_fixture() -> Option<(PathBuf, PathBuf)> {

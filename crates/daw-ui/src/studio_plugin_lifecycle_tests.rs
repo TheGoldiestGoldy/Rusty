@@ -519,6 +519,19 @@ fn is_real_time(tid: i32) -> bool {
     )
 }
 
+/// The thread of worker `pid` that processes a CLAP's audio.
+fn clap_audio_thread_of(pid: u32) -> i32 {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+        .find(|task| {
+            fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.starts_with("rusty-clap-audi"))
+        })
+        .and_then(|task| task.file_name().to_str()?.parse().ok())
+        .expect("the worker's audio thread")
+}
+
 /// The bridge thread: the one of this process that started worker `pid`.
 fn bridge_of(pid: u32) -> i32 {
     fs::read_dir("/proc/self/task")
@@ -554,11 +567,14 @@ fn live_plugin_threads_have_real_time_priority_and_exports_do_not() {
         let pid = runtime.pid.load(Ordering::Relaxed);
         let what = format!("{:?} offline={offline} pipe={force_pipe}", insert.bundle);
         assert_eq!(is_real_time(bridge_of(pid)), !offline, "bridge of {what}");
-        // CLAP and VST3 workers have a separate audio thread and see to it
-        // themselves. An LV2 worker plays on its main thread.
-        if insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
-            assert_eq!(is_real_time(pid as i32), !offline, "worker of {what}");
-        }
+        // A CLAP worker has a separate audio thread and sees to it itself. An
+        // LV2 worker plays on its main thread.
+        let audio = if insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
+            pid as i32
+        } else {
+            clap_audio_thread_of(pid)
+        };
+        assert_eq!(is_real_time(audio), !offline, "worker of {what}");
         drop(effect);
         runtime.bridge.join().unwrap();
     };

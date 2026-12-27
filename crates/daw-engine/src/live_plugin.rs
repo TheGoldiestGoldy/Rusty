@@ -16,6 +16,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// Set on a worker that serves playback. Its audio thread then asks for
+/// real-time priority. An export's worker does not get it: pipes carry both.
+pub const LIVE_WORKER_ENV: &str = "RUSTY_LIVE_WORKER";
+
 pub const LIVE_BLOCK: usize = 128;
 /// Maximum number of timestamped note messages per 128-frame callback block.
 /// The wire count is a little-endian `u16`. This bounds one full-zone chase:
