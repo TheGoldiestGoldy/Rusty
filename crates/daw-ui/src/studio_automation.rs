@@ -991,6 +991,22 @@ fn automation_instrument_picker(
                 }
             });
         }
+    } else if instrument.bank == daw_core::LDR3_BANK {
+        use daw_core::native_params::ladder::{PAGES, SPECS};
+        for page in PAGES {
+            ui.menu_button(page.label, |ui| {
+                eg_menu_body(ui);
+                for &index in page.params {
+                    let spec = &SPECS[index];
+                    if ui.button(spec.name).help(spec.name, spec.help).clicked() {
+                        selected = Some(index as u16);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .help("LDR-3", "Choose a control on this page to automate.");
+        }
     } else {
         for info in (0..=u16::MAX)
             .map_while(|param| daw_core::params::instrument_param_info(instrument, param))
@@ -1153,6 +1169,89 @@ pub(super) fn automation_track_picker(
         }
     });
     selected
+}
+
+// The sequencer remembers one held gate per node, channel and pitch. Keep
+// overlapping clip notes in that form, including during seek and loop chase.
+// Live MIDI remains free to send several NoteOns before the matching NoteOffs.
+fn ladder_arrangement_notes(
+    commands: Vec<(u64, EngineCommand)>,
+    owners: &HashSet<u32>,
+    end: Option<u64>,
+) -> Vec<(u64, EngineCommand)> {
+    use daw_engine::live_plugin::LiveMidiMessage::{NoteOff, NoteOn};
+    if owners.is_empty() {
+        return commands;
+    }
+    let mut notes = Vec::with_capacity(commands.len());
+    let mut held = HashMap::<_, (usize, usize)>::new();
+    for (frame, command) in commands {
+        let (node, channel, pitch, on) = match command {
+            EngineCommand::NoteOn { node, note, .. }
+            | EngineCommand::MidiFxNoteOn { node, note, .. } => (node, 0, note, true),
+            EngineCommand::NoteOff { node, note } => (node, 0, note, false),
+            EngineCommand::MidiFxMemberNoteOn {
+                node,
+                channel,
+                note,
+                ..
+            }
+            | EngineCommand::LiveMidi {
+                node,
+                channel,
+                message: NoteOn(note, _),
+            } => (node, channel, note, true),
+            EngineCommand::LiveMidi {
+                node,
+                channel,
+                message: NoteOff(note),
+            } => (node, channel, note, false),
+            _ => {
+                notes.push((frame, command));
+                continue;
+            }
+        };
+        if !owners.contains(&node) {
+            notes.push((frame, command));
+            continue;
+        }
+        // The end of the print is exclusive. A new onset there could reset
+        // Hold after the boundary release, which sorts ahead of note starts.
+        if on && end.is_some_and(|end| frame >= end) {
+            continue;
+        }
+        let key = (node, channel, pitch);
+        if !on {
+            if let Some((count, _)) = held.get_mut(&key) {
+                *count -= 1;
+                if *count > 0 {
+                    continue;
+                }
+                held.remove(&key);
+            }
+        } else {
+            let (count, previous) = held.entry(key).or_insert((0, 0));
+            *count += 1;
+            if *count > 1 {
+                if notes[*previous].0 == frame {
+                    notes[*previous].1 = command;
+                    continue;
+                }
+                // Retrigger while keeping exactly one outstanding gate.
+                notes.push((
+                    frame,
+                    EngineCommand::LiveMidi {
+                        node,
+                        channel,
+                        message: NoteOff(pitch),
+                    },
+                ));
+            }
+            *previous = notes.len();
+        }
+        notes.push((frame, command));
+    }
+    notes
 }
 
 impl Studio {
@@ -1471,6 +1570,14 @@ impl Studio {
         &self,
         routes: &[LiveRoute],
     ) -> ArrangementSchedule {
+        self.schedule_with_end(routes, None)
+    }
+
+    pub(super) fn export_schedule_ending_at(&self, end: u64) -> ArrangementSchedule {
+        self.schedule_with_end(&self.offline_routes, Some(end))
+    }
+
+    fn schedule_with_end(&self, routes: &[LiveRoute], end: Option<u64>) -> ArrangementSchedule {
         if self.view == View::Session {
             return ArrangementSchedule::default();
         }
@@ -1483,8 +1590,41 @@ impl Studio {
                 AutomationParam::Send { to: route.to },
             ))
         }));
-        let mut commands = self.compiled_midi_events();
+        let commands = self.compiled_midi_events();
+        let mut ladder_owners = HashSet::new();
+        let mut releases = Vec::new();
+        for track in &self.project.tracks {
+            if track.kind != TrackKind::Midi || track.frozen.is_some() {
+                continue;
+            }
+            let Ok(owner) = Self::track_midi_node(track.id) else {
+                continue;
+            };
+            let mut ladder_target = |node| {
+                ladder_owners.insert(owner);
+                if let Some(end) = end {
+                    releases.push((end, EngineCommand::AllNotesOff { node }));
+                }
+            };
+            if track
+                .instrument
+                .as_ref()
+                .is_some_and(|i| i.bank == daw_core::LDR3_BANK)
+            {
+                ladder_target(owner);
+            }
+            for rack in &track.racks {
+                rack.visit_native_instruments(&mut |i| {
+                    if i.bank == daw_core::LDR3_BANK {
+                        // Only the ladder branch needs its held chord cleared.
+                        ladder_target(GraphBuilder::rack_insert_node(owner, i.uid));
+                    }
+                });
+            }
+        }
+        let mut commands = ladder_arrangement_notes(commands, &ladder_owners, end);
         commands.extend(self.performance_mixer_commands(routes));
+        commands.extend(releases);
         ArrangementSchedule::new(commands, curves).with_setup(self.pitch_bend_range_setup())
     }
 

@@ -686,6 +686,7 @@ fn native_instrument_lanes_chase_and_ramp_without_allocations() {
         builder.add_node(source).route(node, 100, 1.0);
         let count = match spec.bank.as_str() {
             daw_core::TINES73_BANK => 16,
+            daw_core::LDR3_BANK => 46,
             daw_core::JUNE6_BANK => daw_core::native_params::june::COUNT as u16,
             daw_core::DRUM_RACK_BANK => 12,
             daw_core::MULTISAMPLER_BANK => 4,
@@ -713,7 +714,7 @@ fn native_instrument_lanes_chase_and_ramp_without_allocations() {
         ));
         events.push((600, EngineCommand::NoteOff { node, note: 60 }));
     }
-    assert_eq!(curves.len(), 80 + daw_core::native_params::june::COUNT);
+    assert_eq!(curves.len(), 126 + daw_core::native_params::june::COUNT);
     let mut graph = builder.build().unwrap();
     graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
         events, curves,
@@ -2543,39 +2544,8 @@ fn compressor_loop_wrap_and_automation_ramps_are_allocation_free() {
     assert!(engine.project_frame() >= 1_000 && engine.project_frame() < 3_000);
 }
 
-#[test]
-fn native_devices_render_play_and_take_parameter_updates_without_allocating() {
-    use daw_engine::{NativeKind, NativeParamStore, build_native_instrument};
-    for kind in NativeKind::ALL {
-        let values = kind.default_values();
-        let store = NativeParamStore::new(&values);
-        // Construction decodes sample tables and may allocate; render may not.
-        let mut device = build_native_instrument(kind, 48_000, store.clone());
-        let mut changed = values.clone();
-        changed[0] = 1.0 - changed[0];
-        let mut left = [0.0_f32; 1];
-        let mut right = [0.0_f32; 1];
-        let mut peak = 0.0_f32;
-        assert_no_alloc(|| {
-            device.note_on(60, 110);
-            device.note_on(67, 90);
-            device.control_change(64, 127);
-            device.pitch_bend(10_000);
-            for frame in 0..9_600 {
-                if frame == 4_000 {
-                    store.set_values(&changed);
-                    device.note_off(60);
-                    device.program_change(1);
-                    device.control_change(64, 0);
-                }
-                device.render(&mut left, &mut right);
-                peak = peak.max(left[0].abs()).max(right[0].abs());
-            }
-            device.all_notes_off();
-        });
-        assert!(peak > 0.0001, "{kind:?} stayed silent");
-    }
-}
+#[path = "rt_no_alloc/native.rs"]
+mod native;
 
 #[test]
 fn sidechain_keyed_compressor_renders_and_meters_without_allocations() {

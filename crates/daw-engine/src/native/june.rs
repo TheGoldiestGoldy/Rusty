@@ -390,6 +390,11 @@ fn sanitize(feed: &mut ParamFeed) {
     }
 }
 
+// The shared parameter mailbox also serves instruments with larger banks.
+fn june_values(feed: &ParamFeed) -> &[f32; COUNT] {
+    feed.values.first_chunk().expect("JUNE-6 fits its mailbox")
+}
+
 const SEED: u32 = 0x6a75_6e65;
 impl June {
     pub(super) fn new(sr: f32, store: NativeParamHandle) -> Self {
@@ -398,8 +403,8 @@ impl June {
         let sr = sr.clamp(8000.0, 384000.0);
         Self {
             voices: std::array::from_fn(Voice::initial),
-            controls: Controls::new(sr, feed.values),
-            out: Output::new(sr, &feed.values),
+            controls: Controls::new(sr, *june_values(&feed)),
+            out: Output::new(sr, june_values(&feed)),
             feed,
             tick: 0,
             rng: SEED,
@@ -447,7 +452,7 @@ impl Instrument for June {
             self.tick = (self.tick + 1) % PERIOD;
             let c = &mut self.controls;
             if refresh {
-                c.update(&self.feed.values);
+                c.update(june_values(&self.feed));
             }
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 17;
@@ -536,7 +541,7 @@ impl Instrument for June {
     }
     fn all_notes_off(&mut self) {
         self.voices = std::array::from_fn(Voice::initial);
-        self.out.clear(&self.feed.values);
+        self.out.clear(june_values(&self.feed));
         self.pedal = false;
         self.next = 0;
         self.tick = 0;
@@ -547,7 +552,7 @@ impl Instrument for June {
     fn reset_performance(&mut self) {
         self.all_notes_off();
         self.rng = SEED;
-        self.controls = Controls::new(self.controls.sr, self.feed.values);
+        self.controls = Controls::new(self.controls.sr, *june_values(&self.feed));
     }
 }
 

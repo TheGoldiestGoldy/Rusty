@@ -1,11 +1,16 @@
 # Rusty changelog
 
+## Unreleased · LDR-3
+
+- Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
 
 ## 27 December 2026 · Guided mastering
 
+- Guided mastering checks for pending edits and sample rate changes before applying a chain. A take in progress blocks the change without adding an undo step.
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.

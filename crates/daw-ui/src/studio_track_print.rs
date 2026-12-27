@@ -383,7 +383,7 @@ impl Studio {
         std::mem::swap(&mut self.project, &mut render);
         let view = std::mem::replace(&mut self.view, View::Arrangement);
         let compiled = self.compiled_plugin_export_graph();
-        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
+        let schedule = self.export_schedule_ending_at(self.tick_to_frame(end_tick));
         self.view = view;
         std::mem::swap(&mut self.project, &mut render);
         let compiled = compiled?;

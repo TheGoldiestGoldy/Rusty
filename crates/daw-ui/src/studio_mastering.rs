@@ -612,13 +612,22 @@ impl Studio {
             self.status = reason.into();
             return false;
         }
-        match daw_core::apply_recipe(&mut self.project, target, recipe, replace_limiters) {
-            Ok(applied) => {
+        let edit = daw_core::mix_plan::Edit::Recipe {
+            target,
+            recipe,
+            replace_limiters,
+        };
+        match daw_core::mix_plan::apply(&mut self.project, edit) {
+            Ok(daw_core::mix_plan::Outcome::Recipe(applied)) => {
                 self.finish_applied_recipe(applied);
                 true
             }
-            Err(error) => {
+            Err(daw_core::mix_plan::Refusal::Planner(error)) => {
                 self.error = Some(error);
+                false
+            }
+            Err(_) => {
+                self.error = Some("the recipe was refused, nothing changed".into());
                 false
             }
         }

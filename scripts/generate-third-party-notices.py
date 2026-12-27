@@ -49,6 +49,13 @@ NON_CARGO_COMPONENTS = [
         "notice": "crates/daw-engine/assets/tines/LICENSE",
     },
     {
+        "component": "LDR-3, adapted from rusted-moog by gpasquero",
+        "licence": "MIT",
+        "linkage": "Adapted DSP and normalized factory patches compiled into rusty",
+        "source": "https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493",
+        "notice": "crates/daw-engine/src/native/LICENSE-rusted-moog.txt",
+    },
+    {
         "component": "mda Piano, ePiano, JX10 and DX10 ports and sample tables",
         "licence": "MIT",
         "linkage": "Ported/vendored source and two sample tables compiled into rusty",
