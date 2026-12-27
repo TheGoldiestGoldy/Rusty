@@ -14,26 +14,27 @@
 
 ## 2. Current state
 
-The guided panel is connected to the native Arrangement render path. The before/after comparison uses temporary in-memory audio, and references are kept as measurements. An isolated Xvfb run with the built-in demo reached Analyze and Verify. After muting the lead and chord tracks, Rusty verified Bass Control and reported a +2.0 dB crest change and a -35.1 dBFS sample peak. The first check exposed clipped controls. A second run showed the corrected scrollable panel, opened Verify, applied the Bass Control chain, and removed it with one Undo. The running-app captures are retained with the private test evidence.
+The native Arrangement scan finds up to eight seconds of active audio for a level-matched comparison. The monitor uses temporary audio. Reference files contribute measurements and suggested trims only. Guided playback preserves the library loop preference and sets up a missing device on a worker. Verification tracks each inserted module separately, including releases within blocks. More than 3 dB of reduction sustained for at least 400 ms triggers back-off. The scan uses the export true-peak meter, rolling three-second loudness and relative gating for crest. A region can inform a preview but cannot verify a whole export.
 
-The unchanged scan selects a passage of up to eight seconds with the most active 400 ms windows. Both sides use the same offset. Reference trims are suggested values for manual comparison. There is no reference playback in this panel. During candidate verification, each newly inserted module is checked separately. Readings above 3 dB of reduction for at least 400 ms trigger a bounded back-off even when crest factor holds. The duration is estimated from offline block-end readings, so a change within a block can move a boundary by one block. Earlier master processors do not contribute to this guard.
+The following paths are relative to the private launch plan directory `Launch Queue/Advanced Development/engineering/diagnostics/`. They are captures of the compiled app at the software commit in section 6. No owner media or captures are included in Git.
+
+- `39-live-confidence-cubic2.png` shows the low-confidence bass recommendation.
+- `39-manual-verified-cubic2.png` shows the measurement after Verify.
+- `39-manual-applied-cubic2.png` shows the applied Bass Control devices.
+- `39-manual-output-cubic2.png` shows the output ceiling warning.
 
 ## 3. Verification
 
-| Check | Evidence |
-| --- | --- |
-| Matched audition checkpoint | 121 focused UI tests passed, including a real PCM pair within 0.1 LUFS and stale playback refusal through a test output. |
-| Aligned render checkpoint | 157 focused offline, export, and guided tests passed, including preroll cancellation and long streaming. |
-| Native verification checkpoint | 149 focused UI, core, and engine tests passed after main reconciliation. |
-| Strict workspace Clippy | Passed with the repository’s CI toolchain, Rust 1.97.0. |
-| Full workspace tests | 3,575 passed, 0 failed on Rust 1.97.0 before the panel layout follow-up. |
-| Release callback tests | 99 passed, 0 failed, 1 ignored. Engine source remained unchanged during the panel follow-up. |
-| Updated UI layout | 159 focused UI tests passed, including mastering and guided tests. Workspace Clippy passed again. Xvfb smoke confirmed scroll, Verify, Apply, and Undo. |
-| Earlier isolated export smoke | Measured a four-second reference and decoded the demo export with normalization off at −22.5 dBFS sample peak and −28.0 LUFS. The WAV exports with and without the reference were byte-identical (1,728,068 bytes each, SHA-256 `3a244d710ae5d16f4bad17f486925ea691413b46b821747911d84f64c4e05fb8`). This covers the native demo only. |
-| First repair checkpoint | 192 focused tests passed, including anti-phase audio, over-range float audio, project reload, post-Apply output checks and achieved loudness. |
-| Native-rate checkpoint | 202 focused tests, 3,610 workspace tests and 92 script tests passed. Strict workspace Clippy passed. Release callback tests passed with 99 passed and 1 ignored. |
-| Revised demo smoke | In Xvfb, the bass-only demo showed a low-confidence recommendation. Verify reported −35.1 dBFS and −39.9 LUFS. After Apply, a separate 96 kHz fixture with a single full-scale sample showed a ceiling discrepancy against the −1.0 dBFS limit. |
-| Physical output and listening | Not tested. |
+Used Rust 1.97.0 and four build jobs. The private wrapper `../engineering/diagnostics/39-run-focused.py` invokes the repository's `scripts/test-local.py` with an additional storage check under the shared lock. Cargo ran through the launch plan's `rusty-cargo` wrapper.
+
+| Check | Command or procedure | Observed result |
+| --- | --- | --- |
+| Focused suite | `CARGO_PROFILE_TEST_DEBUG=0 python3 -B ../engineering/diagnostics/39-run-focused.py -- adv_q39_` | 171 passed, 0 failed in `39-cubic-focus1.log`, including stale scans, clipped input, display state, device setup, matched PCM and undo/redo. |
+| Layout and whitespace | `python3 scripts/check-source-layout.py` and `git diff --check` | Both passed. |
+| Running app | `cargo build -p daw-ui --locked`, then `daw-ui --demo` under Xvfb at 1600×1000 with a temporary home and hidden sound devices. Open Mix, mute lead and chords, keep bass, select Master, choose Analyze and scroll to Verify conservative. | Bass Control reported +2.0 dB crest change, −35.1 dBFS sample peak and −39.9 LUFS integrated. |
+| Apply and output | Choose Apply conservative. Enter `q39-96k-check.wav` in the exported file field and choose Measure output. Fixture is a one-second stereo 96 kHz PCM16 test signal with a full-scale sample at frame 48001. | Four verified settings applied. Output measured −0.0 dBFS against a −1.0 dBFS ceiling and showed the discrepancy. |
+| Undo | Run `adv_q39_ui_apply_is_one_undo_step_restoring_previous_chain` and `adv_q39_ui_apply_writes_exact_values_through_undo_and_redo` in the suite above. | Both passed. The keyboard attempt after output measurement displayed a zoom status, so this run does not establish keyboard Undo. |
+| Physical output and listening | No hardware session. | Not tested. |
 
 ## 4. Known limits
 
@@ -43,11 +44,41 @@ The exported-file check uses the native rate for fixed-rate mono and stereo file
 
 ## 5. Remaining verification
 
-Review the exact tested head privately before publishing a scoped PR. The native-rate checks precede the follow-up for limiterless ceilings and project changes. Refresh checks against the revised candidate. Exercise the installed workflow and listening acceptance separately under the applicable owner gates.
+Run formatting, strict Clippy, workspace, release callback, scripts, layout and licence checks on the final revision. Record the results against the immutable review commit in the handoff. Obtain independent review before updating the PR, then check hosted CI and outstanding findings. Installation, physical monitoring, listening and owner acceptance remain separate.
 
 ## 6. Git state and deliverables
 
-The implementation is on the isolated Queue 39 branch. Earlier native, cancellation, and audition checkpoints are local commits. No Queue 39 PR, installation, or release was made during these checks.
+- Worktree `q39-current-main`, branch `advanced/q39-current-main`, base `e29547d932e9c21f21d80a9f632805e200f3c2ed`.
+- Tested software HEAD `d963cd88417e3395d3bf470766a975fbf789ce60`, tree `88ac299e717f9c616f7bd0373e9a562dffc7af9b`. Committed locally, clean before this report-only follow-up. At capture time [PR #407](https://github.com/TheGoldiestGoldy/Rusty/pull/407) still pointed at `d16005561d3fa365ed1a791aad3b5b7f6c149ec2`. No installation or release.
+- Reviewed the changed paths and searched added lines for credentials, private paths and unrelated URLs. The screenshots in section 2, audio fixture and build logs stay in the private diagnostics directory.
+- Changed paths relative to the base from `git diff --name-only origin/main HEAD` follow.
+
+```text
+CHANGELOG.md
+crates/daw-core/src/lib.rs
+crates/daw-core/src/mastering_assist.rs
+crates/daw-core/src/mastering_assist/rebuild_tests.rs
+crates/daw-core/src/mastering_assist_tests.rs
+crates/daw-engine/src/audio_file.rs
+crates/daw-engine/src/beat_effects.rs
+crates/daw-engine/src/effects.rs
+crates/daw-engine/src/effects/dynamics.rs
+crates/daw-engine/src/graph.rs
+crates/daw-engine/src/lib.rs
+crates/daw-engine/src/mastering_analysis.rs
+crates/daw-engine/src/mastering_analysis_tests.rs
+crates/daw-engine/src/offline.rs
+crates/daw-ui/src/studio.rs
+crates/daw-ui/src/studio_export.rs
+crates/daw-ui/src/studio_factory.rs
+crates/daw-ui/src/studio_mastering.rs
+crates/daw-ui/src/studio_mastering_assist.rs
+crates/daw-ui/src/studio_mastering_assist_tests.rs
+crates/daw-ui/src/studio_sends.rs
+crates/daw-ui/src/studio_soundfont_library.rs
+crates/daw-ui/src/studio_soundfont_library_tests.rs
+docs/agent-reports/2026-12-27-queue-39-guided-mastering-report.md
+```
 
 ## 7. Handoff
 
