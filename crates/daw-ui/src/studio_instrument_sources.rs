@@ -39,7 +39,6 @@ impl InstrumentHandles {
         self.keyed.lnf1.get(key)
     }
 
-    #[cfg(test)]
     pub(super) fn native(&self, key: &InstrumentKey) -> Option<&daw_engine::NativeParamHandle> {
         self.keyed.native.get(key)
     }

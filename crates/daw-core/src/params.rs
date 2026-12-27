@@ -1696,6 +1696,7 @@ mod tests {
             crate::EPN1_BANK,
             crate::SYN1_BANK,
             crate::FM1_BANK,
+            crate::LDR3_BANK,
         ] {
             let mut track = Track::new(9, "Native", TrackKind::Midi);
             track.instrument = Some(crate::BuiltinInstrument::native(bank, "old", vec![0.4]));
@@ -1728,6 +1729,7 @@ mod tests {
             crate::EPN1_BANK,
             crate::SYN1_BANK,
             crate::FM1_BANK,
+            crate::LDR3_BANK,
         ] {
             track.instrument = Some(crate::BuiltinInstrument::new(bank, "unknown"));
             let (specs, defaults) = crate::native_params::for_bank(bank).unwrap();

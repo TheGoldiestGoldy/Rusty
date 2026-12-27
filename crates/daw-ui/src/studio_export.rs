@@ -449,7 +449,9 @@ impl Studio {
             .node_output_latency(MASTER_ID)
             .unwrap_or_default()
             .max(latency_frames);
-        let tail_frames = tail_frames.saturating_add(graph.native_spatial_tail_frames());
+        let tail_frames = tail_frames
+            .saturating_add(graph.native_spatial_tail_frames())
+            .saturating_add(ladder_automation_tail(&self.project, self.sample_rate));
         Ok(PluginExportGraph {
             graph,
             runtimes,
@@ -457,6 +459,61 @@ impl Studio {
             tail_frames,
         })
     }
+}
+
+/// The graph already reserves the manual patch tail. Reserve the largest
+/// possible increase on any parallel path. Track and clip curves interpolate
+/// within their endpoints. Include inverted macro ranges in nested racks.
+fn ladder_automation_tail(project: &Project, rate: u32) -> u64 {
+    use daw_core::native_params::ladder::tail_seconds;
+    fn macros(rack: &DeviceRack, uid: u64, values: &mut [f32]) {
+        for m in rack.macros.iter().flat_map(|m| &m.mappings) {
+            if let MacroTarget::Native { uid: id, param } = m.target
+                && id == uid
+                && let Some(v) = values.get_mut(usize::from(param))
+            {
+                *v = v.max(m.min).max(m.max);
+            }
+        }
+        for child in rack.nested_racks() {
+            macros(child, uid, values);
+        }
+    }
+    let mut extra = 0_f32;
+    for track in &project.tracks {
+        let mut check = |instrument: &BuiltinInstrument| {
+            if instrument.bank != daw_core::LDR3_BANK {
+                return;
+            }
+            let mut values = native_values_for(instrument, BuiltinKind::Ladder);
+            let before = tail_seconds(&values);
+            let clips = track
+                .clips
+                .iter()
+                .flat_map(|c| c.envelopes.iter().map(|e| &e.lane));
+            for lane in track.automation.iter().chain(clips).filter(|l| l.enabled) {
+                if let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                    && device_uid == instrument.uid
+                    && let Some(v) = values.get_mut(usize::from(param))
+                {
+                    for point in &lane.points {
+                        *v = v.max(point.value);
+                    }
+                }
+            }
+            for rack in &track.racks {
+                macros(rack, instrument.uid, &mut values);
+            }
+            extra = extra.max(tail_seconds(&values) - before);
+        };
+        if let Some(instrument) = &track.instrument {
+            check(instrument);
+        }
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut check);
+        }
+    }
+    (extra * rate as f32).ceil() as u64
 }
 
 #[cfg(test)]

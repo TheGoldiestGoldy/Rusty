@@ -261,9 +261,53 @@ fn every_device_shows_its_whole_face_in_its_box() {
                 .map(|(text, ..)| text)
                 .filter(|text| is_page(text)),
         );
+        // LDR-3 has seven named tabs, some with a second row of controls.
+        // Click every route in the real strip, including its initial page.
+        let ladder = name == daw_core::LDR3_BANK;
+        if ladder {
+            pages.extend(
+                [
+                    "filter tone",
+                    "filter sweep",
+                    "osc one",
+                    "osc two",
+                    "osc three",
+                    "mix levels",
+                    "mix output",
+                    "amp",
+                    "mod lfo",
+                    "mod glide",
+                    "arp notes",
+                    "arp clock",
+                    "fx",
+                ]
+                .map(str::to_owned),
+            );
+        }
         opened.insert(name.clone(), pages.len());
         for page in pages {
-            if page != "first page" {
+            if ladder && page != "first page" {
+                for key in page.split_whitespace() {
+                    let at = center(&strip.frame(vec![]), key);
+                    strip.click(at);
+                }
+                let actual = strip.studio.native_panels[&strip.track].page;
+                let expected = match page.as_str() {
+                    "filter tone" => "filter",
+                    "filter sweep" => "sweep",
+                    "osc one" => "osc 1",
+                    "osc two" => "osc 2",
+                    "osc three" => "osc 3",
+                    "mix levels" => "mix",
+                    "mix output" => "output",
+                    "mod lfo" => "mod",
+                    "mod glide" => "glide",
+                    "arp notes" => "arp",
+                    "arp clock" => "timing",
+                    v => v,
+                };
+                assert_eq!(BuiltinKind::Ladder.pages()[actual].label, expected);
+            } else if page != "first page" {
                 let shown = texts(&strip.frame(vec![]));
                 // A knob can have a page's name and leave with its own page.
                 let Some((_, rect, _)) = shown.iter().find(|(text, ..)| *text == page) else {

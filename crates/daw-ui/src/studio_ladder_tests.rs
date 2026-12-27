@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+#[test]
+fn ladder_panel_visits_every_page_and_preserves_a_high_index_edit() {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut studio = Studio::with_sample_rate(48000);
+    studio.assign_native_device(BuiltinKind::Ladder, 37);
+    let id = studio.selected_track.unwrap();
+    let (_, mut v, name) = studio.native_device_of(id).unwrap();
+    assert_eq!(name, "walnut bass");
+    v[45] = 0.4375;
+    studio.set_native_values(id, &v, None);
+    for page in 0..BuiltinKind::Ladder.pages().len() {
+        studio
+            .native_panels
+            .insert(id, NativePanelState { page, focus: None });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.draw_native_device(ui));
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    Some(t.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(labels.contains(&"ladder"), "{labels:?}");
+        assert_eq!(studio.native_panels[&id].page, page);
+    }
+    let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+    let saved = daw_core::load_project_bytes(&bytes).unwrap().project;
+    let instrument = saved
+        .tracks
+        .iter()
+        .find(|t| t.id == id)
+        .unwrap()
+        .instrument
+        .as_ref()
+        .unwrap();
+    assert_eq!(native_values_for(instrument, BuiltinKind::Ladder), v);
+}
+
+#[test]
+fn ladder_copies_undo_and_export_with_the_project() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let first = 77;
+    studio.project.tracks = vec![Track::new(first, "keys", TrackKind::Midi)];
+    studio.selected_track = Some(first);
+    studio.assign_native_device(BuiltinKind::Ladder, 37);
+    assert!(
+        studio.create_midi_clip_span(first, 0, daw_core::PPQ * 4),
+        "{:?}",
+        studio.error
+    );
+    let clip = &mut studio.project.track_mut(first).unwrap().clips[0];
+    let ClipKind::Midi(midi) = &mut clip.kind else {
+        unreachable!()
+    };
+    midi.notes = vec![daw_core::MidiNote {
+        expression: None,
+        step: Default::default(),
+        pitch: 60,
+        start: daw_core::MusicalTime::from_ticks(0),
+        duration: daw_core::MusicalTime::from_ticks(daw_core::PPQ),
+        velocity: 100,
+        muted: false,
+    }];
+    let export = |studio: &mut Studio| {
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut compiled = studio.compiled_plugin_export_graph().unwrap();
+        compiled
+            .graph
+            .set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let mut pcm = Vec::new();
+        daw_engine::render_offline(compiled.graph, 24_000, &[], |chunk| {
+            pcm.extend_from_slice(chunk);
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        pcm
+    };
+    let loudest = |pcm: &[f32]| pcm.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+    let one = loudest(&export(&mut studio));
+    assert!(one > 0.01, "{one}");
+
+    // The interface records an edit after each frame; do the same here.
+    let observe = |studio: &mut Studio| {
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+    };
+    observe(&mut studio);
+    studio.duplicate_channel(first);
+    observe(&mut studio);
+    let ladder = |studio: &Studio| -> Vec<Vec<f32>> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .filter_map(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == daw_core::LDR3_BANK)
+            .map(|instrument| native_values_for(instrument, BuiltinKind::Ladder))
+            .collect()
+    };
+    assert_eq!(
+        ladder(&studio),
+        vec![daw_core::native_params::ladder::PRESETS[37].values.to_vec(); 2]
+    );
+    // The duplicated instrument also reaches the mix.
+    let two = loudest(&export(&mut studio));
+    assert!(two > one * 1.5, "one {one}, two {two}");
+
+    studio.history_step(false);
+    assert_eq!(ladder(&studio).len(), 1, "{:?}", studio.error);
+    studio.history_step(true);
+    assert_eq!(ladder(&studio).len(), 2, "{:?}", studio.error);
+}
+
+#[test]
+fn ladder_export_follows_automated_release_and_echo() {
+    let mut studio = Studio::with_sample_rate(48000);
+    studio.assign_native_device(BuiltinKind::Ladder, 0);
+    let id = studio.selected_track.unwrap();
+    let uid = studio.instrument_key(id).unwrap().1;
+    let manual = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    for (param, value) in [(27, 0.75), (44, 0.5), (45, 0.75)] {
+        let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam {
+            device_uid: uid,
+            param,
+        });
+        lane.set_point(daw_core::MusicalTime::ZERO, value);
+        studio.project.track_mut(id).unwrap().automation.push(lane);
+    }
+    let automated = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+    assert!(automated > 48_000 * 50, "{manual} to {automated}");
+}
+
+#[test]
+fn ladder_partial_patches_agree_with_the_automation_picker() {
+    let patch = BuiltinInstrument::native(daw_core::LDR3_BANK, "walnut bass", vec![0.1; 24]);
+    let values = native_values_for(&patch, BuiltinKind::Ladder);
+    for (i, &v) in values.iter().enumerate() {
+        assert_eq!(
+            daw_core::params::instrument_param_value(&patch, i as u16),
+            Some(v)
+        );
+    }
+}
+
+#[test]
+fn ladder_hold_plays_through_note_off_and_releases_at_the_export_boundary() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let id = 77;
+    studio.project.tracks = vec![Track::new(id, "keys", TrackKind::Midi)];
+    studio.selected_track = Some(id);
+    studio.assign_native_device(BuiltinKind::Ladder, 0);
+    let (_, mut v, _) = studio.native_device_of(id).unwrap();
+    v[27] = 0.05; // 20 ms release time constant
+    v[37] = 0.25; // arp up
+    v[40] = 1.;
+    v[41] = 1.; // hold
+    studio.set_native_values(id, &v, None);
+    assert!(studio.create_midi_clip_span(id, 0, daw_core::PPQ * 2));
+    let clip = &mut studio.project.track_mut(id).unwrap().clips[0];
+    let ClipKind::Midi(midi) = &mut clip.kind else {
+        unreachable!()
+    };
+    midi.notes = vec![daw_core::MidiNote {
+        expression: None,
+        step: Default::default(),
+        pitch: 60,
+        start: daw_core::MusicalTime::ZERO,
+        duration: daw_core::MusicalTime::from_ticks(daw_core::PPQ / 2),
+        velocity: 100,
+        muted: false,
+    }];
+    let end = 48_000;
+    for offline in [false, true] {
+        let mut compiled = studio.compiled_plugin_export_graph().unwrap();
+        let schedule = if offline {
+            studio.export_schedule_ending_at(end)
+        } else {
+            studio.compiled_arrangement_schedule()
+        };
+        compiled
+            .graph
+            .set_sequencer(ArrangementSequencer::new(&schedule));
+        let mut pcm = Vec::new();
+        daw_engine::render_offline(compiled.graph, end * 2, &[], |chunk| {
+            pcm.extend_from_slice(chunk);
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        let peak = |range: std::ops::Range<usize>| {
+            pcm[range.start * 2..range.end * 2]
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0., f32::max)
+        };
+        assert!(peak(36_000..48_000) > 0.01);
+        assert!(peak(48_000..48_960) > 0.001, "release was cut");
+        let tail = peak(84_000..96_000);
+        if offline {
+            assert!(tail < 1e-5, "held notes leaked into the tail at {tail}");
+        } else {
+            assert!(tail > 0.01, "playback lost the latch at {tail}");
+        }
+    }
+}

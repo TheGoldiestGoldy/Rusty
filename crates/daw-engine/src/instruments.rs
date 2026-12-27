@@ -1250,7 +1250,7 @@ mod native_automation_tests {
                 MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
             )),
         ));
-        assert_eq!(devices.len(), 9);
+        assert_eq!(devices.len(), 10);
         let mut slots = 0;
         for (spec, inner) in devices {
             let mut voice = AutomatedInstrument::wrap(&spec, inner);

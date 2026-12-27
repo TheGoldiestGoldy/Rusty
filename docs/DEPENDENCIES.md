@@ -333,6 +333,7 @@ System libraries are resolved dynamically from the Linux distribution and are no
 | Component | Licence | Linkage | Upstream |
 |---|---|---|---|
 | jRhodes3d stereo recordings by Jeffrey Learman (Rusty Tines 73) | CC-BY-4.0 | Stereo FLAC samples decoded losslessly to 16-bit PCM and embedded in Rusty. CC0 mapping adapted for the native player and effects. | https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0 |
+| LDR-3, adapted from rusted-moog by gpasquero | MIT | Adapted DSP and normalized factory patches compiled into rusty | https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493 |
 | mda Piano, ePiano, JX10 and DX10 ports and sample tables | MIT | Ported/vendored source and two sample tables compiled into rusty | https://github.com/hollance/mda-plugins-juce/tree/5527024 |
 | Signalsmith Stretch (time-stretch and pitch-shift algorithm, header-only C++) | MIT | Vendored headers compiled into crates/daw-stretch (brief 240 slice 1; linked into a shipped binary once the engine uses it) | https://github.com/Signalsmith-Audio/signalsmith-stretch/tree/88061fd4eda56a2353c5d65c74aa3f4ccf76f9da |
 | Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch) | MIT | Vendored headers compiled into crates/daw-stretch (brief 240 slice 1) | https://github.com/Signalsmith-Audio/linear/tree/7bb1c8f36794d6980080ce817c91f8da8fe56a66 |

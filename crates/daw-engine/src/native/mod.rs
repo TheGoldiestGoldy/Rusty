@@ -29,6 +29,7 @@ use std::sync::{
 use crate::instruments::Instrument;
 
 pub mod drums;
+mod ladder;
 mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
@@ -37,8 +38,8 @@ mod tines;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
-/// Upper bound on parameters per device; sized for the 24-parameter SYN-1.
-pub const MAX_NATIVE_PARAMS: usize = 24;
+/// Upper bound on parameters per device; sized for LDR-3, the largest bank.
+pub const MAX_NATIVE_PARAMS: usize = daw_core::native_params::ladder::SPECS.len();
 
 /// The built-in devices. The persisted `BuiltinInstrument::bank` marker is
 /// [`NativeKind::bank`]; it is not a file path and never triggers SoundFont
@@ -50,6 +51,7 @@ pub enum NativeKind {
     Poly,
     Fm,
     Tines,
+    Ladder,
 }
 
 /// Where a device came from, for the panel's credit line and the licence
@@ -64,7 +66,14 @@ pub struct NativeCredit {
 const MDA_AUTHORS: &str = "Paul Kellett (mda), JUCE edition by Matthijs Hollemans";
 
 impl NativeKind {
-    pub const ALL: [Self; 5] = [Self::Piano, Self::EPiano, Self::Poly, Self::Fm, Self::Tines];
+    pub const ALL: [Self; 6] = [
+        Self::Piano,
+        Self::EPiano,
+        Self::Poly,
+        Self::Fm,
+        Self::Tines,
+        Self::Ladder,
+    ];
 
     pub const fn bank(self) -> &'static str {
         match self {
@@ -73,6 +82,7 @@ impl NativeKind {
             Self::Tines => daw_core::TINES73_BANK,
             Self::Poly => daw_core::SYN1_BANK,
             Self::Fm => daw_core::FM1_BANK,
+            Self::Ladder => daw_core::LDR3_BANK,
         }
     }
 
@@ -88,6 +98,7 @@ impl NativeKind {
             Self::Tines => "Rusty Tines 73",
             Self::Poly => "SYN-1",
             Self::Fm => "FM-1",
+            Self::Ladder => "LDR-3",
         }
     }
 
@@ -99,13 +110,14 @@ impl NativeKind {
             Self::Tines => "Stage piano",
             Self::Poly => "Analog poly synth",
             Self::Fm => "FM synth",
+            Self::Ladder => "ladder synth",
         }
     }
 
     pub const fn voices(self) -> usize {
         match self {
             Self::Piano | Self::EPiano | Self::Tines => 32,
-            Self::Poly | Self::Fm => 8,
+            Self::Poly | Self::Fm | Self::Ladder => 8,
         }
     }
 
@@ -131,6 +143,11 @@ impl NativeKind {
                 authors: MDA_AUTHORS,
                 licence: "MIT",
             },
+            Self::Ladder => NativeCredit {
+                upstream: Some("rusted-moog"),
+                authors: "gpasquero",
+                licence: "MIT",
+            },
             Self::Fm => NativeCredit {
                 upstream: Some("mda DX10"),
                 authors: MDA_AUTHORS,
@@ -146,6 +163,7 @@ impl NativeKind {
             Self::Tines => daw_core::native_params::tines::SPECS,
             Self::Poly => daw_core::native_params::jx10::SPECS,
             Self::Fm => daw_core::native_params::dx10::SPECS,
+            Self::Ladder => daw_core::native_params::ladder::SPECS,
         }
     }
 
@@ -156,6 +174,7 @@ impl NativeKind {
             Self::Tines => daw_core::native_params::tines::PRESETS,
             Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
             Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
+            Self::Ladder => daw_core::native_params::ladder::PRESETS,
         }
     }
 
@@ -198,6 +217,7 @@ impl NativeKind {
             Self::Tines => daw_core::native_params::tines::PAGES,
             Self::Poly => daw_core::native_params::jx10::PAGES,
             Self::Fm => daw_core::native_params::dx10::PAGES,
+            Self::Ladder => daw_core::native_params::ladder::PAGES,
         }
     }
 }
@@ -210,6 +230,7 @@ pub use daw_core::native_params::{NativePage, NativeParamSpec, NativePreset, Par
 pub struct NativeParamStore {
     values: [AtomicU32; MAX_NATIVE_PARAMS],
     changed: AtomicBool,
+    ladder_meter: AtomicU32,
 }
 
 pub type NativeParamHandle = Arc<NativeParamStore>;
@@ -219,9 +240,17 @@ impl NativeParamStore {
         let store = Arc::new(Self {
             values: core::array::from_fn(|_| AtomicU32::new(0)),
             changed: AtomicBool::new(false),
+            ladder_meter: AtomicU32::new(0),
         });
         store.set_values(values);
         store
+    }
+
+    /// Active voices and latest voice cutoff in Hz, from the most recent
+    /// LDR-3 renderer using this mailbox. This is not a sum over Session clips.
+    pub fn ladder_snapshot(&self) -> (usize, u32) {
+        let v = self.ladder_meter.load(Ordering::Relaxed);
+        ((v & 15) as usize, v >> 4)
     }
 
     pub fn set_values(&self, values: &[f32]) {
@@ -355,6 +384,7 @@ pub fn build_native_instrument(
         NativeKind::Tines => Box::new(tines::Tines::new(sample_rate, store)),
         NativeKind::EPiano => Box::new(mda_epiano::MdaEPiano::new(sample_rate, store)),
         NativeKind::Poly => Box::new(mda_jx10::MdaJx10::new(sample_rate, store)),
+        NativeKind::Ladder => Box::new(ladder::Ladder::new(sample_rate, store)),
         NativeKind::Fm => Box::new(mda_dx10::MdaDx10::new(sample_rate, store)),
     };
     Box::new(Trimmed {
@@ -374,6 +404,7 @@ impl NativeKind {
             Self::Tines => 0.51,
             Self::Poly => 0.35,
             Self::Fm => 0.7,
+            Self::Ladder => 0.65,
         }
     }
 }

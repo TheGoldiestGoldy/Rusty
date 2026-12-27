@@ -252,6 +252,7 @@ pub const PNO1_BANK: &str = "rusty-pno-1";
 pub const EPN1_BANK: &str = "rusty-epn-1";
 pub const TINES73_BANK: &str = "rusty-tines-73";
 pub const SYN1_BANK: &str = "rusty-syn-1";
+pub const LDR3_BANK: &str = "rusty-ldr-3";
 pub const FM1_BANK: &str = "rusty-fm-1";
 
 /// Every native instrument device, in Library order.
@@ -285,6 +286,12 @@ pub const NATIVE_DEVICES: &[NativeDeviceInfo] = &[
         name: "Rusty Tines 73",
         category: InstrumentCategory::PianosKeys,
         summary: "1977 Rhodes Mark I Stage 73. jRhodes3d samples by Jeffrey Learman, with stereo tremolo, tube drive and spring reverb.",
+    },
+    NativeDeviceInfo {
+        bank: LDR3_BANK,
+        name: "LDR-3",
+        category: InstrumentCategory::ClassicSynths,
+        summary: "Three oscillators, a ladder filter and eight voices. Adapted from rusted-moog (MIT).",
     },
     NativeDeviceInfo {
         bank: LNF1_BANK,

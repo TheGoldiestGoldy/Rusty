@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · LDR-3
+
+- Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+
 ## 27 December 2026 · Guided mastering
 
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.

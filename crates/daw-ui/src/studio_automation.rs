@@ -991,6 +991,22 @@ fn automation_instrument_picker(
                 }
             });
         }
+    } else if instrument.bank == daw_core::LDR3_BANK {
+        use daw_core::native_params::ladder::{PAGES, SPECS};
+        for page in PAGES {
+            ui.menu_button(page.label, |ui| {
+                eg_menu_body(ui);
+                for &index in page.params {
+                    let spec = &SPECS[index];
+                    if ui.button(spec.name).help(spec.name, spec.help).clicked() {
+                        selected = Some(index as u16);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .help("LDR-3", "Choose a control on this page to automate.");
+        }
     } else {
         for info in (0..=u16::MAX)
             .map_while(|param| daw_core::params::instrument_param_info(instrument, param))
@@ -1471,6 +1487,14 @@ impl Studio {
         &self,
         routes: &[LiveRoute],
     ) -> ArrangementSchedule {
+        self.schedule_with_end(routes, None)
+    }
+
+    pub(super) fn export_schedule_ending_at(&self, end: u64) -> ArrangementSchedule {
+        self.schedule_with_end(&self.offline_routes, Some(end))
+    }
+
+    fn schedule_with_end(&self, routes: &[LiveRoute], end: Option<u64>) -> ArrangementSchedule {
         if self.view == View::Session {
             return ArrangementSchedule::default();
         }
@@ -1485,6 +1509,26 @@ impl Studio {
         }));
         let mut commands = self.compiled_midi_events();
         commands.extend(self.performance_mixer_commands(routes));
+        // An arpeggiator with Hold keeps generating notes past NoteOff.
+        // Release the instrument at the song/print boundary, preserving the
+        // envelopes and echo in the tail. Playback has no such boundary.
+        if let Some(end) = end {
+            for track in &self.project.tracks {
+                if track.kind != TrackKind::Midi || track.frozen.is_some() {
+                    continue;
+                }
+                let mut ladder = track
+                    .instrument
+                    .as_ref()
+                    .is_some_and(|i| i.bank == daw_core::LDR3_BANK);
+                for rack in &track.racks {
+                    rack.visit_native_instruments(&mut |i| ladder |= i.bank == daw_core::LDR3_BANK);
+                }
+                if ladder && let Ok(node) = Self::track_midi_node(track.id) {
+                    commands.push((end, EngineCommand::AllNotesOff { node }));
+                }
+            }
+        }
         ArrangementSchedule::new(commands, curves).with_setup(self.pitch_bend_range_setup())
     }
 

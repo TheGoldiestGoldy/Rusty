@@ -19,6 +19,16 @@ const NATIVE_EDGE: Color32 = Color32::from_rgb(189, 186, 178);
 /// parameter.
 pub(super) fn native_values_for(instrument: &BuiltinInstrument, kind: BuiltinKind) -> Vec<f32> {
     match instrument.native_params.as_deref() {
+        // Preserve the named LDR-3 patch's defaults for a partial bank, just
+        // as the automation editor does for an absent parameter.
+        Some(values) if kind == BuiltinKind::Ladder && values.len() < kind.param_count() => {
+            let mut result = kind.sanitize(values);
+            if let Some(preset) = kind.preset_index(&instrument.preset) {
+                result[values.len()..]
+                    .copy_from_slice(&kind.presets()[preset].values[values.len()..]);
+            }
+            result
+        }
         Some(values) => kind.sanitize(values),
         None => kind.preset_index(&instrument.preset).map_or_else(
             || kind.default_values(),
@@ -300,6 +310,13 @@ impl Studio {
         if kind == BuiltinKind::Tines {
             load_preset =
                 self.tines_panel(ui, track_id, &mut values, &mut state, preset_index, edited);
+            changed = values != values_before;
+        } else if kind == BuiltinKind::Ladder {
+            load_preset = ui
+                .push_id(("ladder", track_id), |ui| {
+                    self.ladder_face(ui, track_id, &mut state, &mut values, &preset_name, edited)
+                })
+                .inner;
             changed = values != values_before;
         } else {
             let credit = kind.credit();
