@@ -63,6 +63,9 @@ impl EffectRack {
         self.position = position.wrapping_add(audio.len() as u64);
         let timeline = self.modulation_timeline.as_deref();
         pre_fx.copy_from_slice(audio);
+        if self.units.is_empty() {
+            return;
+        }
         let mut silent = audio.iter().all(|frame| *frame == StereoFrame::ZERO);
         for unit in &mut self.units {
             if silent && unit.keeps_silent() {

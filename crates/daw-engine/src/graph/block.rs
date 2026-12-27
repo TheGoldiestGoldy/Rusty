@@ -140,13 +140,13 @@ impl AudioGraph {
 
     /// New-graph jobs publish inherited sources. The old graph runs after
     /// them and reads those frames while both graphs stay alive.
-    pub(crate) fn fade_block_job(
-        &mut self,
+    pub(crate) fn fade_block_job<'a>(
+        &'a mut self,
         start: u64,
         len: usize,
-        lender: Option<&Self>,
-    ) -> BlockJob {
-        let mut job = self.block_job_at(start, start, len, true, 0);
+        lender: Option<&'a Self>,
+    ) -> (BlockJob, &'a [Vec<usize>]) {
+        let mut job = self.make_block_job(start, start, len, true, 0);
         job.loans = if let Some(new) = lender {
             BlockLoans::Read {
                 to: self.lend_to.as_ptr(),
@@ -160,7 +160,7 @@ impl AudioGraph {
                 frames: self.loan_frames.as_mut_ptr(),
             }
         };
-        job
+        (job, &self.levels)
     }
 
     /// Align one frame of a fading graph's master and direct outputs without
@@ -181,8 +181,21 @@ impl AudioGraph {
         self.hardware_master_delay.process_at(master, at)
     }
 
-    /// Raw view of the per-node state one block touches. See [`BlockJob`].
+    /// Hand out the raw render job and only its disjoint, read-only dependency
+    /// levels. Borrowing all of the graph during a job would alias its writes.
     pub(crate) fn block_job_at(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        len: usize,
+        with_audio: bool,
+        dry_base: usize,
+    ) -> (BlockJob, &[Vec<usize>]) {
+        let job = self.make_block_job(start, midi_start, len, with_audio, dry_base);
+        (job, &self.levels)
+    }
+
+    fn make_block_job(
         &mut self,
         start: u64,
         midi_start: u64,

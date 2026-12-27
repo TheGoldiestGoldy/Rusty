@@ -2914,19 +2914,19 @@ impl RenderEngine {
             }
             return;
         };
-        let job = self
+        let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
-        Self::run_graph_job(&self.graph, Some(pool), &job);
+        Self::run_graph_job(levels, Some(pool), &job);
         self.graph.master_block(&mut self.block[..len]);
     }
 
     fn run_graph_job(
-        graph: &AudioGraph,
+        levels: &[Vec<usize>],
         mut pool: Option<&mut crate::parallel::RenderPool>,
         job: &crate::graph::BlockJob,
     ) {
-        for level in graph.levels() {
+        for level in levels {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES
                 && let Some(pool) = pool.as_deref_mut()
             {
@@ -2946,12 +2946,12 @@ impl RenderEngine {
     fn render_fading_block(&mut self, len: usize, apply_monitor: bool) {
         let start = self.project_frame;
         let old = self.fading.as_mut().expect("a fading graph");
-        let next_job = self.graph.fade_block_job(start, len, None);
-        Self::run_graph_job(&self.graph, self.pool.as_mut(), &next_job);
+        let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
+        Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job);
         self.graph.master_block(&mut self.block[..len]);
 
-        let old_job = old.fade_block_job(start, len, Some(&self.graph));
-        Self::run_graph_job(old, self.pool.as_mut(), &old_job);
+        let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
+        Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job);
         let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         old.master_block(&mut old_wet[..len]);
         self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());
@@ -3440,6 +3440,7 @@ impl RenderEngine {
         let mut corr_lr = 0.0_f64;
         let mut corr_l2 = 0.0_f64;
         let mut corr_r2 = 0.0_f64;
+        let mut monitored = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         while done < total {
             let (len, fading) = self.next_block(total - done, apply_monitor);
             if let Some(latency) = &mut latency {
@@ -3449,9 +3450,13 @@ impl RenderEngine {
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
-            let dry_frames = &self.meter_dry[..len];
+            // The mix meters use pre-clamp signals, like the offline analyzer.
+            let wet = &self.meter_wet[..len];
+            self.live_loudness.push_block(wet);
+            self.live_loudness_dry.push_block(&self.meter_dry[..len]);
+            self.live_true_peak.push_block(wet);
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
-                let wet = self.meter_wet[offset];
+                let wet = wet[offset];
                 let corr_left = if wet.left.is_finite() { wet.left } else { 0.0 };
                 let corr_right = if wet.right.is_finite() {
                     wet.right
@@ -3461,34 +3466,6 @@ impl RenderEngine {
                 corr_lr += f64::from(corr_left) * f64::from(corr_right);
                 corr_l2 += f64::from(corr_left) * f64::from(corr_left);
                 corr_r2 += f64::from(corr_right) * f64::from(corr_right);
-                // The live analysers see the graph's pre-clamp stereo output,
-                // the same signal the offline analyser measures, so clipping
-                // and loudness readings agree with export.
-                self.live_loudness.push_frame(
-                    if wet.left.is_finite() { wet.left } else { 0.0 },
-                    if wet.right.is_finite() {
-                        wet.right
-                    } else {
-                        0.0
-                    },
-                );
-                let dry = dry_frames[offset];
-                self.live_loudness_dry.push_frame(
-                    if dry.left.is_finite() { dry.left } else { 0.0 },
-                    if dry.right.is_finite() {
-                        dry.right
-                    } else {
-                        0.0
-                    },
-                );
-                self.live_true_peak.push_frame(
-                    if wet.left.is_finite() { wet.left } else { 0.0 },
-                    if wet.right.is_finite() {
-                        wet.right
-                    } else {
-                        0.0
-                    },
-                );
                 let (left, right) = if channels == 1 && master == 0 {
                     frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
@@ -3535,10 +3512,8 @@ impl RenderEngine {
                         (0.0, 0.0)
                     }
                 };
-                // This detector feeds the live output clip latch only; offline
-                // renders keep the separate wet-mix analysis above.
                 if apply_monitor {
-                    self.output_true_peak.push_frame(left, right);
+                    monitored[offset] = StereoFrame { left, right };
                 }
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
@@ -3551,6 +3526,11 @@ impl RenderEngine {
                     self.scope_phase = ScopeRing::DECIMATION;
                 }
                 self.scope_phase -= 1;
+            }
+            // The live clip latch sees shaped device samples, before the
+            // transport tail. It stays separate from the wet-mix meter.
+            if apply_monitor {
+                self.output_true_peak.push_block(&monitored[..len]);
             }
         }
         chunks.into_remainder().fill(0.0);

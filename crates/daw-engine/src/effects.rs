@@ -1303,6 +1303,18 @@ impl Biquad {
     }
 }
 
+/// Let a quiet recursive tail settle before it reaches subnormal values.
+#[inline]
+fn utility_high_pass(input: f32, state: &mut f32, alpha: f32) -> f32 {
+    let next = *state + alpha * (input - *state);
+    *state = if input == 0.0 && next.abs() < 1e-20 {
+        0.0
+    } else {
+        next
+    };
+    input - *state
+}
+
 /// UTILITY: gain, balance, width, mono/bass-mono, phase, L/R swap and a
 /// DC filter. One-pole filters keep the cost and state small; every knob
 /// glides, and booleans snap at the block edge like the other devices.
@@ -1407,10 +1419,8 @@ impl Utility {
         let mut left = frame.left;
         let mut right = frame.right;
         if self.dc.next() >= 0.5 {
-            for (channel, sample) in [&mut left, &mut right].into_iter().enumerate() {
-                self.dc_lp[channel] += self.dc_a * (*sample - self.dc_lp[channel]);
-                *sample -= self.dc_lp[channel];
-            }
+            left = utility_high_pass(left, &mut self.dc_lp[0], self.dc_a);
+            right = utility_high_pass(right, &mut self.dc_lp[1], self.dc_a);
         }
         let mid = (left + right) * 0.5;
         let mut side = (left - right) * 0.5;
@@ -1421,10 +1431,8 @@ impl Utility {
                 self.bass_countdown = COEFF_INTERVAL;
             }
             self.bass_countdown -= 1;
-            let a = self.bass_a;
-            for stage in 0..4 {
-                self.bass_hp[stage] += a * (side - self.bass_hp[stage]);
-                side -= self.bass_hp[stage];
+            for stage in &mut self.bass_hp {
+                side = utility_high_pass(side, stage, self.bass_a);
             }
         }
         let width = self.width.next();
@@ -1629,12 +1637,14 @@ impl Comb {
     }
     fn process(&mut self, input: f32) -> f32 {
         let out = self.buffer[self.cursor];
-        self.filtered = out * (1.0 - self.damping) + self.filtered * self.damping;
-        self.buffer[self.cursor] = input + self.filtered * self.feedback;
+        let damped = out * (1.0 - self.damping) + self.filtered * self.damping;
+        // Flush the value that reenters the delay, not just the damping
+        // memory. Otherwise its rounded subnormal samples can circulate.
+        let quiet = damped.abs() < 1e-20;
+        self.filtered = if quiet { 0.0 } else { damped };
+        let feedback = if quiet && input == 0.0 { 0.0 } else { damped };
+        self.buffer[self.cursor] = input + feedback * self.feedback;
         self.cursor = (self.cursor + 1) % self.buffer.len();
-        if self.filtered.abs() < 1e-20 {
-            self.filtered = 0.0;
-        }
         out
     }
     fn reset(&mut self) {
@@ -2754,6 +2764,21 @@ mod tests {
     }
 
     #[test]
+    fn reverb_feedback_does_not_leave_subnormal_samples_in_the_delay() {
+        let rate = 8_000;
+        let mut line = Comb::new(1.0 / rate as f32, rate, 0.2, 0.05);
+        line.process(0.1);
+        assert!(
+            line.process(0.0) > 0.09,
+            "the impulse must reach the wet path"
+        );
+        for _ in 0..4_096 {
+            line.process(0.0);
+        }
+        assert_eq!(line.process(0.0), 0.0, "silent feedback must come to rest");
+    }
+
+    #[test]
     fn reverb_has_wet_tail_and_reset_clears_it() {
         let mut rack = EffectRack::prepare(&[spec(BuiltinEffectKind::VocalReverb)], 48_000);
         let first = rack.process(StereoFrame {
@@ -3249,6 +3274,27 @@ mod tests {
             }
         }
         assert!(high_side > 0.08, "highs were folded: {high_side}");
+    }
+
+    #[test]
+    fn utility_clears_its_subnormal_tail_without_damping_the_next_transient() {
+        let mut spec = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        spec.utility.dc_filter = true;
+        spec.utility.bass_mono_hz = 120.0;
+        let rate = 8_000;
+        let mut utility = Utility::new(&spec, rate);
+        let hit = StereoFrame {
+            left: 0.25,
+            right: -0.5,
+        };
+        utility.process(hit);
+        for _ in 0..2 * rate {
+            utility.process(StereoFrame::ZERO);
+        }
+        assert_eq!(utility.process(StereoFrame::ZERO), StereoFrame::ZERO);
+        assert_eq!(utility.dc_lp, [0.0; 2]);
+        assert_eq!(utility.bass_hp, [0.0; 4]);
+        assert_eq!(utility.process(hit), Utility::new(&spec, rate).process(hit));
     }
 
     #[test]

@@ -3163,14 +3163,14 @@ impl AudioGraph {
         let mut done = 0;
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job_at(
+            let (job, levels) = self.block_job_at(
                 start + done as u64,
                 midi_start + done as u64,
                 span,
                 with_audio,
                 done,
             );
-            for level in &self.levels {
+            for level in levels {
                 for &index in level {
                     // SAFETY: the graph is otherwise untouched, and a node only
                     // reads outputs of finished earlier levels.
@@ -3181,11 +3181,6 @@ impl AudioGraph {
             out[done..done + span].copy_from_slice(&self.node_out[master..master + span]);
             done += span;
         }
-    }
-
-    /// Nodes grouped by dependency level (see the `levels` field).
-    pub(crate) fn levels(&self) -> &[Vec<usize>] {
-        &self.levels
     }
 
     pub(crate) fn trace_master_reduction(&mut self, uid: u64) {
@@ -3311,14 +3306,14 @@ impl AudioGraph {
         let mut done = 0;
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job_at(
+            let (job, levels) = self.block_job_at(
                 project_frame + done as u64,
                 project_frame + done as u64,
                 span,
                 true,
                 done,
             );
-            for level in &self.levels {
+            for level in levels {
                 for &index in level {
                     let started = std::time::Instant::now();
                     // SAFETY: as in `render_block_scoped`.
