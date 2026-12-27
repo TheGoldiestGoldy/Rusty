@@ -2094,12 +2094,14 @@ fn a_slow_native_save_does_not_consume_the_next_capture() {
         let folder = Folder::new();
         let gate = folder.0.join("state-gate");
         fs::create_dir(&gate).unwrap();
+        let log = gate.join("attempts");
         let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
         let bundle = folder.bundle(
             "slow-state",
             &format!(
-                "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+                "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' RUSTY_TEST_CLAP_STATE_ATTEMPTS='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
                 gate.display(),
+                log.display(),
                 clap.display()
             ),
         );
@@ -2110,7 +2112,6 @@ fn a_slow_native_save_does_not_consume_the_next_capture() {
         assert!(studio.playing, "{:?}", studio.error);
         move_level(&studio, 1, 0, 0.6);
         let control = studio.plugin_control(1, 0).unwrap();
-        let log = gate.join("attempts");
         let before = fs::metadata(&log).unwrap().len();
         let hold = gate.join("hold");
         fs::write(&hold, "").unwrap();
