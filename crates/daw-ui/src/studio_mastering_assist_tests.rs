@@ -2304,7 +2304,7 @@ fn adv_q39_mid_render_cancel_stops_the_offline_pass() {
     studio.status.clear();
     let compiled = studio
         .compiled_plugin_export_graph()
-        .unwrap_or_else(|error| panic!("compile: {error}"));
+        .unwrap_or_else(|_| panic!("failed to compile the plugin export graph"));
     let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut pass = daw_engine::mastering_analysis::MeasurePass::new(rate, frames, false);
