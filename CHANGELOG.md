@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 27 December 2026 · Every plug-in in a VST3 file
+
+- A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
+- The chooser has a search box and scrolls, so files with hundreds of plug-ins stay usable.
+- Rendering a clip through a VST3 uses the plug-in you chose.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
