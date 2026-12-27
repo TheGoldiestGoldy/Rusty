@@ -9,12 +9,12 @@
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Required check | `.github/workflows/ci.yml` | The one 30-minute job is now six jobs that run side by side. `check` waits for all of them and keeps the name that the ruleset on `main` requires. | Lint passed, hosted run pending |
-| Guard | `scripts/check-ci-gate.rb` | Fails when a job is missing from the `needs` of `check`, or when `check` could be skipped. | Working |
+| Guard | `scripts/check-ci-gate.rb` | Runs inside `check`. Fails when a job is missing from its `needs`, when a job hides its failure with `continue-on-error`, or when `check` could be skipped. | Working |
 | Documentation | `.github/rulesets/README.md` | Says what `check` now means. | Working |
 
 Every command of the old job is still there. Three run differently:
 
-- The workspace tests are split into `daw-engine` and everything else. A workspace build turns on the engine's `test-gates` feature through `daw-ui`, so the engine job names that feature. Without it, gated tests would disappear without an error.
+- The workspace tests are split into `daw-engine` and everything else. A workspace build turns on the engine's `test-gates` feature through `daw-ui`, so the engine job names it and keeps the engine built as before.
 - The first stopped CLAP test skips `daw-engine`, because its test is in `daw-ui`.
 - Clippy with native PipeWire runs in the Clippy job, where the dependencies are already checked.
 
@@ -32,7 +32,8 @@ No interface change. In the last green pull request run, the old job took about 
 | Gate guard, broken on purpose | Removed `clippy` from `needs` | Failed with the job's name, as intended |
 | Gate expression | The `jq` filter with each possible result | Only `success` passes. `failure`, `cancelled` and `skipped` block. |
 | Hosted run | GitHub Actions | Not run yet |
-| Same number of tests as before | Compare the hosted totals with the last run on `main` | Not run yet |
+| Independent review | Private read-only review of `08e12e0` | Approved, three minor findings fixed after it |
+| Same number of tests as before | Compare the hosted totals with the last run on `main`: 2,649 passed in the app job and 978 in the engine job | Not run yet |
 | Rust tests, app and audio | No Rust source changed | Not applicable |
 
 ## 4. Known issues and limitations

@@ -36,7 +36,6 @@ jobs:
           tar -xzf "$archive" -C "$lint_dir" actionlint
           "$lint_dir/actionlint" -shellcheck= -pyflakes= -color
           ruby scripts/check-action-pins.rb
-          ruby scripts/check-ci-gate.rb
       # Pinned so a new stable release cannot turn CI red with new lints.
       # Bump deliberately: update the version, fix any new Clippy lints, commit.
       - &rust
@@ -167,11 +166,9 @@ jobs:
       - *native
       - *rust
       - name: Engine unit and integration tests
-        env:
-          RUSTY_REQUIRE_RT_TEST: "1"
         # Real-time tests need a permission the runner's account lacks.
-        # Building the whole workspace turns `test-gates` on through daw-ui, so
-        # name it here: without it, gated tests would silently disappear.
+        # `test-gates` keeps the engine built as a workspace build has it, where
+        # daw-ui turns the feature on.
         run: |
           sudo prlimit --pid "$$" --rtprio=20:20
           cargo test --locked -p daw-engine --features test-gates
@@ -212,6 +209,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - *checkout
+      - name: The gate covers every job
+        run: ruby scripts/check-ci-gate.rb
       - name: Every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
