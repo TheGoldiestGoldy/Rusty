@@ -3506,6 +3506,7 @@ fn adv_q39_verify_renders_audible_candidate() {
         "verification should report the measured sample peak: {}",
         studio.status
     );
+    assert!(studio.status.contains("LUFS integrated"));
     assert_eq!(studio.history.revision(), revision);
     assert_eq!(
         serde_json::to_vec(&studio.project).expect("serialize"),

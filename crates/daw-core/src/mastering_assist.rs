@@ -619,8 +619,9 @@ pub fn verify_candidate(
     let (crest, peak) = breaches(achieved, before, ceiling_dbfs);
     let (next, mut notes) = verify_backoff(drive_db, achieved, before, ceiling_dbfs);
     if !crest && !peak {
-        if let Some(lufs) = achieved.integrated_lufs {
-            notes.push(format!("verified candidate: {lufs:.1} LUFS integrated"));
+        if let (Some(note), Some(lufs)) = (notes.last_mut(), achieved.integrated_lufs) {
+            use std::fmt::Write as _;
+            let _ = write!(note, ", {lufs:.1} LUFS integrated");
         }
         Verification::Verified {
             drive_db: next,
