@@ -68,7 +68,7 @@ Rust 1.97.0, as CI uses, unless noted.
 | Held key in the running app | Release build, Devices closed, PNO-1 C4 recorded from the null sink | The key stayed lit. After one second it read -40 dB, against -88 dB for a short tap. |
 | Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `a3e4491` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
 | Project | `daw-ui --check-project Tines-73.rusty` | Valid |
-| App UI | Release build before the review fixes, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window. The fixes changed no interface code. |
+| App UI | Release build before the review fixes, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window. The review fixes changed no interface code; the later keyboard fix did. |
 | Audio output | Null sink only | Not tested: nobody has listened |
 
 After the review fixes, `main` moved by plug-in host changes (`a1bcc4f`). On that merge I ran clippy, the release build and the project check, not the plug-in tests. It later moved by website and progress-chart changes (`74b8557`).
@@ -86,7 +86,7 @@ With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretc
 - Not tried in the running app: drag and drop, racks, user presets, MIDI recording, the typing keyboard, the floating editor, reduced motion, other display scales, installation. Some have automated coverage; none of that is a hands-on check.
 - Held keys were tried by hand only on PNO-1. LNF-1, SoundFont and Tines 73 are covered by tests, and the SoundFont test uses a missing bank, so no SoundFont was heard.
 - Dragging across keys or changing octave while a key is held has no test; the reviewer checked both by reading.
-- Changing tracks while a key is held leaves the first track's note sounding until the button comes up, as before.
+- Changing tracks while a key is held can leave the first track's note sounding until the button comes up, if the new track's keyboard goes on holding the same note. This is as before.
 
 ## 5. What remains: next priorities
 
