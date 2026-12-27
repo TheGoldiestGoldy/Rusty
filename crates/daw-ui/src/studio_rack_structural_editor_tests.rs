@@ -818,12 +818,13 @@ fn active_macro_mapping_still_owns_live_parameter_values() {
 #[test]
 fn compact_rack_add_reaches_last_effect_on_second_chain() {
     for scale in [1.0, 2.0] {
-        exercise_rack_menu(scale, true);
-        exercise_rack_menu(scale, false);
+        exercise_rack_menu(scale, true, false);
+        exercise_rack_menu(scale, true, true);
+        exercise_rack_menu(scale, false, false);
     }
 }
 
-fn exercise_rack_menu(scale: f32, enabled: bool) {
+fn exercise_rack_menu(scale: f32, enabled: bool, choose_plugin: bool) {
     let ctx = eg_test_context();
     ctx.style_mut(|style| style.animation_time = 0.0);
     let mut rack = DeviceRack {
@@ -889,6 +890,31 @@ fn exercise_rack_menu(scale: f32, enabled: bool) {
     }
     let last = text_center(&output, BuiltinEffectKind::Tuner.label());
     assert!(screen.contains(last), "{last:?}");
+    if choose_plugin {
+        frame(vec![
+            egui::Event::PointerMoved(last),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 800.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..10 {
+            output = frame(vec![]).0;
+        }
+        let first = text_center(&output, "plug-in…");
+        assert!(screen.contains(first));
+        frame(vec![egui::Event::PointerMoved(first), click(first, true)]);
+        assert!(matches!(
+            frame(vec![click(first, false)]).1,
+            Some(RackEdit::ChoosePlugin {
+                chain: 3,
+                instrument: false
+            })
+        ));
+        assert!(!has_text(&frame(vec![]).0, "plug-in…"));
+        return;
+    }
     frame(vec![egui::Event::PointerMoved(last), click(last, true)]);
     let action = frame(vec![click(last, false)]).1;
     assert!(matches!(
