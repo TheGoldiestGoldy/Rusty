@@ -209,3 +209,33 @@ fn a_ring_wakes_a_sleeping_window_at_once() {
     let wait = Duration::from_secs(20);
     assert_eq!(wakes.recv_timeout(wait), Ok(Duration::ZERO));
 }
+
+#[test]
+fn midi_control_can_wake_an_unfocused_window_during_a_note_burst() {
+    let ctx = quiet_context();
+    let (asked, wakes) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        let _ = asked.send(info.delay);
+    });
+    let wake = UiWake::default();
+    wake.attach(&ctx);
+    let frame = || {
+        next_frame(&ctx, unfocused(), |ctx| {
+            begin_frame(ctx, false, true, false)
+        });
+    };
+    frame();
+    wake.ring(); // Note on.
+    assert_eq!(
+        wakes.recv_timeout(Duration::from_secs(2)),
+        Ok(Duration::ZERO)
+    );
+    frame();
+    frame();
+    while wakes.try_recv().is_ok() {}
+    wake.ring(); // Remote record arrives during the meter's settle window.
+    assert_eq!(
+        wakes.recv_timeout(Duration::from_millis(75)),
+        Ok(Duration::ZERO)
+    );
+}

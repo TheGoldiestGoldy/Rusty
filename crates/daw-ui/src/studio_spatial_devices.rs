@@ -470,9 +470,13 @@ impl VisibleAnalysis {
         self.last_drawn = ui.input(|input| input.time);
         self.last_pass = ui.ctx().cumulative_pass_nr();
         self.reader.set_active(active);
-        // The curve moves with the sound, and so do the meters: the window
-        // already draws while either does.
-        active.then_some(&mut self.reader)
+        if !active {
+            return None;
+        }
+        // The analyser must consume its ring even when the playhead runs
+        // at 10 Hz. At 96 kHz that delay can already overwrite held peaks.
+        repaint::after(ui.ctx(), repaint::MOTION);
+        Some(&mut self.reader)
     }
 }
 
@@ -703,6 +707,62 @@ pub(super) fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
 #[cfg(test)]
 mod spatial_device_tests {
     use super::*;
+
+    #[test]
+    fn unfocused_spectrum_holds_a_peak_at_96_khz() {
+        let rate = 96_000;
+        let (mut tap, reader) = daw_engine::analysis::analysis_tap(rate);
+        let mut visible = VisibleAnalysis {
+            reader,
+            last_drawn: f64::NEG_INFINITY,
+            last_pass: 0,
+        };
+        let ctx = eg_test_context();
+        let mut time = 0.0;
+        let mut held = f32::NEG_INFINITY;
+        let mut draw = |time| {
+            let input = egui::RawInput {
+                focused: false,
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                repaint::begin_frame(ctx, true, true, false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let analysis = visible.show(ui, true).unwrap();
+                    if let Some((_, peaks)) = analysis.spectrum(0.0, 0.0, true) {
+                        held = peaks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    }
+                });
+            });
+            (
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                held,
+            )
+        };
+        for _ in 0..3 {
+            draw(time);
+            time += 0.01;
+        }
+        for index in 0..daw_engine::analysis::N {
+            let value = (std::f32::consts::TAU * 1000.0 * index as f32 / rate as f32).sin();
+            tap.capture(StereoFrame {
+                left: value,
+                right: value,
+            });
+        }
+        let (mut due, high) = draw(time);
+        assert!(high > -12.0, "test tone never reached the display: {high}");
+        for _ in 0..3 {
+            for _ in 0..(due.as_secs_f64() * f64::from(rate)).round() as usize {
+                tap.capture(StereoFrame::ZERO);
+            }
+            time += due.as_secs_f64();
+            let (next, peak) = draw(time);
+            assert_eq!(peak, high, "unfocused updates lost the held peak");
+            due = next;
+        }
+    }
 
     #[test]
     fn tuner_reads_armed_input_and_then_the_clip_lane() {

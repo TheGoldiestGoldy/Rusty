@@ -131,21 +131,19 @@ impl UiWake {
     }
 }
 
-/// Wake at once for the first message, then no faster than the window's own
-/// pace, until the last message has had time to sound. Ends with the last
-/// `UiWake`.
+/// MIDI may control transport or launch a scene. Wake at once for input; pace
+/// only the follow-up frames that let its sound reach the meters.
 fn wake_window(ctx: &egui::Context, rung: &Receiver<()>) {
     while rung.recv().is_ok() {
         let mut settled = Duration::ZERO;
         while settled < SETTLE {
             after(ctx, Duration::ZERO);
             let pace = interval(ctx);
-            std::thread::sleep(pace);
-            settled = if rung.try_recv().is_ok() {
-                Duration::ZERO
-            } else {
-                settled + pace
-            };
+            match rung.recv_timeout(pace) {
+                Ok(()) => settled = Duration::ZERO,
+                Err(mpsc::RecvTimeoutError::Timeout) => settled += pace,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 }

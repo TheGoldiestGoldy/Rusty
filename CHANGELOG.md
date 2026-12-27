@@ -3,7 +3,7 @@
 ## 27 December 2026 · Less drawing while idle
 
 - The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
-- MIDI note input wakes the window instead of keeping it redrawing while the controller is idle.
+- MIDI input wakes the window for notes and mapped controls without keeping it redrawing while the controller is idle. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
 
 ## 27 December 2026 · D-Bus reliability
 

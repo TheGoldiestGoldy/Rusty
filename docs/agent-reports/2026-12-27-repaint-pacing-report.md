@@ -9,7 +9,7 @@
 | Area | Exact files | Change |
 | --- | --- | --- |
 | Frame pacing | `crates/daw-ui/src/{studio_repaint,studio,studio_views}.rs` | Account for egui's early repaint scheduling. Playhead and meter updates normally run around 30 Hz, or around 10 Hz while unfocused. Meter decay uses elapsed time. |
-| MIDI | `crates/daw-ui/src/studio_midi_input.rs` | A coalesced wake handles notes without continuous polling on an idle connection. Retry, disconnect and clock polling still run. |
+| MIDI | `crates/daw-ui/src/{studio_midi_input,studio_repaint}.rs` | A coalesced wake handles notes and mapped controls without continuous polling on an idle connection. An event wakes the window during a meter follow-up wait, too. Retry, disconnect and clock polling still run. |
 | Background jobs and device faces | Callers of `studio_repaint` | Separate work deadlines from animation and let idle details rest when the window is not visible or focused. Scene-follow deadlines are still scheduled explicitly. |
 
 ## 2. Current state and real screenshots
@@ -25,14 +25,14 @@ Motion review: transport still shows real playback state, pressing Space visibly
 
 ## 3. Verification
 
-- Isolated tests for repaint pacing, scene follow, MIDI, OLEDs, modulation and beat effects: 359 passed. Profile fingerprints unchanged. The isolated desktop smoke used no physical MIDI or audio devices.
+- Isolated tests for repaint pacing, scene follow, MIDI, OLEDs, modulation, beat effects and analysis devices: 363 passed. Before the review fixes, the new MIDI wake test timed out during a note burst and the 96 kHz Spectrum test lost its held peak while unfocused. Both passed after the fixes. Profile fingerprints unchanged. The isolated desktop smoke used no physical MIDI or audio devices.
 - Scoped Clippy with warnings denied, formatting, source layout and license checks passed.
 - Visual smoke: started the bundled demo with an isolated home, waited 65 s, started playback using Space and moved focus into another X11 window. The screenshots and damage-timestamp counts above are from the actual window.
 - Not tested: GPU drawing cost, audio heard on hardware, physical MIDI, and external plug-in windows.
 
 ## 4. Known issues and limitations
 
-- Input, takes, pending MIDI panic and explicit work deadlines can wake a window faster than its normal pacing. An open plug-in editor can keep the main window active.
+- Input, takes, pending MIDI panic and explicit work deadlines can wake a window faster than its normal pacing. Visible analysis displays run at about 30 Hz to avoid dropping samples when unfocused. An open plug-in editor can keep the main window active.
 - Timers for device health and external inputs can still cause occasional redraws after decorative motion settles.
 
 ## 5. What remains: next priorities
