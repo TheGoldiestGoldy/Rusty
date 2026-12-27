@@ -132,6 +132,8 @@ fn start_offline(graph: AudioGraph, setup: &[EngineCommand]) -> (Controller, Ren
 /// Render the requested project range with the master's current processing
 /// delay removed. A longer delay repeats project positions; write each once.
 /// A shorter delay can omit positions; preserve the export clock with silence.
+/// The sink also receives an empty block when preroll emits no samples,
+/// giving it a cancellation checkpoint without advancing the output clock.
 pub fn render_offline_aligned<E>(
     mut graph: AudioGraph,
     range: std::ops::Range<u64>,
@@ -161,6 +163,7 @@ pub fn render_offline_aligned<E>(
         if engine.graph().excessive_live_latency() {
             return Err(OfflineRenderError::ExcessivePluginLatency);
         }
+        let output_before = output_frame;
         let mut offset = 0;
         while offset < len && output_frame < range.end {
             let delay = latency[offset];
@@ -190,6 +193,9 @@ pub fn render_offline_aligned<E>(
                 output_frame += take;
             }
             offset += length;
+        }
+        if output_frame == output_before {
+            write(&[]).map_err(OfflineRenderError::Output)?;
         }
         render_frame += len as u64;
     }
@@ -269,6 +275,26 @@ mod tests {
             .add_node(NodeSpec::master(9))
             .route(1, 9, 10.0);
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn adv_q39_aligned_render_can_cancel_during_preroll() {
+        let start = 48_000;
+        let mut first_chunk = None;
+        let result =
+            render_offline_aligned(tone_graph(), start..start + 1_024, &[], false, |samples| {
+                first_chunk = Some(samples.len());
+                Err("cancelled")
+            });
+        assert!(matches!(
+            result,
+            Err(OfflineRenderError::Output("cancelled"))
+        ));
+        assert_eq!(
+            first_chunk,
+            Some(0),
+            "the sink must be reached before output"
+        );
     }
 
     #[test]
