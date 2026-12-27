@@ -192,3 +192,34 @@ fn switch_automation_below_midpoint_is_off_even_on_reset() {
         assert_eq!(energy(&audio(&mut j, 4096).0), 0.0);
     }
 }
+
+#[test]
+fn recycled_voice_restarts_attack_without_resetting_clock() {
+    let mut p = dry();
+    p[GATE] = 0.0;
+    p[ATTACK] = 0.40;
+    p[SUSTAIN] = 1.0;
+    for pedal in [false, true] {
+        let mut j = instrument(&p);
+        for note in 60..66 {
+            j.note_on(note, 100);
+        }
+        audio(&mut j, 9601);
+        assert!(j.voices[0].amp > 0.95);
+        let phase = j.voices[0].phase;
+        let key = if pedal {
+            j.control_change(64, 127);
+            j.note_off(60);
+            72
+        } else {
+            60
+        };
+        j.note_on(key, 100);
+        let v = &j.voices[0];
+        assert_eq!(v.note, key);
+        assert_eq!(v.phase, phase);
+        assert_eq!((v.env, v.amp), (0.0, 0.0));
+        audio(&mut j, 64);
+        assert!(j.voices[0].rising && j.voices[0].amp < 0.1);
+    }
+}

@@ -88,6 +88,8 @@ struct Voice {
     rising: bool,
     env: f32,
     amp: f32,
+    last: f32,
+    residual: f32,
     phase: f32,
     drift: f32,
     frequency: f32,
@@ -104,6 +106,12 @@ impl Voice {
         }
     }
     fn start(&mut self, note: u8) {
+        // Restart the contour even when a key is rearticulated or a pedal
+        // voice is recycled. Fade the old sample separately to avoid a step.
+        self.residual = if self.active { self.last } else { 0.0 };
+        self.env = 0.0;
+        self.amp = 0.0;
+        self.filter = Filter::default();
         self.note = note;
         self.frequency = 440.0 * ((note as f32 - 69.0) / 12.0).exp2();
         self.down = true;
@@ -113,6 +121,7 @@ impl Voice {
     }
     fn render(&mut self, c: &Controls, refresh: bool, i: usize) -> f32 {
         let p = &c.p;
+        let refresh = refresh || (self.active && self.filter.g == 0.0);
         if refresh {
             // One clock spans two ramp cycles. The low bit divides down to the sub.
             self.drift = (self.drift + (0.071 + 0.013 * i as f32) * PERIOD as f32 / c.sr).fract();
@@ -140,7 +149,8 @@ impl Voice {
         let gate = p[GATE] >= 0.5;
         let target = if gate { f32::from(self.held) } else { self.env };
         follow(&mut self.amp, target, c.gate_slew);
-        if !self.held && self.amp < 1e-5 && (gate || self.env < 1e-5) {
+        if !self.held && self.residual.abs() < 1e-5 && self.amp < 1e-5 && (gate || self.env < 1e-5)
+        {
             self.active = false;
             self.env = 0.0;
             self.amp = 0.0;
@@ -166,7 +176,9 @@ impl Voice {
                 self.phase -= 2.0;
             }
         }
-        0.5 * sample * self.amp
+        follow(&mut self.residual, 0.0, c.gate_slew);
+        self.last = 0.5 * sample * self.amp + self.residual;
+        self.last
     }
 }
 

@@ -59,3 +59,7 @@ The original feature was based on `639b690a`. The integration branch `feature/ju
 ## 7. Next-agent handoff
 
 Preserve the two bank IDs, registration tables, release-tail plumbing and expanded allocation test. Review [the instrument guide](../JUNE_6.md) and [the acceptance plan](../JUNE_6_PLAN.md). The next comparison needs an authorized hardware reference. Passing tests and generated waveforms cannot substitute for owner listening.
+
+### Integration review
+
+The Tines-compatible build passed 44 focused UI tests and 51 engine tests. The release executable validated the test project and opened it under Xvfb. PR review then exposed a missing retrigger case. The new regression reproduced a recycled voice starting at full amplitude. JUNE-6 now resets the envelope and filter, keeps the oscillator clock running and fades the previous sample separately. The test covers repeated keys and pedal reassignment. See PR #414 for checks on the final revision.

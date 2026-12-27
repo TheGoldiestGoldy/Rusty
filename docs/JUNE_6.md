@@ -44,7 +44,7 @@ cargo run --locked -p daw-engine --example june_check -- /tmp/june-demo.wav
 cargo run --locked -p daw-engine --example june_check -- /tmp/june-bench.wav --calibrate
 ```
 
-The example renders stereo 48 kHz, 16-bit PCM directly through the native instrument. The demo gives each memory five seconds with the same isolated C and C major voicing. No mastering, reverb, normalisation or other inserts are applied. The bench file holds A2 (MIDI 45, 110 Hz) for 4.5 seconds and rests for half a second in each of eight windows. The oscillator, square, sub, boost, filter, resonance, chorus I and chorus II windows begin at 0, 5, 10, 15, 20, 25, 30 and 35 seconds. See the example for the exact switch and slider positions. Use the accompanying handoff measurement tool and the [acceptance plan](JUNE_6_PLAN.md) to compare a matched reference recording. A passing test does not establish a hardware match.
+The example renders stereo 48 kHz, 16-bit PCM directly through the native instrument. The demo gives each memory five seconds with the same isolated C and C major voicing. No mastering, reverb, normalisation or other inserts are applied. The bench file holds A2 (MIDI 45, 110 Hz) for 4.5 seconds and rests for half a second in each of eight windows. The oscillator, square, sub, boost, filter, resonance, chorus I and chorus II windows begin at 0, 5, 10, 15, 20, 25, 30 and 35 seconds. See the example for the exact switch and slider positions. Record the same notes directly from an authorized hardware unit at the same sample rate and fixed input gain. Match levels on the dry ramp and compare the other seven windows using the [acceptance plan](JUNE_6_PLAN.md). A passing test does not establish a hardware match.
 
 ## Credits
 

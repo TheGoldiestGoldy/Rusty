@@ -33,6 +33,6 @@ PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the mda plug-ins by **Paul Kellet
 
 - Engine: `crates/daw-engine/src/native/` (one file per device, `presets.rs`, `drums.rs`, and `mod.rs` with the parameter store and registry).
 - Core registry: `daw_core::NATIVE_DEVICES` and the `*_BANK` markers in `crates/daw-core/src/instruments.rs`.
-- UI: `crates/daw-ui/src/studio_native_devices.rs`.
+- The shared editor lives in `crates/daw-ui/src/studio_native_devices.rs`. JUNE-6 uses `crates/daw-ui/src/studio_june.rs`.
 - Listen to every device and kit: `cargo run -p daw-engine --release --example native_demo -- /tmp/rusty-demo`.
 - Tests check that every device sounds, stays finite, plays A4 at 440 Hz (within 2 Hz), shares parameter updates across instances, and renders without allocating.
