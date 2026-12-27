@@ -2,7 +2,8 @@
 //! Block reads of a node's own sound, equal to [`Source::sample`] per frame.
 
 use super::{
-    ClipLane, CrossfadeGain, LaneClip, LaneClipSource, Source, StereoFrame, envelope_gain,
+    ClipLane, CrossfadeGain, LaneClip, LaneClipSource, MAX_BLOCK, Source, StereoFrame,
+    envelope_gain,
 };
 
 impl Source {
@@ -24,6 +25,15 @@ impl Source {
                 }
             }
             Self::ClipLane(lane) => lane.render(position, out),
+            Self::SoundFont { instrument } => {
+                let (mut left, mut right) = ([0.0; MAX_BLOCK], [0.0; MAX_BLOCK]);
+                let len = out.len();
+                let (left, right) = (&mut left[..len], &mut right[..len]);
+                instrument.render(left, right);
+                for (frame, (&left, &right)) in out.iter_mut().zip(left.iter().zip(right.iter())) {
+                    *frame = StereoFrame { left, right };
+                }
+            }
             _ => {
                 for (at, out) in out.iter_mut().enumerate() {
                     *out = self.sample(position + at as u64, sample_rate);

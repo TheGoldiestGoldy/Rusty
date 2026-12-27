@@ -514,6 +514,12 @@ impl MdaJx10 {
     }
 }
 
+impl super::NativeDevice for MdaJx10 {
+    fn steady_frames(&self) -> usize {
+        self.feed.frames_to_poll().min(self.cull_countdown as usize)
+    }
+}
+
 impl Instrument for MdaJx10 {
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
