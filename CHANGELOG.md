@@ -2,7 +2,7 @@
 
 ## 27 December 2026 · Less work while idle
 
-- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client cleared a megabyte of memory about a thousand times a second.
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
 
 ## 27 December 2026 · D-Bus reliability
 

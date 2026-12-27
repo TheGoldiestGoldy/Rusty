@@ -16,7 +16,7 @@ The lock file changes by two lines, the registry source and checksum of `pulseau
 
 ## 2. Current state and real screenshots
 
-No interface change. In the audit of the installed build, clearing this buffer made up most of the 4% of a core that the idle audio thread used: about 1,000 clears a second.
+No interface change. In the audit of the installed build, the idle client made about 1,000 clears a second. Clearing 1 MiB takes about 21 µs on this computer, so that is about 2% of a core. This is a calculation; the app was not measured after the change.
 
 ## 3. Verification
 
@@ -25,10 +25,11 @@ No interface change. In the audit of the installed build, clearing this buffer m
 | New test against the unchanged client | `test-local.py -p daw-ui -- pulse_client` with upstream's `reactor.rs` | Failed as intended: 400 small packets took 1.45 s of processor time, against 8.5 ms for clearing 1 MiB as often (debug build) |
 | New tests with the change | Same command | 2 passed |
 | Same data in any split | `recorded_audio_survives_any_split_of_the_byte_stream`: one byte at a time, 64 KiB pieces and a packet of 3 MiB | Passed |
-| Copy matches upstream | `diff -r` against the downloaded crate | Only `reactor.rs` differs |
+| Copy matches upstream | `diff -r` against the downloaded crate | Under `src/` only `reactor.rs` differs. `Cargo.toml` has no example entries, and the examples, test files and housekeeping files are left out. |
 | Locked build | `cargo metadata --locked` | Passed |
 | Licences, notices, script tests, source layout | The commands in `AGENTS.md` | Passed |
 | Clippy 1.97.0 | `-p daw-ui --all-targets -- -D warnings` | Passed |
+| App and plug-in host tests on the merge with `main` | `test-local.py -p daw-ui -p daw-plugin-host -p rusty-test-clap` | 2,203 passed, 0 failed |
 | Processor use of the running app | | Not measured after the change |
 | Audio output on real hardware | | Not tested |
 
@@ -42,7 +43,7 @@ No interface change. In the audit of the installed build, clearing this buffer m
 
 ## 6. Git state and deliverables
 
-- Branch `claude/pulse-idle`, from `dee9c93`.
+- Branch `claude/pulse-idle`, merged with `main` at `b3bee19`. The private review approved the code at `8f30933`. After it only wording and test results changed.
 - Secret and privacy checks: read the diff. It has no secrets or private paths.
 
 ## 7. Next-agent handoff
