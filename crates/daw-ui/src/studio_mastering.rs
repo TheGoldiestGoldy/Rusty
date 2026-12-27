@@ -49,6 +49,8 @@ pub(super) struct MasteringUi {
     match_level: bool,
     pub(super) mono: bool,
     pub(super) sent_monitor: Option<(bool, u32, bool)>,
+    /// Guided pass state; session-only, never saved.
+    pub(super) assist: AssistState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,7 +411,10 @@ impl Studio {
     /// The active recipe's modules in control mapping order, looked up by their stable
     /// module ids. Reordering or adding devices elsewhere in the chain cannot
     /// make a control write to the wrong effect.
-    fn active_recipe_effects(&self, active: &ActiveMasteringRecipe) -> Option<Vec<BuiltinEffect>> {
+    pub(super) fn active_recipe_effects(
+        &self,
+        active: &ActiveMasteringRecipe,
+    ) -> Option<Vec<BuiltinEffect>> {
         let effects = self.recipe_target_effects(active.target)?;
         let modules = active.recipe.def().modules;
         if active.module_ids.len() != modules.len() {
@@ -428,7 +433,7 @@ impl Studio {
             .collect()
     }
 
-    fn write_back_recipe_effects(
+    pub(super) fn write_back_recipe_effects(
         &mut self,
         active: &ActiveMasteringRecipe,
         ordered: &[BuiltinEffect],
@@ -597,7 +602,7 @@ impl Studio {
         }
     }
 
-    fn apply_recipe_now(
+    pub(super) fn apply_recipe_now(
         &mut self,
         recipe: MasteringRecipe,
         target: RecipeTarget,
@@ -619,7 +624,7 @@ impl Studio {
         }
     }
 
-    fn finish_applied_recipe(&mut self, applied: AppliedRecipe) {
+    pub(super) fn finish_applied_recipe(&mut self, applied: AppliedRecipe) {
         let target = applied.plan.target;
         let recipe = applied.plan.recipe;
         self.mastering.pending = None;
@@ -1144,6 +1149,7 @@ impl Studio {
 
     pub(super) fn mastering_master_tools(&mut self, ui: &mut egui::Ui) {
         self.mastering_audition_row(ui);
+        self.mastering_assist_row(ui);
         ui.horizontal(|ui| {
             if ui.small_button("save chain…")
                 .help("SAVE MASTER VARIATION", "save the current master effects as a rack/audio preset in your user preset folder; recall it under presets with the master selected.")

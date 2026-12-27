@@ -572,6 +572,10 @@ use studio_sends::*;
 mod studio_mastering;
 use studio_mastering::*;
 
+#[path = "studio_mastering_assist.rs"]
+mod studio_mastering_assist;
+use studio_mastering_assist::*;
+
 #[path = "studio_take_lanes.rs"]
 mod studio_take_lanes;
 use studio_take_lanes::*;
@@ -1850,15 +1854,53 @@ impl Studio {
     }
 
     fn with_project(sample_rate: u32, project: Project) -> Self {
-        let settings = AppSettings::load(default_config_dir());
-        let grid = load_arrange_grid();
+        Self::with_project_settings(
+            sample_rate,
+            project,
+            AppSettings::load(default_config_dir()),
+            false,
+        )
+    }
+
+    /// Construct a disposable Arrangement build context with a private cache.
+    /// The caller supplies already captured project and media inputs and must
+    /// refuse any processor it cannot reproduce before rendering.
+    fn with_native_offline_project(
+        sample_rate: u32,
+        project: Project,
+        media_budget_mb: usize,
+    ) -> Self {
+        let mut settings = AppSettings::default();
+        settings.media_budget_mb = media_budget_mb;
+        Self::with_project_settings(sample_rate, project, settings, true)
+    }
+
+    fn with_project_settings(
+        sample_rate: u32,
+        project: Project,
+        settings: AppSettings,
+        native_offline: bool,
+    ) -> Self {
+        let grid = if native_offline {
+            ArrangeGrid::Bar
+        } else {
+            load_arrange_grid()
+        };
         let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
             .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
         let (duration, step_pref_result) = StepDivision::load(&settings, grid);
         let step_drums = StepDrumCount::load(&settings);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
-        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
+        let plugin_manager = if native_offline {
+            let mut manager = PluginManager::default();
+            // The verification context is native-only. Still use the normal
+            // permission gate if an insert reaches the export builder.
+            manager.folders = Some(Vec::new());
+            manager
+        } else {
+            PluginManager::load(settings.config_dir.as_deref())
+        };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
@@ -1921,10 +1963,12 @@ impl Studio {
             backend: load_backend(settings.config_dir.as_deref()).unwrap_or(Backend::PulseAudio),
             #[cfg(feature = "native-pipewire")]
             pipewire: daw_engine::driver_pipewire::PipeWireConfig {
-                fixed_quantum: saved_buffer_frames(&audio_buffer_path()).is_some() && !cfg!(test),
+                fixed_quantum: !native_offline
+                    && !cfg!(test)
+                    && saved_buffer_frames(&audio_buffer_path()).is_some(),
                 ..daw_engine::driver_pipewire::PipeWireConfig::from_environment()
             },
-            buffer_frames: if cfg!(test) {
+            buffer_frames: if native_offline || cfg!(test) {
                 128
             } else {
                 load_buffer_frames(&audio_buffer_path())
@@ -2046,12 +2090,12 @@ impl Studio {
             selected_clip,
             arrangement_selection: Vec::new(),
             next_id,
-            view: if std::env::args().any(|arg| arg == "--session") {
+            view: if !native_offline && std::env::args().any(|arg| arg == "--session") {
                 View::Session
             } else {
                 View::Arrangement
             },
-            detail: if std::env::args().any(|arg| arg == "--session") {
+            detail: if !native_offline && std::env::args().any(|arg| arg == "--session") {
                 Detail::Mixer
             } else {
                 Detail::Clip
@@ -2177,7 +2221,7 @@ impl Studio {
         };
         // Tests name plug-ins that are not in any plug-in folder; those about
         // permission call this themselves.
-        if !cfg!(test) {
+        if !native_offline && !cfg!(test) {
             studio.refresh_trusted_plugin_folders();
         }
         if studio.view == View::Session {

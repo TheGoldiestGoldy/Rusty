@@ -1,0 +1,1737 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Session-only state for the guided mastering pass: generation tokens,
+//! input fingerprints, cancellation and stale-result refusal. Nothing here is
+//! saved in the project, and no reference path or audio is retained.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AssistPhase {
+    Idle,
+    Analyzing,
+    Ready,
+    Stale,
+}
+
+/// Hash of the serialized project bytes plus analysis settings. Equal input
+/// gives an equal fingerprint, so any edit, range or rate change differs.
+fn assist_fingerprint(project_bytes: &[u8], region: Option<(u64, u64)>, sample_rate: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    project_bytes.hash(&mut hasher);
+    region.hash(&mut hasher);
+    sample_rate.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) struct AssistJob {
+    pub(super) generation: u64,
+    pub(super) fingerprint: u64,
+    pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanPassage {
+    generation: u64,
+    start: u64,
+    frames: u64,
+    rate: u32,
+    region: bool,
+    song_frames: u64,
+}
+
+impl ScanPassage {
+    fn matches(
+        self,
+        generation: u64,
+        measurement: &daw_core::mastering_assist::Measurements,
+    ) -> bool {
+        self.generation == generation
+            && measurement.analysed_frames == self.frames
+            && measurement.sample_rate == self.rate
+            && measurement.region == self.region
+            && measurement.song_frames == self.song_frames.max(self.frames)
+    }
+}
+
+/// Captured project and loaded sources for one native Arrangement scan.
+struct CapturedScanInputs {
+    project: Project,
+    project_path: Option<PathBuf>,
+    rate: u32,
+    media_budget_mb: usize,
+    media: HashMap<PathBuf, Arc<AudioAsset>>,
+    native: HashMap<SampleRef, NativeSample>,
+    multi: HashMap<SampleRef, Arc<MultiSampleSet>>,
+    banks: HashMap<String, SoundFontBank>,
+}
+
+impl Studio {
+    fn mastering_scan_sources_match(&self, captured: &CapturedScanInputs) -> bool {
+        self.sample_rate == captured.rate
+            && self.view == View::Arrangement
+            && self.project_path == captured.project_path
+            && captured.media.iter().all(|(path, asset)| {
+                self.media.get(path).is_some_and(|media| Arc::ptr_eq(&media.asset, asset))
+            })
+            && (captured.native.is_empty() || self.native_samples.rate == captured.rate)
+            && captured.native.iter().all(|(sample, previous)| {
+                matches!(self.native_samples.slots.get(sample),
+                    Some(NativeSampleSlot::Ready(now)) if Arc::ptr_eq(&now.frames, &previous.frames))
+            })
+            && captured.multi.iter().all(|(sample, previous)| {
+                matches!(self.multi_samples.slots.get(sample),
+                    Some(MultiSlot::Ready(now)) if Arc::ptr_eq(now, previous))
+            })
+            && captured.banks.iter().all(|(name, previous)| {
+                self.soundfont_library.loaded().get(name)
+                    .is_some_and(|now| Arc::ptr_eq(now, previous))
+            })
+    }
+
+    fn capture_scan_inputs(&self, rate: u32) -> Result<ValidatedScanInputs, String> {
+        if self.view != View::Arrangement {
+            return Err("analyse from the Arrangement view".into());
+        }
+        let unsupported = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.frozen.is_none())
+            .any(|track| {
+                let mut rack_plugin = false;
+                for rack in &track.racks {
+                    rack.visit_plugins(&mut |insert, _| rack_plugin |= insert.enabled);
+                }
+                rack_plugin
+                    || track.live_inserts.iter().any(|insert| insert.enabled)
+                    || track.midi_out.is_some()
+                    || Self::track_uses_spatial_insert(track)
+            });
+        if unsupported || Self::audio_uses_spatial_insert(&self.project.master.effects) {
+            return Err("offline analysis needs native playback without external instruments, plug-ins or spatial devices".into());
+        }
+        if rate != self.sample_rate {
+            return Err("analysis sample rate changed".into());
+        }
+        let paths = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.frozen.is_none())
+            .flat_map(|track| track.playback_clips(false))
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Audio(audio) => Some(audio.source.clone()),
+                _ => None,
+            })
+            .chain(self.project.tracks.iter().filter_map(|track| {
+                track
+                    .frozen
+                    .as_ref()
+                    .map(|frozen| self.frozen_media_path(frozen))
+            }));
+        let mut media = HashMap::new();
+        for path in paths {
+            let prepared = self
+                .media
+                .get(&path)
+                .filter(|prepared| prepared.asset.id().sample_rate.get() == rate)
+                .ok_or_else(|| "a required audio clip or frozen track is not ready".to_string())?;
+            media.insert(path, Arc::clone(&prepared.asset));
+        }
+        if self.native_samples.rate != rate && !project_native_samples(&self.project).is_empty() {
+            return Err("native samples are not ready at the analysis rate".into());
+        }
+        let mut native = HashMap::new();
+        for sample in project_native_samples(&self.project) {
+            match self.native_samples.slots.get(&sample) {
+                Some(NativeSampleSlot::Ready(value)) => {
+                    native.insert(sample, value.clone());
+                }
+                _ => return Err("a required native sample is not ready".into()),
+            }
+        }
+        let mut multi = HashMap::new();
+        for sample in project_multisamplers(&self.project) {
+            match self.multi_samples.slots.get(&sample) {
+                Some(MultiSlot::Ready(value))
+                    if value.missing.is_empty() && value.unsupported.is_empty() =>
+                {
+                    multi.insert(sample, Arc::clone(value));
+                }
+                _ => return Err("a required multisample is not ready".into()),
+            }
+        }
+        let banks = self
+            .soundfont_library
+            .snapshot_required(&self.project_soundfont_banks())?;
+        Ok(ValidatedScanInputs(CapturedScanInputs {
+            project: self.project.clone(),
+            project_path: self.project_path.clone(),
+            rate,
+            media_budget_mb: self.settings.media_budget_mb,
+            media,
+            native,
+            multi,
+            banks,
+        }))
+    }
+}
+
+/// One captured native Arrangement render input, shared by scan and verification.
+struct ValidatedScanInputs(CapturedScanInputs);
+
+impl ValidatedScanInputs {
+    fn render(
+        &self,
+        passage: ScanPassage,
+        candidate: Option<(MasteringRecipe, &[f32])>,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: impl FnMut(f32),
+    ) -> Result<daw_core::mastering_assist::Measurements, String> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ASSIST_CANCELLED.into());
+        }
+        let captured = &self.0;
+        if passage.rate != captured.rate || passage.frames == 0 {
+            return Err("scan passage no longer matches captured inputs".into());
+        }
+        let mut project = captured.project.clone();
+        if let Some((recipe, values)) = candidate {
+            insert_assist_recipe(&mut project, recipe, values)?;
+        }
+        let mut offline =
+            Studio::with_native_offline_project(captured.rate, project, captured.media_budget_mb);
+        offline.project_path = captured.project_path.clone();
+        for (path, asset) in &captured.media {
+            offline
+                .media
+                .insert(path.clone(), Studio::prepare_audio_asset(Arc::clone(asset)));
+        }
+        offline.native_samples.rate = captured.rate;
+        for (sample, value) in &captured.native {
+            offline
+                .native_samples
+                .slots
+                .insert(sample.clone(), NativeSampleSlot::Ready(value.clone()));
+        }
+        for (sample, value) in &captured.multi {
+            offline
+                .multi_samples
+                .slots
+                .insert(sample.clone(), MultiSlot::Ready(Arc::clone(value)));
+        }
+        offline
+            .soundfont_library
+            .restore_snapshot(captured.banks.clone());
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ASSIST_CANCELLED.into());
+        }
+        let compiled = offline.compiled_plugin_export_graph()?;
+        let schedule = offline.arrangement_schedule_with_routes(&offline.offline_routes);
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
+            passage.rate,
+            passage.song_frames,
+            passage.region,
+        );
+        measure_render(
+            compiled,
+            &schedule,
+            passage.start,
+            passage.frames,
+            cancel,
+            &mut pass,
+            progress,
+        )?;
+        Ok(pass.finish())
+    }
+}
+
+fn spawn_detached_assist_worker(
+    captured: Arc<ValidatedScanInputs>,
+    passage: ScanPassage,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<AssistMessage> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = captured.render(passage, None, &cancel, |progress| {
+            let _ = sender.send(AssistMessage::Progress(progress));
+        });
+        let _ = sender.send(AssistMessage::Done(result));
+    });
+    receiver
+}
+
+pub(super) struct AssistState {
+    pub(super) generation: u64,
+    pub(super) phase: AssistPhase,
+    pub(super) job: Option<AssistJob>,
+    pub(super) result: Option<(u64, daw_core::mastering_assist::Measurements)>,
+    /// Fraction of the offline pass done, 0..=1.
+    pub(super) progress: f32,
+    /// Locked recipe control values the user edited; kept across rescans.
+    overrides: Vec<(usize, f32)>,
+    pub(super) strength: f32,
+    /// Worker channel for the live generation; dropped on cancel or stale.
+    pub(super) receiver: Option<std::sync::mpsc::Receiver<AssistMessage>>,
+    /// Region and sample rate the fingerprint covers.
+    pub(super) input: (Option<(u64, u64)>, u32),
+    passage: Option<ScanPassage>,
+    captured_scan: Option<Arc<ValidatedScanInputs>>,
+    /// In-memory measurements of an optional local reference. Only numbers
+    /// are kept: no path, no audio, and nothing is saved or rendered.
+    pub(super) reference: Option<daw_core::mastering_assist::Measurements>,
+    /// Running local reference measurement: cancel flag and result channel.
+    reference_job: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Receiver<Result<daw_core::mastering_assist::Measurements, String>>,
+    )>,
+    /// Session-only text entry; cleared as soon as measuring starts.
+    reference_entry: String,
+    /// Suggestions the user rejected; kept across rescans, session-only.
+    pub(super) rejected: Vec<daw_core::mastering_assist::SuggestionKind>,
+    /// Numbers measured from a decoded output file, shown apart from the service preview.
+    pub(super) output: Option<daw_core::mastering_assist::Measurements>,
+    /// Session-only text entry for an exported file to re-measure; cleared when measuring starts.
+    output_entry: String,
+    /// True when the running local measurement targets the output file, not the reference.
+    job_is_output: bool,
+    /// Rendered candidates that passed verification, oldest first and bounded.
+    verdicts: Vec<VerifiedCandidate>,
+    /// Candidate slot that `verdicts` belongs to: 0 conservative, 1 alternate.
+    slot: usize,
+    /// Verdicts of the slot that is not current.
+    parked: [ParkedVerdicts; 2],
+    /// Cancel flag of the running candidate verification, if one is running.
+    verify_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Result channel of the running verification and the input it was started for.
+    verify_run: Option<VerifyRun>,
+}
+
+/// Verdicts set aside while another candidate slot is current, with the scan
+/// generation and locked controls they were earned under.
+#[derive(Default)]
+struct ParkedVerdicts {
+    generation: u64,
+    overrides: Vec<(usize, u32)>,
+    verdicts: Vec<VerifiedCandidate>,
+}
+
+/// Room for the candidates of one scan; the oldest verdict is dropped first.
+const MAX_VERDICTS: usize = 8;
+
+/// A verification is only accepted for the token, input and recipe it started with.
+struct VerifyRun {
+    receiver: std::sync::mpsc::Receiver<VerifyOutcome>,
+    token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fingerprint: u64,
+    recipe: MasteringRecipe,
+}
+
+/// Exactly what was rendered and verified: input, recipe and control bits.
+struct VerifiedCandidate {
+    fingerprint: u64,
+    recipe: MasteringRecipe,
+    value_bits: Vec<u32>,
+}
+
+impl Default for AssistState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            phase: AssistPhase::Idle,
+            job: None,
+            result: None,
+            progress: 0.0,
+            overrides: Vec::new(),
+            strength: 0.5,
+            receiver: None,
+            input: (None, 0),
+            passage: None,
+            captured_scan: None,
+            reference: None,
+            reference_job: None,
+            verify_cancel: None,
+            verify_run: None,
+            reference_entry: String::new(),
+            rejected: Vec::new(),
+            output: None,
+            output_entry: String::new(),
+            job_is_output: false,
+            verdicts: Vec::new(),
+            slot: 0,
+            parked: Default::default(),
+        }
+    }
+}
+
+impl Drop for AssistState {
+    /// A replaced or reset state stops its workers so no render keeps
+    /// running for a project that is no longer open.
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some((cancel, _)) = self.reference_job.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(flag) = self.verify_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// One off-thread verdict and the exact value vector it covers.
+type VerifyOutcome = Result<(daw_core::mastering_assist::Verification, Option<Vec<f32>>), String>;
+
+/// Render and judge a candidate away from the interface thread. A set flag
+/// stops further renders and turns a late result into a refusal.
+fn spawn_verify_worker(
+    drive_db: f32,
+    before: daw_core::mastering_assist::Measurements,
+    ceiling_dbfs: f32,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut values_for: impl FnMut(f32) -> Vec<f32> + Send + 'static,
+    mut render: impl FnMut(
+        &[f32],
+        &std::sync::atomic::AtomicBool,
+    ) -> Result<daw_core::mastering_assist::Measurements, String>
+    + Send
+    + 'static,
+) -> std::sync::mpsc::Receiver<VerifyOutcome> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let outcome = daw_core::mastering_assist::verify_rendered_chain(
+            drive_db,
+            &before,
+            ceiling_dbfs,
+            &mut values_for,
+            &mut |values: &[f32]| {
+                if cancelled() {
+                    return Err("verification cancelled".to_string());
+                }
+                render(values, &cancel)
+            },
+        );
+        let _ = send.send(if cancelled() {
+            Err("verification cancelled".to_string())
+        } else {
+            outcome
+        });
+    });
+    receive
+}
+
+impl AssistState {
+    /// Start a run. Any earlier run is cancelled and its result invalidated.
+    pub(super) fn begin(
+        &mut self,
+        fingerprint: u64,
+    ) -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel();
+        self.generation += 1;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.job = Some(AssistJob {
+            generation: self.generation,
+            fingerprint,
+            cancel: std::sync::Arc::clone(&cancel),
+        });
+        self.result = None;
+        self.progress = 0.0;
+        self.phase = AssistPhase::Analyzing;
+        (self.generation, cancel)
+    }
+
+    /// Start one off-thread verification bound to the scanned input and recipe.
+    /// An earlier run is told to stop and its receiver is dropped unread.
+    fn start_verify_run(
+        &mut self,
+        bound: (u64, MasteringRecipe),
+        drive_db: f32,
+        before: daw_core::mastering_assist::Measurements,
+        ceiling_dbfs: f32,
+        values_for: impl FnMut(f32) -> Vec<f32> + Send + 'static,
+        render: impl FnMut(
+            &[f32],
+            &std::sync::atomic::AtomicBool,
+        ) -> Result<daw_core::mastering_assist::Measurements, String>
+        + Send
+        + 'static,
+    ) {
+        if let Some(old) = self.verify_cancel.take() {
+            old.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let receiver = spawn_verify_worker(
+            drive_db,
+            before,
+            ceiling_dbfs,
+            std::sync::Arc::clone(&token),
+            values_for,
+            render,
+        );
+        self.verify_cancel = Some(std::sync::Arc::clone(&token));
+        self.verify_run = Some(VerifyRun {
+            receiver,
+            token,
+            fingerprint: bound.0,
+            recipe: bound.1,
+        });
+    }
+
+    /// Make one candidate slot current. Each keeps its own verdicts, so a failed
+    /// render revokes only that candidate. A running render is stopped first.
+    fn select_slot(&mut self, slot: usize) {
+        if slot == self.slot || slot >= self.parked.len() {
+            return;
+        }
+        self.cancel_verify();
+        let overrides: Vec<(usize, u32)> = self
+            .overrides
+            .iter()
+            .map(|&(control, value)| (control, value.to_bits()))
+            .collect();
+        self.parked[self.slot] = ParkedVerdicts {
+            generation: self.generation,
+            overrides: overrides.clone(),
+            verdicts: std::mem::take(&mut self.verdicts),
+        };
+        self.slot = slot;
+        let parked = std::mem::take(&mut self.parked[slot]);
+        if parked.generation == self.generation && parked.overrides == overrides {
+            self.verdicts = parked.verdicts;
+        }
+    }
+
+    /// Stop only the verification render. The scan and earlier verdicts stay.
+    fn cancel_verify(&mut self) {
+        if let Some(token) = self.verify_cancel.take() {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.verify_run = None;
+    }
+
+    /// Take a worker outcome only while its own cancel token is still the live
+    /// one and the input is unchanged. Returns the exact vector that passed.
+    fn accept_verification(
+        &mut self,
+        token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        scanned: u64,
+        current: u64,
+        recipe: MasteringRecipe,
+        outcome: VerifyOutcome,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let live = self
+            .verify_cancel
+            .as_ref()
+            .is_some_and(|flag| std::sync::Arc::ptr_eq(flag, token));
+        if !live {
+            return Err("verification replaced".to_string());
+        }
+        self.verify_cancel = None;
+        if scanned != current {
+            self.verdicts.clear();
+            return Err("project changed during verification".to_string());
+        }
+        let (verdict, values) = match outcome {
+            Ok(done) => done,
+            Err(error) => {
+                self.verdicts
+                    .retain(|old| old.fingerprint != scanned || old.recipe != recipe);
+                return Err(error);
+            }
+        };
+        self.record_verification(scanned, recipe, values.as_deref().unwrap_or(&[]), &verdict);
+        Ok(values.filter(|values| self.is_verified(current, recipe, Some(values))))
+    }
+
+    /// Keep a verdict only for a passing render of an audible, current scan.
+    /// Anything else removes the verdict for these exact values, or every
+    /// verdict for this input and recipe when no rendered vector came back.
+    fn record_verification(
+        &mut self,
+        fingerprint: u64,
+        recipe: MasteringRecipe,
+        values: &[f32],
+        verdict: &daw_core::mastering_assist::Verification,
+    ) {
+        let audible = matches!(
+            &self.result,
+            Some((scanned, m)) if *scanned == fingerprint && m.integrated_lufs.is_some()
+        );
+        let passed = matches!(
+            verdict,
+            daw_core::mastering_assist::Verification::Verified { .. }
+        );
+        let value_bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+        self.verdicts.retain(|v| {
+            v.fingerprint != fingerprint
+                || v.recipe != recipe
+                || (!value_bits.is_empty() && v.value_bits != value_bits)
+        });
+        if audible && passed {
+            if self.verdicts.len() >= MAX_VERDICTS {
+                self.verdicts.remove(0);
+            }
+            self.verdicts.push(VerifiedCandidate {
+                fingerprint,
+                recipe,
+                value_bits,
+            });
+        }
+    }
+
+    /// The newest vector that passed for this input and recipe. This is what
+    /// was rendered, so it is what Apply writes, including any back-off.
+    fn verified_values(&self, now: u64, recipe: MasteringRecipe) -> Option<Vec<f32>> {
+        self.verdicts
+            .iter()
+            .rev()
+            .find(|v| v.fingerprint == now && v.recipe == recipe)
+            .map(|v| {
+                v.value_bits
+                    .iter()
+                    .map(|&bits| f32::from_bits(bits))
+                    .collect()
+            })
+    }
+
+    /// A changed request voids every verdict and stops any running check.
+    fn forget_verdicts(&mut self) {
+        self.cancel_verify();
+        self.verdicts.clear();
+        for parked in self.parked.iter_mut() {
+            *parked = Default::default();
+        }
+    }
+
+    /// `values` of `None` checks input and recipe only.
+    fn is_verified(&self, now: u64, recipe: MasteringRecipe, values: Option<&[f32]>) -> bool {
+        self.verdicts.iter().any(|v| {
+            v.fingerprint == now
+                && v.recipe == recipe
+                && values.is_none_or(|values| {
+                    values
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(v.value_bits.iter().copied())
+                })
+        })
+    }
+
+    /// Poll the stored verification once. A pending run is kept, a finished
+    /// one is consumed, and a cancelled or replaced one is dropped unread.
+    fn poll_verify_run(
+        &mut self,
+        current: u64,
+    ) -> Option<(MasteringRecipe, Result<Option<Vec<f32>>, String>)> {
+        let run = self.verify_run.take()?;
+        let live = self
+            .verify_cancel
+            .as_ref()
+            .is_some_and(|flag| std::sync::Arc::ptr_eq(flag, &run.token));
+        if !live {
+            return None;
+        }
+        let polled = self.poll_verification(
+            &run.receiver,
+            &run.token,
+            run.fingerprint,
+            current,
+            run.recipe,
+        );
+        match polled {
+            Some(outcome) => Some((run.recipe, outcome)),
+            None => {
+                self.verify_run = Some(run);
+                None
+            }
+        }
+    }
+
+    /// Non-blocking check of a running verification. `None` means still
+    /// rendering; a worker that vanished without a reply is a refusal.
+    fn poll_verification(
+        &mut self,
+        receiver: &std::sync::mpsc::Receiver<VerifyOutcome>,
+        token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        scanned: u64,
+        current: u64,
+        recipe: MasteringRecipe,
+    ) -> Option<Result<Option<Vec<f32>>, String>> {
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("verification stopped without a result".to_string())
+            }
+        };
+        Some(self.accept_verification(token, scanned, current, recipe, outcome))
+    }
+
+    /// Cancel is non-destructive: it only sets the flag and drops the job.
+    pub(super) fn cancel(&mut self) {
+        self.captured_scan = None;
+        if self.passage.take().is_some() {
+            self.result = None;
+            self.phase = AssistPhase::Idle;
+        }
+        self.parked = Default::default();
+        self.receiver = None;
+        self.verify_run = None;
+        self.verdicts.clear();
+        if let Some(flag) = self.verify_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.phase = AssistPhase::Idle;
+        }
+    }
+
+    /// Accept a worker result only for the live generation and an input that
+    /// still matches the fingerprint taken at the start.
+    fn accept(
+        &mut self,
+        generation: u64,
+        current: u64,
+        measurements: daw_core::mastering_assist::Measurements,
+    ) -> bool {
+        let live = matches!(&self.job, Some(job) if job.generation == generation);
+        if !live {
+            return false;
+        }
+        let started = self.job.take().map(|job| job.fingerprint);
+        if started != Some(current) {
+            self.captured_scan = None;
+            self.passage = None;
+            self.phase = AssistPhase::Stale;
+            return false;
+        }
+        self.result = Some((current, measurements));
+        self.progress = 1.0;
+        self.phase = AssistPhase::Ready;
+        true
+    }
+
+    /// Re-check on every frame: an edit marks a ready result stale.
+    pub(super) fn observe(&mut self, current: u64) {
+        let changed = match (&self.job, &self.result) {
+            (Some(job), _) => job.fingerprint != current,
+            (None, Some((fp, _))) => *fp != current,
+            _ => false,
+        };
+        if changed && self.phase != AssistPhase::Idle {
+            self.captured_scan = None;
+            self.passage = None;
+            self.receiver = None;
+            self.verify_run = None;
+            // A render of superseded input has no use; stop it now.
+            if let Some(flag) = self.verify_cancel.take() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(job) = self.job.take() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.phase = AssistPhase::Stale;
+        }
+    }
+
+    fn override_for(&self, index: usize) -> Option<f32> {
+        self.overrides
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, v)| *v)
+    }
+
+    /// Record a user-chosen control value; replaces an earlier one. Non-finite values are refused.
+    fn set_override(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        self.overrides.retain(|(i, _)| *i != index);
+        self.overrides.push((index, value));
+        self.drop_verification();
+    }
+
+    fn clear_override(&mut self, index: usize) {
+        self.overrides.retain(|(i, _)| *i != index);
+        self.drop_verification();
+    }
+
+    /// An edited control makes earlier and running verifications out of date.
+    fn drop_verification(&mut self) {
+        if let Some(flag) = self.verify_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.verify_run = None;
+        self.verdicts.clear();
+    }
+
+    fn can_apply(&self, current: u64) -> bool {
+        self.phase == AssistPhase::Ready && matches!(&self.result, Some((fp, _)) if *fp == current)
+    }
+}
+
+/// Overrides are indices into the controls of the recipe shown on screen.
+/// Any other recipe gets none, so an index cannot move an unrelated control.
+fn overrides_for<R: PartialEq>(
+    overrides: &[(usize, f32)],
+    recipe: R,
+    shown: Option<R>,
+) -> &[(usize, f32)] {
+    if shown == Some(recipe) {
+        overrides
+    } else {
+        &[]
+    }
+}
+
+/// Messages from the offline analysis worker. Progress is throttled.
+pub(super) enum AssistMessage {
+    Progress(f32),
+    Done(Result<daw_core::mastering_assist::Measurements, String>),
+}
+
+const ASSIST_CANCELLED: &str = "analysis cancelled";
+
+/// Sample-peak ceiling the output file is checked against, in dBFS.
+const ASSIST_OUTPUT_CEILING_DBFS: f32 = -1.0;
+
+/// Flags for a decoded output file measurement, labelled as the output file
+/// rather than the service preview. Ceilings are sample-peak dBFS.
+fn assist_output_file_notes(
+    output: &daw_core::mastering_assist::Measurements,
+    ceiling_dbfs: f32,
+    export_normalizes: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(loudness) = output.integrated_lufs else {
+        notes.push("output file: silent or too short to measure".to_string());
+        return notes;
+    };
+    notes.push(format!(
+        "output file: sample peak {:.1} dBFS, loudness {:.1} LUFS",
+        output.sample_peak_dbfs, loudness
+    ));
+    if !ceiling_dbfs.is_finite() || !output.sample_peak_dbfs.is_finite() {
+        notes.push("output file: ceiling not checked, a value is not a number".to_string());
+    } else if output.sample_peak_dbfs > ceiling_dbfs + 0.05 {
+        notes.push(format!(
+            "ceiling discrepancy: output file peaks {:.1} dBFS above the {ceiling_dbfs:.1} dBFS ceiling",
+            output.sample_peak_dbfs
+        ));
+    }
+    if export_normalizes {
+        notes.push(
+            "export normalization is on and may raise the level past the chain ceiling".to_string(),
+        );
+    }
+    notes
+}
+
+/// Compare a decoded output file with the pre-chain scan. The notes name
+/// crest loss and ceiling breaches; they never change the project.
+fn assist_output_verdict(
+    before: &daw_core::mastering_assist::Measurements,
+    output: &daw_core::mastering_assist::Measurements,
+    ceiling_dbfs: f32,
+) -> Vec<String> {
+    if output.integrated_lufs.is_none() {
+        return Vec::new();
+    }
+    if !ceiling_dbfs.is_finite() || !output.sample_peak_dbfs.is_finite() {
+        return vec!["output file check: not checked, a value is not a number".to_string()];
+    }
+    let (_, notes) = daw_core::mastering_assist::verify_backoff(0.0, output, before, ceiling_dbfs);
+    notes
+        .into_iter()
+        .map(|note| format!("output file check: {note}"))
+        .collect()
+}
+
+/// Analyse a disposable offline render of the current mix (existing inserts
+/// and manual master chain rendered once, no proposed chain) on a worker
+/// thread. The live graph and playback are never touched. Cancellation is
+/// checked on every rendered block; a cancelled run reports no measurements.
+#[cfg(test)]
+fn spawn_assist_worker(
+    compiled: PluginExportGraph,
+    schedule: ArrangementSchedule,
+    start: u64,
+    frames: u64,
+    rate: u32,
+    region: bool,
+    song_frames: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<AssistMessage> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(rate, song_frames, region);
+        let rendered = measure_render(
+            compiled,
+            &schedule,
+            start,
+            frames,
+            &cancel,
+            &mut pass,
+            |fraction| {
+                let _ = sender.send(AssistMessage::Progress(fraction));
+            },
+        );
+        let outcome = rendered.map(|()| pass.finish());
+        let _ = sender.send(AssistMessage::Done(outcome));
+    });
+    receiver
+}
+
+/// Stream one offline render into `pass`, on the calling worker thread.
+/// Analysis and candidate verification share this path, so both refuse a
+/// cancelled render, including one cancelled after its last block.
+fn measure_render(
+    compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    start: u64,
+    frames: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    pass: &mut daw_engine::mastering_analysis::MeasurePass,
+    mut progress: impl FnMut(f32),
+) -> Result<(), String> {
+    let mut last_sent = 0.0_f32;
+    stream_export(compiled, schedule, start, frames, true, |samples| {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ASSIST_CANCELLED.into());
+        }
+        pass.push(samples);
+        let fraction = if frames == 0 {
+            1.0
+        } else {
+            (pass.frames() as f64 / frames as f64).min(1.0) as f32
+        };
+        if fraction - last_sent >= 0.01 {
+            last_sent = fraction;
+            progress(fraction);
+        }
+        Ok(())
+    })?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ASSIST_CANCELLED.to_string());
+    }
+    Ok(())
+}
+
+impl Studio {
+    /// Compile a fresh export graph for `candidate` without keeping it in the
+    /// project. It uses the export builder and its plug-in gate. The live
+    /// project is put back on success and on error, with no history entry.
+    fn mastering_assist_candidate_graph(
+        &mut self,
+        candidate: daw_core::model::Project,
+    ) -> Result<PluginExportGraph, String> {
+        let live = std::mem::replace(&mut self.project, candidate);
+        let compiled = self.compiled_plugin_export_graph();
+        self.project = live;
+        compiled
+    }
+
+    /// Fingerprint of the current project and analysis input. Any edit,
+    /// project switch, range or rate change produces a different value.
+    fn mastering_assist_fingerprint(&self, region: Option<(u64, u64)>, rate: u32) -> u64 {
+        // A maintained edit counter instead of serializing the whole project
+        // every frame: each recorded edit, undo or redo changes it.
+        // The project generation changes on every open or new project, where
+        // history restarts and its revision alone could repeat.
+        let mut bytes = self.history.revision().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&self.project_generation.to_le_bytes());
+        assist_fingerprint(&bytes, region, rate)
+    }
+
+    /// Start an offline analysis of the pre-chain mix over `start..start+frames`.
+    /// The worker builds a graph from the captured project and media handles.
+    fn start_mastering_assist_range(
+        &mut self,
+        start: u64,
+        frames: u64,
+        rate: u32,
+        region: bool,
+        song_frames: u64,
+    ) {
+        if self.mastering_capture_active() {
+            self.mastering.assist.cancel();
+            self.status = "finish recording before analysing the mix".into();
+            return;
+        }
+        if frames == 0 || rate == 0 {
+            self.mastering.assist.cancel();
+            self.status = "nothing to analyse: the song is empty".into();
+            return;
+        }
+        let region_key = region.then_some((start, frames));
+        let fingerprint = self.mastering_assist_fingerprint(region_key, rate);
+        let captured = match self.capture_scan_inputs(rate) {
+            Ok(captured) => Arc::new(captured),
+            Err(error) => {
+                self.mastering.assist.cancel();
+                self.status = format!("analysis unavailable: {error}");
+                return;
+            }
+        };
+        let (generation, cancel) = self.mastering.assist.begin(fingerprint);
+        let passage = ScanPassage {
+            generation,
+            start,
+            frames,
+            rate,
+            region,
+            song_frames,
+        };
+        self.mastering.assist.captured_scan = Some(Arc::clone(&captured));
+        self.mastering.assist.passage = Some(passage);
+        self.mastering.assist.input = (region_key, rate);
+        let receiver = spawn_detached_assist_worker(captured, passage, cancel);
+        self.mastering.assist.receiver = Some(receiver);
+        self.status = if region {
+            "analysing a region preview (incomplete coverage)…".into()
+        } else {
+            "analysing the full song offline…".into()
+        };
+    }
+
+    fn cancel_mastering_assist(&mut self) {
+        self.mastering.assist.cancel();
+        self.status = "analysis cancelled; the project is unchanged".into();
+    }
+
+    /// Drain worker messages. A result is accepted only for the live
+    /// generation and an unchanged input; otherwise it is refused.
+    fn poll_mastering_assist(&mut self) {
+        let phase = self.mastering.assist.phase;
+        if self.mastering.assist.receiver.is_none() && phase != AssistPhase::Ready {
+            return;
+        }
+        let (region, rate) = self.mastering.assist.input;
+        let current = self.mastering_assist_fingerprint(region, rate);
+        let Some(receiver) = self.mastering.assist.receiver.take() else {
+            self.mastering.assist.observe(current);
+            return;
+        };
+        let mut done = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(AssistMessage::Progress(fraction)) => self.mastering.assist.progress = fraction,
+                Ok(AssistMessage::Done(outcome)) => {
+                    done = Some(outcome);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("analysis worker stopped".into()));
+                    break;
+                }
+            }
+        }
+        let generation = self.mastering.assist.generation;
+        match done {
+            None => {
+                self.mastering.assist.receiver = Some(receiver);
+                self.mastering.assist.observe(current);
+            }
+            Some(Ok(measurements)) => {
+                if !self
+                    .mastering
+                    .assist
+                    .passage
+                    .is_some_and(|passage| passage.matches(generation, &measurements))
+                {
+                    self.mastering.assist.cancel();
+                    self.mastering.assist.result = None;
+                    self.status =
+                        "analysis refused: the measured passage did not match; rescan".into();
+                    return;
+                }
+                if self
+                    .mastering
+                    .assist
+                    .accept(generation, current, measurements)
+                {
+                    self.status = "analysis ready; nothing has been applied".into();
+                } else {
+                    self.status = "analysis refused: the mix changed while it ran; rescan".into();
+                }
+            }
+            Some(Err(error)) => {
+                self.mastering.assist.cancel();
+                self.status = format!("analysis stopped: {error}; the project is unchanged");
+            }
+        }
+    }
+}
+
+impl Studio {
+    /// Guided pass panel: analyse, cancel, explain, and apply once.
+    pub(super) fn mastering_assist_row(&mut self, ui: &mut egui::Ui) {
+        self.poll_mastering_assist();
+        self.poll_mastering_assist_verify();
+        self.poll_mastering_assist_reference();
+        let rate = self.sample_rate;
+        let song = (self.max_project_seconds().max(0.2) * f64::from(rate)).ceil() as u64;
+        let phase = self.mastering.assist.phase;
+        let busy = self.mastering_capture_active() || self.read_only.is_some();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("guided").font(eg_mono(8.5)).color(EG_ASH));
+            if phase == AssistPhase::Analyzing {
+                if ui.small_button("cancel")
+                    .help("CANCEL ANALYSIS", "stop the offline scan. the project and playback are unchanged.")
+                    .clicked()
+                {
+                    self.cancel_mastering_assist();
+                }
+                ui.add(egui::ProgressBar::new(self.mastering.assist.progress).desired_width(120.0));
+                ui.ctx().request_repaint();
+            } else if ui.add_enabled(!busy, egui::Button::new("analyze song"))
+                .help("ANALYZE", "measure a disposable offline copy of the full mix before any proposed chain. nothing is uploaded or changed.")
+                .clicked()
+            {
+                self.start_mastering_assist_range(0, song, rate, false, song);
+            }
+            let preview = (u64::from(rate) * 30).min(song);
+            if phase != AssistPhase::Analyzing
+                && preview < song
+                && ui.add_enabled(!busy, egui::Button::new("preview 30 s"))
+                    .help("REGION PREVIEW", "scan only the first 30 seconds for a quick look. results are labelled as incomplete coverage.")
+                    .clicked()
+            {
+                self.start_mastering_assist_range(0, preview, rate, true, song);
+            }
+            let label = match phase {
+                AssistPhase::Idle => "not analysed",
+                AssistPhase::Analyzing => "analysing offline…",
+                AssistPhase::Ready => "ready · nothing applied",
+                AssistPhase::Stale => "stale: the mix changed; rescan",
+            };
+            ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_SMOKE));
+        });
+        if self.mastering.assist.verify_run.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("verifying offline…")
+                        .font(eg_mono(8.5))
+                        .color(EG_SMOKE),
+                );
+                if ui
+                    .small_button("cancel verify")
+                    .help(
+                        "CANCEL VERIFY",
+                        "stop the test render. the scan and project stay as they are.",
+                    )
+                    .clicked()
+                {
+                    self.mastering.assist.cancel_verify();
+                }
+            });
+            // The worker reply is polled per frame, so keep frames coming.
+            ui.ctx().request_repaint();
+        }
+        self.mastering_assist_reference_entry(ui);
+        let Some((fingerprint, measured)) = self.mastering.assist.result.clone() else {
+            return;
+        };
+        let full = daw_core::mastering_assist::analyse(&measured, self.mastering_assist_context());
+        ui.label(
+            egui::RichText::new(format!("coverage: {}", full.coverage_label))
+                .font(eg_mono(8.5))
+                .color(EG_SMOKE),
+        );
+        if let Some(note) = self.mastering_assist_export_note() {
+            ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+        }
+        if let Some(output) = self.mastering.assist.output.clone() {
+            let normalizes = self.mastering_assist_export_note().is_some();
+            for note in assist_output_file_notes(&output, ASSIST_OUTPUT_CEILING_DBFS, normalizes) {
+                ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+            }
+            for note in assist_output_verdict(&measured, &output, ASSIST_OUTPUT_CEILING_DBFS) {
+                ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+            }
+        }
+        let mut toggled = None;
+        for suggestion in &full.suggestions {
+            let rejected = self.mastering.assist.rejected.contains(&suggestion.kind);
+            ui.horizontal(|ui| {
+                let state = if rejected { " (rejected)" } else { "" };
+                ui.label(egui::RichText::new(format!(
+                    "{}{} — {} (tradeoff: {})",
+                    suggestion.title, state, suggestion.reason, suggestion.tradeoff
+                )).font(eg_mono(8.5)).color(if rejected { EG_ASH } else { EG_SMOKE }));
+                if ui.small_button(if rejected { "restore" } else { "reject" })
+                    .help("REJECT SUGGESTION", "leave this suggestion out of the proposed chain. kept when you rescan; nothing changes until you press apply.")
+                    .clicked()
+                {
+                    toggled = Some(suggestion.kind);
+                }
+            });
+        }
+        if let Some(kind) = toggled {
+            self.mastering.assist.forget_verdicts();
+            let list = &mut self.mastering.assist.rejected;
+            if let Some(index) = list.iter().position(|k| *k == kind) {
+                list.remove(index);
+            } else {
+                list.push(kind);
+            }
+        }
+        let proposal =
+            daw_core::mastering_assist::without_rejected(full, &self.mastering.assist.rejected);
+        for note in &proposal.notes {
+            ui.label(
+                egui::RichText::new(note.as_str())
+                    .font(eg_mono(8.5))
+                    .color(EG_ASH),
+            );
+        }
+        self.mastering_assist_reference_lines(ui, &measured);
+        if proposal.untouched_only() {
+            ui.label(
+                egui::RichText::new("untouched playback is the recommended outcome")
+                    .font(eg_mono(8.5))
+                    .color(EG_SMOKE),
+            );
+            return;
+        }
+        let (region, rate) = self.mastering.assist.input;
+        let current = self.mastering_assist_fingerprint(region, rate);
+        let allowed = !busy && fingerprint == current && self.mastering.assist.can_apply(current);
+        let mut chosen = None;
+        let mut verify_slot = None;
+        ui.horizontal(|ui| {
+            for (slot, chain) in [proposal.conservative.as_ref(), proposal.alternate.as_ref()]
+                .into_iter().enumerate()
+            {
+                let Some(chain) = chain else { continue };
+                let label = chain.label.to_lowercase();
+                if ui.add_enabled(allowed, egui::Button::new(format!("verify {label}")))
+                    .help("VERIFY OFFLINE", "measure this candidate over the same passage before applying.")
+                    .clicked()
+                {
+                    verify_slot = Some(slot);
+                }
+                let verified = (slot == self.mastering.assist.slot)
+                    .then(|| self.mastering.assist.verified_values(current, chain.recipe)).flatten();
+                let text = format!("apply {label}: {}", chain.recipe.def().name);
+                if ui.add_enabled(allowed && verified.is_some(), egui::Button::new(text))
+                    .help("APPLY ONCE", "insert checked devices as one undo step. stays off until these settings pass a check on the current mix.")
+                    .clicked()
+                    && let Some(values) = verified
+                {
+                    let mut picked = chain.clone();
+                    picked.values = values;
+                    chosen = Some(picked);
+                }
+            }
+        });
+        let mut strength = self.mastering.assist.strength;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("strength").font(eg_mono(8.5)).color(EG_ASH));
+            ui.add(egui::Slider::new(&mut strength, 0.0..=1.0).show_value(true))
+                .help("SUGGESTION STRENGTH", "scale every suggested move away from the recipe defaults. 0 keeps the defaults. nothing changes until you press apply.");
+        });
+        let strength = strength.clamp(0.0, 1.0);
+        let changed = strength.to_bits() != self.mastering.assist.strength.to_bits();
+        let overrides = self.mastering.assist.overrides.clone();
+        self.mastering.assist.strength = strength;
+        let first = proposal.conservative.as_ref().map(|c| c.recipe);
+        self.mastering_assist_override_controls(ui, first);
+        if changed || overrides != self.mastering.assist.overrides {
+            self.mastering.assist.forget_verdicts();
+        }
+        if let Some(slot) = verify_slot {
+            self.mastering.assist.select_slot(slot);
+            self.start_mastering_assist_verify();
+        } else if let Some(chain) = chosen {
+            self.apply_mastering_assist_chain(&chain);
+        }
+    }
+
+    /// Exercise the same checked Apply path as the visible control.
+    #[cfg(test)]
+    fn apply_mastering_assist_candidate(
+        &mut self,
+        recipe: MasteringRecipe,
+        values: &[f32],
+    ) -> bool {
+        self.apply_mastering_assist_chain(&daw_core::mastering_assist::CandidateChain {
+            recipe,
+            label: "test",
+            values: values.to_vec(),
+        })
+    }
+}
+
+impl Studio {
+    /// Report a finished candidate verification. Runs every frame and never waits.
+    fn poll_mastering_assist_verify(&mut self) {
+        if self.mastering.assist.verify_run.is_none() {
+            return;
+        }
+        let (region, rate) = self.mastering.assist.input;
+        let now = self.mastering_assist_fingerprint(region, rate);
+        let Some((recipe, outcome)) = self.mastering.assist.poll_verify_run(now) else {
+            return;
+        };
+        let name = recipe.def().name;
+        self.status = match outcome {
+            Ok(Some(_)) => format!("{name}: settings checked. apply when ready."),
+            Ok(None) => format!("{name}: no setting passed the checks. your mix is unchanged."),
+            Err(reason) => format!("{name}: {reason}. your mix is unchanged."),
+        };
+    }
+
+    /// Publish the same checked device settings the offline renderer used.
+    fn apply_mastering_assist_chain(
+        &mut self,
+        chain: &daw_core::mastering_assist::CandidateChain,
+    ) -> bool {
+        let (region, rate) = self.mastering.assist.input;
+        let now = self.mastering_assist_fingerprint(region, rate);
+        if !self.mastering.assist.can_apply(now) {
+            self.mastering.assist.observe(now);
+            self.status =
+                "analysis is stale; rescan before applying. the project is unchanged".into();
+            return false;
+        }
+        if !self
+            .mastering
+            .assist
+            .is_verified(now, chain.recipe, Some(&chain.values))
+        {
+            self.status = "these settings are not verified yet; nothing was applied".into();
+            return false;
+        }
+        if self
+            .mastering
+            .assist
+            .captured_scan
+            .as_ref()
+            .is_some_and(|captured| !self.mastering_scan_sources_match(&captured.0))
+        {
+            self.mastering.assist.cancel();
+            self.status = "the mix sources changed. analyse again before applying.".into();
+            return false;
+        }
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
+            return false;
+        }
+        let mut candidate = self.project.clone();
+        let applied = match insert_assist_recipe(&mut candidate, chain.recipe, &chain.values) {
+            Ok(applied) => applied,
+            Err(reason) => {
+                self.status = format!("{reason}; nothing was applied and the analysis is kept");
+                return false;
+            }
+        };
+        self.project = candidate;
+        self.finish_applied_recipe(applied);
+        self.mastering.assist.cancel();
+        self.mastering.assist.result = None;
+        self.mastering.assist.phase = AssistPhase::Idle;
+        self.status = format!(
+            "{} ({}): editable devices added with {} verified settings. undo restores the previous chain.",
+            chain.recipe.def().name,
+            chain.label.to_lowercase(),
+            chain.values.len(),
+        );
+        true
+    }
+
+    fn mastering_assist_context(&self) -> daw_core::mastering_assist::MasterContext {
+        daw_core::mastering_assist::MasterContext {
+            existing_limiter: self
+                .project
+                .master
+                .effects
+                .iter()
+                .any(|effect| effect.kind == daw_core::model::BuiltinEffectKind::Limiter),
+            existing_dynamics: self.project.master.effects.iter().any(|effect| {
+                matches!(
+                    effect.kind,
+                    daw_core::model::BuiltinEffectKind::Compressor
+                        | daw_core::model::BuiltinEffectKind::Glue
+                        | daw_core::model::BuiltinEffectKind::Multiband
+                )
+            }),
+        }
+    }
+
+    /// Render the proposed chain over the scanned passage and judge it.
+    /// Without a scan there is nothing to bind a verdict to.
+    fn start_mastering_assist_verify(&mut self) {
+        if self.mastering.assist.result.is_none() {
+            self.status = "can't verify: nothing measured yet. analyse the mix first.".into();
+            return;
+        }
+        let (region_key, rate) = self.mastering.assist.input;
+        let current = self.mastering_assist_fingerprint(region_key, rate);
+        if !matches!(&self.mastering.assist.result, Some((scanned, _)) if *scanned == current) {
+            self.status = "can't verify: the mix changed since analysis. analyse again.".into();
+            return;
+        }
+        if matches!(&self.mastering.assist.result, Some((_, m)) if m.integrated_lufs.is_none()) {
+            self.status = "can't verify: the scan is silent. the mix stays untouched.".into();
+            return;
+        }
+        let assist = &self.mastering.assist;
+        let (Some((_, before)), Some(passage), Some(captured)) =
+            (&assist.result, assist.passage, &assist.captured_scan)
+        else {
+            self.status = "can't verify: the render inputs are missing. analyse again.".into();
+            return;
+        };
+        if !passage.matches(assist.generation, before)
+            || !self.mastering_scan_sources_match(&captured.0)
+        {
+            self.status = "can't verify: the scan passage changed. analyse again.".into();
+            return;
+        }
+        let context = self.mastering_assist_context();
+        let proposal = daw_core::mastering_assist::without_rejected(
+            daw_core::mastering_assist::analyse(before, context),
+            &assist.rejected,
+        );
+        let selected = if assist.slot == 0 {
+            &proposal.conservative
+        } else {
+            &proposal.alternate
+        };
+        let Some(chain) = selected else {
+            self.status = "there is no supported adjustment for this scan".into();
+            return;
+        };
+        let recipe = chain.recipe;
+        let shown = proposal.conservative.as_ref().map(|chain| chain.recipe);
+        let overrides = overrides_for(&assist.overrides, recipe, shown).to_vec();
+        let strength = assist.strength;
+        let drive = if assist.slot == 0 {
+            0.0
+        } else {
+            daw_core::mastering_assist::bounded_drive_db(before, context)
+        };
+        let ceiling = daw_core::mastering_assist::verification_ceiling_dbfs(
+            daw_core::mastering_assist::recipe_has_limiter(recipe),
+            ASSIST_OUTPUT_CEILING_DBFS,
+            before,
+        );
+        let before = before.clone();
+        let captured = Arc::clone(captured);
+        self.mastering.assist.start_verify_run(
+            (current, recipe),
+            drive,
+            before,
+            ceiling,
+            move |drive| {
+                daw_core::mastering_assist::candidate_values(
+                    recipe,
+                    &proposal.suggestions,
+                    drive,
+                    strength,
+                    &overrides,
+                )
+            },
+            move |values, cancel| captured.render(passage, Some((recipe, values)), cancel, |_| {}),
+        );
+        self.status = "checking the suggested settings offline…".into();
+    }
+}
+
+fn insert_assist_recipe(
+    project: &mut Project,
+    recipe: MasteringRecipe,
+    values: &[f32],
+) -> Result<daw_core::AppliedRecipe, String> {
+    let controls = recipe.def().controls;
+    if values.len() != controls.len()
+        || values
+            .iter()
+            .zip(controls)
+            .any(|(value, def)| !value.is_finite() || !(def.min..=def.max).contains(value))
+    {
+        return Err("suggested settings are incomplete or out of range".into());
+    }
+    let previous_count = project.master.effects.len();
+    let applied = daw_core::apply_recipe(project, RecipeTarget::Master, recipe, false)?;
+    let modules = &mut project.master.effects[previous_count..];
+    for (control, value) in values.iter().enumerate() {
+        daw_core::apply_recipe_control(modules, recipe, control, *value);
+    }
+    for (control, (value, def)) in values.iter().zip(controls).enumerate() {
+        let tolerance = ((def.max - def.min) * 0.02).max(1e-3);
+        if !daw_core::read_recipe_control(modules, recipe, control)
+            .is_some_and(|back| (back - value).abs() <= tolerance)
+        {
+            return Err("a suggested setting could not be written".into());
+        }
+    }
+    Ok(applied)
+}
+
+impl Studio {
+    /// Warn when the export dialog would normalize after the master chain,
+    /// which could raise the level past the chain ceiling. Read-only.
+    fn mastering_assist_export_note(&self) -> Option<&'static str> {
+        let options = self.export_dialog.as_ref()?;
+        if matches!(options.normalize, ExportNormalize::Off) {
+            return None;
+        }
+        Some(
+            "export normalization is on and may raise the level past the chain ceiling; turn it off for a mastered export",
+        )
+    }
+
+    /// Per-control user values for the proposed recipe. They are session-only,
+    /// survive rescans and are used by the next apply; nothing is written until then.
+    fn mastering_assist_override_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        recipe: Option<MasteringRecipe>,
+    ) {
+        let Some(recipe) = recipe else {
+            return;
+        };
+        for (index, def) in recipe.def().controls.iter().enumerate() {
+            let (lo, hi) = (def.min.min(def.max), def.max.max(def.min));
+            let set = self.mastering.assist.override_for(index);
+            let mut value = set.unwrap_or(def.default).clamp(lo, hi);
+            let (changed, reset) = ui
+                .horizontal(|ui| {
+                    ui.label(egui::RichText::new(def.label).font(eg_mono(8.5)).color(EG_ASH));
+                    let changed = ui
+                        .add(egui::Slider::new(&mut value, lo..=hi).suffix(format!(" {}", def.unit)))
+                        .help("SET THIS CONTROL", "choose your own value for this control. it is kept when you rescan and used when you apply.")
+                        .changed();
+                    let reset = set.is_some()
+                        && ui
+                            .small_button("reset")
+                            .help("RESET CONTROL", "go back to the suggested value for this control.")
+                            .clicked();
+                    (changed, reset)
+                })
+                .inner;
+            if changed {
+                self.mastering.assist.set_override(index, value);
+            } else if reset {
+                self.mastering.assist.clear_override(index);
+            }
+        }
+    }
+
+    /// Keep only the measured numbers of a local reference. The project,
+    /// undo history and analysis fingerprint are not touched, and the status
+    /// text never names the file.
+    fn set_mastering_assist_reference(
+        &mut self,
+        reference: daw_core::mastering_assist::Measurements,
+    ) {
+        self.mastering.assist.reference = Some(reference);
+        self.status = "local reference measured in memory; it is never saved or rendered".into();
+    }
+
+    /// Explained, level-matched deltas against the local reference.
+    fn mastering_assist_reference_lines(
+        &mut self,
+        ui: &mut egui::Ui,
+        mix: &daw_core::mastering_assist::Measurements,
+    ) {
+        let Some(reference) = self.mastering.assist.reference.clone() else {
+            return;
+        };
+        ui.label(
+            egui::RichText::new("local reference (comparison only, not printed)")
+                .font(eg_mono(8.5))
+                .color(EG_ASH),
+        );
+        if let Some(note) = assist_passage_note(mix, &reference) {
+            ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+        }
+        for line in daw_core::mastering_assist::compare_reference(mix, &reference) {
+            ui.label(egui::RichText::new(line).font(eg_mono(8.5)).color(EG_SMOKE));
+        }
+        if ui
+            .small_button("clear reference")
+            .help(
+                "CLEAR REFERENCE",
+                "forget the local reference measurements. the project is unchanged.",
+            )
+            .clicked()
+        {
+            self.mastering.assist.reference = None;
+        }
+    }
+}
+
+/// Say when the mix scan and the reference do not cover like passages. The
+/// reference is always measured whole from its start, so a region scan or a
+/// very different length makes the tonal and loudness deltas uncertain.
+fn assist_passage_note(
+    mix: &daw_core::mastering_assist::Measurements,
+    reference: &daw_core::mastering_assist::Measurements,
+) -> Option<&'static str> {
+    let (a, b) = (mix.analysed_frames as f64, reference.analysed_frames as f64);
+    if a <= 0.0 || b <= 0.0 {
+        return Some("uncertain: one side has no measured audio, so passages cannot be compared");
+    }
+    if mix.region {
+        return Some(
+            "uncertain: the mix scan is a region preview and the reference is its whole file; passages may not match. analyze the full song to compare",
+        );
+    }
+    if a.max(b) / a.min(b) > 1.25 {
+        return Some(
+            "uncertain: the mix and the reference differ in length by more than a quarter; the deltas compare unlike passages",
+        );
+    }
+    None
+}
+
+/// Decode a local file and measure it in memory. Errors never name the file.
+fn assist_measure_file(
+    path: &std::path::Path,
+    rate: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<daw_core::mastering_assist::Measurements, String> {
+    let mut pass = daw_engine::mastering_analysis::MeasurePass::new(rate, 0, false);
+    let mut interleaved = Vec::new();
+    let decoded = daw_engine::audio_file::decode_to_chunks(path, rate, |stereo| {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(daw_engine::audio_file::AudioLoadError::Decode(
+                ASSIST_CANCELLED.into(),
+            ));
+        }
+        interleaved.clear();
+        interleaved.extend(stereo.iter().flat_map(|frame| [frame.left, frame.right]));
+        pass.push(&interleaved);
+        Ok(())
+    });
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ASSIST_CANCELLED.into());
+    }
+    match decoded {
+        Ok(_) => Ok(pass.finish()),
+        Err(_) => Err("the reference could not be decoded".into()),
+    }
+}
+
+impl Studio {
+    /// Measure a local reference on a worker. The path moves into the worker
+    /// and is dropped after decoding; it is never stored, shown or logged.
+    fn start_mastering_assist_reference(&mut self, path: std::path::PathBuf) {
+        self.cancel_mastering_assist_reference();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancel);
+        let rate = self.sample_rate;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = assist_measure_file(&path, rate, &flag);
+            drop(path);
+            let _ = sender.send(outcome);
+        });
+        self.mastering.assist.reference_job = Some((cancel, receiver));
+        self.mastering.assist.job_is_output = false;
+        self.status = "measuring the local reference in memory…".into();
+    }
+
+    /// Measure a decoded exported file on a worker. Only numbers are kept; the path is never stored.
+    fn start_mastering_assist_output(&mut self, path: std::path::PathBuf) {
+        self.start_mastering_assist_reference(path);
+        self.mastering.assist.job_is_output = true;
+        self.status = "measuring the exported file in memory…".into();
+    }
+
+    fn cancel_mastering_assist_reference(&mut self) {
+        if let Some((cancel, _)) = self.mastering.assist.reference_job.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn poll_mastering_assist_reference(&mut self) {
+        let Some((cancel, receiver)) = self.mastering.assist.reference_job.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(measured)) if self.mastering.assist.job_is_output => {
+                self.mastering.assist.output = Some(measured);
+                self.status = "output file measured in memory; see the output file lines".into();
+            }
+            Ok(Ok(measured)) => self.set_mastering_assist_reference(measured),
+            Ok(Err(error)) if self.mastering.assist.job_is_output => {
+                self.status = format!("output file not measured: {error}");
+            }
+            Ok(Err(error)) => self.status = format!("reference not used: {error}"),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.mastering.assist.reference_job = Some((cancel, receiver));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = "reference measurement stopped".into();
+            }
+        }
+    }
+
+    fn mastering_assist_reference_entry(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("reference").font(eg_mono(8.5)).color(EG_ASH));
+            let measuring = self.mastering.assist.reference_job.is_some();
+            ui.add_enabled(
+                !measuring,
+                egui::TextEdit::singleline(&mut self.mastering.assist.reference_entry)
+                    .desired_width(160.0)
+                    .hint_text("local file path"),
+            )
+            .help("LOCAL REFERENCE", "optional. a local audio file to compare against. it is decoded in memory, never saved, rendered or uploaded, and the path is cleared once measuring starts.");
+            if measuring {
+                if ui.small_button("cancel reference")
+                    .help("CANCEL REFERENCE", "stop measuring the reference. the project is unchanged.")
+                    .clicked()
+                {
+                    self.cancel_mastering_assist_reference();
+                    self.status = "reference cancelled; the project is unchanged".into();
+                }
+            } else if ui
+                .add_enabled(
+                    !self.mastering.assist.reference_entry.trim().is_empty(),
+                    egui::Button::new("measure reference"),
+                )
+                .help("MEASURE REFERENCE", "measure the local file for level-matched comparison only. it never enters the chain or the bounce.")
+                .clicked()
+            {
+                let entry = std::mem::take(&mut self.mastering.assist.reference_entry);
+                self.start_mastering_assist_reference(std::path::PathBuf::from(entry.trim()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("exported file").font(eg_mono(8.5)).color(EG_ASH));
+            let measuring = self.mastering.assist.reference_job.is_some();
+            ui.add_enabled(
+                !measuring,
+                egui::TextEdit::singleline(&mut self.mastering.assist.output_entry)
+                    .desired_width(160.0)
+                    .hint_text("bounced file path"),
+            )
+            .help("EXPORTED FILE", "optional. a bounced file to re-measure after decoding. the path is cleared once measuring starts and never saved.");
+            if ui
+                .add_enabled(
+                    !measuring && !self.mastering.assist.output_entry.trim().is_empty(),
+                    egui::Button::new("measure output"),
+                )
+                .help("MEASURE OUTPUT", "decode the exported file and check its peak against the chain ceiling. shown as output file, apart from the service preview.")
+                .clicked()
+            {
+                let entry = std::mem::take(&mut self.mastering.assist.output_entry);
+                self.start_mastering_assist_output(std::path::PathBuf::from(entry.trim()));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "studio_mastering_assist_tests.rs"]
+mod tests;
