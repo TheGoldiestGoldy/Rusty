@@ -1953,6 +1953,9 @@ pub struct AudioGraph {
     lend_to: Vec<usize>,
     /// Per node: the source frame of the last `render_frame`.
     src_frame: Vec<StereoFrame>,
+    /// Prepared only for sources that may carry over into this replacement.
+    loan_slots: Vec<usize>,
+    loan_frames: Vec<StereoFrame>,
 }
 
 impl AudioGraph {
@@ -3386,6 +3389,7 @@ impl AudioGraph {
                 node.state_key != STATE_KEY_NEVER && previous[at].1 == node.state_key
             });
         }
+        self.prepare_loan_buffers();
     }
 
     /// Whether node `id`'s source was taken over from the previous graph at
@@ -4653,6 +4657,8 @@ impl GraphBuilder {
             inherited: vec![false; count],
             lend_to: vec![NONE; count],
             src_frame: vec![StereoFrame::ZERO; count],
+            loan_slots: Vec::new(),
+            loan_frames: Vec::new(),
         };
         graph.restore_rack_values();
         Ok(graph)

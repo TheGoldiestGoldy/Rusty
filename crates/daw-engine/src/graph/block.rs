@@ -39,6 +39,7 @@ pub(crate) struct BlockJob {
     keys: *const KeyInputs,
     key_out_index: *const usize,
     node_out: *mut StereoFrame,
+    loans: BlockLoans,
     /// One writer per node; downstream levels only read finished taps.
     block_taps: *mut BlockTaps,
     key_out: *mut StereoFrame,
@@ -96,6 +97,21 @@ impl Signal {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BlockLoans {
+    None,
+    Publish {
+        slots: *const usize,
+        inherited: *const bool,
+        frames: *mut StereoFrame,
+    },
+    Read {
+        to: *const usize,
+        slots: *const usize,
+        frames: *const StereoFrame,
+    },
+}
+
 /// Working buffers of one node, on the render thread's stack.
 struct Scratch {
     source: [StereoFrame; MAX_BLOCK],
@@ -104,6 +120,67 @@ struct Scratch {
 }
 
 impl AudioGraph {
+    /// Prepare loan slots on the control thread, before the graph is queued.
+    pub(super) fn prepare_loan_buffers(&mut self) {
+        self.loan_slots.clear();
+        let mut count = 0;
+        self.loan_slots
+            .extend(self.inherit_source.iter().map(|&matched| {
+                if matched {
+                    let slot = count;
+                    count += 1;
+                    slot
+                } else {
+                    NONE
+                }
+            }));
+        self.loan_frames
+            .resize(count * MAX_BLOCK, StereoFrame::ZERO);
+    }
+
+    /// New-graph jobs publish inherited sources. The old graph runs after
+    /// them and reads those frames while both graphs stay alive.
+    pub(crate) fn fade_block_job(
+        &mut self,
+        start: u64,
+        len: usize,
+        lender: Option<&Self>,
+    ) -> BlockJob {
+        let mut job = self.block_job_at(start, start, len, true, 0);
+        job.loans = if let Some(new) = lender {
+            BlockLoans::Read {
+                to: self.lend_to.as_ptr(),
+                slots: new.loan_slots.as_ptr(),
+                frames: new.loan_frames.as_ptr(),
+            }
+        } else {
+            BlockLoans::Publish {
+                slots: self.loan_slots.as_ptr(),
+                inherited: self.inherited.as_ptr(),
+                frames: self.loan_frames.as_mut_ptr(),
+            }
+        };
+        job
+    }
+
+    /// Align one frame of a fading graph's master and direct outputs without
+    /// overwriting its node taps or applying one route's delay to another.
+    pub(crate) fn align_fade_frame(
+        &mut self,
+        at: usize,
+        master: StereoFrame,
+        auxiliary: &mut [StereoFrame],
+    ) -> StereoFrame {
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            auxiliary[pair].add(delay.process_at(self.node_out[node * MAX_BLOCK + at], at));
+        }
+        self.hardware_master_delay.process_at(master, at)
+    }
+
     /// Raw view of the per-node state one block touches. See [`BlockJob`].
     pub(crate) fn block_job_at(
         &mut self,
@@ -128,6 +205,7 @@ impl AudioGraph {
             keys: self.keys.as_ptr(),
             key_out_index: self.key_out_index.as_ptr(),
             node_out: self.node_out.as_mut_ptr(),
+            loans: BlockLoans::None,
             block_taps: self.block_taps.as_mut_ptr(),
             key_out: self.key_out.as_mut_ptr(),
             pre_fx_out: self.pre_fx_out.as_mut_ptr(),
@@ -161,6 +239,8 @@ impl BlockJob {
     /// `index` must be a node of the job's graph, rendered by no other thread
     /// during this job, and every node it reads (its audio, key and MIDI sources)
     /// must have finished this block before the call (an earlier level).
+    /// A fading graph's lender must have completed the whole job and remain
+    /// untouched until all readers of its loan blocks finish.
     pub(crate) unsafe fn run_node(&self, index: usize) {
         // SAFETY: exclusive per the caller contract and the
         // ownership rule on `BlockJob`.
@@ -195,6 +275,17 @@ impl BlockJob {
             for first in (0..self.len).step_by(run) {
                 let span = first..(first + run).min(self.len);
                 self.render_run(node, index, span, &mut scratch, out);
+            }
+            if let BlockLoans::Publish {
+                slots,
+                inherited,
+                frames,
+            } = self.loans
+                && *inherited.add(index)
+            {
+                let slot = *slots.add(index);
+                std::slice::from_raw_parts_mut(frames.add(slot * MAX_BLOCK), self.len)
+                    .copy_from_slice(&scratch.source[..self.len]);
             }
             let mut taps = BlockTaps::default();
             let pre_fx = &mut scratch.pre_fx[..self.len];
@@ -320,6 +411,16 @@ impl BlockJob {
             let midi_input = *self.midi_rack_inputs.add(index);
             let midi_output = *self.midi_rack_block_indices.add(index);
             let drum_taps = &*self.drum_output_taps.add(index);
+            let lent = match self.loans {
+                BlockLoans::Read { to, slots, frames } if *to.add(index) != NONE => {
+                    let slot = *slots.add(*to.add(index));
+                    Some(std::slice::from_raw_parts(
+                        frames.add(slot * MAX_BLOCK + first),
+                        source.len(),
+                    ))
+                }
+                _ => None,
+            };
             if node.session.is_none()
                 && node.midi_fx.is_none()
                 && midi_input.is_none()
@@ -332,12 +433,17 @@ impl BlockJob {
                     || node.kind == NodeKind::MidiTrack
                     || node.source.is_live_input()
                 {
-                    node.source
-                        .render(self.start + first as u64, self.sample_rate, source);
+                    if let Some(lent) = lent {
+                        source.copy_from_slice(lent);
+                    } else {
+                        node.source
+                            .render(self.start + first as u64, self.sample_rate, source);
+                    }
                 }
                 return false;
             }
-            if source.len() > 1
+            if lent.is_none()
+                && source.len() > 1
                 && drum_taps.is_empty()
                 && midi_output == NONE
                 && node
@@ -379,13 +485,18 @@ impl BlockJob {
                     || node.kind == NodeKind::MidiTrack
                     || node.source.is_live_input()
                 {
-                    *source = node.source.sample(project_frame, self.sample_rate);
+                    *source = lent.map_or_else(
+                        || node.source.sample(project_frame, self.sample_rate),
+                        |lent| lent[offset],
+                    );
                 }
                 for &(pad, output) in drum_taps {
                     *self.drum_outputs.add(output * MAX_BLOCK + at) =
                         drum_pad_output(&node.source, pad).scaled(gate);
                 }
-                source.add(lane_audio);
+                if lent.is_none() {
+                    source.add(lane_audio);
+                }
                 *gate_out = gate;
             }
             true
