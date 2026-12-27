@@ -8,6 +8,8 @@
 // generation once per block and retargets per-sample glides, so a knob
 // never rebuilds the graph and never zippers. Filters recompute their
 // coefficients at most once per `COEFF_INTERVAL` frames while moving.
+mod block;
+pub(crate) use block::BlockKeys;
 mod dynamics;
 pub mod dynamics370;
 mod spatial;
@@ -481,60 +483,6 @@ impl EffectRack {
         self.input_instrument_latency.unwrap_or(0)
     }
 
-    /// The pre-insert signal and the processed signal, with one DSP pass.
-    #[inline]
-    pub(crate) fn process_tapped(
-        &mut self,
-        input: StereoFrame,
-        keys: &KeyInputs,
-    ) -> (StereoFrame, StereoFrame) {
-        let position = self.position;
-        self.position = position.wrapping_add(1);
-        let modulation_timeline = self.modulation_timeline.as_deref();
-        let (pre_fx, inserts) = if self.input_instrument_latency.is_some()
-            && let Some((instrument, inserts)) = self.units.split_first_mut()
-        {
-            (
-                instrument
-                    .unit
-                    .process(input, position, modulation_timeline),
-                inserts,
-            )
-        } else {
-            (input, self.units.as_mut_slice())
-        };
-        // A keyed plug-in must receive a fresh key on every frame, including
-        // frames whose route was dropped (deleted source, loop or NONE).
-        // Replaying the last key block would duck forever while the UI says
-        // the second input is silent. A COMP's `process_keyed` already falls
-        // back to its self key when its slot is disconnected.
-        let output = inserts.iter_mut().fold(pre_fx, |frame, unit| {
-            unit.advance_curves();
-            let rendered = match &mut unit.unit {
-                EffectUnit::Dynamics(d) => d.process(frame, keys),
-                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                EffectUnit::Live(plugin) if plugin.has_sidechain() => {
-                    let slot = plugin.sidechain_slot();
-                    let key = if keys.is_connected(slot) {
-                        keys.frames[slot]
-                    } else {
-                        StereoFrame::ZERO
-                    };
-                    plugin.process_with_key(frame, key)
-                }
-                other => other.process(frame, position, modulation_timeline),
-            };
-            if let Some(trace) = &mut unit.offline_reduction {
-                trace.push(unit.unit.reduction_db());
-            }
-            if let Some(tap) = &mut unit.analysis_tap {
-                tap.capture(rendered);
-            }
-            rendered
-        });
-        (pre_fx, output)
-    }
-
     /// Pick up knob edits: once per block (or per frame on the frame path).
     /// Reads a unit's parameters only when its generation moved.
     /// Realtime-safe: atomics only.
@@ -814,15 +762,10 @@ impl EffectRack {
             .count()
     }
 
-    /// Whether there are no effects in this rack.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.units.is_empty()
-    }
-
     /// Runtime effect state is needed to reproduce a take after audio has
     /// already passed through this rack.
     pub(crate) fn needs_performance_preroll(&self) -> bool {
-        !self.is_empty()
+        !self.units.is_empty()
     }
 
     /// `(uid, kind tag)` of each built-in unit in chain order, for matching

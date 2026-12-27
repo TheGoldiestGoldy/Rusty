@@ -3,7 +3,8 @@
 //! before the next: inputs, the node's own sound, effects, fader, meters.
 //! The output equals the frame path bit for bit, so sums keep its order.
 
-use std::ops::Range;
+use crate::effects::BlockKeys;
+use std::{mem::MaybeUninit, ops::Range};
 
 use super::{
     AudioGraph, CURVE_GAIN, CURVE_PAN, DelayLine, Edge, KEY_SLOTS, KeyInputs, MAX_BLOCK,
@@ -352,16 +353,10 @@ impl BlockJob {
         pre_fx: &mut [StereoFrame],
         audio: &mut [StereoFrame],
     ) {
-        // SAFETY: never written during a job.
-        let key_incoming = unsafe { &*self.key_incoming.add(index) };
-        if key_incoming.is_empty() && node.effects.is_empty() {
-            pre_fx.copy_from_slice(audio);
-            return;
-        }
-        // SAFETY: this node owns its key delays, and `connected` is read-only.
-        let (key_delays, connected) = unsafe {
+        // SAFETY: these tables are read-only for the duration of a job.
+        let (routes, connected) = unsafe {
             (
-                &mut *self.key_delays.add(index),
+                &*self.key_incoming.add(index),
                 (*self.keys.add(index)).connected,
             )
         };
@@ -369,25 +364,61 @@ impl BlockJob {
             frames: [StereoFrame::ZERO; KEY_SLOTS],
             connected,
         };
-        if key_incoming.is_empty() {
-            for (pre_fx, audio) in pre_fx.iter_mut().zip(audio) {
-                (*pre_fx, *audio) = node.effects.process_tapped(*audio, &silent);
-            }
-            return;
+        if routes.is_empty() {
+            node.effects
+                .process_span(audio, pre_fx, BlockKeys::Constant(&silent));
+        } else {
+            // SAFETY: as `run_node`; the key sources are in finished levels.
+            unsafe { self.run_keyed_effects(node, index, first, pre_fx, audio) };
         }
-        for (offset, (pre_fx, audio)) in pre_fx.iter_mut().zip(audio).enumerate() {
+    }
+
+    /// Align sidechain keys once before the effect stages. Keep the scratch
+    /// allocation off the path for racks with no sidechain routes.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    #[inline(never)]
+    unsafe fn run_keyed_effects(
+        &self,
+        node: &mut NodeSpec,
+        index: usize,
+        first: usize,
+        pre_fx: &mut [StereoFrame],
+        audio: &mut [StereoFrame],
+    ) {
+        // SAFETY: this node owns its key delays; its key tables are read-only.
+        let (routes, delays, connected) = unsafe {
+            (
+                &*self.key_incoming.add(index),
+                &mut *self.key_delays.add(index),
+                (*self.keys.add(index)).connected,
+            )
+        };
+        let mut keys = [MaybeUninit::<KeyInputs>::uninit(); MAX_BLOCK];
+        let keys = &mut keys[..audio.len()];
+        for (offset, slot) in keys.iter_mut().enumerate() {
             let at = first + offset;
-            let mut keys = silent;
-            for (route, &(from, slot)) in key_incoming.iter().enumerate() {
+            let mut frame = KeyInputs {
+                frames: [StereoFrame::ZERO; KEY_SLOTS],
+                connected,
+            };
+            for (delay, &(from, slot)) in delays.iter_mut().zip(routes) {
                 // SAFETY: the key source finished this block in an earlier level.
                 let key = unsafe {
                     let block = *self.key_out_index.add(from);
                     *self.key_out.add(block * MAX_BLOCK + at)
                 };
-                keys.frames[slot].add(key_delays[route].process_at(key, at));
+                frame.frames[slot].add(delay.process_at(key, at));
             }
-            (*pre_fx, *audio) = node.effects.process_tapped(*audio, &keys);
+            slot.write(frame);
         }
+        // SAFETY: every element of this slice was initialized above, and
+        // MaybeUninit<KeyInputs> has the same layout as KeyInputs.
+        let keys =
+            unsafe { std::slice::from_raw_parts(keys.as_ptr().cast::<KeyInputs>(), keys.len()) };
+        node.effects
+            .process_span(audio, pre_fx, BlockKeys::PerFrame(keys));
     }
 
     /// Fader and pan over `out`. The master also publishes its aligned dry

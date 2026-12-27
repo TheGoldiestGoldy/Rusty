@@ -251,6 +251,87 @@ fn a_beat_with_instruments_effects_and_reverbs_matches_the_frame_path() {
 }
 
 #[test]
+fn native_insert_chains_match_the_frame_path_with_a_tail_and_a_second_burst() {
+    use BuiltinEffectKind as Kind;
+
+    let source = noise(117, 900);
+    let key = noise(59, 2_500);
+    let play = [at(0, EngineCommand::Play)];
+    for kind in [
+        Kind::Eq3,
+        Kind::Eq8,
+        Kind::VocalReverb,
+        Kind::GuitarReverb,
+        Kind::Compressor,
+        Kind::Delay,
+        Kind::Filter,
+        Kind::Saturator,
+        Kind::Limiter,
+        Kind::Bitcrusher,
+        Kind::Chorus,
+        Kind::Utility,
+        Kind::Convolution,
+        Kind::PlateHall,
+        Kind::Spectrum,
+        Kind::Tuner,
+        Kind::Gate,
+        Kind::Transient,
+        Kind::Glue,
+        Kind::Multiband,
+        Kind::DeEss,
+        Kind::Flanger,
+        Kind::Phaser,
+        Kind::AutoPan,
+    ] {
+        for keyed in [false, true] {
+            let effect = || {
+                let mut spec = BuiltinEffect::new(kind);
+                if keyed {
+                    spec.sidechain = Some(SidechainConfig::new(1));
+                }
+                spec
+            };
+            assert_blocks_match(
+                &format!("{kind:?}, key {keyed}"),
+                || {
+                    let mut graph = GraphBuilder::new(RATE);
+                    let mut channel = NodeSpec::audio(
+                        2,
+                        Source::clip_lane(vec![
+                            clip(&source, 11, 911),
+                            clip(&source, 2_707, 3_607),
+                        ]),
+                    );
+                    channel.effects = EffectRack::prepare(
+                        &[
+                            BuiltinEffect::new(Kind::Eq3),
+                            effect(),
+                            BuiltinEffect::new(Kind::Limiter),
+                        ],
+                        RATE,
+                    );
+                    graph.add_node(channel).add_node(NodeSpec::master(MASTER));
+                    graph.route(2, MASTER, 1.0);
+                    if keyed {
+                        graph.add_node(NodeSpec::audio(
+                            1,
+                            Source::Samples {
+                                frames: key.clone(),
+                                start_frame: 711,
+                            },
+                        ));
+                        graph.sidechain(1, 2);
+                    }
+                    graph.build().unwrap()
+                },
+                &play,
+                4_096,
+            );
+        }
+    }
+}
+
+#[test]
 fn session_clips_match_the_frame_path() {
     let assets = scenes::Assets::new();
     assert_blocks_match(
