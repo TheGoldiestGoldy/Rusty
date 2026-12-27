@@ -519,14 +519,13 @@ fn is_real_time(tid: i32) -> bool {
     )
 }
 
-/// The thread of worker `pid` that processes a CLAP's audio.
-fn clap_audio_thread_of(pid: u32) -> i32 {
+/// The thread of worker `pid` whose name starts with `prefix`.
+fn thread_of(pid: u32, prefix: &str) -> i32 {
     fs::read_dir(format!("/proc/{pid}/task"))
         .unwrap()
         .flatten()
         .find(|task| {
-            fs::read_to_string(task.path().join("comm"))
-                .is_ok_and(|name| name.starts_with("rusty-clap-audi"))
+            fs::read_to_string(task.path().join("comm")).is_ok_and(|name| name.starts_with(prefix))
         })
         .and_then(|task| task.file_name().to_str()?.parse().ok())
         .expect("the worker's audio thread")
@@ -545,50 +544,77 @@ fn bridge_of(pid: u32) -> i32 {
         .expect("the thread that started the worker")
 }
 
-/// Playback waits for the bridge and the worker alike. Without real-time
-/// priority on both, other programs make LV2 effects drop to the dry input.
-#[test]
-fn live_plugin_threads_have_real_time_priority_and_exports_do_not() {
+/// Whether this account may use real-time priority at all.
+fn may_use_real_time() -> bool {
     let allowed = std::thread::spawn(|| {
         let tid = realtime::current_kernel_tid();
         realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY);
         is_real_time(tid)
-    });
-    if !allowed.join().unwrap() {
+    })
+    .join()
+    .unwrap();
+    if !allowed {
         eprintln!("skipped: this account may not use real-time priority");
+    }
+    allowed
+}
+
+/// Start `insert`'s worker and check which of its threads are real-time.
+fn assert_priorities(insert: &ClapLiveInsert, offline: bool, force_pipe: bool) {
+    let (effect, control, runtime) =
+        prepare_live_plugin_with_transport(insert, RATE, false, offline, force_pipe, false)
+            .unwrap();
+    // Its answer comes from the running bridge loop.
+    control.capture_state(STATE_TIMEOUT).unwrap();
+    let pid = runtime.pid.load(Ordering::Relaxed);
+    let what = format!("{:?} offline={offline} pipe={force_pipe}", insert.bundle);
+    assert_eq!(is_real_time(bridge_of(pid)), !offline, "bridge of {what}");
+    // CLAP and VST3 workers have a separate audio thread and see to it
+    // themselves. An LV2 worker plays on its main thread.
+    let audio = match insert.bundle.extension().and_then(|kind| kind.to_str()) {
+        Some("lv2") => pid as i32,
+        Some("vst3") => thread_of(pid, "rusty-vst3-audi"),
+        _ => thread_of(pid, "rusty-clap-audi"),
+    };
+    assert_eq!(is_real_time(audio), !offline, "worker of {what}");
+    drop(effect);
+    runtime.bridge.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+fn vst3_workers_have_real_time_priority_for_playback_only() {
+    if !may_use_real_time() {
         return;
     }
-    let check = |insert: &ClapLiveInsert, offline: bool, force_pipe: bool| {
-        let (effect, control, runtime) =
-            prepare_live_plugin_with_transport(insert, RATE, false, offline, force_pipe, false)
-                .unwrap();
-        // Its answer comes from the running bridge loop.
-        control.capture_state(STATE_TIMEOUT).unwrap();
-        let pid = runtime.pid.load(Ordering::Relaxed);
-        let what = format!("{:?} offline={offline} pipe={force_pipe}", insert.bundle);
-        assert_eq!(is_real_time(bridge_of(pid)), !offline, "bridge of {what}");
-        // A CLAP worker has a separate audio thread and sees to it itself. An
-        // LV2 worker plays on its main thread.
-        let audio = if insert.bundle.extension().is_some_and(|kind| kind == "lv2") {
-            pid as i32
-        } else {
-            clap_audio_thread_of(pid)
-        };
-        assert_eq!(is_real_time(audio), !offline, "worker of {what}");
-        drop(effect);
-        runtime.bridge.join().unwrap();
-    };
+    super::plugin_param_tests::with_required_fixture(|_| {
+        let bundle = std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle");
+        let mut insert = super::plugin_param_tests::fixture_insert(bundle.into());
+        insert.class_id.clear();
+        assert_priorities(&insert, false, false);
+        assert_priorities(&insert, false, true);
+        assert_priorities(&insert, true, false);
+    });
+}
+
+/// Playback waits for the bridge and the worker alike. Without real-time
+/// priority on both, other programs make LV2 effects drop to the dry input.
+#[test]
+fn live_plugin_threads_have_real_time_priority_and_exports_do_not() {
+    if !may_use_real_time() {
+        return;
+    }
     super::plugin_param_tests::with_required_fixture(|clap| {
         let insert = super::plugin_param_tests::fixture_insert(clap);
-        check(&insert, false, false);
-        check(&insert, false, true);
-        check(&insert, true, false);
+        assert_priorities(&insert, false, false);
+        assert_priorities(&insert, false, true);
+        assert_priorities(&insert, true, false);
     });
     if let Some((_, bundle)) = super::live_clap_tests::lv2_fixture() {
         let mut insert = super::plugin_param_tests::fixture_insert(bundle);
         insert.class_id = "urn:rusty:test:lv2:stereo-gain".into();
-        check(&insert, false, false);
-        check(&insert, true, false);
+        assert_priorities(&insert, false, false);
+        assert_priorities(&insert, true, false);
     }
 }
 
