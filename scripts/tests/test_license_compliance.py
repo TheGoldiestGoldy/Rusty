@@ -215,6 +215,16 @@ class ComplianceFixtureTests(unittest.TestCase):
         checker.check_spdx(self.root, problems, [authored])
         self.assertIn("missing Rust SPDX header", "\n".join(problems))
 
+    def test_vendored_pulseaudio_needs_its_upstream_licence(self) -> None:
+        vendored = self.touch("third_party/pulseaudio/src/lib.rs", "//! upstream\n")
+        problems: list[str] = []
+        checker.check_spdx(self.root, problems, [vendored])
+        self.assertIn("missing upstream MIT licence", "\n".join(problems))
+        self.touch("third_party/pulseaudio/LICENSE.md", "MIT fixture\n")
+        problems.clear()
+        checker.check_spdx(self.root, problems, [vendored])
+        self.assertEqual(problems, [])
+
     def test_missing_original_port_notice_fails(self) -> None:
         ported = self.touch(
             "crates/daw-engine/src/native/mda_piano.rs",

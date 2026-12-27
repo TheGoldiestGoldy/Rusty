@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["third_party/cpal", "third_party/vst3-host"]
+exclude = ["third_party/cpal", "third_party/pulseaudio", "third_party/vst3-host"]
 members = [
     "crates/daw-core",
     "crates/daw-engine",
@@ -28,4 +28,5 @@ opt-level = 0
 
 [patch.crates-io]
 cpal = { path = "third_party/cpal" }
+pulseaudio = { path = "third_party/pulseaudio" }
 vst3-host = { path = "third_party/vst3-host" }

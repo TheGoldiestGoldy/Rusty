@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 27 December 2026 · Less work while idle
+
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client cleared a megabyte of memory about a thousand times a second.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
