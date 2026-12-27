@@ -1,16 +1,18 @@
 # Rustie Agent Report: 27 December 2026 / Draw fewer frames when Rusty rests
 
-> **Status:** Implemented, tested locally and observed in the desktop app. Not pushed.
+> **Status:** Implemented in PR #420. The desktop measurements below cover the earlier `f9f875c` build.
 > **Workspace:** `Rusty-wt/repaint`
 > **Agent and date:** omp coding assistant, 27 December 2026
 
 ## 1. What I implemented
 
-| Area | Exact files | Change |
-| --- | --- | --- |
-| Frame pacing | `crates/daw-ui/src/{studio_repaint,studio,studio_views}.rs` | Account for egui's early repaint scheduling. Playhead and meter updates normally run around 30 Hz, or around 10 Hz while unfocused. Meter decay uses elapsed time. |
-| MIDI | `crates/daw-ui/src/{studio_midi_input,studio_repaint}.rs` | A coalesced wake handles notes and mapped controls without continuous polling on an idle connection. An event wakes the window during a meter follow-up wait, too. Retry, disconnect and clock polling still run. |
-| Background jobs and device faces | Callers of `studio_repaint` | Separate work deadlines from animation and let idle details rest when the window is not visible or focused. Scene-follow deadlines are still scheduled explicitly. |
+| Area | Exact files under `crates/daw-ui/src/` | Change | Status |
+| --- | --- | --- | --- |
+| Frame pacing | `studio_repaint.rs`, `studio.rs`, `studio_views.rs`, `ember_grid.rs` | Account for egui's early repaint scheduling. The playhead and meters update at about 30 Hz, or 10 Hz while unfocused. Meter decay uses elapsed time. | Earlier build observed |
+| MIDI | `studio_midi_input.rs`, `studio_repaint.rs`, `studio_midi_fx_preview.rs` | Coalesced wakes for notes and mapped controls. Configured ports keep their reconnect checks even when no port is currently open. | Hotplug regression reproduced |
+| Visible analysis and plug-in values | `studio_spatial_devices.rs`, `studio_plugin_params.rs`, `studio_plugin_editors.rs`, `studio_plugin_render.rs`, `studio_plugin_start.rs`, `studio_plugin_manager.rs` | Visible values still refresh promptly. A hidden analyzer gets a final expiry poll. | Analyzer regression reproduced |
+| Device faces | `studio_beat_fx.rs`, `studio_devices.rs`, `studio_drum_rack.rs`, `studio_june.rs`, `studio_oled.rs`, `studio_sampler.rs` | Idle details rest when not visible or focused. | Earlier build observed |
+| Background work | `studio_arrange_row.rs`, `studio_arrangement.rs`, `studio_boot.rs`, `studio_factory.rs`, `studio_file_windows.rs`, `studio_hover_help.rs`, `studio_input_calibration.rs`, `studio_input_picker.rs`, `studio_library_dnd.rs`, `studio_loss_notice.rs`, `studio_markers.rs`, `studio_missing_media.rs`, `studio_persistence.rs`, `studio_recording.rs`, `studio_session.rs` | Work deadlines and scene follow remain separate from visual motion. | Implemented |
 
 ## 2. Current state and real screenshots
 
@@ -25,8 +27,9 @@ Motion review: transport still shows real playback state, pressing Space visibly
 
 ## 3. Verification
 
-- Isolated tests for repaint pacing, scene follow, MIDI, OLEDs, modulation, beat effects and analysis devices: 363 passed. Before the review fixes, the new MIDI wake test timed out during a note burst and the 96 kHz Spectrum test lost its held peak while unfocused. Both passed after the fixes. Profile fingerprints unchanged. The isolated desktop smoke used no physical MIDI or audio devices.
-- Scoped Clippy with warnings denied, formatting, source layout and license checks passed.
+- At `8285b4f30`, 363 isolated tests passed for repaint pacing, scene follow, MIDI, OLEDs, modulation, beat effects and analysis devices. Before those fixes the wake-helper test missed its second event and the 96 kHz Spectrum test lost a held peak while unfocused. Both passed after the fixes. Profile fingerprints unchanged.
+- The next review found two missing idle polls. Before the repair, `iso-test "$PWD" -p daw-ui -- an_unplugged_controller_keeps_its_reconnect_poll hiding_the_spectrum_schedules_the_last_reader_poll` failed both tests. After the repair, 174 isolated tests passed with `iso-test "$PWD" -p daw-ui -- repaint_tests spatial_device_tests virtual_midi_input_tests studio_plugin_params studio_plugin_automation studio_midi_input midi_port scene_follow`. The real plug-in cases used `rusty-cargo +1.97.0 build --locked -p daw-plugin-host -p rusty-test-clap`. The owner's profile was unchanged.
+- Scoped Clippy with warnings denied, formatting, source layout and license checks passed on the repair. A new desktop launch could not get the required 2 GB of build room; the captures are still from `f9f875c`.
 - Visual smoke: started the bundled demo with an isolated home, waited 65 s, started playback using Space and moved focus into another X11 window. The screenshots and damage-timestamp counts above are from the actual window.
 - Not tested: GPU drawing cost, audio heard on hardware, physical MIDI, and external plug-in windows.
 
@@ -37,13 +40,13 @@ Motion review: transport still shows real playback state, pressing Space visibly
 
 ## 5. What remains: next priorities
 
-- Exact-head independent review, then hosted checks.
+- Obtain an independent recheck of the idle-poll repairs before pushing; rerun hosted checks on that revision.
 - Check the new pacing with physical MIDI and third-party plug-in editors on the owner's hardware.
 
 ## 6. Git state and deliverables
 
-- Branch `claude/repaint`, merged from `main` at `b3bee19`.
-- `CHANGELOG.md` describes the change. Screenshots are from the bundled demo only; no owner project or profile was used.
+- Branch `claude/repaint`, based on `b3bee19`. The first reviewed head was `8285b4f301f8b2fa774f81f4d033f9d012497750`; the accepted suggestion restoring the MIDI poll landed as `ad76601c855b30e6cdbeb37cca44fc15a97f47c2`. The follow-up preserves that change and updates plug-in value cadence, analyzer expiry, repaint tests, changelog and report index.
+- Artifacts: `docs/agent-reports/repaint/stopped.png` and `docs/agent-reports/repaint/playing.png`, from `f9f875c` using only the bundled demo and a private home. Neither capture uses the owner's project or profile.
 
 ## 7. Next-agent handoff
 

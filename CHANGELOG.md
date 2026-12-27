@@ -1,13 +1,13 @@
 # Rusty changelog
 
-## 27 December 2026 · Less drawing while idle
-
-- The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
-- MIDI input wakes the window for notes and mapped controls without keeping it redrawing while the controller is idle. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
-
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
+
+## 27 December 2026 · Less drawing while idle
+
+- The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
+- MIDI notes and mapped controls wake the window without constant redraws while the controller is idle. A periodic poll checks for disconnected and returning ports. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
 
 ## 27 December 2026 · Guided mastering
 

@@ -510,18 +510,17 @@ impl SpatialUi {
         let now = ctx.input(|input| input.time);
         let pass = ctx.cumulative_pass_nr();
         for (_, entry) in self.readers.values_mut().flatten() {
-            // Drawn in the last pass, so it is still on screen.
-            if entry.last_drawn.is_finite() && pass <= entry.last_pass + 1 {
+            if !entry.last_drawn.is_finite() {
                 continue;
             }
             let remaining = 0.10 - (now - entry.last_drawn);
-            if remaining <= 0.0 {
+            if pass > entry.last_pass + 1 && remaining <= 0.0 {
                 entry.reader.set_active(false);
                 entry.last_drawn = f64::NEG_INFINITY;
             } else {
-                // A just-hidden card gets one final poll even when the rest
-                // of the UI becomes idle immediately after the view switch.
-                repaint::after(ctx, Duration::from_secs_f64(remaining));
+                // Give a visible card this pass to redraw. Keep its expiry
+                // scheduled even if it is hidden and the rest of the UI rests.
+                repaint::after(ctx, Duration::from_secs_f64(remaining.max(0.0)));
             }
         }
     }
@@ -707,6 +706,60 @@ pub(super) fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
 #[cfg(test)]
 mod spatial_device_tests {
     use super::*;
+
+    #[test]
+    fn hiding_the_spectrum_schedules_the_last_reader_poll() {
+        let (mut tap, reader) = daw_engine::analysis::analysis_tap(48_000);
+        let mut spatial = SpatialUi::default();
+        spatial.readers.insert(
+            1,
+            vec![(
+                1,
+                VisibleAnalysis {
+                    reader,
+                    last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
+                },
+            )],
+        );
+        let ctx = eg_test_context();
+        let mut frame = |time, shown| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                spatial.expire_hidden(ctx);
+                if shown {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        spatial.readers.get_mut(&1).unwrap()[0].1.show(ui, true);
+                    });
+                }
+            })
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        for time in [0.0, 0.02, 0.04, 0.06] {
+            frame(time, true);
+        }
+        let hidden_at = 0.08;
+        let due = frame(hidden_at, false);
+        assert!(due <= Duration::from_millis(100));
+        frame(hidden_at + due.as_secs_f64() + 0.001, false);
+        for _ in 0..daw_engine::analysis::N {
+            tap.capture(StereoFrame {
+                left: 1.0,
+                right: 1.0,
+            });
+        }
+        assert!(
+            spatial.readers.get_mut(&1).unwrap()[0]
+                .1
+                .reader
+                .spectrum(0.0, 0.0, false)
+                .is_none()
+        );
+    }
 
     #[test]
     fn unfocused_spectrum_holds_a_peak_at_96_khz() {

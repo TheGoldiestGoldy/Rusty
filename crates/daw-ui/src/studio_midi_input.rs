@@ -4271,10 +4271,8 @@ impl Studio {
             // A slow sound can start after the meters came to rest.
             repaint::poll(ctx, Duration::from_millis(100));
         }
-        if !self.midi_connections.is_empty() {
-            if self.midi_live.wake.attach(ctx) {
-                repaint::after(ctx, Duration::ZERO);
-            }
+        if !self.midi_connections.is_empty() && self.midi_live.wake.attach(ctx) {
+            repaint::after(ctx, Duration::ZERO);
         }
         // An unplugged port sends nothing, and clock pulses do not wake.
         repaint::after(ctx, Duration::from_secs(1));

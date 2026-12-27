@@ -439,14 +439,10 @@ impl Studio {
             field.focused = focused;
             field.shown_pass = pass;
         }
-        // Values the plug-in moves itself show up within a frame or two.
+        // The visible list polls for values the plug-in moves itself.
+        // Hidden lists do not request refreshes or repaint time.
         control.request_param_refresh();
-        if self.plugin_editors.is_empty() {
-            repaint::poll(ui.ctx(), Duration::from_millis(250));
-        } else {
-            // A control moves in the plug-in's own window.
-            repaint::motion(ui.ctx());
-        }
+        repaint::after(ui.ctx(), repaint::MOTION);
         let mut gesture = None;
         // The list lives under its own absolute id: an instrument card's id
         // holds its chain position, which must not reach the scroll state.

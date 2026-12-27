@@ -78,9 +78,26 @@ fn a_stopped_silent_window_asks_for_no_frame() {
     let studio = Studio::with_sample_rate(48_000);
     let due = next_frame(&ctx, Default::default(), |ctx| {
         studio.begin_paced_frame(ctx);
-        studio.schedule_midi_polls(ctx);
     });
     assert_eq!(due, Duration::MAX);
+}
+
+#[test]
+fn an_unplugged_controller_keeps_its_reconnect_poll() {
+    let ctx = quiet_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.midi_ports.insert(
+        "unplugged controller".into(),
+        MidiPortSetting {
+            remote: true,
+            ..Default::default()
+        },
+    );
+    let due = next_frame(&ctx, unfocused(), |ctx| {
+        studio.begin_paced_frame(ctx);
+        studio.schedule_midi_polls(ctx);
+    });
+    assert_eq!(due, Duration::from_secs(1));
 }
 
 #[test]
@@ -211,7 +228,7 @@ fn a_ring_wakes_a_sleeping_window_at_once() {
 }
 
 #[test]
-fn midi_control_can_wake_an_unfocused_window_during_a_note_burst() {
+fn another_ring_interrupts_the_meter_follow_up_wait() {
     let ctx = quiet_context();
     let (asked, wakes) = mpsc::channel();
     ctx.set_request_repaint_callback(move |info| {
@@ -225,7 +242,7 @@ fn midi_control_can_wake_an_unfocused_window_during_a_note_burst() {
         });
     };
     frame();
-    wake.ring(); // Note on.
+    wake.ring();
     assert_eq!(
         wakes.recv_timeout(Duration::from_secs(2)),
         Ok(Duration::ZERO)
@@ -233,7 +250,7 @@ fn midi_control_can_wake_an_unfocused_window_during_a_note_burst() {
     frame();
     frame();
     while wakes.try_recv().is_ok() {}
-    wake.ring(); // Remote record arrives during the meter's settle window.
+    wake.ring(); // A second event arrives during the meter's settle window.
     assert_eq!(
         wakes.recv_timeout(Duration::from_millis(75)),
         Ok(Duration::ZERO)
