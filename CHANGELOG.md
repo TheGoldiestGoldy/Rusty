@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 26 December 2026 · Afterburn piano and timing
+
+- The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early hi-hat count-in and tightens two shots.
+
 ## 26 December 2026 · Steadier LV2 effects and plug-in windows
 
 - LV2 effects keep playing while the computer is busy with other work. Before, other programs could hold them up, and you heard short stretches without the effect. CLAP and VST3 effects were already protected from this.
