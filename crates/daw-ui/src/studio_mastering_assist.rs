@@ -337,6 +337,8 @@ fn spawn_detached_assist_worker(
     receiver
 }
 
+const PREPARING_COMPARISON: &str = "preparing the matched comparison…";
+
 type AuditionFrames = [Arc<[StereoFrame]>; 2];
 
 type PreparedComparison = Result<(AuditionFrames, GuidedOutput), String>;
@@ -347,7 +349,7 @@ struct AssistAudition {
     recipe: MasteringRecipe,
     values: Vec<f32>,
     output_rate: u32,
-    output_generation: (u64, u64),
+    output_generation: (u64, u64, u64),
     cancel: Arc<std::sync::atomic::AtomicBool>,
     receiver: Option<std::sync::mpsc::Receiver<PreparedComparison>>,
     frames: Option<AuditionFrames>,
@@ -1515,7 +1517,15 @@ impl Studio {
     }
 
     pub(super) fn stop_mastering_assist_audition(&mut self) {
-        self.mastering.assist.audition = None;
+        let pending = self
+            .mastering
+            .assist
+            .audition
+            .take()
+            .is_some_and(|audition| audition.receiver.is_some());
+        if pending && self.status == PREPARING_COMPARISON {
+            self.status = "comparison cancelled".into();
+        }
         self.factory.previewer.stop_guided_frames();
     }
 
@@ -1663,7 +1673,7 @@ impl Studio {
             receiver: Some(receiver),
             frames: None,
         });
-        self.status = "preparing the matched comparison…".into();
+        self.status = PREPARING_COMPARISON.into();
     }
 
     fn mastering_assist_audition_row(

@@ -1149,6 +1149,9 @@ pub(super) struct SamplePreviewer {
     /// pad-load requests remember this generation so a stale decode cannot
     /// land in a replacement project with reused track or pad IDs.
     pub(super) clear_generation: u64,
+    /// Bumped only by new library requests, so they invalidate a guided
+    /// comparison even when they reuse its output stream.
+    library_generation: u64,
     /// Tests exercise the real decode worker without opening a sound device.
     #[cfg(test)]
     pub(super) test_stream_ready: bool,
@@ -1182,6 +1185,7 @@ impl Default for SamplePreviewer {
             raw_fallback: None,
             raw_worker: None,
             clear_generation: 0,
+            library_generation: 0,
             #[cfg(test)]
             test_stream_ready: false,
             #[cfg(test)]
@@ -1255,8 +1259,12 @@ impl SamplePreviewer {
         Ok(())
     }
 
-    pub(super) fn output_generation(&self) -> (u64, u64) {
-        (self.clear_generation, self.stream_generation)
+    pub(super) fn output_generation(&self) -> (u64, u64, u64) {
+        (
+            self.clear_generation,
+            self.stream_generation,
+            self.library_generation,
+        )
     }
 
     /// Snapshot only the open rate or an instruction to open a private
@@ -1319,7 +1327,14 @@ impl SamplePreviewer {
         if self.stream.is_none() {
             return Err("audition output is unavailable".into());
         }
+        let generation = self.stream_generation;
         self.forget_item();
+        // Forgetting the old item can retire a failed stream.
+        if self.stream_generation != generation
+            || self.stream_error.load(Ordering::Acquire) == self.stream_generation.wrapping_add(1)
+        {
+            return Err("audition output was lost; prepare the comparison again".into());
+        }
         // The excerpt plays once. `looping` keeps the user's choice for `stop`.
         self.shared.looping.store(false, Ordering::Relaxed);
         let old = std::mem::replace(
@@ -1358,6 +1373,7 @@ impl SamplePreviewer {
         hint: PreviewSoundHint,
         presentation: Option<PreviewPresentation>,
     ) {
+        self.library_generation = self.library_generation.wrapping_add(1);
         self.stop();
         self.track = Some(PreviewTrack {
             id,
@@ -1474,6 +1490,7 @@ impl SamplePreviewer {
         name: String,
         hint: PreviewSoundHint,
     ) -> Result<(), String> {
+        self.library_generation = self.library_generation.wrapping_add(1);
         self.forget_item();
         if self.raw_worker.is_none() {
             #[cfg(test)]

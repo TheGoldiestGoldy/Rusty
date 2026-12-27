@@ -3582,16 +3582,48 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
         pass.finish().integrated_lufs.expect("measurable excerpt")
     };
     assert!((integrated(before) - integrated(after)).abs() <= 0.1);
-    studio
-        .factory
-        .previewer
-        .play_guided_frames(Arc::clone(after), audition.output_rate)
-        .unwrap();
-    assert!(studio.factory.previewer.is_playing());
+    let rate = audition.output_rate;
+    for pcm in [Arc::clone(before), Arc::clone(after)] {
+        studio
+            .factory
+            .previewer
+            .play_guided_frames(pcm, rate)
+            .unwrap();
+        studio.poll_mastering_assist_audition();
+        assert!(studio.mastering.assist.audition.is_some());
+        assert!(studio.factory.previewer.is_playing());
+    }
+    let input = studio.mastering.assist.input;
     studio.mastering.assist.input = (Some((30_000, 96_000)), 48_000);
     studio.poll_mastering_assist_audition();
     assert!(studio.mastering.assist.audition.is_none());
     assert!(!studio.factory.previewer.is_playing());
+
+    studio.mastering.assist.input = input;
+    studio.prepare_mastering_assist_audition(fingerprint, recipe);
+    assert!(studio.mastering.assist.audition.is_some());
+    studio.factory.previewer.play_track(
+        PathBuf::from("nonexistent-q39-handoff.wav"),
+        None,
+        "new-preview".into(),
+        "library".into(),
+        None,
+        PreviewSoundHint::default(),
+        None,
+    );
+    studio.poll_mastering_assist_audition();
+    assert!(studio.mastering.assist.audition.is_none());
+    assert!(studio.factory.previewer.is_loading());
+    assert_eq!(studio.status, "comparison cancelled");
+    studio.factory.previewer.stop();
+
+    studio.prepare_mastering_assist_audition(fingerprint, recipe);
+    assert!(studio.mastering.assist.audition.is_some());
+    studio.status = "transport started".into();
+    studio.playing = true;
+    studio.poll_mastering_assist_audition();
+    assert!(studio.mastering.assist.audition.is_none());
+    assert_eq!(studio.status, "transport started");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 ## 27 December 2026 · Guided mastering
 
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
-- Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports.
+- Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
 
 ## 27 December 2026 · Exports stay out of playback's way
