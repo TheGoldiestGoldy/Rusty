@@ -1,13 +1,5 @@
 # Rusty changelog
 
-## 27 December 2026 · Your work survives closing
-
-- Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.
-- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
-- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
-- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
-- When a save changes the format of a project file, the original is kept in the project's `backups` folder.
-
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
@@ -22,6 +14,14 @@
 
 - Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.
 - Loading a built-in instrument bypasses the previous instrument plug-in and keeps the track effects. Song export includes the JUNE-6 release, including changes written to automation.
+
+## 27 December 2026 · Your work survives closing
+
+- Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.
+- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
+- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
+- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
+- When a save changes the format of a project file, the original is kept in the project's `backups` folder.
 
 ## 27 December 2026 · Exports stay out of playback's way
 
