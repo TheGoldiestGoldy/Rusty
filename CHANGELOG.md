@@ -4,6 +4,12 @@
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
 
+## 26 December 2026 · Rusty Tines 73
+
+- Play Jeffrey Learman’s jRhodes3d stereo recordings in a new native instrument. Six presets and sixteen automatable controls cover touch, tone, damper response, amp drive, stereo tremolo and spring reverb. The keyboard responds to where you strike each key. Existing EPN-1 projects keep their original sound.
+- Choosing a built-in instrument for a track now switches off a plug-in instrument on that track, so you hear the one you chose.
+- Held keys on the on-screen keyboards in the Channel sound for as long as you hold them. Before, PNO-1, EPN-1, SYN-1, FM-1, LNF-1 and SoundFont keys cut off at once unless the Devices window was open.
+
 ## 26 December 2026 · More grooves in the website drum rack
 
 - Groove shuffles at least 16 patterns for each time signature. The rack shows the pattern name, and 6/8 includes a slow blues backbeat.

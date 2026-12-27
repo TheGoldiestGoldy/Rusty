@@ -13,7 +13,7 @@ script after changing dependencies.
 
 Where a crate is offered under a choice of licences ("A OR B"), Rusty
 redistributes it under any one of them; all published texts are kept.
-No third-party plug-in, SoundFont bank or sample library is distributed.
+See part 2 for the embedded jRhodes3d recordings and mda sample tables.
 
 
 PART 1. ASSETS EMBEDDED IN THE BINARY
@@ -40,7 +40,13 @@ PART 2. NON-CARGO SOURCE AND SYSTEM INTERFACES
 
 System libraries below are dynamically linked and supplied by the Linux
 distribution; they are not copied into Rusty's repository or binaries.
-The vendored mda component is included and its notice text is reproduced.
+The jRhodes3d and mda notices are reproduced below.
+
+jRhodes3d stereo recordings by Jeffrey Learman (Rusty Tines 73)
+  Licence: CC-BY-4.0
+  Linkage: Stereo FLAC samples decoded losslessly to 16-bit PCM and embedded in Rusty. CC0 mapping adapted for the native player and effects.
+  Source: https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0
+  Notice: crates/daw-engine/assets/tines/LICENSE [1e17d56c235f]
 
 mda Piano, ePiano, JX10 and DX10 ports and sample tables
   Licence: MIT
@@ -1911,7 +1917,7 @@ zvariant_utils 4.2.0
   LICENSE: [23f18e03dc49]
 
 
-PART 4. LICENCE AND NOTICE TEXTS (194 unique)
+PART 4. LICENCE AND NOTICE TEXTS (195 unique)
 ----------------------------------------
 
 ========================================================================
@@ -7503,6 +7509,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+========================================================================
+[1e17d56c235f] first used by: jRhodes3d stereo recordings by Jeffrey Learman (Rusty Tines 73)
+========================================================================
+
+License for samples: CC BY
+License for everything else: CC0
+License for musicians using this to make music: CC0
+
+Details:
+
+This sample set is provided free for use as a musical instrument.
+You can use the sounds in any way in your works as an artist,
+just as you could with a real instrument.
+
+To distribute the samples themselves, such as in an application, software instrument, 
+or as a sample set, the jRhodes samples are licensed under CC BY 4.0. To view a
+copy of this license, visit https://creativecommons.org/licenses/by/4.0 .
+
+    BY: Credit must be given to the creator.
+
+Please (for example, in an About menu, or wherever credits are shown)
+state that samples are from (or based on, if that's the case)
+jRhodes3d - https://github.com/sfzinstruments/jlearman.jRhodes3d
+
+Control files and example clips are in the public domain using CC0:
+"To the extent possible under law, Jeffrey Learman has waived all copyright and related
+or neighboring rights to jRhodes control files and example clips.
+This work is published from: United States."
 
 ========================================================================
 [123a331b5dbf] first used by: libc LICENSE-MIT
