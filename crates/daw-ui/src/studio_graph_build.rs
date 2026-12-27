@@ -762,9 +762,7 @@ impl Studio {
                         if instrument.native_device().is_some() =>
                     {
                         Source::SoundFont {
-                            instrument: daw_engine::instruments::AutomatedInstrument::wrap(
-                                instrument, voice,
-                            ),
+                            instrument: sources.wrap_native(track, instrument, voice, enable_live),
                         }
                     }
                     source => source,
