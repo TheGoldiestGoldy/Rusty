@@ -3553,8 +3553,7 @@ fn adv_q39_stopping_comparison_retires_only_its_own_status() {
     assert_eq!(studio.status, "comparison stopped");
 }
 
-#[test]
-fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
+fn studio_with_matched_audition() -> (Studio, u64, MasteringRecipe) {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.select_master();
     studio.factory.previewer.test_stream_ready = true;
@@ -3605,6 +3604,87 @@ fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    (studio, fingerprint, recipe)
+}
+
+#[test]
+fn adv_q39_rejected_instrument_discards_playing_and_pending_comparisons() {
+    let (mut studio, fingerprint, recipe) = studio_with_matched_audition();
+    let audition = studio
+        .mastering
+        .assist
+        .audition
+        .as_ref()
+        .expect(&studio.status);
+    let pcm = Arc::clone(&audition.frames.as_ref().unwrap()[0]);
+    studio
+        .factory
+        .previewer
+        .play_guided_frames(pcm, audition.output_rate)
+        .unwrap();
+    assert!(studio.factory.previewer.is_playing());
+    let rejected = daw_core::recorded::RecordedCatalogue::embedded()
+        .patches()
+        .iter()
+        .find(|patch| !patch.accepted)
+        .unwrap()
+        .clone();
+    studio.factory.library = Some(Arc::new(ContentLibrary {
+        root: PathBuf::new(),
+        packs: vec![InstalledPack {
+            dir: PathBuf::new(),
+            manifest: daw_core::content::PackManifest {
+                id: rejected.pack_id,
+                name: "Rejected".into(),
+                instruments: vec![daw_core::content::InstrumentDef {
+                    name: "Unavailable".into(),
+                    sfz: rejected.sfz_path,
+                    family: "Keys".into(),
+                    preview_role: String::new(),
+                }],
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        }],
+        errors: Vec::new(),
+    }));
+    for pending in [false, true] {
+        if pending {
+            studio.prepare_mastering_assist_audition(fingerprint, recipe);
+            assert!(
+                studio
+                    .mastering
+                    .assist
+                    .audition
+                    .as_ref()
+                    .unwrap()
+                    .receiver
+                    .is_some()
+            );
+        }
+        let (project, stream, library) = studio.factory.previewer.output_generation();
+        assert!(studio.toggle_factory_row_preview(FactoryRow::Instrument(0, 0)));
+        studio.poll_mastering_assist_audition();
+        assert!(
+            studio.status.contains("no preview for"),
+            "{}",
+            studio.status
+        );
+        assert!(!studio.factory.previewer.is_playing());
+        assert!(
+            studio.mastering.assist.audition.is_none(),
+            "rejected request left comparison available"
+        );
+        let (next_project, next_stream, next_library) =
+            studio.factory.previewer.output_generation();
+        assert_eq!((next_project, next_stream), (project, stream));
+        assert_ne!(next_library, library);
+    }
+}
+
+#[test]
+fn adv_q39_matched_audition_uses_verified_passage_and_stops_when_stale() {
+    let (mut studio, fingerprint, recipe) = studio_with_matched_audition();
     let audition = studio
         .mastering
         .assist

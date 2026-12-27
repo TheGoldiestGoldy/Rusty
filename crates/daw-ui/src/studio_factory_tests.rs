@@ -298,6 +298,7 @@ fn preview_block_stops_at_the_end_and_wraps_only_when_looping() {
 fn a_missing_preview_is_reported_without_fake_player_state() {
     let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
     let mut studio = Studio::new(&creation, None);
+    let generation = studio.factory.previewer.output_generation();
     studio.start_factory_preview_with(
         "missing:id",
         "missing sound",
@@ -317,6 +318,7 @@ fn a_missing_preview_is_reported_without_fake_player_state() {
             .contains("no preview generated")
     );
     assert!(studio.status.contains("no preview for missing sound"));
+    assert_ne!(studio.factory.previewer.output_generation().2, generation.2);
 }
 
 fn q18_plain_wav(tag: u16, channels: u16, rate: u32, bits: u16, frames: u32) -> Vec<u8> {

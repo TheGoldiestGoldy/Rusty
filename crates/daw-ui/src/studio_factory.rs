@@ -1490,8 +1490,7 @@ impl SamplePreviewer {
         name: String,
         hint: PreviewSoundHint,
     ) -> Result<(), String> {
-        self.library_generation = self.library_generation.wrapping_add(1);
-        self.forget_item();
+        self.forget_for_library_request();
         if self.raw_worker.is_none() {
             #[cfg(test)]
             if self.fail_raw_worker_spawn {
@@ -1559,6 +1558,13 @@ impl SamplePreviewer {
     pub(super) fn clear(&mut self) {
         self.forget_item();
         self.clear_generation = self.clear_generation.wrapping_add(1);
+    }
+
+    /// Forget the current preview for a new or rejected library request and
+    /// invalidate its guided comparison.
+    fn forget_for_library_request(&mut self) {
+        self.library_generation = self.library_generation.wrapping_add(1);
+        self.forget_item();
     }
 
     /// Clear the player without marking a project replacement. Used when an
@@ -3848,7 +3854,7 @@ impl Studio {
                 let presentation =
                     raw_fallback_presentation(name, &generated_state, manifest_error.as_deref());
                 let Some(source_pack_root) = fallback_pack_root else {
-                    self.factory.previewer.forget_item();
+                    self.factory.previewer.forget_for_library_request();
                     self.status = format!("{name}: raw preview failed: content pack unavailable");
                     self.factory.previewer.error = Some(self.status.clone());
                     return;
@@ -3863,7 +3869,7 @@ impl Studio {
                     presentation,
                 );
             } else {
-                self.factory.previewer.forget_item();
+                self.factory.previewer.forget_for_library_request();
                 let mut errors = Vec::new();
                 if let Some(error) = &manifest_error {
                     errors.push(format!("preview manifest is unreadable: {error}"));
@@ -3886,7 +3892,7 @@ impl Studio {
             }
             return;
         }
-        self.factory.previewer.forget_item();
+        self.factory.previewer.forget_for_library_request();
         if let Some(path) = missing_generated {
             self.factory.previewer.error = Some(format!(
                 "preview file is missing: {} (the manifest points to a file that is not installed; regenerate or reinstall previews)",
@@ -4433,7 +4439,7 @@ impl Studio {
                     return;
                 };
                 if let Err(reason) = gate {
-                    self.factory.previewer.forget_item();
+                    self.factory.previewer.forget_for_library_request();
                     self.factory.previewer.error = Some(format!(
                         "{name} is not an accepted recorded patch: {reason}"
                     ));
