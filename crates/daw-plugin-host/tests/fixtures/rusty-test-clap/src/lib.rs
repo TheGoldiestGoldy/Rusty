@@ -871,7 +871,17 @@ static PARAMS_EXT: clap_plugin_params = clap_plugin_params {
 
 unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
     if let Some(directory) = std::env::var_os("RUSTY_TEST_CLAP_STATE_GATE") {
+        use std::io::Write;
         let directory = std::path::PathBuf::from(directory);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("attempts"))
+            .and_then(|mut log| log.write_all(b"1"))
+            .is_err()
+        {
+            return false;
+        }
         if directory.join("hold").exists() {
             if std::fs::write(directory.join("entered"), b"").is_err() {
                 return false;

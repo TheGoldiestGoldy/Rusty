@@ -1,6 +1,6 @@
 # Rustie Agent Report: 27 December 2026 / Save large plug-in states
 
-> **Status:** Implemented and locally tested. Not pushed or independently reviewed.
+> **Status:** Implemented and locally tested. Private recheck pending; not pushed.
 > **Workspace:** `Rusty-wt/plugin-state`
 > **Agent and date:** omp coding assistant, 27 December 2026
 
@@ -20,7 +20,7 @@ The existing save-error surface now names the plug-in. It was checked by reading
 
 - Before implementation: three focused regressions failed as intended on the 256 KiB build: maximum size, undo accounting for racks, and a dead plug-in incorrectly clearing unsaved state.
 - After implementation: 156 isolated project and app cases and four engine protocol cases passed. The CLAP fixture moved the maximum-size state while audio stayed wet on shared-memory and pipe transports. It verifies audio and state correctness, not a hardware deadline.
-- Private review found three gaps. Saving after Stop could miss a parked plug-in's current state; a missing continuation could block later captures; and the LV2 writer could exceed its own reader's count limits. The three regressions failed before those repairs. After repair, 103 focused app and worker cases passed. Profile fingerprints did not change.
+- Private review found three gaps. Saving after Stop could miss a parked plug-in's current state; a missing continuation could block later captures; and the LV2 writer could exceed its own reader's count limits. Those regressions failed before the repairs. A second review exposed an over-broad timeout that could stop a plug-in whose state save was slow but whose audio bridge still worked. Its regression failed before repair and now verifies two separate requests to the same worker. The final focused run passed 104 app and worker cases; profile fingerprints did not change.
 - Scoped Clippy with `--all-targets --locked -- -D warnings`, Rust formatting, source layout and licensing all passed.
 - Not tested: running desktop app, real audio hardware, third-party plug-ins with large states, large-state transfer through real VST3 and LV2 plug-ins.
 
@@ -28,7 +28,7 @@ The existing save-error surface now names the plug-in. It was checked by reading
 
 - The existing device-preset limit is unchanged. The new limit is for project files.
 - The JSON schema is unchanged. Older versions can open the project but cannot restore plug-in states they consider too large.
-- The state still waits on the plug-in's response; a timeout reports failure rather than dropping the previous state.
+- The save still waits on the plug-in. If the caller times out, it reports failure and keeps the previous state. The same worker can finish its late reply and take the next request. Once the first part is sent, missing data or a missing continuation breaks framing and retires the bridge.
 
 ## 5. What remains: next priorities
 

@@ -2088,6 +2088,50 @@ fn saving_after_stop_captures_a_parked_plugins_latest_state() {
 }
 
 #[test]
+fn a_slow_native_save_does_not_consume_the_next_capture() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let gate = folder.0.join("state-gate");
+        fs::create_dir(&gate).unwrap();
+        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+        let bundle = folder.bundle(
+            "slow-state",
+            &format!(
+                "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+                gate.display(),
+                clap.display()
+            ),
+        );
+        let mut studio = studio_with(vec![insert(bundle)]);
+        studio.backend = Backend::Alsa;
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        move_level(&studio, 1, 0, 0.6);
+        let control = studio.plugin_control(1, 0).unwrap();
+        let log = gate.join("attempts");
+        let before = fs::metadata(&log).unwrap().len();
+        let hold = gate.join("hold");
+        fs::write(&hold, "").unwrap();
+        assert!(control.capture_state(Duration::from_millis(1_350)).is_err());
+        assert!(
+            gate.join("entered").is_file(),
+            "the worker started the first save"
+        );
+        fs::remove_file(hold).unwrap();
+        // This call may be waiting while the first answer arrives. It must
+        // get a separate capture from the same worker.
+        let result = control.capture_state(Duration::from_secs(3)).unwrap();
+        let level = (f64::from_le_bytes(result[..8].try_into().unwrap()) + 1.0) / 2.0;
+        assert_level(Some(level), 0.6, "follow-up capture");
+        assert_eq!(fs::metadata(log).unwrap().len(), before + 2);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+#[test]
 fn a_save_names_the_plugin_whose_state_it_could_not_read() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
         use_fake_worker();

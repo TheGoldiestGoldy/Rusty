@@ -187,12 +187,14 @@ impl PendingState {
         }
     }
 
-    fn time_left(&self) -> Duration {
-        STATE_TIMEOUT.saturating_sub(self.claimed_at.elapsed())
-    }
-
-    fn timeout(&self, per_read: Duration) -> Duration {
-        self.time_left().min(per_read)
+    fn poll_after(&self) -> Duration {
+        // A slow plug-in may still be saving on its main thread. Let it
+        // finish, but poll less often once a project save has likely given up.
+        if self.claimed_at.elapsed() >= STATE_TIMEOUT {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(5)
+        }
     }
 }
 
@@ -212,7 +214,7 @@ fn state_due(
     last_exchange: std::time::Instant,
 ) -> bool {
     match pending {
-        Some(save) => save.state.started() || last_exchange.elapsed() >= Duration::from_millis(5),
+        Some(save) => save.state.started() || last_exchange.elapsed() >= save.poll_after(),
         None => control.state_request_pending(),
     }
 }
@@ -227,17 +229,17 @@ fn answer_state(
     }
 }
 
-/// A timed-out save retires the bridge. Only then can another worker handle
-/// the next save without mistaking an old continuation for its first part.
-fn state_transfer_live(control: &LivePluginControl, pending: &mut Option<PendingState>) -> bool {
-    if pending
-        .as_ref()
-        .is_some_and(|save| save.time_left().is_zero())
-    {
+/// After the first part, the worker sends the next part with every reply.
+fn state_reply_follows(
+    control: &LivePluginControl,
+    pending: &mut Option<PendingState>,
+    has_state: bool,
+) -> bool {
+    if !has_state && pending.as_ref().is_some_and(|save| save.state.started()) {
         answer_state(
             control,
             pending,
-            Err("plugin state transfer timed out".into()),
+            Err("plugin state continuation is missing".into()),
         );
         return false;
     }
@@ -256,18 +258,14 @@ fn read_state_part<R: Read + AsRawFd>(
         return false;
     };
     let mut left = [0_u8; 4];
-    let part = if !read_live_block(output, &mut left, save.timeout(timeout)) {
+    let part = if !read_live_block(output, &mut left, timeout) {
         Err("plugin state length was truncated".to_owned())
     } else {
         match save.state.part_len(u32::from_le_bytes(left)) {
-            Ok(len) => {
-                let wait = save.timeout(timeout);
-                if read_live_block(output, save.state.room(len), wait) {
-                    Ok(save.state.take_whole())
-                } else {
-                    Err("plugin state payload was truncated".to_owned())
-                }
+            Ok(len) if read_live_block(output, save.state.room(len), timeout) => {
+                Ok(save.state.take_whole())
             }
+            Ok(_) => Err("plugin state payload was truncated".to_owned()),
             Err(error) => Err(error),
         }
     };
@@ -299,7 +297,7 @@ fn read_reply_trailers<R: Read + AsRawFd>(
     timeout: Duration,
     pending_state: &mut Option<PendingState>,
 ) -> bool {
-    if !state_transfer_live(control, pending_state) {
+    if !state_reply_follows(control, pending_state, status & 0x03 != 0) {
         return false;
     }
     if status & daw_engine::plugin_params::STATUS_PARAM_LIST != 0
@@ -718,12 +716,12 @@ fn deliver_shm_state<R: Read + AsRawFd>(
 ) -> bool {
     use daw_engine::live_shm::{STATE_FAILED_MARKER, STATE_SAVED_MARKER};
 
-    let Some(save) = pending_state.as_ref() else {
+    if pending_state.is_none() {
         return false;
-    };
+    }
     let timeout = Duration::from_secs(1);
     let mut marker = [0];
-    let (error, whole_frame) = if !read_live_block(output, &mut marker, save.timeout(timeout)) {
+    let (error, whole_frame) = if !read_live_block(output, &mut marker, timeout) {
         ("plugin state marker was truncated", false)
     } else {
         match marker[0] {
@@ -1042,7 +1040,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                 }
             }
             if let Some(mut shm) = shm {
-                while !worker.stopped() && state_transfer_live(&control, &mut pending_state) {
+                while !worker.stopped() {
                     // Editor commands must reach the worker even with a full audio queue.
                     let block = if control.editor_command_pending() { None } else { worker.recv() };
                     let Some(block) = block else {
@@ -1133,7 +1131,9 @@ pub(super) fn prepare_live_plugin_with_transport(
                     } else {
                         Vec::new()
                     };
-                    if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
+                    let has_state = output_flags & FLAG_STATE_REPLY != 0;
+                    if !state_reply_follows(&control, &mut pending_state, has_state)
+                        || (has_state && !deliver_shm_state(&mut output, &control, &mut pending_state)) {
                         break;
                     }
                     if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout, &report) {
@@ -1142,7 +1142,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                     }
                 }
             } else {
-                while !worker.stopped() && state_transfer_live(&control, &mut pending_state) {
+                while !worker.stopped() {
                 let Some(block) = worker.recv() else {
                     if last_child_check.elapsed() >= Duration::from_millis(20) {
                         if !matches!(child.try_wait(), Ok(None)) {

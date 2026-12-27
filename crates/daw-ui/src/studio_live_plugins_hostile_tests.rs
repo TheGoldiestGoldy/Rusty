@@ -171,7 +171,7 @@ fn a_worker_that_stops_halfway_is_given_up_on() {
 }
 
 #[test]
-fn a_late_state_continuation_cannot_keep_the_bridge_waiting() {
+fn a_missing_state_continuation_ends_the_bridge() {
     use daw_engine::live_shm::STATE_SAVED_MARKER;
     use daw_engine::plugin_state_parts::STATE_PART_BYTES;
 
@@ -199,9 +199,8 @@ fn a_late_state_continuation_cannot_keep_the_bridge_waiting() {
         });
         let _child = write.join().unwrap();
         assert!(pending.is_some());
-        std::thread::sleep(STATE_TIMEOUT);
-        // Even a well-formed control reply without state must not extend
-        // the transaction or make the bridge accept a future capture.
+        // Once the first part arrives, the next reply must carry the
+        // continuation, even on a control exchange with no audio.
         let live = read_reply_trailers(&mut app, 0, &control, WAIT, &mut pending);
         (live, pending.is_some())
     });
