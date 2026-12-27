@@ -814,10 +814,15 @@ impl EffectRack {
             .count()
     }
 
+    /// Whether there are no effects in this rack.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
     /// Runtime effect state is needed to reproduce a take after audio has
     /// already passed through this rack.
     pub(crate) fn needs_performance_preroll(&self) -> bool {
-        !self.units.is_empty()
+        !self.is_empty()
     }
 
     /// `(uid, kind tag)` of each built-in unit in chain order, for matching

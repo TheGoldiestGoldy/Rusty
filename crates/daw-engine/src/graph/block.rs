@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One node's share of a render block. Each step covers the whole block
+//! before the next: inputs, the node's own sound, effects, fader, meters.
+//! The output equals the frame path bit for bit, so sums keep its order.
+
+use std::ops::Range;
+
+use super::{
+    AudioGraph, CURVE_GAIN, CURVE_PAN, DelayLine, Edge, KEY_SLOTS, KeyInputs, MAX_BLOCK,
+    MidiRackBlock, MidiRackLink, NO_KEY, NONE, NodeKind, NodeSpec, RouteTap, Source, StereoFrame,
+    drum_pad_output,
+};
+
+/// Raw pointers to one graph's per-node state for rendering a block, so
+/// several threads can each render different nodes of the same level.
+///
+/// Ownership rule that makes this sound: while a job runs, a node index is
+/// rendered by exactly one thread. That thread alone touches the node, its
+/// incoming edges (each edge has one destination) and its key and source
+/// delay lines (`key_delays[index]`, `source_delays[index]`). Its output
+/// blocks, including the independent Drum Rack pad blocks, have one writer
+/// and are read only by downstream levels. Everything else it reads
+/// (`incoming`, `key_incoming`, `keys[..].connected`, MIDI links, other
+/// nodes' outputs) is either never written during the job or was written by
+/// an earlier level that finished before this level started (the caller
+/// orders levels with acquire/release).
+#[derive(Clone, Copy)]
+pub(crate) struct BlockJob {
+    nodes: *mut NodeSpec,
+    midi_rack_blocks: *mut MidiRackBlock,
+    midi_rack_block_indices: *const usize,
+    midi_rack_inputs: *const Option<MidiRackLink>,
+    edges: *mut Edge,
+    incoming: *const Vec<usize>,
+    key_incoming: *const Vec<(usize, usize)>,
+    key_delays: *mut Vec<DelayLine>,
+    source_delays: *mut DelayLine,
+    keys: *const KeyInputs,
+    key_out_index: *const usize,
+    node_out: *mut StereoFrame,
+    key_out: *mut StereoFrame,
+    pre_fx_out: *mut StereoFrame,
+    pre_fx_out_index: *const usize,
+    drum_outputs: *mut StereoFrame,
+    drum_output_taps: *const Vec<(u8, usize)>,
+    node_peaks: *mut f32,
+    node_energy: *mut f64,
+    node_frames: *mut u32,
+    node_clip_latched: *mut bool,
+    gain_curves: *const f32,
+    pan_curves: *const f32,
+    curve_flags: *const u8,
+    master_dry_delay: *mut DelayLine,
+    master_dry_out: *mut StereoFrame,
+    sample_rate: u32,
+    start: u64,
+    midi_start: u64,
+    len: usize,
+    with_audio: bool,
+}
+
+// SAFETY: see the ownership rule on `BlockJob`; the pointed-to graph outlives
+// every use because the render thread waits for all workers before it
+// touches or swaps the graph again.
+unsafe impl Send for BlockJob {}
+// SAFETY: as above; shared access is limited to the read-only parts.
+unsafe impl Sync for BlockJob {}
+
+/// Working buffers of one node, on the render thread's stack.
+struct Scratch {
+    source: [StereoFrame; MAX_BLOCK],
+    gates: [f32; MAX_BLOCK],
+    pre_fx: [StereoFrame; MAX_BLOCK],
+}
+
+impl AudioGraph {
+    /// Raw view of the per-node state one block touches. See [`BlockJob`].
+    pub(crate) fn block_job_at(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        len: usize,
+        with_audio: bool,
+        dry_base: usize,
+    ) -> BlockJob {
+        self.prepare_live_latency(len.min(MAX_BLOCK));
+        let dry_base = dry_base.min(MAX_BLOCK.saturating_sub(1));
+        BlockJob {
+            nodes: self.nodes.as_mut_ptr(),
+            midi_rack_blocks: self.midi_rack_blocks.as_mut_ptr(),
+            midi_rack_block_indices: self.midi_rack_block_indices.as_ptr(),
+            midi_rack_inputs: self.midi_rack_inputs.as_ptr(),
+            edges: self.edges.as_mut_ptr(),
+            incoming: self.incoming.as_ptr(),
+            key_incoming: self.key_incoming.as_ptr(),
+            key_delays: self.key_delays.as_mut_ptr(),
+            source_delays: self.source_delays.as_mut_ptr(),
+            keys: self.keys.as_ptr(),
+            key_out_index: self.key_out_index.as_ptr(),
+            node_out: self.node_out.as_mut_ptr(),
+            key_out: self.key_out.as_mut_ptr(),
+            pre_fx_out: self.pre_fx_out.as_mut_ptr(),
+            pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
+            drum_outputs: self.drum_outputs.as_mut_ptr(),
+            drum_output_taps: self.drum_output_taps.as_ptr(),
+            node_peaks: self.node_peaks.as_mut_ptr(),
+            node_energy: self.node_energy.as_mut_ptr(),
+            node_frames: self.node_frames.as_mut_ptr(),
+            node_clip_latched: self.node_clip_latched.as_mut_ptr(),
+            gain_curves: self.gain_curves.as_ptr(),
+            pan_curves: self.pan_curves.as_ptr(),
+            curve_flags: self.curve_flags.as_ptr(),
+            master_dry_delay: &mut self.master_dry_delay as *mut DelayLine,
+            // SAFETY: dry_base is clamped below MAX_BLOCK and the block buffer
+            // outlives the job; only the single master node writes this range.
+            master_dry_out: unsafe { self.master_dry_block.as_mut_ptr().add(dry_base) },
+            sample_rate: self.sample_rate,
+            start,
+            midi_start,
+            len: len.min(MAX_BLOCK),
+            with_audio,
+        }
+    }
+}
+
+impl BlockJob {
+    /// Render node `index` for this job's block.
+    ///
+    /// # Safety
+    /// `index` must be a node of the job's graph, rendered by no other thread
+    /// during this job, and every node it reads (its audio, key and MIDI sources)
+    /// must have finished this block before the call (an earlier level).
+    pub(crate) unsafe fn run_node(&self, index: usize) {
+        // SAFETY: exclusive per the caller contract and the
+        // ownership rule on `BlockJob`.
+        unsafe {
+            let node = &mut *self.nodes.add(index);
+            node.effects.begin_block_at(self.start);
+            node.source.begin_block();
+            if let Some(session) = &mut node.session {
+                session.begin_block();
+            }
+            let midi_output = *self.midi_rack_block_indices.add(index);
+            if midi_output != NONE {
+                (*self.midi_rack_blocks.add(midi_output)).clear();
+            }
+            let out =
+                std::slice::from_raw_parts_mut(self.node_out.add(index * MAX_BLOCK), self.len);
+            self.mix_inputs(index, out);
+            let mut scratch = Scratch {
+                source: [StereoFrame::ZERO; MAX_BLOCK],
+                gates: [1.0; MAX_BLOCK],
+                pre_fx: [StereoFrame::ZERO; MAX_BLOCK],
+            };
+            // A live plug-in places MIDI at the frame it has reached, and only
+            // the node's own clips and MIDI devices send any inside a block.
+            let midi_input = *self.midi_rack_inputs.add(index);
+            let own_midi = node.session.is_some() || node.midi_fx.is_some() || midi_input.is_some();
+            let run = if own_midi && node.effects.has_live() {
+                1
+            } else {
+                self.len.max(1)
+            };
+            for first in (0..self.len).step_by(run) {
+                let span = first..(first + run).min(self.len);
+                self.render_run(node, index, span, &mut scratch, out);
+            }
+            let pre_fx = &mut scratch.pre_fx[..self.len];
+            let own_pre_fx = *self.pre_fx_out_index.add(index);
+            if own_pre_fx != NO_KEY {
+                let tap = self.pre_fx_out.add(own_pre_fx * MAX_BLOCK);
+                std::slice::from_raw_parts_mut(tap, self.len).copy_from_slice(pre_fx);
+            }
+            let own_key = *self.key_out_index.add(index);
+            if own_key != NO_KEY {
+                let tap = self.key_out.add(own_key * MAX_BLOCK);
+                std::slice::from_raw_parts_mut(tap, self.len).copy_from_slice(out);
+            }
+            self.apply_fader(node, index, pre_fx, out);
+            self.meter(index, out);
+        }
+    }
+
+    /// Sum the incoming edges into `out`, in the order the frame path does.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`]; `out` is the node's own output block.
+    unsafe fn mix_inputs(&self, index: usize, out: &mut [StereoFrame]) {
+        out.fill(StereoFrame::ZERO);
+        // SAFETY: this node owns its incoming edges, and the blocks they read
+        // belong to other nodes, whose levels have finished.
+        unsafe {
+            let incoming = &*self.incoming.add(index);
+            for &edge_id in incoming {
+                let edge = &mut *self.edges.add(edge_id);
+                let input = match edge.tap {
+                    RouteTap::DrumPad(_) => self.drum_outputs.add(edge.drum_output * MAX_BLOCK),
+                    RouteTap::PreFx => {
+                        let block = *self.pre_fx_out_index.add(edge.source);
+                        self.pre_fx_out.add(block * MAX_BLOCK)
+                    }
+                    RouteTap::PostFx => {
+                        let block = *self.key_out_index.add(edge.source);
+                        self.key_out.add(block * MAX_BLOCK)
+                    }
+                    RouteTap::PostMixer => self.node_out.add(edge.source * MAX_BLOCK),
+                };
+                edge.mix(std::slice::from_raw_parts(input, self.len), self.start, out);
+            }
+        }
+    }
+
+    /// Add the node's own sound to its inputs in `out`, then run its effects,
+    /// for the block frames in `span`.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    unsafe fn render_run(
+        &self,
+        node: &mut NodeSpec,
+        index: usize,
+        span: Range<usize>,
+        scratch: &mut Scratch,
+        out: &mut [StereoFrame],
+    ) {
+        let first = span.start;
+        let source = &mut scratch.source[span.clone()];
+        let gates = &mut scratch.gates[span.clone()];
+        let pre_fx = &mut scratch.pre_fx[span.clone()];
+        let audio = &mut out[span];
+        // SAFETY: the caller's contract, unchanged.
+        let gated = unsafe { self.render_source(node, index, first, source, gates) };
+        // SAFETY: only this node uses its source delay.
+        let delay = unsafe { &mut *self.source_delays.add(index) };
+        if delay.buffer.is_empty() {
+            for (audio, source) in audio.iter_mut().zip(source.iter()) {
+                audio.add(*source);
+            }
+        } else {
+            for (offset, (audio, source)) in audio.iter_mut().zip(source.iter()).enumerate() {
+                audio.add(delay.process_at(*source, first + offset));
+            }
+        }
+        // SAFETY: the caller's contract, unchanged.
+        unsafe { self.run_effects(node, index, first, pre_fx, audio) };
+        // SAFETY: the index table is never written during a job.
+        let has_pre_fx_tap = unsafe { *self.pre_fx_out_index.add(index) } != NO_KEY;
+        node.observe_live_monitor(source, pre_fx, audio, has_pre_fx_tap);
+        if gated {
+            for ((pre_fx, audio), gate) in pre_fx.iter_mut().zip(audio).zip(gates.iter()) {
+                *pre_fx = pre_fx.scaled(*gate);
+                *audio = audio.scaled(*gate);
+            }
+        }
+    }
+
+    /// Fill `source` (silent on entry) with the node's own sound from block
+    /// frame `first`. Returns whether `gates` was filled; otherwise all are 1.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    unsafe fn render_source(
+        &self,
+        node: &mut NodeSpec,
+        index: usize,
+        first: usize,
+        source: &mut [StereoFrame],
+        gates: &mut [f32],
+    ) -> bool {
+        // SAFETY: the node, its MIDI output block and its pad
+        // blocks belong to this thread; the MIDI block it reads was finished
+        // by an earlier level.
+        unsafe {
+            let midi_input = *self.midi_rack_inputs.add(index);
+            let midi_output = *self.midi_rack_block_indices.add(index);
+            let drum_taps = &*self.drum_output_taps.add(index);
+            if node.session.is_none()
+                && node.midi_fx.is_none()
+                && midi_input.is_none()
+                && drum_taps.is_empty()
+                && !matches!(node.source, Source::RackMidi(_))
+            {
+                // Live input monitors play while stopped too: an armed track
+                // is heard as soon as it is armed.
+                if self.with_audio
+                    || node.kind == NodeKind::MidiTrack
+                    || node.source.is_live_input()
+                {
+                    node.source
+                        .render(self.start + first as u64, self.sample_rate, source);
+                }
+                return false;
+            }
+            for (offset, (source, gate_out)) in source.iter_mut().zip(gates).enumerate() {
+                let at = first + offset;
+                let project_frame = self.start + at as u64;
+                let (gate, lane_audio) = match &mut node.session {
+                    Some(session) if self.with_audio => session.advance(
+                        project_frame,
+                        self.sample_rate,
+                        &mut node.source,
+                        &mut node.effects,
+                        &mut node.midi_fx,
+                    ),
+                    Some(_) => (0.0, StereoFrame::ZERO),
+                    None => (1.0, StereoFrame::ZERO),
+                };
+                node.process_midi_frame(
+                    self.midi_start.saturating_add(at as u64),
+                    self.sample_rate,
+                );
+                let gate = if let Some(input) = midi_input {
+                    let block = &*self.midi_rack_blocks.add(input.block);
+                    input.deliver(block, node, at, self.sample_rate) * gate
+                } else {
+                    gate
+                };
+                if let Source::RackMidi(rack) = &mut node.source {
+                    (*self.midi_rack_blocks.add(midi_output)).record(rack, at, gate);
+                }
+                let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
+                    && node
+                        .session
+                        .as_ref()
+                        .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
+                if (!suppress_arrangement && self.with_audio)
+                    || node.kind == NodeKind::MidiTrack
+                    || node.source.is_live_input()
+                {
+                    *source = node.source.sample(project_frame, self.sample_rate);
+                }
+                for &(pad, output) in drum_taps {
+                    *self.drum_outputs.add(output * MAX_BLOCK + at) =
+                        drum_pad_output(&node.source, pad).scaled(gate);
+                }
+                source.add(lane_audio);
+                *gate_out = gate;
+            }
+            true
+        }
+    }
+
+    /// Run the rack over `audio` in place, keeping the pre-insert signal.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    unsafe fn run_effects(
+        &self,
+        node: &mut NodeSpec,
+        index: usize,
+        first: usize,
+        pre_fx: &mut [StereoFrame],
+        audio: &mut [StereoFrame],
+    ) {
+        // SAFETY: never written during a job.
+        let key_incoming = unsafe { &*self.key_incoming.add(index) };
+        if key_incoming.is_empty() && node.effects.is_empty() {
+            pre_fx.copy_from_slice(audio);
+            return;
+        }
+        // SAFETY: this node owns its key delays, and `connected` is read-only.
+        let (key_delays, connected) = unsafe {
+            (
+                &mut *self.key_delays.add(index),
+                (*self.keys.add(index)).connected,
+            )
+        };
+        let silent = KeyInputs {
+            frames: [StereoFrame::ZERO; KEY_SLOTS],
+            connected,
+        };
+        if key_incoming.is_empty() {
+            for (pre_fx, audio) in pre_fx.iter_mut().zip(audio) {
+                (*pre_fx, *audio) = node.effects.process_tapped(*audio, &silent);
+            }
+            return;
+        }
+        for (offset, (pre_fx, audio)) in pre_fx.iter_mut().zip(audio).enumerate() {
+            let at = first + offset;
+            let mut keys = silent;
+            for (route, &(from, slot)) in key_incoming.iter().enumerate() {
+                // SAFETY: the key source finished this block in an earlier level.
+                let key = unsafe {
+                    let block = *self.key_out_index.add(from);
+                    *self.key_out.add(block * MAX_BLOCK + at)
+                };
+                keys.frames[slot].add(key_delays[route].process_at(key, at));
+            }
+            (*pre_fx, *audio) = node.effects.process_tapped(*audio, &keys);
+        }
+    }
+
+    /// Fader and pan over `out`. The master also publishes its aligned dry
+    /// signal, `pre_fx`, through the same fader.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    unsafe fn apply_fader(
+        &self,
+        node: &NodeSpec,
+        index: usize,
+        pre_fx: &mut [StereoFrame],
+        out: &mut [StereoFrame],
+    ) {
+        let master = node.kind == NodeKind::Master;
+        if master {
+            // SAFETY: only the single master node uses this delay.
+            let delay = unsafe { &mut *self.master_dry_delay };
+            for (at, frame) in pre_fx.iter_mut().enumerate() {
+                *frame = delay.process_at(*frame, at);
+            }
+        }
+        // SAFETY: ramp curves are filled before the job and not written in it.
+        let flags = unsafe { *self.curve_flags.add(index) };
+        if flags == 0 && node.session_gain.is_none() && node.session_pan.is_none() {
+            let gains = fader_gains(node.gain, node.pan);
+            out.iter_mut().for_each(|frame| scale(frame, gains));
+            if master {
+                pre_fx.iter_mut().for_each(|frame| scale(frame, gains));
+            }
+        } else {
+            let base = index * MAX_BLOCK;
+            for (at, (out, dry)) in out.iter_mut().zip(pre_fx.iter_mut()).enumerate() {
+                // SAFETY: each node has MAX_BLOCK curve values.
+                let gain = if flags & CURVE_GAIN != 0 {
+                    unsafe { *self.gain_curves.add(base + at) }
+                } else {
+                    node.gain
+                };
+                // SAFETY: as above.
+                let pan = if flags & CURVE_PAN != 0 {
+                    unsafe { *self.pan_curves.add(base + at) }
+                } else {
+                    node.pan
+                };
+                let (gain, pan) = node.fader_at(self.start + at as u64, gain, pan);
+                let gains = fader_gains(gain, pan);
+                scale(out, gains);
+                scale(dry, gains);
+            }
+        }
+        if master {
+            // SAFETY: the job reserved `len` frames here for the master alone.
+            unsafe { std::slice::from_raw_parts_mut(self.master_dry_out, self.len) }
+                .copy_from_slice(pre_fx);
+        }
+    }
+
+    /// Peak, energy and clip flag of the finished block.
+    ///
+    /// # Safety
+    /// As [`Self::run_node`].
+    unsafe fn meter(&self, index: usize, out: &[StereoFrame]) {
+        // SAFETY: each node has its own meter cells.
+        unsafe {
+            let mut peak = *self.node_peaks.add(index);
+            let mut energy = 0.0_f64;
+            for frame in out {
+                energy += f64::from(frame.left) * f64::from(frame.left)
+                    + f64::from(frame.right) * f64::from(frame.right);
+                let frame_peak = frame.left.abs().max(frame.right.abs());
+                if frame_peak.is_finite() && frame_peak > peak {
+                    peak = frame_peak;
+                }
+            }
+            *self.node_peaks.add(index) = peak;
+            if peak >= 1.0 {
+                *self.node_clip_latched.add(index) = true;
+            }
+            *self.node_energy.add(index) += energy;
+            *self.node_frames.add(index) += self.len as u32;
+        }
+    }
+}
+
+/// Left and right gain of a fader position.
+#[inline]
+fn fader_gains(gain: f32, pan: f32) -> (f32, f32) {
+    (
+        gain * if pan > 0.0 { 1.0 - pan } else { 1.0 },
+        gain * if pan < 0.0 { 1.0 + pan } else { 1.0 },
+    )
+}
+
+#[inline]
+fn scale(frame: &mut StereoFrame, (left, right): (f32, f32)) {
+    frame.left *= left;
+    frame.right *= right;
+}
+
+impl Edge {
+    /// Add this route's block to `out`. `input` is the finished tap, whose
+    /// first frame is project frame `start`.
+    fn mix(&mut self, input: &[StereoFrame], start: u64, out: &mut [StereoFrame]) {
+        if self.is_steady() && self.delay.buffer.is_empty() {
+            let gain = if self.gated { 0.0 } else { self.gain };
+            for (out, input) in out.iter_mut().zip(input) {
+                out.add(input.scaled(gain));
+            }
+            return;
+        }
+        for (at, (out, input)) in out.iter_mut().zip(input).enumerate() {
+            let gain = self.gain_at(start + at as u64);
+            let aligned = self.delay.process_at(input.scaled(gain), at);
+            out.add(self.select_aligned_rack_branch(aligned));
+        }
+    }
+
+    /// No glide, curve, Session envelope or rack selector can change the gain
+    /// inside the block, and none has state to advance.
+    fn is_steady(&self) -> bool {
+        self.curve.is_none()
+            && self.ramp_remaining == 0
+            && self.gain == self.target
+            && self.session_send.is_none()
+            && self.rack_selector.is_none()
+    }
+}
