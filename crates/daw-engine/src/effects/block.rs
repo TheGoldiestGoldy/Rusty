@@ -2,7 +2,9 @@
 //! Effect stages shared by per-frame and block rendering. Units see the
 //! same frame positions, key inputs and automation in either order.
 
-use super::{EffectRack, EffectUnit, KeyInputs, RackTimeline, RackUnit, StereoFrame};
+use super::{
+    EffectRack, EffectUnit, KeyInputs, RackTimeline, RackUnit, StereoFrame, compressor_reduction_db,
+};
 
 pub(crate) enum BlockKeys<'a> {
     Constant(&'a KeyInputs),
@@ -61,13 +63,55 @@ impl EffectRack {
         self.position = position.wrapping_add(audio.len() as u64);
         let timeline = self.modulation_timeline.as_deref();
         pre_fx.copy_from_slice(audio);
+        let mut silent = audio.iter().all(|frame| *frame == StereoFrame::ZERO);
         for unit in &mut self.units {
+            if silent && unit.keeps_silent() {
+                continue;
+            }
             unit.process_span(audio, position, timeline, &keys);
+            // After a unit that can generate a tail, do not assume silence.
+            silent = false;
         }
     }
 }
 
 impl RackUnit {
+    /// A zero span would neither produce audio nor advance interesting state.
+    fn keeps_silent(&self) -> bool {
+        if !self.curves.is_empty()
+            || self.offline_reduction.is_some()
+            || self.analysis_tap.is_some()
+        {
+            return false;
+        }
+        match &self.unit {
+            EffectUnit::Eq8(eq) => {
+                !eq.moving
+                    && eq
+                        .bands
+                        .iter()
+                        .all(|band| band.z1 == [0.0; 2] && band.z2 == [0.0; 2])
+            }
+            EffectUnit::Compressor(comp) => {
+                comp.key.is_none()
+                    && comp.reduction_db == 0.0
+                    && !comp.threshold_db.moving()
+                    && !comp.ratio.moving()
+                    && !comp.attack_ms.moving()
+                    && !comp.release_ms.moving()
+                    && !comp.makeup.moving()
+                    && comp.attack_ms.current() == comp.attack_last
+                    && comp.release_ms.current() == comp.release_last
+                    && compressor_reduction_db(
+                        -120.0,
+                        comp.threshold_db.current(),
+                        comp.ratio.current(),
+                    ) == 0.0
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     fn process_insert(
         &mut self,

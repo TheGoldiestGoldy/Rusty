@@ -1885,6 +1885,7 @@ pub struct AudioGraph {
     /// earlier nodes, so nodes of one level never write shared memory.
     /// `MAX_BLOCK` post-fader output frames per node.
     node_out: Vec<StereoFrame>,
+    block_taps: Vec<block::BlockTaps>,
     /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
     key_out: Vec<StereoFrame>,
     pre_fx_out: Vec<StereoFrame>,
@@ -4603,6 +4604,7 @@ impl GraphBuilder {
             plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
+            block_taps: vec![block::BlockTaps::default(); count],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
             pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
             pre_fx_out_index,

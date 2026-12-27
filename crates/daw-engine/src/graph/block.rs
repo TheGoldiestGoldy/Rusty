@@ -39,6 +39,8 @@ pub(crate) struct BlockJob {
     keys: *const KeyInputs,
     key_out_index: *const usize,
     node_out: *mut StereoFrame,
+    /// One writer per node; downstream levels only read finished taps.
+    block_taps: *mut BlockTaps,
     key_out: *mut StereoFrame,
     pre_fx_out: *mut StereoFrame,
     pre_fx_out_index: *const usize,
@@ -66,6 +68,33 @@ pub(crate) struct BlockJob {
 unsafe impl Send for BlockJob {}
 // SAFETY: as above; shared access is limited to the read-only parts.
 unsafe impl Sync for BlockJob {}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BlockTaps {
+    output: Signal,
+    post_fx: Signal,
+    pre_fx: Signal,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Signal {
+    silent: bool,
+    finite: bool,
+}
+
+impl Signal {
+    fn from_frames(frames: &[StereoFrame]) -> Self {
+        let mut status = Self {
+            silent: true,
+            finite: true,
+        };
+        for frame in frames {
+            status.silent &= *frame == StereoFrame::ZERO;
+            status.finite &= frame.left.is_finite() && frame.right.is_finite();
+        }
+        status
+    }
+}
 
 /// Working buffers of one node, on the render thread's stack.
 struct Scratch {
@@ -99,6 +128,7 @@ impl AudioGraph {
             keys: self.keys.as_ptr(),
             key_out_index: self.key_out_index.as_ptr(),
             node_out: self.node_out.as_mut_ptr(),
+            block_taps: self.block_taps.as_mut_ptr(),
             key_out: self.key_out.as_mut_ptr(),
             pre_fx_out: self.pre_fx_out.as_mut_ptr(),
             pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
@@ -166,19 +196,23 @@ impl BlockJob {
                 let span = first..(first + run).min(self.len);
                 self.render_run(node, index, span, &mut scratch, out);
             }
+            let mut taps = BlockTaps::default();
             let pre_fx = &mut scratch.pre_fx[..self.len];
             let own_pre_fx = *self.pre_fx_out_index.add(index);
             if own_pre_fx != NO_KEY {
                 let tap = self.pre_fx_out.add(own_pre_fx * MAX_BLOCK);
                 std::slice::from_raw_parts_mut(tap, self.len).copy_from_slice(pre_fx);
+                taps.pre_fx = Signal::from_frames(pre_fx);
             }
             let own_key = *self.key_out_index.add(index);
             if own_key != NO_KEY {
                 let tap = self.key_out.add(own_key * MAX_BLOCK);
                 std::slice::from_raw_parts_mut(tap, self.len).copy_from_slice(out);
+                taps.post_fx = Signal::from_frames(out);
             }
             self.apply_fader(node, index, pre_fx, out);
-            self.meter(index, out);
+            taps.output = self.meter(index, out);
+            *self.block_taps.add(index) = taps;
         }
     }
 
@@ -194,19 +228,30 @@ impl BlockJob {
             let incoming = &*self.incoming.add(index);
             for &edge_id in incoming {
                 let edge = &mut *self.edges.add(edge_id);
-                let input = match edge.tap {
-                    RouteTap::DrumPad(_) => self.drum_outputs.add(edge.drum_output * MAX_BLOCK),
+                let flags = &*self.block_taps.add(edge.source);
+                let (input, signal) = match edge.tap {
+                    RouteTap::DrumPad(_) => (
+                        self.drum_outputs.add(edge.drum_output * MAX_BLOCK),
+                        Signal::default(),
+                    ),
                     RouteTap::PreFx => {
                         let block = *self.pre_fx_out_index.add(edge.source);
-                        self.pre_fx_out.add(block * MAX_BLOCK)
+                        (self.pre_fx_out.add(block * MAX_BLOCK), flags.pre_fx)
                     }
                     RouteTap::PostFx => {
                         let block = *self.key_out_index.add(edge.source);
-                        self.key_out.add(block * MAX_BLOCK)
+                        (self.key_out.add(block * MAX_BLOCK), flags.post_fx)
                     }
-                    RouteTap::PostMixer => self.node_out.add(edge.source * MAX_BLOCK),
+                    RouteTap::PostMixer => {
+                        (self.node_out.add(edge.source * MAX_BLOCK), flags.output)
+                    }
                 };
-                edge.mix(std::slice::from_raw_parts(input, self.len), self.start, out);
+                edge.mix(
+                    std::slice::from_raw_parts(input, self.len),
+                    signal,
+                    self.start,
+                    out,
+                );
             }
         }
     }
@@ -481,7 +526,7 @@ impl BlockJob {
     ///
     /// # Safety
     /// As [`Self::run_node`].
-    unsafe fn meter(&self, index: usize, out: &[StereoFrame]) {
+    unsafe fn meter(&self, index: usize, out: &[StereoFrame]) -> Signal {
         // SAFETY: each node has its own meter cells.
         unsafe {
             let mut peak = *self.node_peaks.add(index);
@@ -500,6 +545,10 @@ impl BlockJob {
             }
             *self.node_energy.add(index) += energy;
             *self.node_frames.add(index) += self.len as u32;
+            Signal {
+                silent: energy == 0.0,
+                finite: energy.is_finite(),
+            }
         }
     }
 }
@@ -522,9 +571,14 @@ fn scale(frame: &mut StereoFrame, (left, right): (f32, f32)) {
 impl Edge {
     /// Add this route's block to `out`. `input` is the finished tap, whose
     /// first frame is project frame `start`.
-    fn mix(&mut self, input: &[StereoFrame], start: u64, out: &mut [StereoFrame]) {
+    fn mix(&mut self, input: &[StereoFrame], signal: Signal, start: u64, out: &mut [StereoFrame]) {
         if self.is_steady() && self.delay.buffer.is_empty() {
             let gain = if self.gated { 0.0 } else { self.gain };
+            if (signal.silent && gain.is_finite()) || (signal.finite && gain == 0.0) {
+                // A zero adds nothing; preserve non-finite arithmetic and
+                // leave any history or moving gain to the normal path.
+                return;
+            }
             for (out, input) in out.iter_mut().zip(input) {
                 out.add(input.scaled(gain));
             }

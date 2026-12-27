@@ -332,6 +332,61 @@ fn native_insert_chains_match_the_frame_path_with_a_tail_and_a_second_burst() {
 }
 
 #[test]
+fn silent_spans_preserve_delays_ramps_and_the_first_retriggered_sample() {
+    let audio = noise(41, 2_500);
+    let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq8);
+    assert!(eq.set_param_value(2, 9.0));
+    let build = || {
+        let mut graph = GraphBuilder::new(RATE);
+        let mut track = NodeSpec::audio(
+            1,
+            Source::clip_lane(vec![clip(&audio, 64, 900), clip(&audio, 16_081, 17_201)]),
+        );
+        track.effects = EffectRack::prepare(
+            &[
+                eq.clone(),
+                BuiltinEffect::new(BuiltinEffectKind::Compressor),
+            ],
+            RATE,
+        );
+        let mut key = NodeSpec::audio(2, Source::clip_lane(vec![clip(&audio, 16_021, 16_900)]));
+        key.latency_samples = 109;
+        let mut bus = NodeSpec::returns(3);
+        let mut compressor = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        compressor.sidechain = Some(SidechainConfig::new(2));
+        bus.effects = EffectRack::prepare(&[compressor], RATE);
+        graph
+            .add_node(track)
+            .add_node(key)
+            .add_node(bus)
+            .add_node(NodeSpec::master(MASTER));
+        graph.route(1, MASTER, 0.6).route(3, MASTER, 0.8);
+        graph.route_pre_fx_gain(1, 3, 0.0).sidechain(2, 3);
+        graph.build().unwrap()
+    };
+    let commands = [
+        at(0, EngineCommand::Play),
+        at(
+            10_300,
+            EngineCommand::RampPan {
+                node: 1,
+                target_pan: -0.5,
+                duration_frames: 400,
+            },
+        ),
+        at(
+            13_327,
+            EngineCommand::SetRouteGain {
+                from: 1,
+                to: 3,
+                gain: 0.7,
+            },
+        ),
+    ];
+    assert_blocks_match("silent spans", build, &commands, 18_000);
+}
+
+#[test]
 fn session_clips_match_the_frame_path() {
     let assets = scenes::Assets::new();
     assert_blocks_match(
