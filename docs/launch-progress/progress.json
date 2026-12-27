@@ -292,11 +292,13 @@
             ]
           ],
           "unscored": false,
-          "evidence": "27 Dec: #399 and #401 merged (main at a1bcc4f); hosted checks and independent review passed; installed build a1bcc4f5a480 opened on a private display with a disposable profile. Fixture and local-plug-in tests cover 20 editor cycles, crash and reopen, touch-to-arm, largest state and playback under load. Open: owner listening on real hardware under load, CLAP editor on the normal desktop, and a vendor VST3 editor (none loaded).",
+          "evidence": "27 Dec: #399, #401, #405 and #408 merged (main at e29547d); hosted checks and independent review passed; installed build e29547d932e9 opened on a private display with a disposable profile. Tests cover editor cycles, crash and reopen, touch-to-arm, largest state and playback under load. A replay of the 19 December LV2 dropout under load: the pre-fix build dropped blocks, the fixed build 60648aa none in 15 runs. The LSP VST3 editor passed 20 cycles on a hidden display. Open: owner listening on real hardware under load, and CLAP and VST3 editors on the normal desktop.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/399",
             "https://github.com/TheGoldiestGoldy/Rusty/pull/401",
-            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-26-queue-11-plugin-lifecycle-report.md"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-26-queue-11-plugin-lifecycle-report.md",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/408",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-27-queue-11-followup-report.md"
           ]
         },
         {
