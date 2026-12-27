@@ -27,11 +27,13 @@ fn installed_banks_are_merged_sorted_and_an_empty_search_says_what_to_do() {
     let mut studio = studio();
     studio.install_soundfont_banks(Vec::new());
     assert!(studio.soundfont_library.ready());
-    assert!(studio
-        .soundfont_library
-        .error()
-        .map(String::as_str)
-        .is_some_and(|error| error.starts_with("No .sf2 SoundFont found.")));
+    assert!(
+        studio
+            .soundfont_library
+            .error()
+            .map(String::as_str)
+            .is_some_and(|error| error.starts_with("No .sf2 SoundFont found."))
+    );
     assert!(studio.default_bank_name().is_none());
     studio.install_soundfont_banks(vec!["/b/two.sf2".into(), "/a/one.sf2".into()]);
     studio.install_soundfont_banks(vec!["/b/two.sf2".into()]);
@@ -208,13 +210,17 @@ fn offline_bank_snapshot_shares_exact_loaded_bank_and_refuses_missing() {
     assert!(std::sync::Arc::ptr_eq(&snapshot["kept.sf2"], &bank));
     studio.soundfont_library.clear_loaded();
     assert!(std::sync::Arc::ptr_eq(&snapshot["kept.sf2"], &bank));
-    assert!(studio
-        .soundfont_library
-        .snapshot_required(&required)
-        .is_err());
-    assert!(studio
-        .soundfont_library
-        .snapshot_required(&Default::default())
-        .unwrap()
-        .is_empty());
+    assert!(
+        studio
+            .soundfont_library
+            .snapshot_required(&required)
+            .is_err()
+    );
+    assert!(
+        studio
+            .soundfont_library
+            .snapshot_required(&Default::default())
+            .unwrap()
+            .is_empty()
+    );
 }

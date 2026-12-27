@@ -40,7 +40,10 @@ fn adv_q39_verify_refuses_mismatched_passage() {
     };
     for render in [&shorter, &longer, &other_rate] {
         let verdict = verify_candidate(1.0, render, &before, -1.0);
-        assert!(matches!(verdict, Verification::Failed { .. }), "{verdict:?}");
+        assert!(
+            matches!(verdict, Verification::Failed { .. }),
+            "{verdict:?}"
+        );
     }
 }
 
@@ -54,7 +57,10 @@ fn adv_q39_unverifiable_or_exhausted_candidate_is_never_verified() {
     bad[3].analysed_frames = 0;
     for render in &bad {
         let verdict = verify_candidate(1.0, render, &before, -1.0);
-        assert!(matches!(verdict, Verification::Failed { .. }), "{verdict:?}");
+        assert!(
+            matches!(verdict, Verification::Failed { .. }),
+            "{verdict:?}"
+        );
     }
     let (drive, notes) = verify_backoff(1.0, &bad[0], &before, -1.0);
     assert_eq!(drive, 0.0);
