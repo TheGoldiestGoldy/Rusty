@@ -121,8 +121,10 @@ jobs:
           (
             sudo prlimit --pid "$BASHPID" --rtprio=20:20
             export RUSTY_REQUIRE_RT_TEST=1
-            RUSTY_REQUIRE_LV2_TEST=1 cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::live_plugin_threads_have_real_time_priority_and_exports_do_not -- --exact --nocapture
-            RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::vst3_workers_have_real_time_priority_for_playback_only -- --exact --ignored --nocapture
+            RUSTY_REQUIRE_LV2_TEST=1 cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::live_plugin_threads_have_real_time_priority_and_exports_do_not -- --exact --nocapture | tee "$RUNNER_TEMP/rt.log"
+            grep -q ' 1 passed' "$RUNNER_TEMP/rt.log"
+            RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::vst3_workers_have_real_time_priority_for_playback_only -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/rt.log"
+            grep -q ' 1 passed' "$RUNNER_TEMP/rt.log"
           )
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
           RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_FEEDBACK=1 RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" RUSTY_EDITOR_TEST_USE_DISPLAY=1 xvfb-run -a -e /dev/stderr cargo test -p daw-ui --locked a_vst3_editors_edit_picks_its_parameter_for_automation -- --ignored --nocapture
