@@ -12,10 +12,10 @@ The delivery is `39774c5c4258ff7fc9486f4c66d93eb1cd221e5b`, merged onto `main` u
 | --- | --- | --- | --- |
 | Build memory | `crates/daw-tines-pcm/`, `Cargo.toml`, `daw-engine/Cargo.toml`, `native/tines.rs` | The decoded recordings moved to a data-only crate built without optimisation. An optimised library that embeds them needs about 6.5 GB of compiler memory; the release unit-test build went past the 8 GB sandbox limit. Its peak is now 1.4 GB. | Working |
 | Velocity layers | `daw-engine/src/native/tines.rs`, `daw-tines-pcm/build.rs` | The equal-power crossfade swelled by up to about 3 dB. Each pair of layers now has its correlation measured at build time, and the gains hold the power steady. Output trim 0.43 → 0.51 keeps four-note chords at velocity 96 near -6 dBFS. | Working |
-| Restrikes and controls | `daw-engine/src/native/tines.rs` | A restruck key replaces its ringing voice. All Sound Off fades over 50 ms instead of cutting. Volume and width changes glide. The track's pitch-bend range now works. Stop and Seek clear the instrument, as delivered. | Working |
+| Restrikes and controls | `daw-engine/src/native/tines.rs` | A restruck key replaces its ringing voice. All Sound Off fades over 50 ms instead of cutting. Volume and width changes glide. The track's pitch-bend range now works. Stop and Seek clear the instrument, as delivered, but now keep the player's volume. | Working |
 | CPU and first strike | same | Decaying filter and attack states go to zero instead of staying subnormal. A helper thread reads the recordings in when the first instrument is created. | Working |
 | Library text | `daw-engine/src/native/mod.rs` | "Stage electric piano" was cut off; now "Stage piano". | Working |
-| Tests | `native/tines_tests.rs`, `daw-ui/src/studio_tines_tests.rs` | Eleven tests: the behaviour above, plus duplicate, two instances, export and undo/redo. | Working |
+| Tests | `native/tines_tests.rs`, `daw-ui/src/studio_tines_tests.rs` | Twelve tests: the behaviour above, plus duplicate, two instances, export and undo/redo. | Working |
 | Docs, credit and captures | `docs/TINES_73.md`, `docs/BUILTIN_INSTRUMENTS.md`, `docs/CODEBASE_MAP.md`, `CHANGELOG.md`, `tools/content/write_third_party_content.py`, `docs/agent-reports/tines-73-integration/` | Behaviour, the new crate and fresh captures. The recording credit in `THIRD_PARTY_CONTENT.md` is now generated, so regeneration keeps it. | Done |
 
 The bank ID, 16 control indices, six presets and their values, 75 regions and 32-voice limit are unchanged. The licence file was restored byte for byte from the pinned upstream revision (one trailing space differed).
@@ -56,17 +56,18 @@ Rust 1.97.0, as CI uses, unless noted.
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Rust tests, before review | `python3 scripts/test-local.py` (debug symbols off) | 3441 passed, 0 failed. Three plug-in editor tests passed only on the runner's solo retry. |
 | Engine tests, after review fixes | `cargo test --locked -p daw-engine --lib` | 667 passed, 11 ignored |
+| Tines engine tests, final code | `cargo test --release --locked -p daw-engine --lib -- tines` | 16 passed |
 | Tines interface tests | `cargo test --locked -p daw-ui -- tines` | 6 passed |
 | Audio callback | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 99 passed, 1 ignored |
 | Scripts and content | unit tests, source layout, licence compliance, both notice generators `--check` | 92 passed; all checks passed |
-| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `f9acba3` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
+| Release | `cargo build --release --locked -p daw-ui -p daw-plugin-host` at `bd2a525` | Passed. `daw-ui` about 210 MB, about 157 MB of it recordings. |
 | Project | `daw-ui --check-project Tines-73.rusty` | Valid |
 | App UI | Release build before the review fixes, headless display | Opened the supplied project, played it, showed four pages, held an on-screen key (lit, hammer moved), switched preset, turned a knob (edited star), opened the 16-entry automation list, narrowed the window. The fixes changed no interface code. |
 | Audio output | Null sink only | Not tested: nobody has listened |
 
 After the review fixes, `main` moved by plug-in host changes (`a1bcc4f`). On that merge I ran clippy, the release build and the project check, not the plug-in tests.
 
-An independent read-only review of `2e7ca0c` returned REQUEST_CHANGES with seven findings. All are fixed; one was a regression of mine, where Stop kept voices that returned at the next Play. The recheck's verdict is given with the handoff.
+An independent read-only review of `2e7ca0c` returned REQUEST_CHANGES with seven findings. All are fixed; one was a regression of mine, where Stop kept voices that returned at the next Play. The recheck approved `2493fcd` and noted that Seek reset the keyboard's volume, which `bd2a525` fixes. After that fix I ran the Tines engine tests, the audio-callback tests, clippy and the release build.
 
 With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretch/tests/golden.rs`, and seven plug-in host tests cannot find their fixture library. Neither file is touched here.
 
@@ -87,9 +88,9 @@ With the newer local Rust 1.100, clippy fails on an existing lint in `daw-stretc
 
 ## 6. Git state and deliverables
 
-- Branch `feature/tines-73-integration`. Release code at `f9acba39a77c`; this report's commit follows it.
+- Branch `feature/tines-73-integration`. Release code at `bd2a525cb879`; this report's commit follows it.
 - Committed: yes. Pushed: no. No pull request.
-- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `88e60bb5d42fd788c0e651043705b77d65c8c937081de1bacd69293da4a8fadf`; `daw-plugin-host` `d1db1b174210108041b76d9d6f1c8131a15dd4f46ed7d33253204d1928bdc2a9`; WAV `40237d049558bd371526cd7b7c19eaab6adc28b46747b9d24dca0fee1b83eb96`.
+- Paired binaries, comparison WAV, test project and `SHA256SUMS`: `~/.cache/rusty/tines73/deliver/`. `daw-ui` SHA-256 `5008fe6fa968aa9f852a0605f9ab6c9466a5be8dbd5f14e15c44dfa8324dcab1`; `daw-plugin-host` `aa2631fa60bdb6e64153b29067eb9746fe0cd1f1e35b457d8ac6155fd350afe3`; WAV `40237d049558bd371526cd7b7c19eaab6adc28b46747b9d24dca0fee1b83eb96`.
 - Storage after the work: 49.6 of 70 GB. My first full test run took it to 76 GB; the owner's cleanup timer and tool brought it back.
 - The captures show only the instrument. No private paths or credentials were added.
 
