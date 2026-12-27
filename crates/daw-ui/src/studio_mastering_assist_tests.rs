@@ -370,6 +370,14 @@ mod assist_state_tests {
         assert!(studio.apply_mastering_assist_candidate(MasteringRecipe::CleanFinish, &values));
         assert!(studio.project.master.effects.len() > effects);
         assert!(studio.mastering.assist.result.is_none());
+        studio.mastering.assist.output = Some(audible());
+        let notes = studio.mastering_assist_output_lines();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("output file: sample peak"))
+        );
+        assert!(notes.iter().any(|note| note.contains("output file check:")));
         // A second press without a rescan is refused and adds nothing.
         let after = studio.project.master.effects.len();
         assert!(!studio.apply_mastering_assist_candidate(MasteringRecipe::CleanFinish, &values));
@@ -379,19 +387,31 @@ mod assist_state_tests {
     #[test]
     fn adv_q39_ui_control_overrides_replace_survive_rescan_and_refuse_nan() {
         let mut state = AssistState::default();
-        state.set_override(1, 2.0);
-        state.set_override(1, 3.0);
-        state.set_override(0, f32::NAN);
-        assert_eq!(state.override_for(1), Some(3.0));
-        assert_eq!(state.override_for(0), None);
+        state.set_override(super::MasteringRecipe::CleanFinish, 1, 2.0);
+        state.set_override(super::MasteringRecipe::CleanFinish, 1, 3.0);
+        state.set_override(super::MasteringRecipe::CleanFinish, 0, f32::NAN);
+        assert_eq!(
+            state.override_for(super::MasteringRecipe::CleanFinish, 1),
+            Some(3.0)
+        );
+        assert_eq!(
+            state.override_for(super::MasteringRecipe::CleanFinish, 0),
+            None
+        );
         let fp = assist_fingerprint(b"a", None, 48_000);
         let (generation, _) = state.begin(fp);
         assert!(state.accept(generation, fp, Measurements::default()));
         let (again, _) = state.begin(fp);
         assert!(state.accept(again, fp, Measurements::default()));
-        assert_eq!(state.override_for(1), Some(3.0));
-        state.clear_override(1);
-        assert_eq!(state.override_for(1), None);
+        assert_eq!(
+            state.override_for(super::MasteringRecipe::CleanFinish, 1),
+            Some(3.0)
+        );
+        state.clear_override(super::MasteringRecipe::CleanFinish, 1);
+        assert_eq!(
+            state.override_for(super::MasteringRecipe::CleanFinish, 1),
+            None
+        );
     }
 
     #[test]
@@ -472,6 +492,12 @@ mod assist_undo_tests {
         assert_ne!(
             serde_json::to_vec(&studio.project.master.effects).expect("serialize"),
             before
+        );
+        let saved = serde_json::to_vec(&studio.project).expect("serialize guided apply");
+        let reopened = daw_core::load_project_bytes(&saved).expect("reopen guided apply");
+        assert_eq!(
+            serde_json::to_vec(&reopened.project.master.effects).unwrap(),
+            serde_json::to_vec(&studio.project.master.effects).unwrap(),
         );
         // One undo removes the whole inserted chain, values included.
         studio.history_step(false);
@@ -1831,20 +1857,23 @@ fn adv_q39_editing_a_control_drops_verification() {
     };
 
     state.verdicts.push(verdict());
-    state.set_override(0, f32::NAN);
+    state.set_override(super::MasteringRecipe::CleanFinish, 0, f32::NAN);
     assert!(state.is_verified(7, recipe, Some(&[1.0])));
 
     let running = Arc::new(AtomicBool::new(false));
     state.verify_cancel = Some(Arc::clone(&running));
-    state.set_override(0, 0.5);
+    state.set_override(super::MasteringRecipe::CleanFinish, 0, 0.5);
     assert!(!state.is_verified(7, recipe, Some(&[1.0])));
     assert!(running.load(Ordering::Relaxed));
     assert!(state.verify_cancel.is_none());
 
     state.verdicts.push(verdict());
-    state.clear_override(0);
+    state.clear_override(super::MasteringRecipe::CleanFinish, 0);
     assert!(!state.is_verified(7, recipe, Some(&[1.0])));
-    assert_eq!(state.override_for(0), None);
+    assert_eq!(
+        state.override_for(super::MasteringRecipe::CleanFinish, 0),
+        None
+    );
 }
 
 #[test]
@@ -1909,7 +1938,7 @@ fn adv_q39_parked_verdicts_do_not_survive_edits_or_cancel() {
     let mut state = super::AssistState::default();
     state.verdicts.push(verdict());
     state.select_slot(1);
-    state.set_override(0, 0.5);
+    state.set_override(super::MasteringRecipe::CleanFinish, 0, 0.5);
     state.select_slot(0);
     assert!(!state.is_verified(7, recipe, Some(&[1.0])));
 
@@ -1985,10 +2014,10 @@ fn adv_q39_control_edits_revoke_the_verdict_and_stop_the_render() {
     let token = Arc::new(AtomicBool::new(false));
     state.verify_cancel = Some(Arc::clone(&token));
     // A refused value is not an edit, so the verdict and the render both stay.
-    state.set_override(0, f32::NAN);
+    state.set_override(super::MasteringRecipe::CleanFinish, 0, f32::NAN);
     assert!(state.is_verified(7, recipe, Some(&[1.0])));
     assert!(!token.load(Ordering::Relaxed));
-    state.set_override(0, 0.5);
+    state.set_override(super::MasteringRecipe::CleanFinish, 0, 0.5);
     assert!(!state.is_verified(7, recipe, Some(&[1.0])));
     assert!(token.load(Ordering::Relaxed));
     // Going back to the suggested value is an edit too.
@@ -1997,7 +2026,7 @@ fn adv_q39_control_edits_revoke_the_verdict_and_stop_the_render() {
         recipe,
         value_bits: vec![1.0_f32.to_bits()],
     });
-    state.clear_override(0);
+    state.clear_override(super::MasteringRecipe::CleanFinish, 0);
     assert!(!state.is_verified(7, recipe, Some(&[1.0])));
 }
 
@@ -2119,12 +2148,15 @@ fn adv_q39_real_worker_reports_once_and_refuses_when_cancelled() {
 
 #[test]
 fn adv_q39_overrides_never_reach_another_recipe() {
-    let set = [(0_usize, 0.5_f32)];
-    // Positive control: the recipe whose controls are on screen keeps them.
-    assert_eq!(super::overrides_for(&set, 'a', Some('a')), &set[..]);
-    // The same index means a different control on any other recipe.
-    assert!(super::overrides_for(&set, 'b', Some('a')).is_empty());
-    assert!(super::overrides_for(&set, 'a', None).is_empty());
+    let mut state = super::AssistState::default();
+    let bass = super::MasteringRecipe::BassControl;
+    let clean = super::MasteringRecipe::CleanFinish;
+    state.set_override(bass, 0, 0.5);
+    assert_eq!(state.overrides_for(bass), [(0, 0.5)]);
+    assert!(state.overrides_for(clean).is_empty());
+    state.set_override(clean, 0, 0.75);
+    assert_eq!(state.overrides_for(bass), [(0, 0.5)]);
+    assert_eq!(state.overrides_for(clean), [(0, 0.75)]);
 }
 
 #[test]
@@ -2945,7 +2977,10 @@ fn adv_q39_studio_rescan_keeps_overrides_and_reference_out_of_the_project() {
     let before = serde_json::to_vec(&studio.project).expect("serialize");
     let revision = studio.history.revision();
     let dirty = studio.dirty;
-    studio.mastering.assist.set_override(0, 0.25);
+    studio
+        .mastering
+        .assist
+        .set_override(super::MasteringRecipe::CleanFinish, 0, 0.25);
 
     for pass in 0..2 {
         studio.start_mastering_assist_range(0, 48_000, 48_000, false, 48_000);
@@ -2973,7 +3008,13 @@ fn adv_q39_studio_rescan_keeps_overrides_and_reference_out_of_the_project() {
         }
     }
 
-    assert_eq!(studio.mastering.assist.override_for(0), Some(0.25));
+    assert_eq!(
+        studio
+            .mastering
+            .assist
+            .override_for(super::MasteringRecipe::CleanFinish, 0),
+        Some(0.25)
+    );
     assert!(studio.mastering.assist.reference.is_some());
     assert_eq!(studio.history.revision(), revision);
     assert_eq!(studio.dirty, dirty);
@@ -3716,4 +3757,14 @@ fn adv_q39_external_processors_are_reported_without_starting_workers() {
     assert!(studio.mastering.assist.receiver.is_none());
     assert!(studio.live_plugin_runtimes.is_empty());
     assert_eq!(serde_json::to_vec(&studio.project).unwrap(), before);
+}
+
+#[test]
+fn adv_q39_conservative_and_alternate_keep_their_own_strength_at_zero_drive() {
+    let mut state = super::AssistState::default();
+    assert_eq!(state.candidate_strength(0), 0.5);
+    assert_eq!(state.candidate_strength(1), 1.0);
+    state.strength = 0.5;
+    assert_eq!(state.candidate_strength(0), 0.25);
+    assert_eq!(state.candidate_strength(1), 0.5);
 }

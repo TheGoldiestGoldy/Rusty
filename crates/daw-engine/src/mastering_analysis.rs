@@ -89,8 +89,8 @@ pub struct MeasurePass {
     window_filled: usize,
     current: Window,
     windows: Vec<Window>,
-    lp_low: OnePole,
-    lp_high: OnePole,
+    lp_low: [OnePole; 2],
+    lp_high: [OnePole; 2],
     sample_peak: f32,
     true_peak: f32,
     hist: [[f32; 4]; 2],
@@ -115,8 +115,8 @@ impl MeasurePass {
             window_filled: 0,
             current: Window::default(),
             windows: Vec::new(),
-            lp_low: OnePole::new(200.0, sample_rate),
-            lp_high: OnePole::new(4_000.0, sample_rate),
+            lp_low: std::array::from_fn(|_| OnePole::new(200.0, sample_rate)),
+            lp_high: std::array::from_fn(|_| OnePole::new(4_000.0, sample_rate)),
             sample_peak: 0.0,
             true_peak: 0.0,
             hist: [[0.0; 4]; 2],
@@ -138,10 +138,19 @@ impl MeasurePass {
             for (ch, &s) in frame.iter().enumerate() {
                 let a = s.abs();
                 self.sample_peak = self.sample_peak.max(a);
+                // Over-range float audio may still have an intact shape.
+                // Count a run only on a same-polarity flat top near full scale.
                 if a >= CLIP_LEVEL {
-                    self.run[ch] += 1;
-                    if self.run[ch] == 3 {
-                        self.clipped_runs += 1;
+                    let previous = self.hist[ch][3];
+                    if (s - previous).abs() <= 1e-6 {
+                        if self.run[ch] < 3 {
+                            self.run[ch] += 1;
+                            if self.run[ch] == 3 {
+                                self.clipped_runs = self.clipped_runs.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        self.run[ch] = 1;
                     }
                 } else {
                     self.run[ch] = 0;
@@ -156,15 +165,17 @@ impl MeasurePass {
                     self.true_peak = self.true_peak.max(catmull(&h, t).abs());
                 }
             }
-            let m = 0.5 * (l + r);
-            let low = self.lp_low.low(m);
-            let below_high = self.lp_high.low(m);
-            let (mid, high) = (below_high - low, m - below_high);
             let w = &mut self.current;
             w.power += f64::from(l * l + r * r) * 0.5;
-            w.low += f64::from(low * low);
-            w.mid += f64::from(mid * mid);
-            w.high += f64::from(high * high);
+            // Keep each channel's band energy even when the stereo sum cancels.
+            for (ch, &sample) in frame.iter().enumerate() {
+                let low = self.lp_low[ch].low(sample);
+                let below_high = self.lp_high[ch].low(sample);
+                let (mid, high) = (below_high - low, sample - below_high);
+                w.low += f64::from(low * low) * 0.5;
+                w.mid += f64::from(mid * mid) * 0.5;
+                w.high += f64::from(high * high) * 0.5;
+            }
             w.lr += f64::from(l * r);
             w.ll += f64::from(l * l);
             w.rr += f64::from(r * r);
@@ -298,111 +309,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use daw_core::mastering_assist::{MasterContext, SuggestionKind, analyse, match_trims_db};
-
-    const RATE: u32 = 48_000;
-
-    fn tones(seconds: f64, parts: &[(f64, f32)]) -> Vec<f32> {
-        let frames = (seconds * f64::from(RATE)) as usize;
-        let mut out = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let t = i as f64 / f64::from(RATE);
-            let s: f32 = parts
-                .iter()
-                .map(|(f, a)| *a * (2.0 * std::f64::consts::PI * f * t).sin() as f32)
-                .sum();
-            out.push(s);
-            out.push(s);
-        }
-        out
-    }
-
-    fn measure(samples: &[f32], cancel: &AtomicBool) -> Result<Measurements, Cancelled> {
-        let frames = (samples.len() / 2) as u64;
-        measure_blocks(
-            samples.chunks(4096),
-            RATE,
-            frames,
-            false,
-            cancel,
-            &mut |_| {},
-        )
-    }
-
-    #[test]
-    fn adv_q39_engine_silence_is_never_tonal_evidence() {
-        let silent = vec![0.0_f32; RATE as usize * 2 * 10];
-        let m = measure(&silent, &AtomicBool::new(false)).expect("not cancelled");
-        assert_eq!(m.integrated_lufs, None);
-        assert_eq!(m.gated_windows, 0);
-        assert_eq!(m.tonal_windows, 0);
-        let proposal = analyse(&m, MasterContext::default());
-        assert!(proposal.untouched_only());
-        assert!(proposal.suggestions.is_empty());
-    }
-
-    #[test]
-    fn adv_q39_engine_cancel_mid_run_returns_no_result_and_retry_succeeds() {
-        let mix = tones(12.0, &[(440.0, 0.3)]);
-        let cancel = AtomicBool::new(false);
-        let mut calls = 0_u32;
-        let frames = (mix.len() / 2) as u64;
-        let result = measure_blocks(mix.chunks(4096), RATE, frames, false, &cancel, &mut |_| {
-            calls += 1;
-            if calls == 3 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(result, Err(Cancelled));
-        assert_eq!(calls, 3);
-        cancel.store(false, Ordering::Relaxed);
-        let first = measure(&mix, &cancel).expect("retry");
-        let second = measure(&mix, &cancel).expect("repeat");
-        assert_eq!(first, second);
-        assert!(first.integrated_lufs.is_some());
-        assert!((first.coverage() - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn adv_q39_engine_gain_shifted_reference_matches_attenuation_only() {
-        let mix = tones(12.0, &[(220.0, 0.25), (1_500.0, 0.1)]);
-        let reference: Vec<f32> = mix.iter().map(|s| s * 0.5).collect();
-        let cancel = AtomicBool::new(false);
-        let a = measure(&mix, &cancel).expect("mix");
-        let b = measure(&reference, &cancel).expect("reference");
-        let (mix_trim, ref_trim) =
-            match_trims_db(a.integrated_lufs.unwrap(), b.integrated_lufs.unwrap());
-        assert_eq!(ref_trim, 0.0);
-        assert!(mix_trim <= 0.0);
-        assert!((mix_trim + 6.02).abs() < 0.02, "trim {mix_trim}");
-        let matched = a.integrated_lufs.unwrap() + f64::from(mix_trim);
-        assert!((matched - b.integrated_lufs.unwrap()).abs() < 0.2);
-    }
-
-    #[test]
-    fn adv_q39_engine_low_heavy_mix_gets_bounded_low_suggestion() {
-        let heavy = tones(20.0, &[(60.0, 0.5), (1_000.0, 0.05)]);
-        let balanced = tones(20.0, &[(60.0, 0.1), (1_000.0, 0.2), (6_000.0, 0.05)]);
-        let cancel = AtomicBool::new(false);
-        let h = measure(&heavy, &cancel).expect("heavy");
-        let b = measure(&balanced, &cancel).expect("balanced");
-        assert!(h.low_minus_mid_db > b.low_minus_mid_db);
-        let proposal = analyse(&h, MasterContext::default());
-        assert!(
-            proposal
-                .suggestions
-                .iter()
-                .any(|s| s.kind == SuggestionKind::LowExcess)
-        );
-        assert!(proposal.suggestions.len() <= 3);
-        let other = analyse(&b, MasterContext::default());
-        assert!(
-            !other
-                .suggestions
-                .iter()
-                .any(|s| s.kind == SuggestionKind::LowExcess)
-        );
-    }
-}
+#[path = "mastering_analysis_tests.rs"]
+mod tests;

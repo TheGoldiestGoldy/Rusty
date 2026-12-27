@@ -74,7 +74,8 @@ fn adv_q39_engine_sibling_gain_shifted_reference_matches_attenuation_only() {
     let cancel = AtomicBool::new(false);
     let a = measure(&mix, &cancel).expect("mix");
     let b = measure(&reference, &cancel).expect("reference");
-    let (mix_trim, ref_trim) = match_trims_db(a.integrated_lufs.unwrap(), b.integrated_lufs.unwrap());
+    let (mix_trim, ref_trim) =
+        match_trims_db(a.integrated_lufs.unwrap(), b.integrated_lufs.unwrap());
     assert_eq!(ref_trim, 0.0);
     assert!(mix_trim <= 0.0);
     assert!((mix_trim + 6.02).abs() < 0.02, "trim {mix_trim}");
@@ -91,10 +92,20 @@ fn adv_q39_engine_sibling_low_heavy_mix_gets_bounded_low_suggestion() {
     let b = measure(&balanced, &cancel).expect("balanced");
     assert!(h.low_minus_mid_db > b.low_minus_mid_db);
     let proposal = analyse(&h, MasterContext::default());
-    assert!(proposal.suggestions.iter().any(|s| s.kind == SuggestionKind::LowExcess));
+    assert!(
+        proposal
+            .suggestions
+            .iter()
+            .any(|s| s.kind == SuggestionKind::LowExcess)
+    );
     assert!(proposal.suggestions.len() <= 3);
     let other = analyse(&b, MasterContext::default());
-    assert!(!other.suggestions.iter().any(|s| s.kind == SuggestionKind::LowExcess));
+    assert!(
+        !other
+            .suggestions
+            .iter()
+            .any(|s| s.kind == SuggestionKind::LowExcess)
+    );
 }
 
 #[test]
@@ -109,4 +120,26 @@ fn adv_q39_engine_sibling_full_scale_square_flags_clipping() {
     let m = measure(&clipped, &AtomicBool::new(false)).expect("clipped");
     assert!(m.clipped_runs > 0);
     assert!(m.sample_peak_dbfs >= -0.01);
+}
+
+#[test]
+fn adv_q39_antiphase_tone_has_same_band_balance_as_in_phase() {
+    let aligned = tones(4.0, &[(1_000.0, 0.4)]);
+    let mut reversed = aligned.clone();
+    for frame in reversed.chunks_exact_mut(2) {
+        frame[1] = -frame[1];
+    }
+    let cancel = AtomicBool::new(false);
+    let aligned = measure(&aligned, &cancel).unwrap();
+    let reversed = measure(&reversed, &cancel).unwrap();
+    assert!((aligned.high_minus_mid_db - reversed.high_minus_mid_db).abs() < 0.1);
+    assert!(reversed.correlation < -0.99);
+}
+
+#[test]
+fn adv_q39_hot_float_sine_is_not_flat_topped() {
+    let samples = tones(4.0, &[(100.0, 1.4)]);
+    let measured = measure(&samples, &AtomicBool::new(false)).unwrap();
+    assert!(measured.sample_peak_dbfs > 0.0);
+    assert_eq!(measured.clipped_runs, 0);
 }

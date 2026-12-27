@@ -368,7 +368,7 @@ pub(super) struct AssistState {
     /// Fraction of the offline pass done, 0..=1.
     pub(super) progress: f32,
     /// Locked recipe control values the user edited; kept across rescans.
-    overrides: Vec<(usize, f32)>,
+    overrides: Vec<(MasteringRecipe, usize, f32)>,
     pub(super) strength: f32,
     /// Worker channel for the live generation; dropped on cancel or stale.
     pub(super) receiver: Option<std::sync::mpsc::Receiver<AssistMessage>>,
@@ -389,6 +389,7 @@ pub(super) struct AssistState {
     pub(super) output: Option<daw_core::mastering_assist::Measurements>,
     /// Session-only text entry for an exported file to re-measure; cleared when measuring starts.
     output_entry: String,
+    applied_output_baseline: Option<(u64, daw_core::mastering_assist::Measurements, f32)>,
     /// True when the running local measurement targets the output file, not the reference.
     job_is_output: bool,
     /// Rendered candidates that passed verification, oldest first and bounded.
@@ -410,7 +411,7 @@ pub(super) struct AssistState {
 #[derive(Default)]
 struct ParkedVerdicts {
     generation: u64,
-    overrides: Vec<(usize, u32)>,
+    overrides: Vec<(MasteringRecipe, usize, u32)>,
     verdicts: Vec<VerifiedCandidate>,
 }
 
@@ -441,7 +442,7 @@ impl Default for AssistState {
             result: None,
             progress: 0.0,
             overrides: Vec::new(),
-            strength: 0.5,
+            strength: 1.0,
             receiver: None,
             input: (None, 0),
             passage: None,
@@ -456,6 +457,7 @@ impl Default for AssistState {
             rejected: Vec::new(),
             output: None,
             output_entry: String::new(),
+            applied_output_baseline: None,
             job_is_output: false,
             verdicts: Vec::new(),
             slot: 0,
@@ -588,10 +590,10 @@ impl AssistState {
             return;
         }
         self.cancel_verify();
-        let overrides: Vec<(usize, u32)> = self
+        let overrides: Vec<(MasteringRecipe, usize, u32)> = self
             .overrides
             .iter()
-            .map(|&(control, value)| (control, value.to_bits()))
+            .map(|&(recipe, control, value)| (recipe, control, value.to_bits()))
             .collect();
         self.parked[self.slot] = ParkedVerdicts {
             generation: self.generation,
@@ -848,26 +850,44 @@ impl AssistState {
         }
     }
 
-    fn override_for(&self, index: usize) -> Option<f32> {
+    fn override_for(&self, recipe: MasteringRecipe, index: usize) -> Option<f32> {
         self.overrides
             .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, v)| *v)
+            .find(|(r, i, _)| *r == recipe && *i == index)
+            .map(|(_, _, v)| *v)
     }
 
-    /// Record a user-chosen control value; replaces an earlier one. Non-finite values are refused.
-    fn set_override(&mut self, index: usize, value: f32) {
+    fn overrides_for(&self, recipe: MasteringRecipe) -> Vec<(usize, f32)> {
+        self.overrides
+            .iter()
+            .filter(|(r, _, _)| *r == recipe)
+            .map(|(_, index, value)| (*index, *value))
+            .collect()
+    }
+
+    /// Keep a user value on its own recipe and control across rescans.
+    fn set_override(&mut self, recipe: MasteringRecipe, index: usize, value: f32) {
         if !value.is_finite() {
             return;
         }
-        self.overrides.retain(|(i, _)| *i != index);
-        self.overrides.push((index, value));
+        self.overrides
+            .retain(|(r, i, _)| (*r, *i) != (recipe, index));
+        self.overrides.push((recipe, index, value));
         self.drop_verification();
     }
 
-    fn clear_override(&mut self, index: usize) {
-        self.overrides.retain(|(i, _)| *i != index);
+    fn clear_override(&mut self, recipe: MasteringRecipe, index: usize) {
+        self.overrides
+            .retain(|(r, i, _)| (*r, *i) != (recipe, index));
         self.drop_verification();
+    }
+
+    fn candidate_strength(&self, slot: usize) -> f32 {
+        if slot == 0 {
+            self.strength * 0.5
+        } else {
+            self.strength
+        }
     }
 
     /// An edited control makes earlier and running verifications out of date.
@@ -883,20 +903,6 @@ impl AssistState {
 
     fn can_apply(&self, current: u64) -> bool {
         self.phase == AssistPhase::Ready && matches!(&self.result, Some((fp, _)) if *fp == current)
-    }
-}
-
-/// Overrides are indices into the controls of the recipe shown on screen.
-/// Any other recipe gets none, so an index cannot move an unrelated control.
-fn overrides_for<R: PartialEq>(
-    overrides: &[(usize, f32)],
-    recipe: R,
-    shown: Option<R>,
-) -> &[(usize, f32)] {
-    if shown == Some(recipe) {
-        overrides
-    } else {
-        &[]
     }
 }
 
@@ -1233,6 +1239,9 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         self.mastering_assist_reference_entry(ui);
+        for note in self.mastering_assist_output_lines() {
+            ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
+        }
         let Some((fingerprint, measured)) = self.mastering.assist.result.clone() else {
             return;
         };
@@ -1244,15 +1253,6 @@ impl Studio {
         );
         if let Some(note) = self.mastering_assist_export_note() {
             ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
-        }
-        if let Some(output) = self.mastering.assist.output.clone() {
-            let normalizes = self.mastering_assist_export_note().is_some();
-            for note in assist_output_file_notes(&output, ASSIST_OUTPUT_CEILING_DBFS, normalizes) {
-                ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
-            }
-            for note in assist_output_verdict(&measured, &output, ASSIST_OUTPUT_CEILING_DBFS) {
-                ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
-            }
         }
         let mut toggled = None;
         for suggestion in &full.suggestions {
@@ -1306,10 +1306,33 @@ impl Studio {
                 ui.label(egui::RichText::new(note).font(eg_mono(8.5)).color(EG_ASH));
             }
         }
+        let alternate_drive = daw_core::mastering_assist::bounded_drive_db(
+            &measured,
+            self.mastering_assist_context(),
+        );
+        let build_values = |chain: &daw_core::mastering_assist::CandidateChain, slot| {
+            let assist = &self.mastering.assist;
+            daw_core::mastering_assist::candidate_values(
+                chain.recipe,
+                &proposal.suggestions,
+                if slot == 0 { 0.0 } else { alternate_drive },
+                assist.candidate_strength(slot),
+                &assist.overrides_for(chain.recipe),
+            )
+        };
+        let alternate = proposal.alternate.as_ref().filter(|alternate| {
+            proposal.conservative.as_ref().is_none_or(|first| {
+                first.recipe != alternate.recipe
+                    || build_values(first, 0) != build_values(alternate, 1)
+            })
+        });
+        if alternate.is_none() && self.mastering.assist.slot != 0 {
+            self.mastering.assist.select_slot(0);
+        }
         let mut chosen = None;
         let mut verify_slot = None;
         ui.horizontal_wrapped(|ui| {
-            for (slot, chain) in [proposal.conservative.as_ref(), proposal.alternate.as_ref()]
+            for (slot, chain) in [proposal.conservative.as_ref(), alternate]
                 .into_iter().enumerate()
             {
                 let Some(chain) = chain else { continue };
@@ -1356,8 +1379,18 @@ impl Studio {
         let changed = strength.to_bits() != self.mastering.assist.strength.to_bits();
         let overrides = self.mastering.assist.overrides.clone();
         self.mastering.assist.strength = strength;
-        let first = proposal.conservative.as_ref().map(|c| c.recipe);
-        self.mastering_assist_override_controls(ui, first);
+        if let Some(chain) = active {
+            let slot = self.mastering.assist.slot;
+            let drive = if slot == 0 { 0.0 } else { alternate_drive };
+            let suggested = daw_core::mastering_assist::candidate_values(
+                chain.recipe,
+                &proposal.suggestions,
+                drive,
+                self.mastering.assist.candidate_strength(slot),
+                &[],
+            );
+            self.mastering_assist_override_controls(ui, chain.recipe, &suggested);
+        }
         if changed || overrides != self.mastering.assist.overrides {
             self.mastering.assist.forget_verdicts();
         }
@@ -1635,8 +1668,23 @@ impl Studio {
                 return false;
             }
         };
+        let before = self
+            .mastering
+            .assist
+            .result
+            .as_ref()
+            .map(|(_, measured)| measured.clone());
         self.project = candidate;
         self.finish_applied_recipe(applied);
+        self.mastering.assist.output = None;
+        self.mastering.assist.applied_output_baseline = before.map(|before| {
+            let ceiling = daw_core::mastering_assist::verification_ceiling_dbfs(
+                daw_core::mastering_assist::recipe_has_limiter(chain.recipe),
+                ASSIST_OUTPUT_CEILING_DBFS,
+                &before,
+            );
+            (self.project_generation, before, ceiling)
+        });
         self.mastering.assist.cancel();
         self.mastering.assist.result = None;
         self.mastering.assist.phase = AssistPhase::Idle;
@@ -1713,9 +1761,8 @@ impl Studio {
             return;
         };
         let recipe = chain.recipe;
-        let shown = proposal.conservative.as_ref().map(|chain| chain.recipe);
-        let overrides = overrides_for(&assist.overrides, recipe, shown).to_vec();
-        let strength = assist.strength;
+        let overrides = assist.overrides_for(recipe);
+        let strength = assist.candidate_strength(assist.slot);
         let drive = if assist.slot == 0 {
             0.0
         } else {
@@ -1780,6 +1827,28 @@ fn insert_assist_recipe(
 }
 
 impl Studio {
+    fn mastering_assist_output_lines(&self) -> Vec<String> {
+        let assist = &self.mastering.assist;
+        let Some(output) = assist.output.as_ref() else {
+            return Vec::new();
+        };
+        let baseline = assist
+            .applied_output_baseline
+            .as_ref()
+            .filter(|(generation, _, _)| *generation == self.project_generation);
+        let ceiling = baseline.map_or(ASSIST_OUTPUT_CEILING_DBFS, |(_, _, ceiling)| *ceiling);
+        let mut notes = assist_output_file_notes(
+            output,
+            ceiling,
+            self.mastering_assist_export_note().is_some(),
+        );
+        if let Some((_, before, _)) = baseline {
+            notes.push("comparison baseline: scan before the last guided apply".into());
+            notes.extend(assist_output_verdict(before, output, ceiling));
+        }
+        notes
+    }
+
     /// Warn when the export dialog would normalize after the master chain,
     /// which could raise the level past the chain ceiling. Read-only.
     fn mastering_assist_export_note(&self) -> Option<&'static str> {
@@ -1797,15 +1866,13 @@ impl Studio {
     fn mastering_assist_override_controls(
         &mut self,
         ui: &mut egui::Ui,
-        recipe: Option<MasteringRecipe>,
+        recipe: MasteringRecipe,
+        suggested: &[f32],
     ) {
-        let Some(recipe) = recipe else {
-            return;
-        };
-        for (index, def) in recipe.def().controls.iter().enumerate() {
+        for (index, (def, suggested)) in recipe.def().controls.iter().zip(suggested).enumerate() {
             let (lo, hi) = (def.min.min(def.max), def.max.max(def.min));
-            let set = self.mastering.assist.override_for(index);
-            let mut value = set.unwrap_or(def.default).clamp(lo, hi);
+            let set = self.mastering.assist.override_for(recipe, index);
+            let mut value = set.unwrap_or(*suggested).clamp(lo, hi);
             let (changed, reset) = ui
                 .horizontal(|ui| {
                     ui.label(egui::RichText::new(def.label).font(eg_mono(8.5)).color(EG_ASH));
@@ -1822,9 +1889,9 @@ impl Studio {
                 })
                 .inner;
             if changed {
-                self.mastering.assist.set_override(index, value);
+                self.mastering.assist.set_override(recipe, index, value);
             } else if reset {
-                self.mastering.assist.clear_override(index);
+                self.mastering.assist.clear_override(recipe, index);
             }
         }
     }
@@ -1946,6 +2013,7 @@ impl Studio {
 
     /// Measure a decoded exported file on a worker. Only numbers are kept; the path is never stored.
     fn start_mastering_assist_output(&mut self, path: std::path::PathBuf) {
+        self.mastering.assist.output = None;
         self.start_mastering_assist_reference(path);
         self.mastering.assist.job_is_output = true;
         self.status = "measuring the exported file in memory…".into();

@@ -617,8 +617,11 @@ pub fn verify_candidate(
         };
     }
     let (crest, peak) = breaches(achieved, before, ceiling_dbfs);
-    let (next, notes) = verify_backoff(drive_db, achieved, before, ceiling_dbfs);
+    let (next, mut notes) = verify_backoff(drive_db, achieved, before, ceiling_dbfs);
     if !crest && !peak {
+        if let Some(lufs) = achieved.integrated_lufs {
+            notes.push(format!("verified candidate: {lufs:.1} LUFS integrated"));
+        }
         Verification::Verified {
             drive_db: next,
             notes,
