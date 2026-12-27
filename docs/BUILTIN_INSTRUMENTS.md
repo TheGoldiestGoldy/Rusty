@@ -12,12 +12,14 @@ Rusty ships playable instruments and eleven drum kits that need no SoundFont, pl
 | **SYN-1** analog poly synth | Two-oscillator poly synth with resonant filter, glide and mono modes | 52 | 8 | mda JX10 (MIT) |
 | [**JUNE-6**](JUNE_6.md) polysynth | Clocked ramp, pulse and sub with stereo chorus | 8 | 6 | Original Rusty synthesis |
 | **FM-1** FM synth | Two-operator FM with modulator envelope and vibrato | 32 | 8 | mda DX10 (MIT) |
+| **[LDR-3](LDR_3.md)** ladder synth | Three oscillators, dual envelopes, glide, arpeggiator, chorus and delay | 38 | 8 | rusted-moog by gpasquero (MIT) |
 | **Drum kits** Boom, Punch, Tight, Dust, Steel, Studio Rock, Tape Room, Dry Break, Live House | 16 synthesised pads in GM order (notes 36 to 51) for the Drum Rack | 9 kits | 16 pads | Original Rusty code |
 | **Recorded kits** Big Rusty Drums, Virtuosity Drums | 16 recorded hits in the same pad order | 2 kits | 16 pads | CC0 recordings, [credits](../crates/daw-engine/assets/drums) |
 
 ## Using them
 
 - Click **ADD** on a row to put the device on the selected MIDI track, or drag a row or one of its presets onto a track.
+- LDR-3 has seven tabs and up to four controls on each page. Its preset name opens the patch list.
 - On JUNE-6, choose **expand** to open the full panel, memory buttons and keyboard.
 - The mda instruments have a dot-matrix preset display (‹ › steps through presets, an amber **EDITED** tag shows unsaved tweaks), page buttons, eight knobs per page and a keyboard strip. Shift-drag for fine control, double-click a knob to reset it.
 - Knob values are saved with the project (`native_params` on the track's instrument) and reach the audio thread through lock-free atomics, so turning a knob never rebuilds the graph or allocates in the audio callback.

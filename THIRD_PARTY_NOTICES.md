@@ -39,6 +39,10 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 `crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is linked into shipped binaries through `daw-engine`; libstdc++ is linked statically (`cpp_link_stdlib_static(true)`), so release binaries need no system libstdc++ at run time. The GCC Runtime Library Exception applies to the linked runtime.
 
+## LDR-3 ladder synthesizer (MIT)
+
+Adapted from [rusted-moog](https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493) by gpasquero, copyright 2026. See the [complete MIT notice](THIRD_PARTY_LICENSES.txt). Rusty adapts the DSP for host sample rates, single-frame processing, bounded note storage and native automation. The 37 normalized factory patches retain their upstream order. Walnut bass is an additional variation. The panel is original to Rusty.
+
 ## Built-in instruments: mda plug-ins (MIT)
 
 Four built-in instruments are Rust ports of the mda plug-ins by **Paul Kellett**, from the JUCE edition maintained by **Matthijs Hollemans** (https://github.com/hollance/mda-plugins-juce, commit `5527024`, February 2026). Many thanks to both for releasing them under the MIT licence.

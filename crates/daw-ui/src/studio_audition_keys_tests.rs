@@ -23,7 +23,10 @@ fn piano(studio: &mut Studio) {
 
 /// One of each keyboard: the LNF strip under a built-in and under LNF-1, the
 /// SoundFont mini keyboard and the Tines 73 keyboard.
-const INSTRUMENTS: [Instrument; 4] = [
+const INSTRUMENTS: [Instrument; 5] = [
+    ("LDR-3", |studio| {
+        studio.assign_native_device(BuiltinKind::Ladder, 37);
+    }),
     ("PNO-1", piano),
     ("LNF-1", |studio| {
         studio.project.tracks[0].instrument = Some(daw_core::BuiltinInstrument::new(

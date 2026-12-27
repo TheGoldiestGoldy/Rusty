@@ -236,7 +236,7 @@ impl Studio {
             eg_tab(ui, &mut self.device_tab, DeviceTab::Lnf1, eg_legend("LNF-1"))
                 .help("LNF-1", "native two-mode piano. original engine, no bundled samples.");
             eg_tab(ui, &mut self.device_tab, DeviceTab::Native, "built-in")
-                .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, Rusty Tines 73, SYN-1 poly synth and FM-1 synth.");
+                .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, Rusty Tines 73, SYN-1 poly synth, FM-1 synth and LDR-3 ladder synth.");
             eg_tab(ui, &mut self.device_tab, DeviceTab::Hardware, "audio / midi")
                 .help("AUDIO / MIDI", "choose the microphone and the midi interface.");
         });
