@@ -334,3 +334,105 @@ fn ladder_export_respects_inverted_macro_values() {
         "{manual} {automated} {patch_tail}"
     );
 }
+
+#[test]
+fn ladder_overlapping_arrangement_notes_release_when_the_loop_wraps() {
+    use daw_core::{MidiNote, MusicalTime, PPQ};
+    let mut studio = Studio::with_sample_rate(48_000);
+    let id = 77;
+    studio.project.tracks = vec![Track::new(id, "keys", TrackKind::Midi)];
+    studio.selected_track = Some(id);
+    studio.assign_native_device(BuiltinKind::Ladder, 0);
+    let (_, mut values, _) = studio.native_device_of(id).unwrap();
+    values[27] = 0.;
+    studio.set_native_values(id, &values, None);
+    assert!(studio.create_midi_clip_span(id, 0, PPQ * 6));
+    let ClipKind::Midi(midi) = &mut studio.project.track_mut(id).unwrap().clips[0].kind else {
+        unreachable!()
+    };
+    for start in [PPQ, PPQ * 2] {
+        midi.notes.push(MidiNote {
+            expression: None,
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::from_ticks(start),
+            duration: MusicalTime::from_ticks(PPQ * 4),
+            velocity: 100,
+            muted: false,
+        });
+    }
+    let schedule = studio.compiled_arrangement_schedule();
+    let mut compiled = studio.compiled_plugin_export_graph().unwrap();
+    compiled
+        .graph
+        .set_sequencer(ArrangementSequencer::new(&schedule));
+    let end = studio.tick_to_frame(PPQ * 4);
+    let setup = [EngineCommand::SetArrangementLoop {
+        start: 0,
+        end,
+        enabled: true,
+    }];
+    let mut pcm = Vec::new();
+    daw_engine::render_offline(compiled.graph, end * 2, &setup, |chunk| {
+        pcm.extend_from_slice(chunk);
+        Ok::<(), String>(())
+    })
+    .unwrap();
+    let peak = |a, b| {
+        pcm[(2 * a) as usize..(2 * b) as usize]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0., f32::max)
+    };
+    assert!(peak(end - 4800, end) > 0.01);
+    let gap = peak(end + 4800, end + 9600);
+    assert!(gap < 1e-5, "old notes rang into the next lap at {gap}");
+    assert!(peak(end + 28_800, end + 38_400) > 0.01);
+}
+
+#[test]
+fn ladder_end_release_targets_only_its_branch_of_a_mixed_rack() {
+    use daw_core::device_rack::RackChain;
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut track = Track::new(1, "keys", TrackKind::Midi);
+    let mut ladder = BuiltinInstrument::native(
+        daw_core::LDR3_BANK,
+        "Init",
+        BuiltinKind::Ladder.default_values(),
+    );
+    ladder.uid = 4;
+    let mut june = BuiltinInstrument::native(
+        daw_core::JUNE6_BANK,
+        "Init",
+        BuiltinKind::June.default_values(),
+    );
+    june.uid = 6;
+    let mut low = RackChain::new(3);
+    low.instrument = Some(RackInstrument::Native(Box::new(ladder)));
+    let mut high = RackChain::new(5);
+    high.instrument = Some(RackInstrument::Native(Box::new(june)));
+    track.racks.push(DeviceRack {
+        uid: 2,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![low, high],
+        macros: Default::default(),
+    });
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument_rack: Some(2),
+        ..Default::default()
+    });
+    studio.project.tracks = vec![track];
+    let end = 48_000;
+    let schedule = studio.export_schedule_ending_at(end);
+    let releases: Vec<_> = schedule
+        .events()
+        .iter()
+        .filter_map(|(frame, action)| match action.engine_command() {
+            Some(EngineCommand::AllNotesOff { node }) if *frame == end => Some(node),
+            _ => None,
+        })
+        .collect();
+    let owner = Studio::track_midi_node(1).unwrap();
+    assert_eq!(releases, vec![GraphBuilder::rack_insert_node(owner, 4)]);
+}

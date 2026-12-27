@@ -4,6 +4,8 @@
 
 **PR #413 review** GitHub passed all three workflows on `c4d689a9`, including the full suite, allocation and warp gates. Follow-up tests reproduced same-pitch release, CC120, LFO timing, repeated noise, missing octave labels and three export issues on that revision. The follow-up changes preserve the original playback and bounce checks, add a note at the exclusive print boundary and check separate stems, group routing and inverted macros. The diagnostic measurements below predate the change to the noise seed. See [the pull request](https://github.com/TheGoldiestGoldy/Rusty/pull/413) for checks on the final revision.
 
+**Current main and independent review** Main advanced to `62da1658` with the JUNE-6 synth and parallel CI. Both instruments keep their parameter counts, factory patches, routing and UI. The release allocation test now exercises 155 instrument automation lanes. The follow-up review found that arrangement loop wrap needed one outstanding MIDI gate per pitch and channel. It also found that print should release the LDR-3 branch directly in a rack. Both cases have regression tests.
+
 **Status at the time of sandbox testing** Local implementation, pending integration and owner acceptance.
 
 **Workspace** Isolated worktree `/workspace/LDR-3` on `codex/ldr-3-sandbox`.
