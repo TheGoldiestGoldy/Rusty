@@ -266,7 +266,7 @@ impl Studio {
             }
         });
         if wanted {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ui.ctx(), Duration::from_millis(100));
         }
     }
 

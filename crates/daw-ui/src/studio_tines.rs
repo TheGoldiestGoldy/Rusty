@@ -178,12 +178,10 @@ fn blinking(ui: &egui::Ui) -> bool {
     }
     let phase = now.rem_euclid(4.);
     let blink = phase < 0.12;
-    ui.ctx()
-        .request_repaint_after(Duration::from_secs_f64(if blink {
-            0.12 - phase
-        } else {
-            4. - phase
-        }));
+    repaint::idle(
+        ui.ctx(),
+        Duration::from_secs_f64(if blink { 0.12 - phase } else { 4. - phase }),
+    );
     blink
 }
 

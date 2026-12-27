@@ -541,6 +541,8 @@ pub(super) struct LiveMidiShared {
     /// Default destination table, used by test routers and as the fallback
     /// for a selected track on every channel.
     pub(super) targets: PortTargets,
+    /// Wakes the window when a message came in.
+    wake: repaint::UiWake,
     /// Test-only deterministic interleaving hook. Production builds do not
     /// compile this field or its call sites into work.
     #[cfg(test)]
@@ -570,6 +572,7 @@ impl Default for LiveMidiShared {
             failed_engine_destinations: Arc::new(Mutex::new(std::collections::HashSet::new())),
             delivery_rejections: Arc::new(Mutex::new(None)),
             targets: Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])),
+            wake: repaint::UiWake::default(),
             #[cfg(test)]
             route_hook: Arc::new(Mutex::new(None)),
         }
@@ -3780,6 +3783,7 @@ impl Studio {
                 .find(|port| input.port_name(port).ok().as_deref() == Some(live))
                 .ok_or_else(|| format!("midi port no longer available: {live}"))?;
             let overflow = Arc::clone(&self.midi_overflow);
+            let wake = self.midi_live.wake.clone();
             input
                 .connect(
                     &port,
@@ -3792,15 +3796,23 @@ impl Studio {
                             && let Some(message) =
                                 daw_engine::midi_clock::ClockMessage::from_bytes(bytes)
                         {
-                            if clock_tx.try_send((message, time_ns)).is_err() {
+                            // Pulses carry their own time and never stop on
+                            // many controllers. They wait for the next frame.
+                            let pulse = message == daw_engine::midi_clock::ClockMessage::Pulse;
+                            let lost = clock_tx.try_send((message, time_ns)).is_err();
+                            if lost {
                                 overflow.store(true, Ordering::Release);
+                            }
+                            if lost || !pulse {
+                                wake.ring();
                             }
                             return;
                         }
-                        if let Some(message) = decode_midi_message(bytes)
-                            && !router.route_ordered(message, time_ns)
-                        {
-                            overflow.store(true, Ordering::Release);
+                        if let Some(message) = decode_midi_message(bytes) {
+                            if !router.route_ordered(message, time_ns) {
+                                overflow.store(true, Ordering::Release);
+                            }
+                            wake.ring();
                         }
                     },
                     (),
@@ -4227,6 +4239,44 @@ impl Studio {
                 }
                 PolledMidi::Restore(restore) => self.apply_synthetic_restore(restore),
             }
+        }
+    }
+
+    /// What MIDI needs from later frames. A message wakes the window itself;
+    /// this covers the work that no message announces.
+    pub(super) fn schedule_midi_polls(&self, ctx: &egui::Context) {
+        // The audio thread has to confirm each panic, and a refused one is
+        // sent again.
+        let unsettled = !self.midi_pending_panics.is_empty()
+            || !self.midi_panics_sent.is_empty()
+            || self.midi_pending_barrier.is_some()
+            || self.midi_overflow.load(Ordering::Acquire)
+            || self
+                .midi_live
+                .ordered_notices
+                .lock()
+                .is_ok_and(|notices| !notices.is_empty());
+        if unsettled {
+            repaint::after(ctx, repaint::MOTION);
+        }
+        if let Some(at) = self.midi_output_panic_retry_at {
+            repaint::after(ctx, at.saturating_duration_since(Instant::now()));
+        }
+        let held = !self.midi_held.is_empty()
+            || !self.midi_sustain_node.is_empty()
+            || !self.computer_keyboard_held.is_empty()
+            || !self.keyboard_held.is_empty()
+            || self.keyboard_mouse_note.is_some();
+        if held && self.driver.is_some() {
+            // A slow sound can start after the meters came to rest.
+            repaint::poll(ctx, Duration::from_millis(100));
+        }
+        if !self.midi_connections.is_empty() {
+            if self.midi_live.wake.attach(ctx) {
+                repaint::after(ctx, Duration::ZERO);
+            }
+            // An unplugged port sends nothing, and clock pulses do not wake.
+            repaint::after(ctx, Duration::from_secs(1));
         }
     }
 
@@ -4784,7 +4834,7 @@ impl Studio {
                             .font(eg_mono(9.5))
                             .color(EG_EMBER),
                     );
-                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                    repaint::after(ui.ctx(), Duration::from_millis(120));
                 } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
                     ui.label(egui::RichText::new(reason).font(eg_mono(9.5)).color(EG_ASH));
                 } else if let Some(track) = self
@@ -6052,7 +6102,7 @@ impl Studio {
                     line.push_str(" · ");
                 }
                 line.push_str(&format!("last {last}"));
-                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                repaint::after(ui.ctx(), Duration::from_millis(120));
             } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
                 if !line.is_empty() {
                     line.push_str(" · ");

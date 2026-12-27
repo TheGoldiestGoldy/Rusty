@@ -622,6 +622,10 @@ use studio_effect_faces::*;
 mod studio_effect_stages;
 use studio_effect_stages::*;
 
+#[path = "studio_repaint.rs"]
+mod studio_repaint;
+use studio_repaint as repaint;
+
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
 const AUDIO_OFFSET: u32 = 10_000;
@@ -3654,14 +3658,16 @@ impl Studio {
 
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
-    fn playback_upkeep(&mut self) {
+    /// Returns the time left until the next scene must be queued.
+    fn playback_upkeep(&mut self) -> Option<Duration> {
         self.flush_live_meter();
         self.automation_write_frame();
         self.flush_session_mixer();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
-            self.scene_follow_upkeep();
+            return self.scene_follow_upkeep();
         }
+        None
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
@@ -5117,6 +5123,7 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
+        self.begin_paced_frame(ctx);
         self.midi_fx_editor.begin_frame(&self.project);
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5128,9 +5135,9 @@ impl Studio {
         self.settle_buffer_trial();
         self.settings_shortcuts(ctx);
         self.midi_map.learn_shortcut(ctx);
-        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
+        self.update_track_meters(repaint::frame_time(ctx));
         if self.meters.needs_repaint() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            repaint::motion(ctx);
         }
         self.push_master_monitor();
         // Apply queued hardware Record commands before any New/Discard guard.
@@ -5199,7 +5206,7 @@ impl Studio {
         self.poll_impulse_load(ctx);
         self.instrument_handles.reclaim_retired();
         if self.soundfont_library.loading() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
         }
         self.poll_track_input(ctx);
         if self.recorder.is_some() {
@@ -5221,22 +5228,19 @@ impl Studio {
                 self.restart_for_edit();
             }
         }
-        if !self.midi_connections.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.recorder.is_some() || self.session_performance.is_some() {
+            repaint::after(ctx, Duration::from_millis(50));
         }
         if self.plugin_catalog.scanning()
             || self.plugin_catalog.rendering()
             || self.export_job.is_some()
             || self.track_print_job.is_some()
-            || self.recorder.is_some()
-            || self.session_performance.is_some()
-            || self.publication_rebuild_job.is_some()
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
         }
         if self.recorder_is_finalizing() || self.publication_rebuild_job.is_some() {
             // Both finish within a moment, and a queued take waits for them.
-            ctx.request_repaint_after(Duration::from_millis(8));
+            repaint::after(ctx, Duration::from_millis(16));
         }
 
         if self.playing {
@@ -5360,10 +5364,10 @@ impl Studio {
                     ));
                     self.status = "audio device stopped delivering buffers".into();
                 }
-            } else {
-                self.playback_upkeep();
+            } else if let Some(due) = self.playback_upkeep() {
+                repaint::after(ctx, due);
             }
-            ctx.request_repaint_after(Duration::from_millis(32));
+            self.schedule_playback_frame(ctx);
         }
 
         self.poll_native_plugin_edits();
@@ -5379,7 +5383,7 @@ impl Studio {
         if self.session_mixer_pending && self.driver.is_some() {
             self.flush_session_mixer();
             if self.session_mixer_pending {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                repaint::after(ctx, Duration::from_millis(16));
             }
         }
         paint_library_drag_ghost(ctx);
@@ -5456,7 +5460,7 @@ impl Studio {
         // A live TAP burst is one gesture: one undo step per burst.
         let tap_now = Instant::now();
         if let Some(left) = self.tap.burst_remaining(tap_now) {
-            ctx.request_repaint_after(left + Duration::from_millis(20));
+            repaint::after(ctx, left + Duration::from_millis(20));
         }
         // The pointer release ends a TOUCH automation write (LATCH continues
         // until stop or disarm); the write is one undo step either way.
@@ -5521,12 +5525,14 @@ impl Studio {
         // Apply save results after the visible project's input and history.
         // An edit or Record action delivered on this frame belongs to it.
         if self.pending_after_save.is_some() && gesture_active {
-            ctx.request_repaint_after(Duration::from_millis(30));
+            repaint::poll(ctx, Duration::from_millis(30));
         } else {
             self.poll_save(ctx);
         }
         // Clear cached pad drop geometry when no drum rack rendered this pass.
         self.finish_drum_rack_frame(ctx);
+        // Last, so that it sees every note and panic of this frame.
+        self.schedule_midi_polls(ctx);
     }
 }
 

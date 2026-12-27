@@ -1327,7 +1327,7 @@ impl Studio {
             } else {
                 "waiting for the playback output".into()
             };
-            ctx.request_repaint_after(DEVICE_PROBE_INTERVAL);
+            repaint::after(ctx, DEVICE_PROBE_INTERVAL);
         }
     }
 
@@ -1427,7 +1427,7 @@ impl Studio {
                     self.apply_device_probe(probe);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(JACK_ROUTE_PROBE_INTERVAL);
+                    repaint::after(ctx, JACK_ROUTE_PROBE_INTERVAL);
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.audio_health.probe = None,
@@ -1476,7 +1476,7 @@ impl Studio {
             .probed_at
             .is_some_and(|at| at.elapsed() < interval)
         {
-            ctx.request_repaint_after(interval);
+            repaint::after(ctx, interval);
             return;
         }
         self.audio_health.probed_at = Some(Instant::now());
@@ -1568,7 +1568,7 @@ impl Studio {
         if spawned.is_ok() {
             self.audio_health.probe = Some(rx);
         }
-        ctx.request_repaint_after(interval);
+        repaint::after(ctx, interval);
     }
 
     pub(super) fn apply_device_probe(&mut self, probe: DeviceProbe) {

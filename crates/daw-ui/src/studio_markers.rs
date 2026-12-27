@@ -990,9 +990,10 @@ impl MarkerUiState {
                         id,
                         deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
                     });
-                    ui.ctx().request_repaint_after(Duration::from_secs_f64(
-                        MIDI_LANE_DOUBLE_CLICK_DELAY,
-                    ));
+                    repaint::after(
+                        ui.ctx(),
+                        Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
+                    );
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
                     let press = ui
@@ -1103,9 +1104,10 @@ impl Studio {
         let marker_now = ui.ctx().input(|input| input.time);
         if let Some(pending) = marker_ui.pending_jump {
             if marker_now < pending.deadline {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(
-                    (pending.deadline - marker_now).max(0.0),
-                ));
+                repaint::after(
+                    ui.ctx(),
+                    Duration::from_secs_f64((pending.deadline - marker_now).max(0.0)),
+                );
             } else if !ui.ctx().input(|input| input.pointer.primary_down()) {
                 marker_ui.pending_jump = None;
                 if let Some(tick) = self

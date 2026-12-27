@@ -399,13 +399,14 @@ impl Studio {
 
     /// Fire a launched scene's follow action at its boundary. Runs each UI
     /// frame while Session plays; the launch itself is queued early enough
-    /// that the engine lands it on the boundary grid line.
-    pub(super) fn scene_follow_upkeep(&mut self) {
+    /// that the engine lands it on the boundary grid line. Returns the time
+    /// left until then, so that a frame runs at that moment.
+    pub(super) fn scene_follow_upkeep(&mut self) -> Option<Duration> {
         if self.pending_performance_scene.is_some() {
-            return;
+            return None;
         }
         let Some((scene, origin)) = self.session_scene else {
-            return;
+            return None;
         };
         let Some(follow) = self
             .project
@@ -414,7 +415,7 @@ impl Studio {
             .and_then(|session| session.scene_setting(scene))
             .and_then(|setting| setting.follow)
         else {
-            return;
+            return None;
         };
         let bars = i64::from(follow.bars().unwrap_or(1));
         let origin_tick = self
@@ -440,7 +441,7 @@ impl Studio {
             .tempo_map
             .sample_frame_at(MusicalTime::from_ticks(boundary_tick), self.sample_rate)
         else {
-            return;
+            return None;
         };
         let grid = self.grid_ticks();
         let grid_frames = self
@@ -457,8 +458,11 @@ impl Studio {
         } else {
             grid_frames
         };
-        if self.playhead_frame.saturating_add(lead) < boundary {
-            return;
+        let queue_at = boundary.saturating_sub(lead);
+        if self.playhead_frame < queue_at {
+            let left = (queue_at - self.playhead_frame) as f64 / f64::from(self.sample_rate);
+            // Just past it, because the playhead moves in audio blocks.
+            return Some(Duration::from_secs_f64(left) + Duration::from_millis(2));
         }
         self.session_scene = None;
         let scenes = self.scene_ids();
@@ -468,12 +472,12 @@ impl Studio {
             FollowStep::Stop => {
                 if recording_performance {
                     self.queue_performance_scene(None, Some(boundary));
-                    return;
+                    return None;
                 }
                 let mut launch = SessionLaunch::new(self.grid_ticks());
                 launch.tracks.fill(TrackLaunch::Stop);
                 self.submit_session_launch(launch);
-                return;
+                return None;
             }
             FollowStep::Again => Some(scene),
             FollowStep::Previous => scenes
@@ -500,6 +504,7 @@ impl Studio {
                 self.session_launch_scene(next);
             }
         }
+        None
     }
 
     /// Move the keyboard focus across the Session grid.

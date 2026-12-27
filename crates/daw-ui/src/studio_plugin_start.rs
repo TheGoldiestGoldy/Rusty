@@ -704,7 +704,7 @@ impl Studio {
             return;
         };
         let (request, project) = (waiting.request, waiting.project);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        repaint::after(ctx, repaint::MOTION);
         if project != self.project_generation {
             self.cancel_plugin_starts("the project changed while plug-ins started");
             return;

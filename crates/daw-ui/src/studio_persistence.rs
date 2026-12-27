@@ -1466,7 +1466,7 @@ impl Studio {
                 self.finish_save(job, result);
             }
             Err(autosave_mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(30))
+                repaint::poll(ctx, Duration::from_millis(30))
             }
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
@@ -1492,7 +1492,7 @@ impl Studio {
     pub(super) fn poll_autosave(&mut self, ctx: &egui::Context) {
         match self.recovery.poll_autosave_job() {
             AutosavePoll::Running => {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::poll(ctx, Duration::from_millis(50));
                 return;
             }
             AutosavePoll::Saved => self.write_own_lock(),
@@ -1505,13 +1505,13 @@ impl Studio {
         match self.recovery.autosave_due(self.history.revision()) {
             AutosaveDue::Saved => return,
             AutosaveDue::Wait => {
-                ctx.request_repaint_after(Duration::from_secs(5));
+                repaint::after(ctx, Duration::from_secs(5));
                 return;
             }
             AutosaveDue::Now => {}
         }
         self.start_autosave();
-        ctx.request_repaint_after(Duration::from_millis(50));
+        repaint::poll(ctx, Duration::from_millis(50));
     }
 
     /// Quitting ends a running take. Its file is safe, but its place in the

@@ -462,18 +462,17 @@ pub(super) fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
 pub(super) struct VisibleAnalysis {
     pub(super) reader: AnalysisReader,
     last_drawn: f64,
+    last_pass: u64,
 }
 
 impl VisibleAnalysis {
     pub(super) fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
         self.last_drawn = ui.input(|input| input.time);
+        self.last_pass = ui.ctx().cumulative_pass_nr();
         self.reader.set_active(active);
-        if active {
-            ui.ctx().request_repaint_after(Duration::from_millis(32));
-            Some(&mut self.reader)
-        } else {
-            None
-        }
+        // The curve moves with the sound, and so do the meters: the window
+        // already draws while either does.
+        active.then_some(&mut self.reader)
     }
 }
 
@@ -504,16 +503,21 @@ impl SpatialUi {
     }
 
     fn expire_hidden(&mut self, ctx: &egui::Context) {
-        let since_last_draw = ctx.input(|input| input.time);
+        let now = ctx.input(|input| input.time);
+        let pass = ctx.cumulative_pass_nr();
         for (_, entry) in self.readers.values_mut().flatten() {
-            let remaining = 0.10 - (since_last_draw - entry.last_drawn);
+            // Drawn in the last pass, so it is still on screen.
+            if entry.last_drawn.is_finite() && pass <= entry.last_pass + 1 {
+                continue;
+            }
+            let remaining = 0.10 - (now - entry.last_drawn);
             if remaining <= 0.0 {
                 entry.reader.set_active(false);
                 entry.last_drawn = f64::NEG_INFINITY;
             } else {
                 // A just-hidden card gets one final poll even when the rest
                 // of the UI becomes idle immediately after the view switch.
-                ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+                repaint::after(ctx, Duration::from_secs_f64(remaining));
             }
         }
     }
@@ -533,6 +537,7 @@ impl SpatialUi {
                 VisibleAnalysis {
                     reader,
                     last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
                 },
             ));
         }
@@ -654,7 +659,7 @@ impl Studio {
                 Err("impulse response reader stopped".into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(32));
+                repaint::poll(ctx, Duration::from_millis(32));
                 return;
             }
         };

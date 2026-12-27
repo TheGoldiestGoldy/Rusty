@@ -532,7 +532,7 @@ impl Studio {
             deadline: now + PLUGIN_WHEEL_IDLE.as_secs_f64(),
         };
         ctx.data_mut(|data| data.insert_temp(wheel_param_gesture_id(), pending));
-        ctx.request_repaint_after(PLUGIN_WHEEL_IDLE);
+        repaint::after(ctx, PLUGIN_WHEEL_IDLE);
     }
 
     pub(super) fn apply_param_gesture(

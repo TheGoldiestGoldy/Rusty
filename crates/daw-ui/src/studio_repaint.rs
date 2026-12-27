@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// When the window draws its next frame. Every delayed request goes through here.
+//
+// egui starts a delayed frame one predicted frame early. eframe never tells it
+// the real frame time, so that is always 1/60 s: a request for 33 ms came after
+// 16 ms, and one for 16 ms came at once. `after` adds the time back.
+
+use super::*;
+
+/// Time between frames while the playhead, a meter or a needle moves.
+pub(super) const MOTION: Duration = Duration::from_millis(33);
+/// The same while nobody looks at the window.
+const AWAY: Duration = Duration::from_millis(100);
+/// A key press reaches the meters and pad lights through the audio thread, so
+/// the window keeps drawing for this long after input.
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// What this frame's requests depend on.
+#[derive(Clone, Copy)]
+struct Pace {
+    live: bool,
+    away: bool,
+    last_input: f64,
+}
+
+fn pace_id() -> egui::Id {
+    egui::Id::new("studio-frame-pace")
+}
+
+fn pace(ctx: &egui::Context) -> Pace {
+    ctx.data(|data| data.get_temp(pace_id())).unwrap_or(Pace {
+        live: false,
+        away: false,
+        last_input: f64::NEG_INFINITY,
+    })
+}
+
+fn interval(ctx: &egui::Context) -> Duration {
+    if pace(ctx).away { AWAY } else { MOTION }
+}
+
+/// Start a frame, and ask for the next one while something moves. Call this
+/// first, so that the time between two frames counts from start to start.
+/// `live`: the playhead or a meter moves. `audio`: input can become sound.
+/// `other_window`: a plug-in window is open and may have the focus.
+pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_window: bool) {
+    let (now, input, focused, minimized) = ctx.input(|input| {
+        (
+            input.time,
+            !input.events.is_empty(),
+            input.focused,
+            input.viewport().minimized == Some(true),
+        )
+    });
+    let last_input = if input { now } else { pace(ctx).last_input };
+    let pace = Pace {
+        live,
+        away: minimized || !(focused || other_window),
+        last_input,
+    };
+    ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
+    if live || (audio && now - last_input < SETTLE.as_secs_f64()) {
+        motion(ctx);
+    }
+}
+
+/// The next frame of a face's idle detail, after `delay`. Nobody sees it in a
+/// window that is minimised or behind another one, so there it holds still.
+#[track_caller]
+pub(super) fn idle(ctx: &egui::Context, delay: Duration) {
+    if !pace(ctx).away {
+        after(ctx, delay);
+    }
+}
+
+/// Draw again after `delay`, whoever is looking: deadlines, takes and other
+/// work that must not wait.
+#[track_caller]
+pub(super) fn after(ctx: &egui::Context, delay: Duration) {
+    let early = ctx.input(|input| Duration::try_from_secs_f32(input.predicted_dt));
+    ctx.request_repaint_after(delay.saturating_add(early.unwrap_or_default()));
+}
+
+/// The next frame of something that moves on screen.
+#[track_caller]
+pub(super) fn motion(ctx: &egui::Context) {
+    after(ctx, interval(ctx));
+}
+
+/// Look again in `every` for a background result or a value on screen. Slower
+/// while nobody looks.
+#[track_caller]
+pub(super) fn poll(ctx: &egui::Context, every: Duration) {
+    let every = if pace(ctx).away {
+        every.max(AWAY)
+    } else {
+        every
+    };
+    after(ctx, every);
+}
+
+/// Seconds since the last frame, for meters and needles. egui's `stable_dt` is
+/// always 1/60 s after a delayed request, so they would fall at half speed.
+pub(super) fn frame_time(ctx: &egui::Context) -> f32 {
+    ctx.input(|input| input.unstable_dt).clamp(0.0, 0.25)
+}
+
+/// Lets a MIDI input thread wake the window. The thread only rings: egui holds
+/// its lock while it prepares a frame, and waiting for that would delay the
+/// time stamp of the next note.
+#[derive(Clone, Default)]
+pub(super) struct UiWake(Arc<std::sync::OnceLock<mpsc::SyncSender<()>>>);
+
+impl UiWake {
+    /// Start waking `ctx`. True the first time, when a message may already
+    /// have come in unheard.
+    pub(super) fn attach(&self, ctx: &egui::Context) -> bool {
+        let mut first = false;
+        self.0.get_or_init(|| {
+            first = true;
+            let (ring, rung) = mpsc::sync_channel(1);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || wake_window(&ctx, &rung));
+            ring
+        });
+        first
+    }
+
+    /// Never waits. One ring that is still unheard stands for any number.
+    pub(super) fn ring(&self) {
+        if let Some(ring) = self.0.get() {
+            let _ = ring.try_send(());
+        }
+    }
+}
+
+/// Wake at once for the first message, then no faster than the window's own
+/// pace, until the last message has had time to sound. Ends with the last
+/// `UiWake`.
+fn wake_window(ctx: &egui::Context, rung: &Receiver<()>) {
+    while rung.recv().is_ok() {
+        let mut settled = Duration::ZERO;
+        while settled < SETTLE {
+            after(ctx, Duration::ZERO);
+            let pace = interval(ctx);
+            std::thread::sleep(pace);
+            settled = if rung.try_recv().is_ok() {
+                Duration::ZERO
+            } else {
+                settled + pace
+            };
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn begin_paced_frame(&self, ctx: &egui::Context) {
+        let live = self.playing || self.meters.needs_repaint() || !self.meters.master_idle();
+        let plugin_window = !self.plugin_editors.is_empty();
+        begin_frame(ctx, live, self.driver.is_some(), plugin_window);
+    }
+
+    /// The next frame while the transport runs. Takes, a waiting scene and a
+    /// held automation value are handled frame by frame, so they keep their
+    /// pace in a window nobody looks at.
+    pub(super) fn schedule_playback_frame(&self, ctx: &egui::Context) {
+        if self.audio_take_present()
+            || self.midi_take_present()
+            || self.session_performance.is_some()
+            || self.pending_performance_scene.is_some()
+            || self.automation_gesture.is_some()
+        {
+            after(ctx, MOTION);
+        } else {
+            motion(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "studio_repaint_tests.rs"]
+mod repaint_tests;

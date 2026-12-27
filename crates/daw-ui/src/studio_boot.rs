@@ -1072,10 +1072,10 @@ impl Boot {
                 return true;
             }
             self.ready_painted = true;
-            ctx.request_repaint_after(BOOT_MIN_VISIBLE.saturating_sub(visible_for));
+            repaint::after(ctx, BOOT_MIN_VISIBLE.saturating_sub(visible_for));
         } else {
             // Workers report through channels; poll at a calm 30 Hz.
-            ctx.request_repaint_after(Duration::from_millis(33));
+            repaint::after(ctx, Duration::from_millis(33));
         }
         false
     }
@@ -1126,7 +1126,7 @@ impl BootCatalogJob {
         let result = match job.receiver.try_recv() {
             Ok(paths) => Ok(Some(paths)),
             Err(TryRecvError::Empty) if job.started.elapsed() < stage.timeout() => {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                repaint::poll(ctx, Duration::from_millis(100));
                 return Ok(None);
             }
             Err(_) => Err(()),

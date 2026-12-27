@@ -243,7 +243,7 @@ impl MissingMediaState {
                 *error = Some(failed);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                repaint::poll(ctx, std::time::Duration::from_millis(100));
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.search_job = None;

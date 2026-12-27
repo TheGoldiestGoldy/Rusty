@@ -484,7 +484,7 @@ impl Studio {
             self.restart_for_edit();
         }
         if !self.live_plugin_runtimes.is_empty() || self.plugin_catalog.scanning() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            repaint::poll(ctx, Duration::from_millis(250));
         }
     }
 
