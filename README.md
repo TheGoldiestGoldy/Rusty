@@ -39,6 +39,10 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 
 <br>
 
+## Rusty JUNE-6
+
+Pick [JUNE-6](docs/JUNE_6.md) in the synth library. Try **Velvet Dusk**, hold a chord and switch the stereo chorus between off, I and II. The six voices, eight original patches and full panel work without a plug-in or a sample download.
+
 ## What you can make with it
 
 <table>
