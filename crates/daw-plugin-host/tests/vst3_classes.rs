@@ -27,6 +27,7 @@ fn worker() -> Command {
 }
 
 #[test]
+#[ignore = "requires the in-tree VST3 fixture built by tests/fixtures/rusty-test-vst3"]
 fn inspection_lists_every_audio_class_and_no_controller() {
     let output = worker()
         .arg("inspect-vst3")
@@ -88,6 +89,7 @@ fn rendered_peak(dir: &Path, class: Option<&str>) -> f32 {
 }
 
 #[test]
+#[ignore = "requires the in-tree VST3 fixture built by tests/fixtures/rusty-test-vst3"]
 fn export_uses_the_class_it_is_given() {
     let dir = std::env::temp_dir().join(format!("rusty-vst3-classes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

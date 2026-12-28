@@ -149,6 +149,7 @@ jobs:
           mkdir -p "$fixture/Contents/x86_64-linux"
           ln -s "$PWD/target/debug/librusty_slow_view_fixture.so" "$fixture/Contents/x86_64-linux/fixture.so"
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
+          cargo test -p daw-plugin-host --locked --test vst3_classes -- --ignored
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked a_vst3_export_plays_the_chosen_class -- --ignored --nocapture
           (
             sudo prlimit --pid "$BASHPID" --rtprio=20:20
