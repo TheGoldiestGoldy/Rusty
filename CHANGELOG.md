@@ -4,6 +4,10 @@
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
 
+## 28 December 2026 · Damaged audio files
+
+- A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file, or loads the part it can read. Files that are whole sound the same as before.
+
 ## 28 December 2026 · Crossfade edits while playing
 
 - Changing a crossfade while the song plays is now heard: a new curve at once, a new length when you let go of the handle. Before, the old crossfade could keep playing until you changed that track in another way.

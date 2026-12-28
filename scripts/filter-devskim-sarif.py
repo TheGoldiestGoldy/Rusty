@@ -77,6 +77,15 @@ VENDORED_LINES = {
         "std::memcpy(static_cast<void *>(time), static_cast<const void *>(tmpTime.data()), sizeof(Complex)*hSize);",
     },
 }
+# A FLAC file holds an MD5 checksum of its own samples, to notice damage. It protects no secret.
+# These rules report the name wherever it stands, so the files of Symphonia that have it are listed.
+CHECKSUM_RULES = {"DS109733", "DS126858"}
+CHECKSUM_FILES = {
+    "third_party/symphonia/core/src/checksum/md5.rs",  # DevSkim: ignore DS126858
+    "third_party/symphonia/core/src/checksum/mod.rs",
+    "third_party/symphonia/core/src/codecs.rs",
+    "third_party/symphonia/format-isomp4/src/atoms/flac.rs",
+}
 
 
 def reviewed_metadata(rule, path, line, snippet):
@@ -113,7 +122,7 @@ def filter_results(sarif, root):
 
     def is_reviewed(result):
         rule = result.get("ruleId")
-        if rule not in {"DS117838", "DS173237", "DS137138", "DS121708", COMMENT_RULE}:
+        if rule not in {"DS117838", "DS173237", "DS137138", "DS121708", COMMENT_RULE} | CHECKSUM_RULES:
             return False
         locations = result.get("locations", [])
         if len(locations) != 1:
@@ -122,6 +131,8 @@ def filter_results(sarif, root):
         path = location.get("artifactLocation", {}).get("uri")
         if rule == COMMENT_RULE:
             return isinstance(path, str) and path.startswith(VENDORED) and ".." not in path
+        if rule in CHECKSUM_RULES:
+            return path in CHECKSUM_FILES
         if (
             path not in PROVENANCE_FIELDS
             and path not in VENDORED_LINES
