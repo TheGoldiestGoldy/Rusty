@@ -342,11 +342,17 @@ class Studio {
 
   link() {
     const clip = this.editClip;
-    if (!clip || clip.bars.every((bar) => bar === clip.bars[this.bar])) return;
-    const source = clip.bars[this.bar];
+    const index = this.bar;
+    if (!clip) return;
+    const source = clip.bars[index];
+    if (clip.bars.every((bar) => bar === source)) return;
     const different = clip.bars.some((bar) => JSON.stringify(bar) !== JSON.stringify(source));
-    const action = () => this.editBars((current) => linkBars(current, this.bar));
-    if (different) this.confirm(`share bar ${this.bar + 1} across ${describe(this.target)}?`, "link all four", action);
+    const action = () => {
+      if (this.editClip === clip && this.bar === index && clip.bars[index] === source) {
+        this.editBars((current) => linkBars(current, index));
+      }
+    };
+    if (different) this.confirm(`share bar ${index + 1} across ${describe(this.target)}?`, "link all four", action);
     else action();
   }
 
@@ -373,6 +379,7 @@ class Studio {
 
   confirm(text, label, apply) {
     this.questionFocus = document.activeElement;
+    this.questionClip = this.editClip;
     this.questionAction = apply;
     ui("Question").textContent = text;
     ui("Apply").textContent = label;
@@ -382,12 +389,14 @@ class Studio {
 
   closeQuestion(restoreFocus = false) {
     this.questionAction = null;
+    this.questionClip = null;
     ui("Confirm").hidden = true;
     if (restoreFocus) this.questionFocus?.focus();
     this.questionFocus = null;
   }
 
   redrawEditor() {
+    if (this.questionAction && this.questionClip !== this.editClip) this.closeQuestion(true);
     const selected = this.selection;
     ui("Editor").hidden = !selected;
     if (!selected) return;

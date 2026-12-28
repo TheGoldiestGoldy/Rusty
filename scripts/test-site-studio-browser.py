@@ -510,6 +510,39 @@ def count_in_and_stalled_recording(browser, address):
     page.close()
 
 
+def link_confirmation_during_recording(browser, address, stall):
+    page, errors = browser_page(browser, address)
+    set_timing(page, "2/4", 180)
+    target = section(page, "bass", "hook")
+    target.click()
+    expect(page.locator("#studioRecord")).to_be_enabled()
+    page.locator('#studioRoll [data-pitch="64"][data-step="1"]').click()
+    if stall:
+        page.evaluate("""async () => {
+            const { BarClock } = await import(new URL('studio-model.js', document.baseURI));
+            const advance = BarClock.prototype.advance;
+            BarClock.prototype.advance = function(now, emit) {
+                if (window.stallTransport) this.until = now - 17 * this.map.bar;
+                return advance.call(this, now, emit);
+            };
+        }""")
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioPosition")).to_contain_text("playing hook · bar 2")
+    page.locator("#studioKeys").focus()
+    page.keyboard.press("A")
+    page.locator("#studioLink").click()
+    expect(page.locator("#studioQuestion")).to_contain_text("share bar 1")
+    if stall:
+        page.evaluate("window.stallTransport = true")
+    expect(page.locator("#studioExport")).to_be_enabled()
+    expect(page.locator("#studioConfirm")).to_be_hidden()
+    expect(target).to_have_attribute("aria-description", "1 note")
+    page.get_by_role("button", name="Edit bar 2", exact=True).click()
+    expect(page.locator('#studioRoll [data-pitch="60"] .studio-note-mark')).to_have_count(1)
+    assert not errors, errors
+    page.close()
+
+
 def mobile(browser, address):
     page, errors = browser_page(browser, address, 390, 844, instruments=False)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -566,6 +599,9 @@ def main():
                 print("PASS the playing beat continues through a take into a section with empty drums")
                 count_in_and_stalled_recording(browser, address)
                 print("PASS an audible count-in and preservation of a take after a transport stall")
+                for stall in (False, True):
+                    link_confirmation_during_recording(browser, address, stall)
+                print("PASS pending link confirmations close when a take becomes editable")
                 mobile(browser, address)
                 print("PASS mobile four-column arrangement, instrument failure and playable drums")
                 browser.close()
