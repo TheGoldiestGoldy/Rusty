@@ -143,6 +143,16 @@ Blocks render level by level. A node's level is one more than the deepest node i
 
 Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RENDER_THREADS=N` overrides it (0 = single-core). Only workers with real-time priority are kept, because a preempted worker would stall the audio thread. Without any, the audio thread renders alone. `DriverInfo::render_workers` reports the render-worker count.
 
+## Read-ahead playback (experiment, off by default)
+
+`RUSTY_EXPERIMENT_HYBRID=N` starts N ordinary-priority threads that read Arrangement clips ahead of playback (`graph/hybrid.rs`). It explores multi-core help on systems that grant no real-time priority. Nothing starts without the variable, and exports never use it.
+
+A track takes part if all its Arrangement clips are held in memory. Reversed and pitched clips count. Stretched clips do not, nor do files of 30 seconds or more, which stream from disk. A worker keeps its own copy of such a lane (the audio itself is shared) and reads it into eight pages of 256 frames past the playback position. That is 43 ms at 48 kHz and 16.5 KB per track.
+
+The audio thread copies a page that is ready. Otherwise it reads the clips itself, as without the experiment, and it never waits or wakes a worker. Both sides only `try_lock` a page, so unlocking never has a sleeper to wake. Inserts, faders, automation, sends, live input and the loop seam stay on the audio thread and run once per block. A page holds none of their state, so a late or missing page changes where a block is computed, never how it sounds. A live edit makes a new lane with new pages. The control thread tells the workers about every seek it sends, so they can be ready before playback gets there. Nothing announces a loop wrap, so the audio thread reads the first blocks of each lap itself. `graph/hybrid/tests.rs` compares every sample with an engine that has no workers.
+
+With the experiment on, the driver does not start `RenderPool`, so inserts and instruments then run on one core. The [prototype report](agent-reports/2026-12-28-hybrid-playback-prototype-report.md) has measurements, limits and a recommendation.
+
 ## Block rendering (maturity 1, third stage)
 
 `RenderEngine::process_interleaved` renders blocks of up to `MAX_BLOCK` (128) frames, cut at queued commands, Arrangement loop boundaries and worker transport boundaries. Each render level finishes before the next reads it. Inside a node, clip and instrument spans, effects, faders and meters process batches separately. Session launches and MIDI events cut instrument spans at the affected samples; arpeggiator ticks, active MIDI ramps and MIDI sent to live inserts keep their per-frame order.
