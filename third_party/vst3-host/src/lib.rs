@@ -87,8 +87,8 @@ pub use audio::{
     ChannelLevel, InputSource, MediaType, PeakMeter, RmsWindow, SignalSource, SpeakerArrangement,
 };
 pub use discovery::{
-    discover_plugins_safe, get_detailed_plugin_info, probe_plugin_info_isolated, BusInfo,
-    BusLayout, ClassInfo, DetailedPluginInfo, FactoryInfo, PluginReport, SafeDiscoveryReport,
+    discover_plugins_safe, get_detailed_plugin_info, list_audio_classes, probe_plugin_info_isolated,
+    AudioClass, BusInfo, BusLayout, ClassInfo, DetailedPluginInfo, FactoryInfo, PluginReport, SafeDiscoveryReport,
     SafeDiscoverySkip, DEFAULT_PROBE_TIMEOUT,
 };
 #[cfg(feature = "egui-widgets")]
