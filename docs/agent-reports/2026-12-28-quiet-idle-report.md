@@ -50,7 +50,7 @@ I took ten screenshots a second for six seconds and counted the different ones. 
 | Every screen, once | The same comparison as a temporary test over 57 screens: both views with each lower panel, all settings pages, the history, every instrument, effect and MIDI effect. Then 34 of them again with the audio engine open | None moved. Without the engine, none asked for a frame sooner than the background check once a second |
 | Interface tests | `daw-ui`, the plug-in worker and the test plug-in, in a private home folder without sound devices | 2,324 passed, 0 failed. In an earlier run one plug-in test, `a_group_knob_turned_while_play_waits_survives_stop_and_play`, needed a second try |
 | Rust format, Clippy | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Scripts | `python3 -m unittest discover -s scripts/tests`, `check-source-layout.py`, `check-license-compliance.py` | 97 passed, both checks passed |
+| Scripts | `python3 -m unittest discover -s scripts/tests`, `check-source-layout.py`, `check-license-compliance.py` | 101 passed, both checks passed |
 | Running app | See section 2 | Verified |
 | Real graphics card, sound card, listening | | **Not tested** |
 | How it feels | | Owner acceptance, open |
@@ -78,7 +78,7 @@ Seen and not changed: the tuner's strobe multiplies the deviation by the time si
 
 ## 6. Git state and deliverables
 
-- Branch `claude/quiet-idle`, from `main` at `ae87c6d8`. The pull request shows the exact commit.
+- Branch `claude/quiet-idle`, from `main` at `ae87c6d8`, with `main` at `caeaa209` merged in. The checks in section 3 ran after that merge. The measurements in section 2 are from just before it, and it brought only scripts and a report.
 - Changed files: those in section 1 with their tests, `CHANGELOG.md`, `docs/FEATURE_MATRIX.md`, `docs/JUNE_6_PLAN.md`, `docs/TINES_73_PLAN.md`, this report with two screenshots, and its index entry.
 - Secret and privacy check: the screenshots show a made-up song in an empty home folder.
 
