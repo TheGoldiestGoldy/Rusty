@@ -114,7 +114,8 @@ fn notes_after_silent_gaps_match_in_both_samplers() {
             SamplerShared::new(SamplerParams::default()),
         ))
     });
-    let region = daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=60 hikey=69", &mut |_| None)
+    // The region covers note 48, which follows the silence.
+    let region = daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=40 hikey=69", &mut |_| None)
         .unwrap()
         .regions
         .remove(0);

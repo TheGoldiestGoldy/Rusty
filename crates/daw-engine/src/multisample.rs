@@ -1253,6 +1253,7 @@ impl Instrument for MultiSamplerInstrument {
                 for voice in self.voices.iter_mut() {
                     voice.active = false;
                 }
+                self.sounding = false;
             }
             123 => self.all_notes_off(),
             _ => {}
