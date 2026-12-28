@@ -32,7 +32,7 @@ struct Hall {
 struct Together {
     hall: Arc<Hall>,
     tracks: usize,
-    /// Instruments render frame by frame; the first one does the waiting.
+    /// A block can reach an instrument in several slices. Only one waits.
     met: bool,
 }
 

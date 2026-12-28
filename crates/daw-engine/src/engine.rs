@@ -1259,7 +1259,7 @@ pub struct RenderEngine {
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
     meter_wet: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
     meter_dry: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
-    /// Direct pairs for the per-frame path, including any live graph fade.
+    /// Direct pairs for the per-frame path, including a fade that runs there.
     aux_frame: [StereoFrame; crate::graph::MAX_OUTPUT_PAIRS],
     aux_pairs: usize,
     /// Aligned direct outputs while the two graphs overlap in blocks.
@@ -2935,11 +2935,18 @@ impl RenderEngine {
         let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
-        Self::run_graph_job(levels, Some(pool), &job);
+        // SAFETY: both come from this graph, which nothing touches meanwhile.
+        unsafe { Self::run_graph_job(levels, Some(pool), &job) };
         self.graph.master_block(&mut self.block[..len]);
     }
 
-    fn run_graph_job(
+    /// Run every node of `job`, level by level.
+    ///
+    /// # Safety
+    /// `job` and `levels` must come from the same graph, and nothing else may
+    /// touch that graph until this returns. If the job reads loans, the graph
+    /// that lends them must have finished its own job and stay untouched too.
+    unsafe fn run_graph_job(
         levels: &[Vec<usize>],
         mut pool: Option<&mut crate::parallel::RenderPool>,
         job: &crate::graph::BlockJob,
@@ -2965,11 +2972,14 @@ impl RenderEngine {
         let start = self.project_frame;
         let old = self.fading.as_mut().expect("a fading graph");
         let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
-        Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job);
+        // SAFETY: both come from the new graph, which nothing touches meanwhile.
+        unsafe { Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job) };
         self.graph.master_block(&mut self.block[..len]);
 
         let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
-        Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job);
+        // SAFETY: both come from the old graph. The new one, which lends to
+        // it, finished above and is only read until this returns.
+        unsafe { Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job) };
         let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         old.master_block(&mut old_wet[..len]);
         self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());

@@ -2,8 +2,8 @@
 use crate::{GraphBuilder, NodeSpec, Source, StereoFrame};
 use assert_no_alloc::assert_no_alloc;
 
-/// A resting node is skipped where possible. Its tap must then read silence,
-/// not what the node played last.
+/// Silent routes and resting effects are skipped. The tap of a silent node
+/// must still read silence, not what the node played last.
 #[test]
 fn a_tap_reads_silence_after_its_node_falls_silent() {
     const FRAMES: usize = 128;

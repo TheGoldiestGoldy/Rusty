@@ -62,12 +62,32 @@ fn a_live_swap_keeps_playing_rebases_the_timeline_and_crossfades() {
 
 #[test]
 fn swap_fade_matches_frame_render_with_a_lent_source_and_changed_aux_pairs() {
-    use daw_core::{BuiltinEffect, BuiltinEffectKind};
-    use daw_engine::{ScheduledCommand, effects::EffectRack, parallel::RenderPool};
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, CrossfadeCurve};
+    use daw_engine::{
+        ClipPlayback, LaneClip, ScheduledCommand, StereoFrame, effects::EffectRack,
+        parallel::RenderPool,
+    };
+    use std::sync::Arc;
 
     const CHANNELS: usize = 6;
     const WARM: usize = 1024;
-    fn graph(before: bool) -> daw_engine::AudioGraph {
+    /// Two clips that overlap from before the swap until after its fade.
+    fn overlap(recording: &Arc<[StereoFrame]>, crossfade_curve: CrossfadeCurve) -> Source {
+        let clip = |start_frame, end_frame, crossfade_frames| LaneClip {
+            frames: Arc::clone(recording),
+            start_frame,
+            end_frame,
+            source_offset_frames: start_frame / 3,
+            gain: 0.4,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames,
+            crossfade_curve,
+            play: ClipPlayback::NORMAL,
+        };
+        Source::clip_lane(vec![clip(0, 1_500, 0), clip(700, 2_000, u64::MAX)])
+    }
+    fn graph(before: bool, recording: &Arc<[StereoFrame]>) -> daw_engine::AudioGraph {
         let mut builder = GraphBuilder::new(48_000);
         let mut tone = NodeSpec::audio(
             1,
@@ -91,18 +111,36 @@ fn swap_fade_matches_frame_render_with_a_lent_source_and_changed_aux_pairs() {
             })],
             48_000,
         );
+        // One lane keeps its clips and is lent to the old graph. The other's
+        // crossfade is edited, so each graph plays its own.
+        let edited = if before {
+            CrossfadeCurve::EqualPower
+        } else {
+            CrossfadeCurve::Linear
+        };
+        for (id, curve) in [(4, CrossfadeCurve::EqualPower), (5, edited)] {
+            builder.add_node(NodeSpec::audio(id, overlap(recording, curve)));
+            builder.route(id, 9, 0.6);
+        }
         builder.route(1, aux.id, 0.55).route(1, 9, 0.7);
         builder.add_node(tone).add_node(aux).add_node(master);
         builder.build().unwrap()
     }
+    let recording: Arc<[StereoFrame]> = (0..3_000)
+        .map(|frame| StereoFrame {
+            left: (frame as f32 * 0.05).sin(),
+            right: (frame as f32 * 0.03).cos(),
+        })
+        .collect();
     let render = |size, workers| {
-        let (mut control, mut engine) = create_engine(graph(true));
+        let (mut control, mut engine) = create_engine(graph(true, &recording));
         engine.set_render_pool(RenderPool::start(workers, false));
         control.immediate(EngineCommand::Play).unwrap();
         for audio in [0.0; WARM * CHANNELS].chunks_mut(size * CHANNELS) {
             assert_no_alloc(|| engine.process_interleaved(audio, CHANNELS));
         }
-        assert!(control.replace_graph_live(graph(false), 1).is_ok());
+        let edited = graph(false, &recording);
+        assert!(control.replace_graph_live(edited, 1).is_ok());
         control
             .schedule(ScheduledCommand {
                 at_engine_frame: WARM as u64 + 73,

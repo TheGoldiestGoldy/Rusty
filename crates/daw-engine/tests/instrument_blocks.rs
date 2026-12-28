@@ -62,7 +62,8 @@ fn channels(bits: &[u32], slice: usize) -> (Vec<u32>, Vec<u32>) {
     (left, right)
 }
 
-fn assert_same(what: &str, build: impl Fn() -> Box<dyn Instrument>) {
+/// Returns the left channel, as it sounds one frame at a time.
+fn assert_same(what: &str, build: impl Fn() -> Box<dyn Instrument>) -> Vec<u32> {
     let reference = channels(&play(&mut *build(), 1), 1);
     assert!(reference.0.iter().any(|bits| f32::from_bits(*bits) != 0.0));
     for slice in [128, 100] {
@@ -71,6 +72,7 @@ fn assert_same(what: &str, build: impl Fn() -> Box<dyn Instrument>) {
         assert_eq!(first, None, "{what}: {slice}-frame slices, left");
         assert!(reference.1 == got.1, "{what}: {slice}-frame slices, right");
     }
+    reference.0
 }
 
 #[test]
@@ -100,7 +102,7 @@ fn notes_after_silent_gaps_match_in_both_samplers() {
     use daw_engine::multisample::{
         MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
     };
-    assert_same("sampler", || {
+    let sampler = assert_same("sampler", || {
         let audio = vec![
             StereoFrame {
                 left: 0.5,
@@ -131,13 +133,22 @@ fn notes_after_silent_gaps_match_in_both_samplers() {
             file_loop: None,
         }],
     ));
-    assert_same("multisampler", || {
+    let multisampler = assert_same("multisampler", || {
         Box::new(MultiSamplerInstrument::new(
             48_000,
             set.clone(),
             MultiSamplerShared::new(&Default::default()),
         ))
     });
+    // Both rest before note 48 and play it.
+    for left in [sampler, multisampler] {
+        let sounds = |frames: std::ops::Range<usize>| {
+            left[frames]
+                .iter()
+                .any(|sample| f32::from_bits(*sample) != 0.0)
+        };
+        assert!(!sounds(19_000..20_011) && sounds(20_011..20_500));
+    }
 }
 
 #[test]
