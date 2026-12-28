@@ -73,7 +73,7 @@ The five drum kits (Boom, Punch, Tight, Dust, Steel) are synthesised in code by 
 
 ## MPL-2.0 components
 
-Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
+Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. Eight of these crates are built from modified copies, which cope better with damaged files. The [patch notes](third_party/symphonia/RUSTY-PATCH.md) list every change, and the modified source is at https://github.com/TheGoldiestGoldy/Rusty/tree/main/third_party/symphonia under the same licence. The others are used unmodified from crates.io. The original source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
 
 ## Patched VST3 host
 
