@@ -255,11 +255,19 @@ fn window_frame(
     (output.shapes, due)
 }
 
+fn shows(shapes: &[egui::epaint::ClippedShape], word: &str) -> bool {
+    let text = |shape: &egui::Shape| matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(word));
+    shapes.iter().any(|shape| text(&shape.shape))
+}
+
 /// The owner chose this on 28 December 2026: nothing moves by itself while
 /// Rusty is idle, not even during the first minute after the last click.
 #[test]
 fn a_stopped_window_shows_one_still_picture() {
-    for kind in [BuiltinKind::June, BuiltinKind::Tines] {
+    for (kind, face) in [
+        (BuiltinKind::June, "voices"),
+        (BuiltinKind::Tines, "rusty tines 73"),
+    ] {
         let (ctx, mut studio) = studio_with(kind);
         let mut time = 10.0;
         for step in 0..5 {
@@ -274,12 +282,66 @@ fn a_stopped_window_shows_one_still_picture() {
             time += 0.15;
         }
         let (still, _) = window_frame(&ctx, &mut studio, time, Vec::new());
+        // Everything that used to move by itself is really in the picture.
+        for word in [face, "FLANGER", "no soundfont banks"] {
+            assert!(shows(&still, word), "{kind:?} without {word}");
+        }
+        let scope = studio.top_bar_scope_rect;
+        let readout = studio.hover_help.slot;
+        let gap = Rect::from_min_max(
+            Pos2::new(studio.top_bar_left_end, scope.top()),
+            Pos2::new(
+                readout.map_or(scope, |(_, rect)| rect).left(),
+                scope.bottom(),
+            ),
+        );
+        let display = |shape: &egui::epaint::ClippedShape| {
+            matches!(shape.shape, egui::Shape::Mesh(_)) && gap.contains_rect(shape.clip_rect)
+        };
+        assert!(still.iter().any(display), "no toolbar display");
         // The eyes used to blink, and the toolbar picture to change, every 4 s.
-        for _ in 0..30 {
-            time += 0.15;
+        // A blink lasts 0.12 s, so shorter steps can't miss it.
+        for _ in 0..42 {
+            time += 0.1;
             let (shapes, due) = window_frame(&ctx, &mut studio, time, Vec::new());
             assert!(shapes == still, "{kind:?} moved at {time:.2} s");
             assert!(due >= Duration::from_secs(1), "{kind:?} asked for {due:?}");
+        }
+    }
+}
+
+/// A MIDI keyboard or an armed input keeps the audio engine open after Stop.
+#[test]
+fn an_open_engine_moves_nothing_while_the_song_is_stopped() {
+    let (ctx, mut studio) = studio_with(BuiltinKind::June);
+    let graph = studio.compiled_graph().unwrap();
+    let config = DriverConfig {
+        promote_realtime: false,
+        ..DriverConfig::default()
+    };
+    let driver = studio.open_playback_route(graph, &config);
+    studio.driver = Some(driver.expect("private null ALSA route"));
+    let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+    let mut time = 10.0;
+    for _ in 0..20 {
+        window_frame(&ctx, &mut studio, time, Vec::new());
+        time += 0.15;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "the engine never ran cleanly");
+        let gaps = telemetry.health.xruns.load(Ordering::Relaxed);
+        let blocks = telemetry.callbacks.load(Ordering::Relaxed);
+        let (still, _) = window_frame(&ctx, &mut studio, time, Vec::new());
+        while telemetry.callbacks.load(Ordering::Relaxed) == blocks && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        time += 1.0;
+        let (shapes, _) = window_frame(&ctx, &mut studio, time, Vec::new());
+        // The status bar rightly counts a gap in the sound.
+        if telemetry.health.xruns.load(Ordering::Relaxed) == gaps {
+            assert!(shapes == still);
+            return;
         }
     }
 }

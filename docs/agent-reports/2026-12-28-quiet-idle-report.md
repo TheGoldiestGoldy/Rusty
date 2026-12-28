@@ -18,6 +18,7 @@ The new rule: a small detail moves only while the playhead or a meter moves and 
 | Empty lists | `ember_grid.rs` | The speck of dust above an empty crate drifts only with the music. | Working |
 | Tuner | `studio_spatial_devices.rs` | The strobe rests with the meters. It hears tones of about -80 dB, so a quiet hum kept it running. | Working |
 | Gain-reduction needle | `studio_devices.rs` | It asks for no more frames once it has arrived. A closed gate reports the same reduction for as long as nothing sounds, and kept the window drawing. | Working |
+| Status bar | `studio.rs` | The number of audio callbacks shows only while the song plays. A MIDI keyboard or an armed input keeps the audio engine open after a stop, and the number then counted on by itself. | Working |
 | Text fields | `theme.rs` | The cursor stays lit instead of blinking. | Working |
 | Design rules | `.agents/skills/rusty-design/` | The skill asked for one idle animation on every screen. It now records the owner's decision. | Done |
 
@@ -32,18 +33,21 @@ I took ten screenshots a second for six seconds and counted the different ones. 
 
 | Moment | Before (`ae87c6d8`) | With this change |
 | --- | --- | --- |
-| Stopped, just after a click | 60 of 60 different, 272% of a core | **1 of 60**, 10% |
-| Playing | 59 of 60 different, 289% | 59 of 60, 274% |
-| Stopped again, three seconds later | 60 of 60 different, 267% | **1 of 60**, 11% |
+| Stopped, just after a click | 60 of 60 different, 272% of a core | **1 of 60**, 11% |
+| Playing | 59 of 60 different, 289% | 60 of 60, 299% |
+| Stopped again, three seconds later | 60 of 60 different, 267% | **1 of 60**, 12% |
+| Stopped, with the audio engine still open after one key on JUNE-6 | 60 of 60 different | **1 of 60** |
 
 ## 3. Verification
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Red state | The new tests against the old code | The whole-window test failed ("June moved at 13.1 s"), and so did the ones for the details, the tuner and the needle |
-| Whole window | `a_stopped_window_shows_one_still_picture` draws the complete interface after a click and compares every frame | Passed |
-| Every screen, once | The same comparison as a temporary test over 58 screens: both views with each lower panel, all settings pages, every instrument, effect and MIDI effect | None moved within 8 seconds, and none asked for a frame sooner than the background check once a second |
-| Interface tests | `daw-ui`, the plug-in worker and the test plug-in, in a private home folder without sound devices | 2,323 passed, 0 failed. One plug-in test, `a_group_knob_turned_while_play_waits_survives_stop_and_play`, passed only in its second run, alone |
+| Red state | The new tests against the old code | The whole-window test failed ("June moved at 13.1 s"), and so did the ones for the details, the tuner, the needle and the open engine |
+| Whole window | `a_stopped_window_shows_one_still_picture` draws the complete interface after a click, checks that the toolbar display, both faces, FLANGER and an empty list are in the picture, and compares every frame | Passed |
+| Can that test miss something? | One temporary build with a switch that lets a single detail move again: JUNE-6, Tines 73, FLANGER, the empty list and the toolbar display | The test failed each time, and passed with no switch set |
+| Open engine | `an_open_engine_moves_nothing_while_the_song_is_stopped` opens the audio engine on a silent output | Passed |
+| Every screen, once | The same comparison as a temporary test over 57 screens: both views with each lower panel, all settings pages, the history, every instrument, effect and MIDI effect. Then 34 of them again with the audio engine open | None moved. Without the engine, none asked for a frame sooner than the background check once a second |
+| Interface tests | `daw-ui`, the plug-in worker and the test plug-in, in a private home folder without sound devices | 2,324 passed, 0 failed. In an earlier run one plug-in test, `a_group_knob_turned_while_play_waits_survives_stop_and_play`, needed a second try |
 | Rust format, Clippy | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Scripts | `python3 -m unittest discover -s scripts/tests`, `check-source-layout.py`, `check-license-compliance.py` | 97 passed, both checks passed |
 | Running app | See section 2 | Verified |
@@ -52,11 +56,17 @@ I took ten screenshots a second for six seconds and counted the different ones. 
 
 ## 4. Known issues and limitations
 
-These still draw frames while nothing plays. None of them moves anything by itself:
+Some things still draw frames while the song is stopped. These show nothing new by themselves:
 
-- An open spectrum, tuner or EQ curve listens for sound 30 times a second as long as the audio engine runs, because an instrument can be played while the song is stopped. The parameter list of an external plug-in checks for changes just as often.
+- An open spectrum, tuner or EQ curve listens for sound 30 times a second as long as the audio engine is open, because an instrument can be played while the song is stopped. The parameter list of an external plug-in checks for changes just as often.
 - Checks for devices, MIDI ports and audio health come once every one to five seconds.
-- "run leds" in the arpeggiator's preview runs until "stop" is pressed or the preview is hidden. It moves only after a click on that button.
+
+These move because something is going on:
+
+- Meters, the sampler's playhead and the lights of the drum pads, while something sounds. A held key is checked ten times a second.
+- The spinning marks next to "inspecting plug-in…" and "processing…", as long as that work runs.
+- "run leds" in the arpeggiator's preview, from the click on that button until "stop" or until the preview is hidden.
+- The measured output delay on the audio settings page. Its last digit changes now and then while the audio engine is open.
 
 Seen and not changed: the tuner's strobe multiplies the deviation by the time since the start of the program. After a long session a tiny change of pitch makes it jump.
 
