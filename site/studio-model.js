@@ -130,8 +130,8 @@ export class LoopTake {
     });
   }
 
-  finish() {
-    for (const key of this.held.keys()) this.off(key, this.end);
+  finish(time = this.end) {
+    for (const key of this.held.keys()) this.off(key, Math.min(time, this.end));
     this.state = "ready";
   }
 }

@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { BarClock, LoopTake, makeClip, linkBars, unlinkBar, detachBar, timing, swingTick } from "../site/studio-model.js";
 
 const clip = makeClip(() => ({ notes: [] }));
-clip.bars[0].notes.push({ pitch: 60, start: 0.3, duration: 1.2, velocity: 83 });
-linkBars(clip, 0);
-assert.strictEqual(clip.bars[0], clip.bars[2]);
+const sourceBar = clip.bars[2];
+sourceBar.notes.push({ pitch: 60, start: 0.3, duration: 1.2, velocity: 83 });
+linkBars(clip, 2);
+for (const bar of clip.bars) assert.strictEqual(bar, sourceBar);
 const previous = structuredClone(clip);
 unlinkBar(clip, 3);
 clip.bars[3].notes[0].pitch = 65;

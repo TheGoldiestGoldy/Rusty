@@ -1136,6 +1136,13 @@
         showStep(-1);
       }
     },
+    studioCountIn(start, map) {
+      for (let tick = 0; tick < map.ticks; tick += map.beat) {
+        const first = tick === 0;
+        trigger(first ? VOICES.indexOf("Rim") : VOICES.indexOf("Closed Hat"),
+          start + tick * map.tick, first ? 0.9 : 0.65, true, true);
+      }
+    },
     studioWindow(bar, start, from, to, { tick: length, swing, ticks, accent }) {
       if (!bar) return;
       const skew = length * (2 * swing / 100 - 1);

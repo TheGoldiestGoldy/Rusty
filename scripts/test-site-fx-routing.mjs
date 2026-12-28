@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import "../site/fx-worklet.js";
 
 const rate = 48000;
-const limiter = { gain: 0, ceiling: -0.3, release: 100 };
+const limiter = { gain: 0, ceiling: -10, release: 100 };
 const chorus = { sync: 0, rate: 1.7, depth: 0.8, delay: 16, spread: 0.7,
   feedback: 0.4, voices: 3, ensemble: 1, mix: 1 };
-const impulseTime = (strip) => {
+const impulse = (strip) => {
   for (let frame = 0; frame < 100; frame++) {
-    const io = frame === 0 ? [0.2, 0.2] : [0, 0];
+    const io = frame === 0 ? [0.5, 0.5] : [0, 0];
     strip.process(io);
-    if (io[0] !== 0) return frame;
+    if (io[0] !== 0) return { frame, peak: io[0] };
   }
 };
 const dry = new globalThis.RustyStrip(rate, true);
@@ -19,7 +19,10 @@ wet.set("limiter", limiter, true, 0);
 const bypassed = new globalThis.RustyStrip(rate, true);
 bypassed.set("limiter", limiter, true, 0);
 bypassed.bypass(true, 0);
-assert.deepEqual([impulseTime(dry), impulseTime(wet), impulseTime(bypassed)], [72, 72, 72]);
+const [dryHit, wetHit, bypassedHit] = [dry, wet, bypassed].map(impulse);
+assert.deepEqual([dryHit.frame, wetHit.frame, bypassedHit.frame], [72, 72, 72]);
+assert.equal(bypassedHit.peak, dryHit.peak, "bypass should keep the dry amplitude");
+assert.ok(wetHit.peak < dryHit.peak, "the limiter should reduce the wet impulse");
 
 const strip = new globalThis.RustyStrip(rate, true);
 strip.set("chorus", chorus, true, 0);

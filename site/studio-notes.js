@@ -41,14 +41,16 @@ export class NoteEditor {
           return;
         }
         const { Pitch, Start, Length, Velocity } = this.inputs;
-        const start = clamp(Number(Start.value) * this.map.beat, 0, this.map.ticks - 0.125);
         this.actions.before();
-        Object.assign(this.selected, {
-          pitch: clamp(Math.round(Number(Pitch.value)), 0, 127),
-          start,
-          duration: clamp(Number(Length.value) * this.map.beat, 0.125, this.clipLimit - start),
-          velocity: clamp(Math.round(Number(Velocity.value)), 1, 127),
-        });
+        const note = this.selected;
+        const value = Number(input.value);
+        if (input === Pitch) note.pitch = clamp(Math.round(value), 0, 127);
+        if (input === Start) {
+          note.start = clamp(value * this.map.beat, 0, this.map.ticks - 0.125);
+          note.duration = Math.min(note.duration, this.clipLimit - note.start);
+        }
+        if (input === Length) note.duration = clamp(value * this.map.beat, 0.125, this.clipLimit - note.start);
+        if (input === Velocity) note.velocity = clamp(Math.round(value), 1, 127);
         this.actions.change();
         this.drawRoll();
       });
@@ -267,7 +269,8 @@ export class NoteEditor {
     focusCell?.focus({ preventScroll: true });
     const outside = this.bar.notes.filter(({ pitch, start }) =>
       pitch < first || pitch > first + 12 || start >= this.map.ticks).length;
-    this.roll.setAttribute("aria-description", outside ? `${outside} notes outside this octave or meter` : "");
+    this.roll.setAttribute("aria-description",
+      outside ? `${outside} ${outside === 1 ? "note" : "notes"} outside this octave or meter` : "");
     this.drawFields();
     ui("Snap").disabled = !this.bar.notes.length;
   }

@@ -240,6 +240,29 @@ def nearby_notes(browser, address):
     page.close()
 
 
+def shorter_meter_preserves_timing(browser, address):
+    page, errors = browser_page(browser, address)
+    target = section(page, "bass", "intro")
+    target.click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    page.locator('#studioRoll [data-pitch="60"][data-step="1"]').click()
+    start = page.locator("#studioNoteStart")
+    start.fill("3.5")
+    start.blur()
+    page.locator("#meter").select_option("2/4")
+    expect(start).to_have_value("3.5")
+    velocity = page.locator("#studioNoteVelocity")
+    velocity.fill("81")
+    velocity.blur()
+    expect(start).to_have_value("3.5")
+    expect(page.locator("#studioRoll")).to_have_attribute("aria-description", "1 note outside this octave or meter")
+    page.locator("#meter").select_option("4/4")
+    expect(start).to_have_value("3.5")
+    expect(velocity).to_have_value("81")
+    assert not errors, errors
+    page.close()
+
+
 def cold_key_tap(browser, address):
     page, errors = browser_page(browser, address)
     section(page, "bass", "intro").click()
@@ -310,6 +333,12 @@ def record(browser, address, meter):
     expect(target).to_have_attribute("aria-description", "empty clip")
     expect(page.locator("#studioAudition")).to_be_enabled()
     expect(page.locator("#studioExport")).to_be_enabled()
+    target.click()
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioQuestion")).to_contain_text("discard the current take")
+    page.locator('#studioRoll [data-pitch="72"][data-step="2"]').click()
+    expect(page.locator("#studioConfirm")).to_be_hidden()
+    page.locator("#studioUndo").click()
     page.locator("#studioExport").click()
     expect(target).to_have_attribute("aria-description", "3 notes")
     expect(page.locator("#studioExport")).to_be_disabled()
@@ -436,6 +465,36 @@ def record_with_running_drums(browser, address):
     page.close()
 
 
+def count_in_and_stalled_recording(browser, address):
+    page, errors = browser_page(browser, address)
+    set_timing(page, "2/4", 120)
+    target = section(page, "keys", "groove")
+    target.click()
+    expect(page.locator("#studioRecord")).to_be_enabled()
+    page.evaluate("""async () => {
+        const { BarClock } = await import(new URL('studio-model.js', document.baseURI));
+        const advance = BarClock.prototype.advance;
+        BarClock.prototype.advance = function(now, emit) {
+            if (window.stallTransport) this.until = now - 17 * this.map.bar;
+            return advance.call(this, now, emit);
+        };
+    }""")
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioTake")).to_contain_text("count-in")
+    page.wait_for_function("audioCapture.samples.length === 2", timeout=2500)
+    expect(page.locator("#studioTake")).to_contain_text("recording ·")
+    page.locator("#studioKeys").focus()
+    page.keyboard.press("A")
+    page.wait_for_function("voiceEvents.some(({ type }) => type === 'off')")
+    page.evaluate("window.stallTransport = true")
+    expect(page.locator("#studioPosition")).to_have_text("stopped")
+    expect(page.locator("#studioExport")).to_be_enabled()
+    page.locator("#studioExport").click()
+    expect(target).to_have_attribute("aria-description", "1 note")
+    assert not errors, errors
+    page.close()
+
+
 def mobile(browser, address):
     page, errors = browser_page(browser, address, 390, 844, instruments=False)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -477,6 +536,8 @@ def main():
                 print("PASS native control readout and accessible description")
                 nearby_notes(browser, address)
                 print("PASS every note in a shared pitch and grid cell can be selected and removed")
+                shorter_meter_preserves_timing(browser, address)
+                print("PASS other note edits preserve timing hidden by a shorter meter")
                 cold_key_tap(browser, address)
                 print("PASS a short first key tap plays when its instrument finishes loading")
                 for meter in ("4/4", "6/8"):
@@ -488,6 +549,8 @@ def main():
                 print("PASS both audition cancel controls preserve the playing section")
                 record_with_running_drums(browser, address)
                 print("PASS the playing beat continues through a take into a section with empty drums")
+                count_in_and_stalled_recording(browser, address)
+                print("PASS an audible count-in and preservation of a take after a transport stall")
                 mobile(browser, address)
                 print("PASS mobile four-column arrangement, instrument failure and playable drums")
                 browser.close()

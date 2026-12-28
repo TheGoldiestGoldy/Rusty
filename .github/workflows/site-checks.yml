@@ -1,7 +1,22 @@
 name: Website and manual checks
 on:
   pull_request:
-    paths: ["site/**", "docs/explainer/**", "crates/daw-web-instruments/**", "crates/daw-engine/src/native/**", "crates/daw-engine/src/native_samples.rs", "crates/daw-engine/tests/site_instruments_reference.rs", "crates/daw-core/src/native_params/**", "scripts/build-site-instruments.py", "scripts/test-site-*", "scripts/site-checks/**", "scripts/fixtures/site-*-reference.json", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+    paths:
+      - "site/**"
+      - "docs/explainer/**"
+      - "crates/daw-web-instruments/**"
+      - "crates/daw-engine/assets/**"
+      - "crates/daw-engine/src/native/**"
+      - "crates/daw-engine/src/native_samples.rs"
+      - "crates/daw-engine/tests/site_instruments_reference.rs"
+      - "crates/daw-core/src/native_params/**"
+      - "crates/daw-tines-pcm/**"
+      - "scripts/build-site-instruments.py"
+      - "scripts/test-site-*"
+      - "scripts/site-checks/**"
+      - "scripts/fixtures/site-*-reference.json"
+      - ".github/workflows/site-checks.yml"
+      - ".github/workflows/pages.yml"
 
 concurrency:
   group: site-checks-${{ github.ref }}

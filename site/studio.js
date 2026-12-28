@@ -324,6 +324,7 @@ class Studio {
   }
 
   remember() {
+    if (this.questionAction) this.closeQuestion();
     const history = this.journal();
     history.push(structuredClone(this.editClip));
     if (history.length > 32) history.shift();
@@ -355,6 +356,7 @@ class Studio {
   }
 
   undo() {
+    if (this.questionAction) this.closeQuestion();
     const previous = this.journal().pop();
     if (!previous) return;
     if (this.editingTake) this.take.clip = previous;
@@ -599,7 +601,10 @@ class Studio {
       const inherited = capture ? this.drums.adoptStandalone() : null;
       if (capture && !inherited) this.drums.stop();
       if (inherited) this.setBacking(section, 0, [inherited.bar]);
-      const start = inherited?.time ?? (context.currentTime + 0.055 + (capture ? this.mapAtPlay.bar : 0));
+      const downbeat = context.currentTime + 0.055;
+      const countIn = capture && !inherited;
+      if (countIn && kitReady) this.drums.studioCountIn(downbeat, this.mapAtPlay);
+      const start = inherited?.time ?? (downbeat + (countIn ? this.mapAtPlay.bar : 0));
       this.clock.start(start, this.mapAtPlay, section, loop);
       this.scheduledBars = [];
       this.window = null;
@@ -638,7 +643,15 @@ class Studio {
   tick() {
     const now = this.context.currentTime;
     if (!this.clock.advance(now, (window) => this.schedule(window))) {
-      this.stop();
+      if (this.take && this.take.state !== "ready") {
+        this.take.finish(now);
+        this.takeHistory = [];
+        this.stop(hasNotes(this.take.clip) ? "timing interrupted. the captured notes are ready to export." :
+          "timing interrupted. no notes were captured.");
+        this.redrawEditor();
+      } else {
+        this.stop();
+      }
       return;
     }
     if (this.take && this.take.state !== "ready" && now >= this.take.end) {
@@ -829,7 +842,9 @@ class Studio {
     }
     if (!this.target || !this.readyCatalog || this.selection.track === "drums" || this.starting) return;
     if (this.take && !this.take.exported && hasNotes(this.take.clip)) {
+      const previous = this.take;
       this.confirm("discard the current take and record again?", "record again", () => {
+        if (this.take !== previous) return;
         this.take = null;
         this.record();
       });

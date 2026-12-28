@@ -29,11 +29,11 @@ The arrangement preview represents the events in each clip. The orange transport
 | Check | Procedure | Observed result |
 | --- | --- | --- |
 | Model | `node scripts/test-site-studio.mjs` | Verified shared and detached bars, launch timing, sixteen-bar playback and four-bar capture |
-| FX DSP | `node scripts/test-site-fx.mjs` and `node scripts/test-site-fx-routing.mjs` | Native-reference tests passed. Parallel dry, limiter and track bypass all place an impulse at frame 72 at 48 kHz. A disabled chorus releases its old buffer. |
+| FX DSP | `node scripts/test-site-fx.mjs` and `node scripts/test-site-fx-routing.mjs` | Native-reference tests passed. The dry path, limiter and track bypass all place an impulse at frame 72 at 48 kHz. The limiter reduces the wet impulse, and bypass keeps the dry amplitude. A disabled chorus releases its old buffer. |
 | Studio UI | `python scripts/test-site-studio-browser.py` | Chromium passed drum editing and clock handover, adding the first note to a track during playback, native control readouts, 4/4 and 6/8 recording and export with a test-only voice, and mobile instrument-load failure |
 | Shipped instruments | `python scripts/build-site-instruments.py --check`, `node scripts/test-site-instruments.mjs`, and `python scripts/test-site-instruments.py` | Asset inventory and native-reference playback. The standalone instrument pass covered all 62 presets, 125 audio phrases, parameter changes, live and scheduled voices, failed loads and retries, and shared Tines recordings. |
 | Existing site | `python scripts/test-site-mobile.py` and `python scripts/test-site-effects.py` | Rack viewport, kit, groove, film, effects demo and manual knob interactions passed locally |
-| Native reference and real-time checks | `cargo test -p daw-engine --release --locked --test site_instruments_reference` and `--test rt_no_alloc` | Native reference and allocation checks. Exact delivery revision results are tracked in the review packet. |
+| Native reference and real-time checks | `cargo test -p daw-engine --release --locked --test site_instruments_reference --test rt_no_alloc` | Native reference and allocation checks. Exact delivery revision results are tracked in the review packet. |
 | Physical sound | Headphone listening and device tests | Owner acceptance pending |
 
 ## 4. Known issues and limitations

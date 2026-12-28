@@ -25,7 +25,7 @@ voice.noteOff(60, context.currentTime + 0.6);
 **`catalog`** lists the instruments: `{ id, label, role, firstPreset, credit, presets, controls }`.
 - A preset is `{ id, label, values }`. Its `id` is its position in the factory bank, from zero, as text. Always use it with the instrument's id: JUNE-6 and LDR-3 both have a Glass Bell.
 - `values` holds the preset's own setting for each control. **A control that is missing there does nothing in that preset**, so don't show it.
-- A control is `{ id, label, unit, min, max, step, name, help }`. Values are in the shown unit.
+- A control is `{ id, label, unit, min, max, step, name, help }`. Preset values and `setParam` use the control's `min` to `max` scale. Use `format` to display a value. For example, an LDR-3 cutoff value of `50` displays as `632 Hz`.
 
 **`create(context, destination, instrumentId, presetId, options)`** gives a voice connected to `destination`. It never starts or resumes the context and never connects to the speakers itself. Leave out the preset for the instrument's first sound. `onProgress(loaded, total)` counts bytes. `onError(error)` hears about later failures.
 
@@ -71,6 +71,6 @@ Both tests compare the website with samples the Rust engine rendered: `test-site
 
 ## Credits
 
-**Rusty Tines 73** plays [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0) by Jeffrey Learman, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Licence](tines/LICENSE). Changed for the website: recordings longer than eight seconds are cut there, with a fade over the last 2.5 seconds.
+**Rusty Tines 73** plays [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0) by Jeffrey Learman. The website redistributes the recordings under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Keep this credit with any redistribution of the recordings. The [upstream licence](tines/LICENSE) also explains the terms for music made with the instrument. The website cuts recordings longer than eight seconds and fades the last 2.5 seconds of those cuts.
 
 **PNO-1, EPN-1, SYN-1 and FM-1** are ports of the mda instruments by Paul Kellett, from the JUCE edition by Matthijs Hollemans, MIT. [Licence](LICENSE-mda.txt). **LDR-3** adapts rusted-moog by gpasquero, MIT. [Licence](LICENSE-rusted-moog.txt). **JUNE-6** is Rusty's own. The rest is GPL-3.0-or-later.
