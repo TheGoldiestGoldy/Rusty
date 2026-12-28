@@ -79,6 +79,10 @@ Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), w
 
 Rusty builds the `vst3-host` 0.11.1 MIT-licensed source with a local scoped processor/controller patch. Upstream provenance and the original licence are recorded in [the vendored copy](third_party/vst3-host/RUSTY-PATCH.md).
 
+## Patched PulseAudio client
+
+Rusty builds the `pulseaudio` 0.3.2 MIT-licensed source with a local change to its read buffer. Upstream provenance and the original licence are recorded in [the vendored copy](third_party/pulseaudio/RUSTY-PATCH.md).
+
 ## Public-domain components
 
 Standard MIDI file import and export use `midly` 0.5.3 (https://github.com/negamartin/midly), released under the Unlicense (public domain dedication). It is used unmodified from crates.io with default features off. The Unlicense text is in `THIRD_PARTY_LICENSES.txt` and `licenses/Unlicense.txt`.

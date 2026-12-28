@@ -177,6 +177,10 @@ use studio_rack_plugins::*;
 mod test_cpu;
 
 #[cfg(test)]
+#[path = "studio_pulse_client_tests.rs"]
+mod pulse_client_tests;
+
+#[cfg(test)]
 #[path = "studio_durability_tests.rs"]
 mod durability_tests;
 

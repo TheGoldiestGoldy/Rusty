@@ -14,6 +14,10 @@
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
 
+## 27 December 2026 · Less work while idle
+
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
+
 ## 27 December 2026 · Guided mastering
 
 - Guided mastering checks for pending edits and sample rate changes before applying a chain. A take in progress blocks the change without adding an undo step.
