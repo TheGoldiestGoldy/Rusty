@@ -6,7 +6,7 @@
 
 ## 28 December 2026 · Nothing moves while Rusty is idle
 
-- When nothing plays, the window stands still. The small picture in the toolbar, the blinking eyes on JUNE-6 and Rusty Tines 73, and the sway on FLANGER, PHASER and AUTO PAN used to go on for up to a minute. Now they move only with the music.
+- When the song is stopped and nothing sounds, the window stands still. The small picture in the toolbar, the blinking eyes on JUNE-6 and Rusty Tines 73, and the sway on FLANGER, PHASER and AUTO PAN used to go on for up to a minute. Now the picture moves only during playback, and the others while the song plays or a meter moves.
 - The cursor in a text field no longer blinks.
 
 ## 28 December 2026 · Less processor work during playback

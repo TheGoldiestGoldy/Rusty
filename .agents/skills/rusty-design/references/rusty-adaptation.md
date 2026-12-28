@@ -122,7 +122,7 @@ How a device uses it:
 4. Call `paint` with the device's own `draw_actor` and `readout`.
 5. Pass `signal_moving = true` only while engine telemetry for this device is actually changing, for example a gain-reduction value that moved by more than 0.1 dB since the last frame.
 
-**Small detail.** Drive it from the transport's musical position (one beat or one bar per cycle), or from `ui.input(|i| i.time)` (2–4 s per cycle). Ask `repaint::lively(ui.ctx())` first: it is true only while the playhead or a meter moves and Rusty has the focus. The owner decided on 28 December 2026 that nothing moves by itself while Rusty is idle, so a stopped face shows one still pose and requests no frame. Also skip the detail when reduced motion is on (`ctx.style().animation_time <= 0.0`), when the face is hidden, collapsed or bypassed, or after 60 s without input.
+**Small detail.** Drive it from the transport's musical position (one beat or one bar per cycle), or from `ui.input(|i| i.time)` (2–4 s per cycle). Ask `repaint::lively(ui.ctx())` first: it is true only while the playhead or a meter moves, and Rusty has the focus or a plug-in window is open. The owner decided on 28 December 2026 that nothing moves by itself while Rusty is idle, so a stopped face shows one still pose and requests no frame. Also skip the detail when reduced motion is on (`ctx.style().animation_time <= 0.0`), when the face is hidden, collapsed or bypassed, or after 60 s without input.
 
 **Measuring paint time.** Wrap the stage painter in `std::time::Instant` inside a test that renders a frame with `eg_test_context()` (`ember_grid.rs:746`), or time it in a debug build. Report the number with the machine it was measured on. The budget is 1 ms per face, 2 ms in the worst case.
 

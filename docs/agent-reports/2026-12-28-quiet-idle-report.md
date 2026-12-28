@@ -8,7 +8,7 @@
 
 The owner decided on 28 December 2026 that animations stop completely while Rusty is idle. Until now small details went on for up to a minute after the last input.
 
-The new rule: a small detail moves only while the playhead or a meter moves and Rusty has the focus. It uses the frames that these draw anyway and never asks for one of its own. During playback it still rests after a minute without input, as before.
+The new rule: a small detail moves only while the playhead or a meter moves, and Rusty has the focus or a plug-in window is open. It uses the frames that these draw anyway and never asks for one of its own. During playback the details on device faces and empty lists still rest after a minute without input, as before. The toolbar display follows the bars for as long as the song plays and Rusty itself has the focus, also as before.
 
 | Area | Exact files under `crates/daw-ui/src/` | Change | Status |
 | --- | --- | --- | --- |

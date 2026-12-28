@@ -44,7 +44,7 @@ Do these in order. Steps 1–3 come before any code.
 3. Test the metaphor. Each of the four parameters must have a visible part that moves. If one does not, try the next metaphor in the search order.
 4. Draw with the Ember/Grid tokens and painters on the 8 px grid, with 4 px half steps. Snap 1 px lines to physical pixels.
 5. Wire motion. Input writes state and paint reads state. The touched actor takes its new shape in the same frame; only its brightness flashes.
-6. Add at most one small detail that moves with the music, locked to the tempo. It rests whenever nothing plays, after 60 s without input, and whenever the face is hidden, collapsed or bypassed, or reduced motion is on.
+6. Add at most one small detail that moves with the music, locked to the tempo. It rests whenever nothing plays, and whenever the face is hidden, collapsed or bypassed, or reduced motion is on. On a device face it also rests after 60 s without input.
 7. Write copy in lowercase with one-word labels, a number plus unit for values and plain verbs on anything that changes data.
 8. Score the screen with the rubric. Put the score and a screenshot of the running compiled app in your agent report.
 
@@ -177,7 +177,7 @@ Book Part 5 gives recipes R1–R10 with code, and `references/rusty-adaptation.m
 - **Settings.** One `name …… value` list per page, with values right-aligned in mono and toggles written as `on` / `off`. At most four pages, all in Settings.
 - **Destructive actions.** Prefer undo (`studio_history.rs`) with a 2 s `undo` pop-up. Otherwise, hold for 600 ms while an `EG_REC` ring fills. Add no new confirmation dialogs.
 - **Help.** The page's hover help gives four lines, one per colour. A first run gets at most one overlay of eight steps.
-- **Empty and loading.** An empty module shows a small object or character pose and one line saying what to do. Known progress shows a real bar or count. Unknown progress may loop the module's small detail while the work runs, never a generic spinner.
+- **Empty and loading.** An empty module shows a small object or character pose and one line saying what to do. Known progress shows a real bar or count. Unknown progress shows a small moving mark of its own, drawn with `repaint::poll` only while the work runs. Never use a generic spinner, or the detail that moves with the music.
 
 ## Voice and copy
 
