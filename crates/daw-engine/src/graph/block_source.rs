@@ -47,7 +47,7 @@ impl ClipLane {
     fn render(&mut self, position: u64, out: &mut [StereoFrame]) {
         let mut done = 0;
         while done < out.len() {
-            let at = position + done as u64;
+            let at = position.saturating_add(done as u64);
             let left = out.len() - done;
             let mut run = self.frames_to_seam(at).min(left as u64);
             if run == 0 {
@@ -62,7 +62,7 @@ impl ClipLane {
             let ready = |pages: &std::sync::Arc<Pages>| pages.read(at, out);
             if self.prefetch.as_ref().is_some_and(ready) {
                 self.skip_to(at);
-                self.last_position = at + run - 1;
+                self.last_position = at + (run - 1);
             } else {
                 self.render_outside_seam(at, out);
             }

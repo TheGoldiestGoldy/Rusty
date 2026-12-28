@@ -837,7 +837,19 @@ impl Controller {
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
             QueueError::Full
-        })
+        })?;
+        if let Some(workers) = &self.playback_workers {
+            match command {
+                QueuedCommand::SeekArrangement { project_frame, .. }
+                | QueuedCommand::Engine(ScheduledCommand {
+                    command: EngineCommand::Seek { project_frame },
+                    ..
+                }) => workers.wake(Some(project_frame)),
+                QueuedCommand::Engine(_) => workers.wake(None),
+                QueuedCommand::Arrangement { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Ordered barrier: discard old Arrangement events and reset voices without

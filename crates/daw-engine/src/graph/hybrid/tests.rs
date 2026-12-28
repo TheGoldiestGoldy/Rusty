@@ -4,9 +4,12 @@
 use super::*;
 use crate::effects::EffectRack;
 use crate::engine::{
-    Controller, EngineCommand, RenderEngine, ScheduledCommand, create_playback_engine,
+    Controller, EngineCommand, RenderEngine, ScheduledCommand, create_engine,
+    create_playback_engine,
 };
-use crate::graph::{ClipPlayback, GraphBuilder, LaneClip, NodeSpec};
+use crate::graph::{
+    BeatsLaneClip, ClipPlayback, GraphBuilder, LaneClip, LaneClipPlacement, NodeSpec,
+};
 use crate::monitor::{MonitorCursor, RecordingMonitor};
 use crate::session::{SessionClock, SessionLane};
 use assert_no_alloc::assert_no_alloc;
@@ -69,15 +72,29 @@ fn busy_lane(track: u32, audio: &Arc<[StereoFrame]>) -> Source {
     ])
 }
 
-/// Tracks into a master compressor, which would reveal a block that ran twice,
-/// ran late or did not run. A new `seed` is an edit of every clip. With a live
-/// `input` the compressor is left out, so its first sample stays recognizable.
+/// A device that would reveal a block that ran twice, ran late or did not run.
+fn compressor() -> EffectRack {
+    let mut compressor = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    compressor.threshold_db = -24.0;
+    EffectRack::prepare(&[compressor], RATE)
+}
+
+/// Tracks into a master with a compressor. The first has one of its own, the
+/// second an empty Session lane. A new `seed` is an edit of every clip. With a
+/// live `input` the master has no compressor, so that its first sample stays
+/// recognizable.
 fn song(tracks: u32, seed: u32, input: Option<Source>) -> AudioGraph {
     let audio = noise(seed, 20_000);
     let mut builder = GraphBuilder::new(RATE);
     for id in 1..=tracks {
         let mut node = NodeSpec::audio(id, busy_lane(id, &audio));
         node.state_key = u64::from(seed);
+        if id == 1 {
+            node.effects = compressor();
+        } else if id == 2 {
+            let clock = SessionClock::new(&daw_core::TempoMap::default(), RATE).unwrap();
+            node.session = Some(SessionLane::new(Arc::new(clock), 0, Vec::new(), None));
+        }
         builder
             .add_node(node)
             .route(id, MASTER, 0.8 / tracks as f32);
@@ -88,9 +105,7 @@ fn song(tracks: u32, seed: u32, input: Option<Source>) -> AudioGraph {
             .add_node(NodeSpec::audio(INPUT, input))
             .route(INPUT, MASTER, 1.0);
     } else {
-        let mut compressor = BuiltinEffect::new(BuiltinEffectKind::Compressor);
-        compressor.threshold_db = -24.0;
-        master.effects = EffectRack::prepare(&[compressor], RATE);
+        master.effects = compressor();
     }
     builder.add_node(master);
     builder.build().unwrap()
@@ -103,6 +118,11 @@ fn pages_of(graph: &AudioGraph) -> Vec<Arc<Pages>> {
         _ => None,
     });
     lanes.collect()
+}
+
+fn controls_of(workers: &PlaybackWorkers) -> Vec<Arc<Control>> {
+    let controls = workers.workers.iter();
+    controls.map(|worker| Arc::clone(&worker.control)).collect()
 }
 
 /// (hits, misses) of all lanes so far.
@@ -131,24 +151,27 @@ fn is_ready(pages: &Pages, start: u64) -> bool {
 struct Pair {
     plain: (Controller, RenderEngine),
     ahead: (Controller, RenderEngine),
-    pages: Vec<Arc<Pages>>,
     workers: Vec<Arc<Control>>,
 }
 
 impl Pair {
     fn new(threads: usize, song: impl Fn(usize) -> AudioGraph) -> Self {
         let workers = PlaybackWorkers::start(threads, PAGES).unwrap();
-        let mut graph = song(1);
-        workers.prepare(&mut graph);
         Self {
             plain: create_playback_engine(song(0), None),
-            pages: pages_of(&graph),
-            workers: workers
-                .workers
-                .iter()
-                .map(|worker| Arc::clone(&worker.control))
-                .collect(),
-            ahead: create_playback_engine(graph, Some(workers)),
+            workers: controls_of(&workers),
+            ahead: create_playback_engine(song(1), Some(workers)),
+        }
+    }
+
+    /// The pages of the lanes that play now.
+    fn pages(&self) -> Vec<Arc<Pages>> {
+        pages_of(self.ahead.1.graph())
+    }
+
+    fn replace_live(&mut self, song: impl Fn() -> AudioGraph, revision: u64) {
+        for controller in [&mut self.plain.0, &mut self.ahead.0] {
+            assert!(controller.replace_graph_live(song(), revision).is_ok());
         }
     }
 
@@ -175,23 +198,29 @@ impl Pair {
         }
     }
 
-    /// Wait until the workers have read all they would from `frame` on, so
+    /// Have the workers read from `frame` on, and wait until they are done, so
     /// that nothing but these pages is ready.
     fn warm(&self, frame: u64) {
-        let start = frame - frame % PAGE as u64;
-        for pages in &self.pages {
-            pages.wanted.store(start, Ordering::Relaxed);
+        for worker in &self.workers {
+            worker.inbox().seek = Some(frame);
         }
+        self.wait_for_pages(frame);
+    }
+
+    fn wait_for_pages(&self, frame: u64) {
+        let start = frame - frame % PAGE as u64;
         let ahead = || (0..PAGES).map(|page| start + (page * PAGE) as u64);
+        let lanes = self.pages();
+        assert!(!lanes.is_empty());
         eventually("a page never came", || {
-            self.pages
+            lanes
                 .iter()
                 .all(|pages| ahead().all(|start| is_ready(pages, start)))
         });
     }
 
     fn counts(&self) -> (u64, u64) {
-        reads(&self.pages)
+        reads(&self.pages())
     }
 
     /// One callback on each engine. They must agree on every bit.
@@ -226,7 +255,7 @@ impl Pair {
 #[test]
 fn ready_late_and_missing_pages_all_sound_the_same() {
     let mut pair = Pair::new(2, |_| song(5, 7, None));
-    let lanes = pair.pages.len() as u64;
+    let lanes = pair.pages().len() as u64;
     assert_eq!(lanes, 5);
 
     // Ready pages are used, from the first block on.
@@ -266,7 +295,7 @@ fn ready_late_and_missing_pages_all_sound_the_same() {
     }
     pair.play_unevenly(9_300);
 
-    // Laps of a loop with a seam, from pages and without any.
+    // Laps of a loop with a seam, first with workers, then with what they left.
     pair.send(EngineCommand::SetLoopCrossfade { frames: 51 });
     pair.send(EngineCommand::SetArrangementLoop {
         start: 1_203,
@@ -295,7 +324,7 @@ fn ready_late_and_missing_pages_all_sound_the_same() {
     pair.hold(false);
     pair.warm(24_576);
     pair.hold(true);
-    let stuck = Arc::clone(&pair.pages[0]);
+    let stuck = pair.pages().remove(0);
     let page = stuck.slots[stuck.slot(24_576)].lock().unwrap();
     let (hits, misses) = pair.counts();
     pair.seek(24_576, 3);
@@ -362,23 +391,50 @@ fn a_live_edit_never_plays_pages_of_the_old_clips() {
     pair.seek(8_192, 1);
     pair.send(EngineCommand::Play);
     pair.play(128);
-    let (hits, misses) = pair.counts();
-    assert_eq!((hits, misses), (3, 0));
+    assert_eq!(pair.counts(), (3, 0));
 
     // Nothing about these tracks changed: they keep their pages.
-    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
-        assert!(controller.replace_graph_live(song(3, 7, None), 2).is_ok());
-    }
+    pair.replace_live(|| song(3, 7, None), 2);
     pair.play(128);
-    assert_eq!(pair.counts(), (hits + 3, misses));
+    assert_eq!(pair.counts(), (6, 0));
 
     // Other audio in the same places. The old pages for them are still there.
-    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
-        assert!(controller.replace_graph_live(song(3, 8, None), 3).is_ok());
-    }
+    pair.replace_live(|| song(3, 8, None), 3);
     pair.play_unevenly(1_000);
+    assert_eq!(pair.counts().0, 0, "no worker has read the new clips");
     pair.hold(false);
+    pair.warm(pair.plain.1.project_frame());
+    let (_, misses) = pair.counts();
+    pair.play(128);
+    assert_eq!(pair.counts().1, misses, "a worker reads them now");
     pair.play_unevenly(6_000);
+}
+
+/// No callback has asked for these pages. Only the command can have told.
+#[test]
+fn a_seek_has_its_pages_ready_before_it_plays() {
+    fn play_from(pair: &mut Pair, frame: u64) {
+        pair.wait_for_pages(frame);
+        pair.send(EngineCommand::Play);
+        let (_, misses) = pair.counts();
+        pair.play(4 * PAGE);
+        assert_eq!(pair.counts().1, misses, "from {frame}");
+        pair.send(EngineCommand::Stop);
+        pair.play(64);
+    }
+    let mut pair = Pair::new(2, |_| song(3, 7, None));
+    pair.seek(8_192, 1);
+    play_from(&mut pair, 8_192);
+    pair.send(EngineCommand::Seek {
+        project_frame: 4_096,
+    });
+    play_from(&mut pair, 4_096);
+    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
+        assert!(controller.replace_graph(song(3, 8, None)).is_ok());
+    }
+    pair.seek(6_144, 2);
+    pair.play(16);
+    play_from(&mut pair, 6_144);
 }
 
 /// The app's cursor keeps a cushion between the clocks of two devices, the
@@ -457,40 +513,86 @@ fn a_page_holds_what_the_lane_plays_there() {
         assert!(pages.read(position, &mut got[..len]));
         assert_eq!(got, expected, "{len} frames from {position}");
     }
+    // The last page ends where positions do.
+    let mut end = [StereoFrame::ZERO; MAX_BLOCK];
+    graph.nodes[0].source.render(u64::MAX - 9, RATE, &mut end);
+    assert_eq!(end, [StereoFrame::ZERO; MAX_BLOCK]);
 }
 
+/// What a track does with its clips' audio is up to the callback either way.
 #[test]
-fn only_plain_playback_tracks_get_a_worker() {
-    let audio = noise(1, 2_000);
-    let lane = || Source::clip_lane(vec![clip(&audio, 0, 2_000)]);
+fn every_lane_held_in_memory_gets_pages() {
+    let workers = PlaybackWorkers::start(1, PAGES).unwrap();
+    let mut graph = song(3, 7, None);
+    workers.prepare(&mut graph);
+    assert_eq!(
+        pages_of(&graph).len(),
+        3,
+        "with inserts, Session or neither"
+    );
+
+    // One stretched clip has a reader of its own, which no copy may move.
+    let audio = noise(1, 4_000);
+    let placement = LaneClipPlacement {
+        start_frame: 2_000,
+        end_frame: 4_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames: 0,
+        crossfade_curve: CrossfadeCurve::EqualPower,
+        play: ClipPlayback::NORMAL,
+    };
+    let beats = BeatsLaneClip::new(placement, Arc::clone(&audio), RATE, 1.0, None).unwrap();
+    let mixed = Source::prepared_clip_lane(vec![
+        LaneClipSource::Resident(clip(&audio, 0, 2_000)),
+        LaneClipSource::Beats(Box::new(beats)),
+    ]);
     let mut builder = GraphBuilder::new(RATE);
-    // Sends leave after the pages, so a track with one still qualifies.
-    builder
-        .add_node(NodeSpec::audio(1, lane()))
-        .add_node(NodeSpec::returns(10))
-        .route(1, 10, 0.0)
-        .route(1, MASTER, 1.0)
-        .route(10, MASTER, 1.0);
-    let mut processed = NodeSpec::audio(2, lane());
-    processed.effects = EffectRack::prepare(&[BuiltinEffect::new(BuiltinEffectKind::Eq3)], RATE);
-    builder.add_node(processed).route(2, MASTER, 1.0);
-    let clock = SessionClock::new(&daw_core::TempoMap::default(), RATE).unwrap();
-    let mut session = NodeSpec::audio(3, lane());
-    session.session = Some(SessionLane::new(Arc::new(clock), 0, Vec::new(), None));
-    builder.add_node(session).route(3, MASTER, 1.0);
-    builder
-        .add_node(NodeSpec::audio(4, Source::clip_lane(Vec::new())))
-        .route(4, MASTER, 1.0)
-        .add_node(NodeSpec::master(MASTER));
+    for (id, lane) in [(1, mixed), (2, Source::clip_lane(Vec::new()))] {
+        builder
+            .add_node(NodeSpec::audio(id, lane))
+            .route(id, MASTER, 1.0);
+    }
+    builder.add_node(NodeSpec::master(MASTER));
     let mut graph = builder.build().unwrap();
-    PlaybackWorkers::start(1, PAGES)
-        .unwrap()
-        .prepare(&mut graph);
-    let ahead = graph
-        .nodes
-        .iter()
-        .filter(|node| matches!(&node.source, Source::ClipLane(lane) if lane.prefetch.is_some()));
-    assert_eq!(ahead.map(|node| node.id).collect::<Vec<_>>(), [1]);
+    workers.prepare(&mut graph);
+    assert_eq!(pages_of(&graph).len(), 0);
+}
+
+/// An engine without room for a graph gives it back, for a new engine to play.
+#[test]
+fn another_engines_workers_take_a_returned_graph() {
+    let mut graph = song(1, 7, None);
+    let first = PlaybackWorkers::start(1, PAGES).unwrap();
+    first.prepare(&mut graph);
+    drop(first);
+    let second = PlaybackWorkers::start(1, PAGES).unwrap();
+    second.prepare(&mut graph);
+    second.wake(Some(0));
+    let pages = pages_of(&graph).remove(0);
+    eventually("nobody reads for it", || is_ready(&pages, 0));
+}
+
+/// The suite runs with and without the variable, to cover both answers.
+#[test]
+fn only_the_variable_turns_it_on() {
+    let on = std::env::var_os("RUSTY_EXPERIMENT_HYBRID").is_some();
+    let (controller, engine) = create_engine(song(1, 7, None));
+    assert_eq!(controller.reads_ahead(), on);
+    assert_eq!(pages_of(engine.graph()).is_empty(), !on);
+}
+
+/// Only checked where this process may ask for real-time priority.
+#[test]
+fn a_real_time_thread_starts_no_workers() {
+    let real_time = thread::spawn(|| {
+        let thread = realtime::current_kernel_tid();
+        !realtime::request_realtime_without_inheritance(thread, 1).is_realtime()
+            || PlaybackWorkers::start(1, PAGES).is_none()
+    });
+    assert!(real_time.join().unwrap());
 }
 
 #[test]

@@ -14,7 +14,7 @@
 //! so a missing page changes where a block is computed, never how it sounds.
 //! An edited lane is a new lane with new pages.
 
-use super::{AudioGraph, ClipLane, LaneClipSource, MAX_BLOCK, NodeKind, Source, StereoFrame};
+use super::{AudioGraph, ClipLane, LaneClipSource, MAX_BLOCK, Source, StereoFrame};
 use crate::{parallel::MAX_WORKERS, realtime};
 use std::{
     sync::{
@@ -32,9 +32,14 @@ const PAGES: usize = 8;
 /// No position yet. Pages start at multiples of `PAGE`, so none starts here.
 const NOWHERE: u64 = u64::MAX;
 /// Sleep between two looks at the playback position. It doubles up to
-/// `POLL << MAX_BACKOFF` (64 ms) while there is nothing to read.
+/// `POLL << MAX_BACKOFF` while there is nothing to read. That is 32 ms, less
+/// than ready pages last at 48 kHz, for playback that starts unannounced.
 const POLL: Duration = Duration::from_millis(2);
-const MAX_BACKOFF: u32 = 5;
+const MAX_BACKOFF: u32 = 4;
+
+/// Hits and misses of the whole process, for the benchmarks.
+#[cfg(test)]
+static ALL_READS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 #[derive(Debug)]
 struct Page {
@@ -45,7 +50,7 @@ struct Page {
 /// One lane's pages, shared by the audio thread and one worker.
 #[derive(Debug)]
 pub(super) struct Pages {
-    /// Start of the page that playback last asked for.
+    /// Start of the page that playback last asked for, or is sent to.
     wanted: AtomicU64,
     slots: Box<[Mutex<Page>]>,
     #[cfg(test)]
@@ -77,6 +82,12 @@ impl Pages {
         (start / PAGE as u64 % self.slots.len() as u64) as usize
     }
 
+    /// Playback is on its way to `position`.
+    fn expect(&self, position: u64) {
+        let start = position - position % PAGE as u64;
+        self.wanted.store(start, Ordering::Relaxed);
+    }
+
     /// Frames from `position` to the end of its page.
     pub(super) fn run_from(position: u64) -> u64 {
         PAGE as u64 - position % PAGE as u64
@@ -96,7 +107,12 @@ impl Pages {
             ready
         });
         #[cfg(test)]
-        if ready { &self.hits } else { &self.misses }.fetch_add(1, Ordering::Relaxed);
+        for count in [
+            if ready { &self.hits } else { &self.misses },
+            &ALL_READS[usize::from(!ready)],
+        ] {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         ready
     }
 }
@@ -142,9 +158,12 @@ impl Task {
     }
 }
 
-/// A lane that plays the same, if all of its clips are in memory. Streamed and
-/// stretched clips have a reader of their own that only playback may move.
+/// A lane that plays the same, if it has clips and all of them are in memory.
+/// Streamed and stretched ones have a reader that only playback may move.
 fn copy_of(lane: &ClipLane) -> Option<ClipLane> {
+    if lane.is_empty() {
+        return None;
+    }
     let clips: Option<Box<[_]>> = lane
         .clips
         .iter()
@@ -166,10 +185,20 @@ fn copy_of(lane: &ClipLane) -> Option<ClipLane> {
     })
 }
 
+/// What the control thread has for a worker.
+#[derive(Default)]
+struct Inbox {
+    lanes: Vec<Task>,
+    /// Where it just sent playback.
+    seek: Option<u64>,
+    /// Playback may start or move any moment: sleep little.
+    news: bool,
+}
+
 #[derive(Default)]
 struct Control {
     /// Never touched by the audio thread.
-    incoming: Mutex<Vec<Task>>,
+    inbox: Mutex<Inbox>,
     quit: AtomicBool,
     #[cfg(test)]
     hold: AtomicBool,
@@ -178,14 +207,24 @@ struct Control {
 }
 
 impl Control {
-    fn incoming(&self) -> MutexGuard<'_, Vec<Task>> {
-        self.incoming.lock().unwrap_or_else(PoisonError::into_inner)
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 struct Worker {
     control: Arc<Control>,
     thread: Thread,
+}
+
+impl Worker {
+    fn tell(&self, news: impl FnOnce(&mut Inbox)) {
+        let mut inbox = self.control.inbox();
+        news(&mut inbox);
+        inbox.news = true;
+        drop(inbox);
+        self.thread.unpark();
+    }
 }
 
 impl Drop for Worker {
@@ -203,13 +242,19 @@ pub(crate) struct PlaybackWorkers {
 }
 
 impl PlaybackWorkers {
-    /// As many threads as `RUSTY_EXPERIMENT_HYBRID` asks for; normally none.
+    /// As many threads as `RUSTY_EXPERIMENT_HYBRID` asks for, `MAX_WORKERS` at
+    /// most. None without it, or if it is not a number.
     pub(crate) fn from_environment() -> Option<Self> {
         let count = std::env::var("RUSTY_EXPERIMENT_HYBRID").ok()?;
         Self::start(count.parse().ok()?, PAGES)
     }
 
     fn start(count: usize, pages: usize) -> Option<Self> {
+        // A thread inherits its priority. With a real-time one, a worker could
+        // hold up the callback it is meant to help.
+        if realtime::query_thread_scheduler(realtime::current_kernel_tid()).is_realtime() {
+            return None;
+        }
         let workers: Box<[_]> = (0..count.min(MAX_WORKERS))
             .filter_map(|index| {
                 let control = Arc::new(Control::default());
@@ -225,26 +270,18 @@ impl PlaybackWorkers {
         (!workers.is_empty()).then_some(Self { workers, pages })
     }
 
-    /// Hand the plain playback tracks of `graph` to the workers: Arrangement
-    /// audio with no inserts and no Session clips. Control thread only, before
-    /// the audio thread gets the graph.
+    /// Hand every lane of `graph` that is all in memory to the workers.
+    /// Control thread only, before the audio thread gets the graph.
     pub(crate) fn prepare(&self, graph: &mut AudioGraph) {
         let mut tasks: Vec<Vec<Task>> = self.workers.iter().map(|_| Vec::new()).collect();
         let mut lanes = 0;
         for node in &mut graph.nodes {
-            if node.kind != NodeKind::AudioTrack
-                || node.session.is_some()
-                || node.effects.needs_performance_preroll()
-            {
-                continue;
-            }
             let Source::ClipLane(lane) = &mut node.source else {
                 continue;
             };
-            if lane.is_empty() || lane.prefetch.is_some() {
-                continue;
-            }
             let Some(copy) = copy_of(lane) else { continue };
+            // An engine may have given this graph back. Nobody fills the pages
+            // it got there any more.
             let pages = Arc::new(Pages::new(self.pages));
             lane.prefetch = Some(Arc::clone(&pages));
             tasks[lanes % self.workers.len()].push(Task {
@@ -255,27 +292,34 @@ impl PlaybackWorkers {
             lanes += 1;
         }
         for (worker, tasks) in self.workers.iter().zip(tasks) {
-            let mut incoming = worker.control.incoming();
-            // Were the thread gone, replaced lanes would pile up here.
-            incoming.retain(Task::in_use);
-            incoming.extend(tasks);
-            drop(incoming);
-            worker.thread.unpark();
+            worker.tell(|inbox| {
+                // Were the thread gone, replaced lanes would pile up here.
+                inbox.lanes.retain(Task::in_use);
+                inbox.lanes.extend(tasks);
+            });
+        }
+    }
+
+    /// A command is on its way that may start playback, or move it to `seek`.
+    /// The workers look right away, so that the pages can be there first.
+    pub(crate) fn wake(&self, seek: Option<u64>) {
+        for worker in &self.workers {
+            worker.tell(|inbox| inbox.seek = seek.or(inbox.seek));
         }
     }
 }
 
 fn work(control: &Control, pages: usize) {
-    // A thread inherits its priority. With real-time priority this one could
-    // hold up the callback it is meant to help, so it leaves the work to it.
-    if realtime::query_thread_scheduler(realtime::current_kernel_tid()).is_realtime() {
-        return;
-    }
     let mut tasks: Vec<Task> = Vec::new();
     let mut idle = 0;
     while !control.quit.load(Ordering::Acquire) {
-        tasks.append(&mut control.incoming());
+        let Inbox { lanes, seek, news } = std::mem::take(&mut *control.inbox());
+        tasks.extend(lanes);
         tasks.retain(Task::in_use);
+        if let Some(position) = seek {
+            // Should playback be there already, its next read corrects this.
+            tasks.iter().for_each(|task| task.pages.expect(position));
+        }
         #[cfg(test)]
         if control.hold.load(Ordering::Acquire) {
             control.held.store(true, Ordering::Release);
@@ -289,7 +333,7 @@ fn work(control: &Control, pages: usize) {
                 advanced |= task.read_ahead(ahead);
             }
         }
-        idle = if advanced {
+        idle = if advanced || news {
             0
         } else {
             (idle + 1).min(MAX_BACKOFF)
