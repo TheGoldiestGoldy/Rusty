@@ -10,7 +10,7 @@
 | `piano.i16`, `epiano.i16` | The recordings of PNO-1 (1.2 MB) and EPN-1 (0.8 MB) |
 | `tines/*.flac` | 65 lossless recordings for Rusty Tines 73, 19 MB together |
 
-Nothing loads until a page calls `create` or `preload`. JUNE-6, LDR-3, SYN-1 and FM-1 only need the engine. PNO-1 and EPN-1 add their one file. Tines adds 4.4 MB before its first note, then single recordings as notes need them. One audio context keeps one engine and one copy of each recording, however many instruments play.
+Nothing loads until a page calls `create` or `preload`. JUNE-6, LDR-3, SYN-1 and FM-1 only need the engine. PNO-1 and EPN-1 add their one file. Tines adds 4.4 MB before its first note, then single recordings as notes need them. One audio context keeps one engine and one copy of each recording, however many instruments play. That engine holds about 25 MB of memory once Tines can play its first note, and 90 MB with every Tines recording loaded.
 
 ## Use it
 
@@ -44,7 +44,7 @@ A voice has:
 | `cancelScheduled(time)` | Drop everything already sent for `time` or later, knob turns too. Held keys stay down |
 | `setParam(controlId, value, time)` | Turn a knob |
 | `setPreset(presetId, time)` | Change the sound and set all its knobs. Held notes carry on with it, as in the app |
-| `prepare(notes)` | Load the exact recordings these notes need. Only Tines has any |
+| `prepare(notes)` | Load the exact recordings these notes need, which only Tines has. For every instrument it also waits until the audio thread has all earlier calls |
 | `dispose()` | Fade out, then free the voice. Later calls do nothing |
 
 **Time** is in seconds on the context's clock. A time that is missing or past means now. Events land on their exact sample. At the same moment, all-notes-off comes first, then presets and knobs, then note-offs, then note-ons, whatever order they were sent in. A cancel only reaches messages sent before it, so you can call `allNotesOff(t)` and then send new notes for `t`.
@@ -55,7 +55,7 @@ A voice has:
 
 **Errors** have a `code`: `unsupported`, `network`, `decode`, `worklet` or `engine`. A failed load is forgotten, so calling `create` again retries it. An unknown name is a `RangeError`. If the choice can change while `create` waits, compare a counter when it returns and `dispose` a voice nobody wants any more.
 
-Make voices after a click or key press has started the context. Some browsers don't answer from a stopped one.
+Make voices after a click or key press has started the context. Some browsers don't answer from a stopped one. Before `startRendering()` on an offline context, `await voice.prepare()`, or the first notes can come late.
 
 ## Build it
 

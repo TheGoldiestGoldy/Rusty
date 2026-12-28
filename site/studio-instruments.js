@@ -301,8 +301,9 @@
       if (!this.disposed) this.preset = id;
     }
 
-    async prepare(notes) {
-      if (this.instrument !== "tines" || this.disposed) return;
+    /** Also resolves only when the audio thread has everything sent so far. */
+    async prepare(notes = []) {
+      if (this.disposed) return;
       this.wanted = [];
       const pairs = Array.from(notes, ({ note, velocity }) => [finite(note, "note"), clamp(Math.round(finite(velocity, "velocity")), 1, 127)]);
       // The list of missing recordings arrives just before the answer.

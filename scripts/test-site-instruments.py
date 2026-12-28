@@ -37,6 +37,7 @@ COMPARE = """async ([reference, instrument]) => {
             const { min, max } = api.catalog.find((entry) => entry.id === id).controls.find((entry) => entry.id === turn[1]);
             voice.setParam(turn[1], min + Number(turn[2]) * (max - min), reference.turn / rate);
         }
+        await voice.prepare();  // an offline context doesn't wait for messages
         const audio = await context.startRendering();
         const sides = [audio.getChannelData(0), audio.getChannelData(1)];
         results.push([name, want.reduce((most, x, i) => Math.max(most, Math.abs(x - sides[i % 2][(i >> 1) * reference.step])), 0), Math.max(...sides[0].map(Math.abs))]);
@@ -92,6 +93,12 @@ FAIL = """async () => {
 }"""
 
 
+FAIL_WORKLET_ONCE = """() => {
+    const add = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = function () { AudioWorklet.prototype.addModule = add; return Promise.reject(new DOMException("no", "AbortError")); };
+}"""
+
+
 def open_page(browser):
     page = browser.new_page()
     errors = []
@@ -140,7 +147,7 @@ def live(browser):
 def failures(browser):
     for pattern, code, instrument in [
         ("**/instruments.wasm*", "network", "june"),
-        ("**/studio-instruments-worklet.js*", "worklet", "june"),
+        (None, "worklet", "june"),
         ("**/piano.i16*", "network", "piano"),
         ("**/tines/a_059-b3_2.flac*", "decode", "tines"),
     ]:
@@ -157,7 +164,10 @@ def failures(browser):
             else:
                 route.abort()
 
-        page.route(pattern, answer)
+        if pattern:
+            page.route(pattern, answer)
+        else:  # Playwright doesn't see a worklet's own request.
+            page.evaluate(FAIL_WORKLET_ONCE)
         got = page.evaluate(FAIL)
         assert got == [code, "ok"], f"{pattern}: {got}"
         assert not errors, errors

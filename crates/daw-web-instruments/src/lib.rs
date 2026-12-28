@@ -8,6 +8,11 @@
 //! is ignored, and the functions that can fail say so with -1 or 0.
 //!
 //! Build it with `python3 scripts/build-site-instruments.py`.
+// `native` brings the engine's unit tests, which need the rest of the engine
+// and run there. `clippy --all-targets` still builds a test version of this
+// crate, so that version is empty.
+#![cfg(not(test))]
+
 mod graph;
 pub mod instruments;
 #[path = "../../daw-engine/src/native/mod.rs"]
