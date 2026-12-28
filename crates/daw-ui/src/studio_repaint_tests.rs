@@ -333,7 +333,8 @@ fn an_open_engine_moves_nothing_while_the_song_is_stopped() {
         let gaps = telemetry.health.xruns.load(Ordering::Relaxed);
         let blocks = telemetry.callbacks.load(Ordering::Relaxed);
         let (still, _) = window_frame(&ctx, &mut studio, time, Vec::new());
-        while telemetry.callbacks.load(Ordering::Relaxed) == blocks && Instant::now() < deadline {
+        while telemetry.callbacks.load(Ordering::Relaxed) == blocks {
+            assert!(Instant::now() < deadline, "the engine stands still");
             std::thread::sleep(Duration::from_millis(1));
         }
         time += 1.0;

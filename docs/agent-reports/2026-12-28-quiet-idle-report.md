@@ -19,6 +19,7 @@ The new rule: a small detail moves only while the playhead or a meter moves and 
 | Tuner | `studio_spatial_devices.rs` | The strobe rests with the meters. It hears tones of about -80 dB, so a quiet hum kept it running. | Working |
 | Gain-reduction needle | `studio_devices.rs` | It asks for no more frames once it has arrived. A closed gate reports the same reduction for as long as nothing sounds, and kept the window drawing. | Working |
 | Status bar | `studio.rs` | The number of audio callbacks shows only while the song plays. A MIDI keyboard or an armed input keeps the audio engine open after a stop, and the number then counted on by itself. | Working |
+| Stopped plug-in | `studio_plugin_render.rs` | After a plug-in's worker has stopped, its card no longer counts the audio blocks without it. That was every block, so the number ran on by itself. A running plug-in still shows how many it missed. | Compiled, not seen in the running app |
 | Text fields | `theme.rs` | The cursor stays lit instead of blinking. | Working |
 | Design rules | `.agents/skills/rusty-design/` | The skill asked for one idle animation on every screen. It now records the owner's decision. | Done |
 
@@ -67,6 +68,7 @@ These move because something is going on:
 - The spinning marks next to "inspecting plug-in…" and "processing…", as long as that work runs.
 - "run leds" in the arpeggiator's preview, from the click on that button until "stop" or until the preview is hidden.
 - The measured output delay on the audio settings page. Its last digit changes now and then while the audio engine is open.
+- The tempo of an incoming MIDI clock in the MIDI settings, as long as another device sends one.
 
 Seen and not changed: the tuner's strobe multiplies the deviation by the time since the start of the program. After a long session a tiny change of pitch makes it jump.
 
