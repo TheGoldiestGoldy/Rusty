@@ -729,9 +729,11 @@ class Studio {
   }
 
   stop(message = "", exclusive = false) {
-    const active = this.clock.running || this.starting || this.audible || this.down.size || this.recordPreparing;
+    const active = this.timer !== undefined || this.clock.running || this.starting ||
+      this.audible || this.down.size || this.recordPreparing;
     ++this.token;
     clearInterval(this.timer);
+    this.timer = undefined;
     cancelAnimationFrame(this.frame);
     this.starting = false;
     this.recordPreparing = false;

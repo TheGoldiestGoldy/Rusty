@@ -478,6 +478,13 @@ def count_in_and_stalled_recording(browser, address):
             if (window.stallTransport) this.until = now - 17 * this.map.bar;
             return advance.call(this, now, emit);
         };
+        const drums = window.rustyDrums;
+        const studioPlaying = drums.studioPlaying;
+        window.rackActivity = [];
+        drums.studioPlaying = (on) => {
+            rackActivity.push(on);
+            studioPlaying(on);
+        };
     }""")
     page.locator("#studioRecord").click()
     expect(page.locator("#studioTake")).to_contain_text("count-in")
@@ -491,6 +498,14 @@ def count_in_and_stalled_recording(browser, address):
     expect(page.locator("#studioExport")).to_be_enabled()
     page.locator("#studioExport").click()
     expect(target).to_have_attribute("aria-description", "1 note")
+
+    page.evaluate("window.stallTransport = false")
+    section(page, "bass", "intro").click()
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioTake")).to_contain_text("count-in")
+    page.evaluate("window.stallTransport = true")
+    expect(page.locator("#studioPosition")).to_have_text("stopped")
+    assert page.evaluate("rackActivity") == [True, False, True, False]
     assert not errors, errors
     page.close()
 
