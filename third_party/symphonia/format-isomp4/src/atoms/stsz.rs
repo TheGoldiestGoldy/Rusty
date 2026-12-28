@@ -8,7 +8,7 @@
 use symphonia_core::errors::Result;
 use symphonia_core::io::ReadBytes;
 
-use crate::atoms::{Atom, AtomHeader};
+use crate::atoms::{Atom, AtomHeader, MAX_TABLE_INITIAL_CAPACITY};
 
 #[derive(Debug)]
 pub enum SampleSize {
@@ -40,8 +40,9 @@ impl Atom for StszAtom {
         let sample_count = reader.read_be_u32()?;
 
         let sample_sizes = if sample_size == 0 {
-            // TODO: Apply a limit.
-            let mut entries = Vec::with_capacity(sample_count as usize);
+            // RUSTY: limited, the count may be a lie.
+            let mut entries =
+                Vec::with_capacity(MAX_TABLE_INITIAL_CAPACITY.min(sample_count as usize));
 
             for _ in 0..sample_count {
                 entries.push(reader.read_be_u32()?);

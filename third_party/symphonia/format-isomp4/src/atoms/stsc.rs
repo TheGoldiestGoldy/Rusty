@@ -8,7 +8,7 @@
 use symphonia_core::errors::{decode_error, Result};
 use symphonia_core::io::ReadBytes;
 
-use crate::atoms::{Atom, AtomHeader};
+use crate::atoms::{Atom, AtomHeader, MAX_TABLE_INITIAL_CAPACITY};
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -67,8 +67,8 @@ impl Atom for StscAtom {
 
         let entry_count = reader.read_be_u32()?;
 
-        // TODO: Apply a limit.
-        let mut entries = Vec::with_capacity(entry_count as usize);
+        // RUSTY: limited, the count may be a lie.
+        let mut entries = Vec::with_capacity(MAX_TABLE_INITIAL_CAPACITY.min(entry_count as usize));
 
         for _ in 0..entry_count {
             entries.push(StscEntry {

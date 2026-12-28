@@ -431,7 +431,8 @@ impl PacketTable {
         let priming_frames = reader.read_be_i32()?;
         let remainder_frames = reader.read_be_i32()?;
 
-        let mut packets = Vec::with_capacity(total_packets as usize);
+        // RUSTY: limited, the count may be a lie.
+        let mut packets = Vec::with_capacity((total_packets as usize).min(32 * 1024));
         let mut current_frame = 0;
         let mut packet_offset = 0;
 

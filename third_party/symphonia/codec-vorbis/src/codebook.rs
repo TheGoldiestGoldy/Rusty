@@ -233,6 +233,14 @@ impl VorbisCodebook {
         let codebook_dimensions = bs.read_bits_leq32(16)? as u16;
         let codebook_entries = bs.read_bits_leq32(24)?;
 
+        // RUSTY: refuse sizes that only damage explains. They would ask for terabytes.
+        if codebook_dimensions > 32 {
+            return decode_error("vorbis: codebook dimension is too large");
+        }
+        if codebook_entries > 128 * 1024 {
+            return decode_error("vorbis: codebook entries too large");
+        }
+
         // Ordered flag.
         let is_length_ordered = bs.read_bool()?;
 

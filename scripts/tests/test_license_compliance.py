@@ -225,6 +225,20 @@ class ComplianceFixtureTests(unittest.TestCase):
         checker.check_spdx(self.root, problems, [vendored])
         self.assertEqual(problems, [])
 
+    def test_vendored_symphonia_needs_its_licence_and_headers(self) -> None:
+        header = "// This Source Code Form is subject to the terms of the Mozilla Public\n"
+        kept = self.touch("third_party/symphonia/core/src/lib.rs", header)
+        problems: list[str] = []
+        checker.check_spdx(self.root, problems, [kept])
+        self.assertIn("missing upstream MPL-2.0 licence", "\n".join(problems))
+        self.touch("third_party/symphonia/LICENSE", "MPL fixture\n")
+        problems.clear()
+        checker.check_spdx(self.root, problems, [kept])
+        self.assertEqual(problems, [])
+        stripped = self.touch("third_party/symphonia/core/src/io.rs", "//! no header\n")
+        checker.check_spdx(self.root, problems, [stripped])
+        self.assertIn("lost its MPL-2.0 header", "\n".join(problems))
+
     def test_missing_original_port_notice_fails(self) -> None:
         ported = self.touch(
             "crates/daw-engine/src/native/mda_piano.rs",

@@ -80,6 +80,12 @@ def check_spdx(root: Path, problems: list[str], rust_files: list[Path] | None = 
             if not (root / "third_party/pulseaudio/LICENSE.md").is_file():
                 problems.append(f"missing upstream MIT licence: {relative}")
             continue
+        if relative.startswith("third_party/symphonia/"):
+            if not (root / "third_party/symphonia/LICENSE").is_file():
+                problems.append(f"missing upstream MPL-2.0 licence: {relative}")
+            if not any("Mozilla Public" in line for line in lines):
+                problems.append(f"lost its MPL-2.0 header: {relative}")
+            continue
         if relative == "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs":
             if "// SPDX-License-Identifier: MIT OR Apache-2.0" not in lines or not all(
                 (path.parent.parent / name).is_file() for name in ("LICENSE-MIT", "LICENSE-APACHE")

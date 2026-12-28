@@ -178,11 +178,23 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("tone.mp3", include_bytes!("fixtures/audio/tone.mp3").into()),
         ("tone.ogg", include_bytes!("fixtures/audio/tone.ogg").into()),
+        ("tone.m4a", include_bytes!("fixtures/audio/tone.m4a").into()),
+        ("tone.caf", include_bytes!("fixtures/audio/tone.caf").into()),
+        ("tone.mkv", include_bytes!("fixtures/audio/tone.mkv").into()),
+        // These two carry a title and a picture.
+        (
+            "tagged.flac",
+            include_bytes!("fixtures/audio/tagged.flac").into(),
+        ),
+        (
+            "tagged.mp3",
+            include_bytes!("fixtures/audio/tagged.mp3").into(),
+        ),
     ]
 }
 
-/// Damage anywhere, or a lie in the header: a zero, huge or negative length,
-/// channel count or sample rate, in either byte order.
+/// Damage anywhere, or a lie in the header or further on: a zero, huge or
+/// negative length, channel count or sample rate, in either byte order.
 fn lie(bytes: &mut Vec<u8>, rng: &mut Rng) {
     if rng.below(2) == 0 {
         damage_bytes(bytes, rng);
@@ -200,12 +212,14 @@ fn lie(bytes: &mut Vec<u8>, rng: &mut Rng) {
         0xFFFF_FFFF,
         4_294_967_291,
     ];
+    // An M4A keeps its tables, and a tagged file its texts, behind the header.
+    let reach = [96, 1_024][rng.below(2)];
     for _ in 0..=rng.below(3) {
         let width = [2, 4][rng.below(2)];
         if bytes.len() <= width {
             return;
         }
-        let at = rng.below(bytes.len().min(96) - width);
+        let at = rng.below(bytes.len().min(reach) - width);
         let value: u32 = lies[rng.below(lies.len())];
         let little = value.to_le_bytes();
         let big = value.to_be_bytes();
@@ -374,6 +388,132 @@ fn a_tiny_wav_with_an_absurd_sample_rate_is_refused_cheaply() {
             "{rate} Hz: {loaded:?}"
         );
         assert!(bounded(|| chunked(&path, 48_000)).is_err(), "{rate} Hz");
+    }
+}
+
+/// `bytes` with the four at `at` overwritten.
+fn with_lie(bytes: &[u8], at: usize, lie: [u8; 4]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[at..at + 4].copy_from_slice(&lie);
+    bytes
+}
+
+/// Symphonia reserved what a file claimed before it read on. One damaged count
+/// in an M4A asked for 64 GB, which ends the program and any unsaved work.
+#[test]
+fn a_length_the_file_cannot_back_is_refused_cheaply() {
+    const LIE: u32 = 0xFFFF_FFF0;
+    let at = |bytes: &[u8], text: &[u8]| {
+        let found = bytes.windows(text.len()).position(|w| w == text);
+        found.unwrap_or_else(|| panic!("no {}", String::from_utf8_lossy(text)))
+    };
+    let mut lies = Vec::new();
+
+    // The tables of an M4A: their name, version and flags, then the count.
+    let m4a = include_bytes!("fixtures/audio/tone.m4a");
+    for (table, count) in [(b"stts", 8), (b"stsc", 8), (b"stco", 8), (b"stsz", 12)] {
+        let bytes = with_lie(m4a, at(m4a, table) + count, LIE.to_be_bytes());
+        lies.push(("lie.m4a", bytes));
+    }
+    let mut wide = with_lie(m4a, at(m4a, b"stco") + 8, LIE.to_be_bytes());
+    let table = at(&wide, b"stco");
+    wide[table..table + 4].copy_from_slice(b"co64");
+    lies.push(("wide.m4a", wide));
+
+    // A comment's length, and a picture's: its type, its data.
+    let flac = include_bytes!("fixtures/audio/tagged.flac");
+    let picture = at(flac, b"image/png");
+    lies.push((
+        "comment.flac",
+        with_lie(flac, at(flac, b"title=Tone") - 4, LIE.to_le_bytes()),
+    ));
+    lies.push(("type.flac", with_lie(flac, picture - 4, LIE.to_be_bytes())));
+    lies.push(("text.flac", with_lie(flac, picture + 9, LIE.to_be_bytes())));
+    lies.push(("data.flac", with_lie(flac, picture + 29, LIE.to_be_bytes())));
+
+    // A packet table in a CAF, ahead of its audio.
+    let caf = include_bytes!("fixtures/audio/tone.caf");
+    let mut packets = b"pakt".to_vec();
+    packets.extend_from_slice(&24_u64.to_be_bytes());
+    packets.extend_from_slice(&(1_u64 << 40).to_be_bytes());
+    packets.extend_from_slice(&[0; 16]);
+    let mut bytes = caf.to_vec();
+    let data = at(caf, b"data");
+    bytes.splice(data..data, packets);
+    lies.push(("packets.caf", bytes));
+
+    // A text in a WAV, where every chunk around it claims to be as long.
+    let mut wav = b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \x10\0\0\0".to_vec();
+    wav.extend_from_slice(&[1, 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0]);
+    wav.extend_from_slice(b"LIST\xFE\xFF\xFF\xFFINFOINAM\x00\xFF\xFF\xFFTone");
+    lies.push(("text.wav", wav));
+
+    let folder = Folder::new();
+    for (name, bytes) in lies {
+        let path = folder.file(name, &bytes);
+        assert!(bounded(|| resident(&path, 48_000)).is_err(), "{name}");
+        assert!(bounded(|| chunked(&path, 48_000)).is_err(), "{name}");
+        assert!(bounded(|| decode_zone_sample(&path)).is_err(), "{name}");
+    }
+}
+
+/// Symphonia went round for ever when the FLAC settings in an MKV did not
+/// start with the block it looked for. The test then never ends.
+#[test]
+fn an_mkv_without_its_flac_settings_is_refused() {
+    let mkv = include_bytes!("fixtures/audio/tone.mkv");
+    let marker = mkv.windows(4).position(|w| w == b"fLaC").unwrap();
+    // An empty block of padding, and more to follow.
+    let bytes = with_lie(mkv, marker + 4, [1, 0, 0, 0]);
+    let folder = Folder::new();
+    let path = folder.file("padding.mkv", &bytes);
+    assert!(resident(&path, 48_000).is_err());
+}
+
+/// The settings a file hands to its decoder also decide how much it reserves.
+#[test]
+fn damaged_decoder_settings_are_refused_cheaply() {
+    use symphonia::core::codecs::{
+        CODEC_TYPE_ALAC, CODEC_TYPE_VORBIS, CodecParameters, DecoderOptions,
+    };
+    // ALAC: a frame of four thousand million samples.
+    let mut alac = vec![0xFF, 0xFF, 0xFF, 0xF0, 0, 16, 40, 10, 14, 2, 0, 255];
+    alac.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xBB, 0x80]);
+
+    // Vorbis: one codebook of 2^24 - 1 entries in 31 dimensions, described in
+    // a few bits: all entries of one length, and one value for everything.
+    let mut vorbis = b"\x01vorbis\0\0\0\0\x02\x80\xBB\0\0".to_vec();
+    vorbis.extend_from_slice(&[0; 12]);
+    vorbis.extend_from_slice(b"\xB8\x01\x05vorbis\0");
+    let (mut bits, mut used) = (0_u128, 0);
+    for (value, width) in [
+        (0x56_4342_u128, 24),
+        (31, 16),
+        (0xFF_FFFF, 24),
+        (1, 1),
+        (23, 5),
+        (0xFF_FFFF, 24),
+        (1, 4),
+    ] {
+        bits |= value << used;
+        used += width;
+    }
+    vorbis.extend_from_slice(&bits.to_le_bytes());
+    vorbis.extend_from_slice(&[0; 64]);
+
+    for (codec, settings) in [(CODEC_TYPE_ALAC, alac), (CODEC_TYPE_VORBIS, vorbis)] {
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(codec)
+            .with_sample_rate(48_000)
+            .with_extra_data(settings.into());
+        let decoder = bounded(|| {
+            symphonia::default::get_codecs()
+                .make(&params, &DecoderOptions::default())
+                .err()
+        });
+        let error = decoder.expect("nonsense was accepted").to_string();
+        assert!(error.contains("too large"), "{error}");
     }
 }
 

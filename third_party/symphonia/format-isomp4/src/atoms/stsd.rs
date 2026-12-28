@@ -442,6 +442,11 @@ fn read_audio_sample_entry<B: ReadBytes>(
             let _bytes_per_packet = reader.read_be_u32()?;
             let lpcm_frames_per_packet = reader.read_be_u32()?;
 
+            // RUSTY: this sizes the decoder's buffer. It should be 1 for PCM.
+            if lpcm_frames_per_packet > 64 * 1024 {
+                return decode_error("isomp4: too many frames per packet");
+            }
+
             // This is only valid if this is a PCM codec.
             let codec_type = lpcm_codec_type(bits_per_sample, lpcm_flags);
 

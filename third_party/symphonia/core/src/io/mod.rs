@@ -332,18 +332,26 @@ pub trait ReadBytes {
     /// Reads up-to the number of bytes requested, and returns a boxed slice of the data or an
     /// error.
     fn read_boxed_slice(&mut self, len: usize) -> io::Result<Box<[u8]>> {
-        let mut buf = vec![0u8; len];
-        let actual_len = self.read_buf(&mut buf)?;
-        buf.truncate(actual_len);
-        Ok(buf.into_boxed_slice())
+        // RUSTY: grow with what is read. `len` may be a lie.
+        let mut started = false;
+        safe_read_into_boxed_slice(len, |buf| match self.read_buf(buf) {
+            // A long read comes in parts, and the stream may end between two.
+            Err(err) if started && err.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            read => {
+                started = true;
+                read
+            }
+        })
     }
 
     /// Reads exactly the number of bytes requested, and returns a boxed slice of the data or an
     /// error.
     fn read_boxed_slice_exact(&mut self, len: usize) -> io::Result<Box<[u8]>> {
-        let mut buf = vec![0u8; len];
-        self.read_buf_exact(&mut buf)?;
-        Ok(buf.into_boxed_slice())
+        // RUSTY: grow with what is read. `len` may be a lie.
+        safe_read_into_boxed_slice(len, |buf| {
+            self.read_buf_exact(buf)?;
+            Ok(buf.len())
+        })
     }
 
     /// Reads bytes from the stream into a supplied buffer until a byte pattern is matched. Returns
@@ -504,4 +512,36 @@ pub trait FiniteStream {
 
     /// Returns the number of bytes available for reading.
     fn bytes_available(&self) -> u64;
+}
+
+/// RUSTY: from Symphonia 0.6.1. Read a length that is not to be trusted. The buffer grows only
+/// after the stream has filled the part before, so a lie costs 4 MB instead of what it asks for.
+fn safe_read_into_boxed_slice<R>(len: usize, mut read: R) -> io::Result<Box<[u8]>>
+where
+    R: FnMut(&mut [u8]) -> io::Result<usize>,
+{
+    const FIRST_PART: usize = 4 * 1024 * 1024;
+    const LARGEST_PART: usize = 1024 * 1024 * 1024;
+
+    let mut part = FIRST_PART;
+    let mut buf = Vec::new();
+
+    while buf.len() < len {
+        let have = buf.len();
+        let wanted = part.min(len - have);
+        part = (2 * part).min(LARGEST_PART);
+
+        buf.try_reserve_exact(wanted).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        buf.resize(have + wanted, 0);
+
+        let got = read(&mut buf[have..])?;
+
+        // Only a read that may be short gets here with less.
+        if got < wanted {
+            buf.truncate(have + got);
+            break;
+        }
+    }
+
+    Ok(buf.into_boxed_slice())
 }

@@ -50,8 +50,7 @@ pub fn read_picture_block<B: ReadBytes>(
     let media_type_len = reader.read_be_u32()? as usize;
 
     // Read the Media Type bytes
-    let mut media_type_buf = vec![0u8; media_type_len];
-    reader.read_buf_exact(&mut media_type_buf)?;
+    let media_type_buf = reader.read_boxed_slice_exact(media_type_len)?; // RUSTY
 
     // Convert Media Type bytes to an ASCII string. Non-printable ASCII characters are invalid.
     let media_type = match printable_ascii_to_string(&media_type_buf) {
@@ -63,8 +62,7 @@ pub fn read_picture_block<B: ReadBytes>(
     let desc_len = reader.read_be_u32()? as usize;
 
     // Read the description bytes.
-    let mut desc_buf = vec![0u8; desc_len];
-    reader.read_buf_exact(&mut desc_buf)?;
+    let desc_buf = reader.read_boxed_slice_exact(desc_len)?; // RUSTY
 
     let desc = String::from_utf8_lossy(&desc_buf);
 

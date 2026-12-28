@@ -125,9 +125,10 @@ fn flac_extra_data_from_codec_private(codec_private: &[u8]) -> Result<Box<[u8]>>
         return decode_error("mkv (flac): missing flac stream marker");
     }
 
-    let header = MetadataBlockHeader::read(&mut reader)?;
-
     loop {
+        // RUSTY: read inside the loop, or a file that starts with another block never ends it.
+        let header = MetadataBlockHeader::read(&mut reader)?;
+
         match header.block_type {
             MetadataBlockType::StreamInfo => {
                 break Ok(reader.read_boxed_slice_exact(header.block_len as usize)?);

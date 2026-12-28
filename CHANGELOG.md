@@ -4,6 +4,10 @@
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
 
+## 28 December 2026 · Damaged audio files
+
+- A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file. Files that are whole sound the same as before.
+
 ## 27 December 2026 · Every plug-in in a VST3 file
 
 - A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.

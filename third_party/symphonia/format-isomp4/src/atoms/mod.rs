@@ -8,6 +8,10 @@
 use symphonia_core::errors::{decode_error, Result};
 use symphonia_core::io::ReadBytes;
 
+/// RUSTY: from Symphonia 0.6.1. How many entries a table may reserve before they are read. The file
+/// states the number, and a lie asked for up to 64 GB.
+pub(crate) const MAX_TABLE_INITIAL_CAPACITY: usize = 1024;
+
 pub(crate) mod alac;
 pub(crate) mod co64;
 pub(crate) mod ctts;

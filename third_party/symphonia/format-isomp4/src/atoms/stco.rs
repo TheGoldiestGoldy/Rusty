@@ -8,7 +8,7 @@
 use symphonia_core::errors::Result;
 use symphonia_core::io::ReadBytes;
 
-use crate::atoms::{Atom, AtomHeader};
+use crate::atoms::{Atom, AtomHeader, MAX_TABLE_INITIAL_CAPACITY};
 
 /// Chunk offset atom (32-bit version).
 #[allow(dead_code)]
@@ -29,8 +29,9 @@ impl Atom for StcoAtom {
 
         let entry_count = reader.read_be_u32()?;
 
-        // TODO: Apply a limit.
-        let mut chunk_offsets = Vec::with_capacity(entry_count as usize);
+        // RUSTY: limited, the count may be a lie.
+        let mut chunk_offsets =
+            Vec::with_capacity(MAX_TABLE_INITIAL_CAPACITY.min(entry_count as usize));
 
         for _ in 0..entry_count {
             chunk_offsets.push(reader.read_be_u32()?);

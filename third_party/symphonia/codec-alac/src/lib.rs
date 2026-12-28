@@ -594,6 +594,11 @@ impl Decoder for AlacDecoder {
             return unsupported_error("alac: missing extra data");
         };
 
+        // RUSTY: refuse a frame length that only damage explains. A usual one is 4096.
+        if config.frame_length > 4096 * 16 {
+            return unsupported_error("alac: frame length too large");
+        }
+
         let spec = SignalSpec::new(config.sample_rate, config.channel_layout.channels());
         let buf = AudioBuffer::new(u64::from(config.frame_length), spec);
 
