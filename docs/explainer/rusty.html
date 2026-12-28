@@ -594,7 +594,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 <div class="split" style="margin-top:3mm">
   <div>
     <div class="cols c2">
-      <div class="panel"><h2>Workers</h2><p>One fewer than the CPU cores, at most seven, none on dual-cores. If any worker cannot get real-time priority, the pool is not used.</p></div>
+      <div class="panel"><h2>Workers</h2><p>One fewer than the CPU cores, at most seven, none on dual-cores. Only workers with real-time priority are used. They park when the callback ends.</p></div>
       <div class="panel"><h2>Ramps</h2><p>Gain and pan curves are written at block start. Automation stays on the block path; only the live-swap crossfade falls back to per-frame.</p></div>
     </div>
     <p class="note" style="margin-top:2mm">A single heavy node is not split automatically. The critical path, worker scheduling and the crossfade path set the scaling limit.</p>

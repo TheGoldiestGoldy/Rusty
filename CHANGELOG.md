@@ -25,6 +25,12 @@
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
 
+## 27 December 2026 · Less work between audio buffers
+
+- Render workers stop spinning when the audio callback finishes. They still wake when the next block needs them.
+- EQ3 clears inaudible filter tails after its input falls silent.
+- When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
+
 ## 27 December 2026 · Rusty JUNE-6
 
 - Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.

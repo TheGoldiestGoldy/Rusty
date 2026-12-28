@@ -1256,6 +1256,15 @@ impl Eq3 {
             let v = *sample;
             self.low[ch] += self.a_low * (v - self.low[ch]);
             self.high_lp[ch] += self.a_high * (v - self.high_lp[ch]);
+            // Below −400 dBFS, an unforced filter tail can safely settle.
+            if v == 0.0 {
+                if self.low[ch].abs() < 1e-20 {
+                    self.low[ch] = 0.0;
+                }
+                if self.high_lp[ch].abs() < 1e-20 {
+                    self.high_lp[ch] = 0.0;
+                }
+            }
             let low = self.low[ch];
             let high = v - self.high_lp[ch];
             let mid = v - low - high;
