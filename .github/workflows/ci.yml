@@ -127,14 +127,24 @@ jobs:
           RUSTY_REQUIRE_RT_TEST: "1"
           RUSTY_REQUIRE_X11_TEST: "1"
           RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
-          # Fail when the audio callback could reach memory that only the app
-          # has. See docs/ENGINE_PROCESS.md.
-          RUSTY_SHARED_AUDIT: "1"
         # Playback asks for real-time priority, and the editor tests time its
         # replies. The runner's account has no permission for it by default.
         run: |
           sudo prlimit --pid "$$" --rtprio=20:20
           xvfb-run -a -e /dev/stderr cargo test --workspace --exclude daw-engine --locked
+      - name: App tests with the engine process's view of memory
+        # Once more, and fail when the audio callback could reach memory that
+        # only the app has. See docs/ENGINE_PROCESS.md. This check holds up the
+        # callback for a moment. The plug-in start tests time its replies, so
+        # they run on their own, where that moment is short.
+        env:
+          RUSTY_SHARED_AUDIT: "1"
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        run: |
+          sudo prlimit --pid "$$" --rtprio=20:20
+          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests
+          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --test-threads=2 plugin_start_tests
       - name: Stopped CLAP state capture on both transports
         run: |
           gate=$(mktemp -d)

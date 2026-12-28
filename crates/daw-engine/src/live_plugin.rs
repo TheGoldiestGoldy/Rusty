@@ -880,11 +880,15 @@ impl LivePluginControl {
         if let Ok(mut writer) = self.manual_params.lock()
             && update(&mut writer.values)
         {
-            let values = writer
-                .values
-                .iter()
-                .map(|(&id, &value)| (id, value))
-                .collect();
+            // The audio callback reads this list.
+            let values = crate::process::shared(|| {
+                writer
+                    .values
+                    .iter()
+                    .map(|(&id, &value)| (id, value))
+                    .collect()
+            });
+            crate::process::publish();
             self.manual_params_snapshots
                 .publish(&mut writer.slot, values);
         }

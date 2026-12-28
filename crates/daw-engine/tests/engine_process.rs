@@ -78,6 +78,20 @@ const HELPERS: &[(&str, fn())] = &[
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
     ("rehearse_a_late_static", rehearse_a_late_static),
+    (
+        "rehearse_changing_shared_data",
+        rehearse_changing_shared_data,
+    ),
+    ("rehearse_a_song", rehearse_a_song),
+    (
+        "rehearse_while_the_app_records",
+        rehearse_while_the_app_records,
+    ),
+    ("rehearse_allocating", rehearse_allocating),
+    (
+        "rehearse_dropping_a_private_clip",
+        rehearse_dropping_a_private_clip,
+    ),
 ];
 
 fn main() -> ExitCode {
@@ -149,6 +163,10 @@ fn main() -> ExitCode {
 fn rehearsals_find_mistakes() {
     for (helper, finding) in [
         ("rehearse_shared_audio", None),
+        ("rehearse_changing_shared_data", None),
+        ("rehearse_a_song", None),
+        ("rehearse_while_the_app_records", None),
+        ("rehearse_allocating", None),
         (
             "rehearse_private_audio",
             Some("40 bytes into 4000 bytes of the app"),
@@ -156,6 +174,10 @@ fn rehearsals_find_mistakes() {
         (
             "rehearse_a_private_meter",
             Some("0 bytes into 4 bytes of the app"),
+        ),
+        (
+            "rehearse_dropping_a_private_clip",
+            Some("0 bytes into 4000 bytes of the app"),
         ),
         ("rehearse_a_late_static", Some("sounds different")),
     ] {
@@ -168,6 +190,112 @@ fn rehearsals_find_mistakes() {
             "{helper}: {said}"
         );
     }
+}
+
+/// The copies must not change what is really playing: the queues, the graph and
+/// everything else that the app and the engine share.
+fn rehearse_changing_shared_data() {
+    let mut song = shared(|| vec![0_u32; 100_000]);
+    let place = shared(|| AtomicU32::new(0));
+    let place = shared(|| Box::new(place));
+    process::rehearse("a song", &[], &mut || {
+        song.fill(7);
+        u64::from(place.fetch_add(1, Ordering::Relaxed))
+    });
+    assert!(
+        song.iter().all(|&word| word == 0),
+        "a copy changed the song"
+    );
+    assert_eq!(place.load(Ordering::Relaxed), 0, "a copy moved the song on");
+}
+
+/// The copies start from one state, whatever other threads change meanwhile,
+/// such as a recording that comes in.
+fn rehearse_while_the_app_records() {
+    let place = shared(|| Box::new(AtomicU64::new(0)));
+    let ended = AtomicBool::new(false);
+    // SAFETY: a new page that the copies share with this test. Zero is a valid
+    // `AtomicU64`, and the page stays mapped.
+    let moved: &AtomicU64 = unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        &*page.cast()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !ended.load(Ordering::Relaxed) {
+                place.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        for _ in 0..5 {
+            process::rehearse("a take", &[], &mut || {
+                let before = place.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+                if place.load(Ordering::Relaxed) != before {
+                    moved.fetch_add(1, Ordering::Relaxed);
+                }
+                before
+            });
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(
+        moved.load(Ordering::Relaxed),
+        0,
+        "the take went on in a copy"
+    );
+}
+
+/// The engine process cannot give back a block of the app.
+fn rehearse_dropping_a_private_clip() {
+    let mut clip = Some(vec![1.0_f32; 1000]);
+    process::rehearse("a clip", &[], &mut || {
+        drop(clip.take());
+        0
+    });
+}
+
+/// Memory that the engine process allocates for itself is its own.
+fn rehearse_allocating() {
+    // Give this thread free blocks between blocks that stay.
+    let kept: Vec<Vec<Box<[u8; 48]>>> = (0..64)
+        .map(|_| {
+            drop((0..8).map(|_| Box::new([1; 48])).collect::<Vec<_>>());
+            (0..8).map(|_| Box::new([1; 48])).collect()
+        })
+        .collect();
+    process::rehearse("a list", &[], &mut || {
+        let mut list: Vec<u64> = Vec::new();
+        (0..1000).for_each(|value| list.push(value));
+        list.iter().sum()
+    });
+    drop(kept);
+}
+
+/// Playing with rehearsals gives the same sound as playing without.
+fn rehearse_a_song() {
+    let play = |rehearsed: bool| {
+        let assets = if rehearsed {
+            shared(scenes::Assets::new)
+        } else {
+            scenes::Assets::new()
+        };
+        let build = || beat(&assets);
+        let graph = if rehearsed { shared(build) } else { build() };
+        assert_eq!(graph.is_shared(), rehearsed);
+        let mut player = Player::here(graph);
+        player.start();
+        player.blocks(200);
+        std::mem::take(&mut player.output)
+    };
+    assert!(play(true) == play(false), "rehearsals changed the sound");
 }
 
 fn audio() -> Vec<f32> {

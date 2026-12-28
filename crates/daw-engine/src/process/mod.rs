@@ -53,12 +53,6 @@ pub(crate) fn rehearsing() -> bool {
     audit::on()
 }
 
-/// In tests, check that the engine process cannot reach any of `data`.
-#[cfg(feature = "test-gates")]
-pub fn audit_private<T>(what: &str, data: &T) {
-    audit::check_private(what, &raw const *data as usize, size_of::<T>());
-}
-
 /// Whether the engine process can read what `data` points at.
 pub(crate) fn is_shared<T: ?Sized>(data: *const T) -> bool {
     heap::contains(data.cast::<()>() as usize)

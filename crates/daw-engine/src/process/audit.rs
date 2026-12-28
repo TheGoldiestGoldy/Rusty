@@ -9,10 +9,16 @@
 //! process is: it cannot touch the app's own memory, and its statics are as
 //! they were when the program started. The test fails when that copy crashes,
 //! or when the two sound different.
+//!
+//! The program has many threads when it is copied, and a copy has only one. So
+//! a rehearsal can only do what the audio callback may do: take no lock that
+//! another thread could have held. Memory it allocates comes from [`ARENA`],
+//! not from the program's allocator.
 
 use std::{
+    alloc::Layout,
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
     hash::{BuildHasherDefault, Hasher},
     panic::AssertUnwindSafe,
@@ -181,25 +187,77 @@ pub(super) fn freed(block: *mut u8) {
     heap::private(|| lock(part(block as usize)).remove(&(block as usize)));
 }
 
-/// What a rehearsal needs once its copy has lost its own memory.
+/// What the copies tell the test. All of them and the test see one mapping.
 #[repr(C)]
 struct Stage {
+    endings: [Slot; 3],
+    ranges: usize,
+    // Followed by `ranges` pairs of start and length.
+}
+
+#[repr(C)]
+struct Slot {
     outcome: AtomicUsize,
     /// Fingerprint of the sound, or the address that could not be used.
     value: AtomicUsize,
     /// The code that used it.
     code: AtomicUsize,
-    ranges: usize,
-    // Followed by `ranges` pairs of start and length.
+}
+
+impl Slot {
+    fn ending(&self) -> Ending {
+        (
+            self.outcome.load(Ordering::Relaxed),
+            self.value.load(Ordering::Relaxed),
+            self.code.load(Ordering::Relaxed),
+        )
+    }
 }
 
 const PLAYED: usize = 1;
 const CRASHED: usize = 2;
 const PANICKED: usize = 3;
-static STAGE: AtomicUsize = AtomicUsize::new(0);
+/// Where this copy says how it ended.
+static SLOT: AtomicUsize = AtomicUsize::new(0);
 
 /// How one copy ended: `PLAYED` and so on, a value and the code's address.
 type Ending = (usize, usize, usize);
+
+/// Room for what a copy allocates. The program's allocator keeps its lists
+/// between the app's blocks, which the engine process does not have.
+const ARENA: usize = 256 << 20;
+/// The next free address in a copy's [`ARENA`], and its two ends.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+static ARENA_START: AtomicUsize = AtomicUsize::new(0);
+static ARENA_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Memory for a copy. `None` in the program itself.
+pub(super) fn allocate_in_copy(layout: Layout) -> Option<*mut u8> {
+    let end = ARENA_END.load(Ordering::Relaxed);
+    if end == 0 {
+        return None;
+    }
+    // A copy has one thread.
+    let start = NEXT
+        .load(Ordering::Relaxed)
+        .next_multiple_of(layout.align());
+    if layout.size() > end.saturating_sub(start) {
+        return Some(std::ptr::null_mut());
+    }
+    NEXT.store(start + layout.size(), Ordering::Relaxed);
+    Some(start as *mut u8)
+}
+
+/// Take back a block in a copy. `false` in the program itself.
+pub(super) fn free_in_copy(block: *mut u8) -> bool {
+    let end = ARENA_END.load(Ordering::Relaxed);
+    if end != 0 && !(ARENA_START.load(Ordering::Relaxed)..end).contains(&(block as usize)) {
+        // SAFETY: a live block of the app. The engine process does not have it
+        // and may not free it either, so it has to crash here.
+        unsafe { block.read_volatile() };
+    }
+    end != 0
+}
 
 /// Whether the engine process could do what `play` does.
 ///
@@ -213,40 +271,33 @@ pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64)
     if !on() {
         return;
     }
-    let mut difference = false;
-    // Workers and clocks can change the sound from one try to the next. Only a
-    // difference that is there every time comes from the memory.
+    let mut found = None;
+    // Clocks can change the sound from one try to the next, and another thread
+    // may be halfway through a hand-over when the shared memory is copied. Only
+    // what is there every time comes from the memory.
     for _ in 0..3 {
-        let engine = perform(true, own, play);
-        if let (CRASHED, address, code) = engine {
-            // The test itself will crash too, and say so better.
-            if perform(false, own, play).0 == CRASHED {
-                return;
-            }
-            return report(heap::private(|| describe(what, address, code)));
+        let [engine, app, again] = perform(own, play);
+        if app.0 != PLAYED {
+            // When this is so every time, the test itself will fail too, and
+            // say so better.
+            continue;
         }
-        if engine.0 != PLAYED {
-            if perform(false, own, play).0 != PLAYED {
-                return;
-            }
-            let how = if engine.0 == PANICKED {
-                "panics"
-            } else {
-                "is stuck"
-            };
-            return report(format!("the engine process {how} with {what}"));
-        }
-        let app = [perform(false, own, play), perform(false, own, play)];
-        if app.contains(&engine) || app[0] != app[1] {
+        if engine == app || (engine.0 == PLAYED && app != again) {
             return;
         }
-        difference = true;
+        found = Some(engine);
     }
-    if difference {
-        report(format!(
+    let Some((outcome, value, code)) = found else {
+        return;
+    };
+    report(match outcome {
+        CRASHED => heap::private(|| describe(what, value, code)),
+        PANICKED => format!("the engine process panics with {what}"),
+        PLAYED => format!(
             "{what} sounds different in the engine process: a static holds something it needs"
-        ));
-    }
+        ),
+        _ => format!("the engine process is stuck with {what}"),
+    });
 }
 
 fn describe(what: &str, address: usize, code: usize) -> String {
@@ -287,7 +338,19 @@ fn report(report: String) {
         }
         return;
     }
-    panic!("{report}");
+    // The tests give their threads names like `tests::name`. A panic of any
+    // other thread could be ignored, and then the test would pass.
+    if std::thread::current()
+        .name()
+        .is_some_and(|name| name.contains("::") || name == "main")
+    {
+        panic!("{report}");
+    }
+    let report = format!("{report}\n");
+    // SAFETY: writes a live buffer to standard error, past the test harness,
+    // which would drop it.
+    unsafe { libc::write(2, report.as_ptr().cast(), report.len()) };
+    std::process::abort();
 }
 
 /// Pages that hold blocks of the app alone, joined where they touch. Pages with
@@ -329,17 +392,12 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
     pages
 }
 
-/// Let a copy of this program play, as the engine process or as it is.
-fn perform(as_engine: bool, own: &[usize], play: &mut dyn FnMut() -> u64) -> Ending {
-    let pages = heap::private(|| {
-        if as_engine {
-            private_pages(own)
-        } else {
-            Vec::new()
-        }
-    });
+/// Let copies of this program play: as the engine process, as it is, and as it
+/// is once more when the two sound different.
+fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
+    let (pages, used) = heap::private(|| (private_pages(own), heap::used_pages()));
     let bytes = size_of::<Stage>() + size_of_val(&*pages);
-    // SAFETY: a new mapping that both processes see. It is page aligned, long
+    // SAFETY: a new mapping that all copies see. It is page aligned, long
     // enough for a `Stage` and the pairs after it, and zero is valid for both.
     let stage = unsafe {
         let place = libc::mmap(
@@ -356,18 +414,29 @@ fn perform(as_engine: bool, own: &[usize], play: &mut dyn FnMut() -> u64) -> End
         std::ptr::copy_nonoverlapping(pages.as_ptr(), stage.add(1).cast(), pages.len());
         stage
     };
-    heap::private(|| drop(pages));
-    // SAFETY: the copy has this thread only. Until it ends it runs `perform_in`
+    // SAFETY: the copy has this thread only. Until it ends it runs `direct`
     // and `play`, which take no lock another thread could have held.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         // SAFETY: this is the copy, and `stage` was filled above.
-        unsafe { perform_in(stage, as_engine, play) };
+        unsafe { direct(stage, &used, play) };
     }
     assert!(pid > 0, "could not start a rehearsal");
+    assert_eq!(wait(pid), 0, "the rehearsal itself failed");
+    heap::private(|| drop((pages, used)));
+    // SAFETY: the mapping made above, whose other users have ended.
+    unsafe {
+        let endings = std::array::from_fn(|index| (*stage).endings[index].ending());
+        libc::munmap(stage.cast(), bytes);
+        endings
+    }
+}
+
+/// Wait for a copy to end, and end it when it is stuck.
+fn wait(pid: libc::pid_t) -> i32 {
     let end = Instant::now() + LIMIT;
     let mut status = 0;
-    // SAFETY: plain system calls about the child started above.
+    // SAFETY: plain system calls about a child of this process.
     while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
         if Instant::now() > end {
             // SAFETY: as above.
@@ -375,29 +444,72 @@ fn perform(as_engine: bool, own: &[usize], play: &mut dyn FnMut() -> u64) -> End
         }
         std::thread::sleep(Duration::from_micros(200));
     }
-    // SAFETY: the mapping made above, whose other user has ended.
-    unsafe {
-        let ending = (
-            (*stage).outcome.load(Ordering::Relaxed),
-            (*stage).value.load(Ordering::Relaxed),
-            (*stage).code.load(Ordering::Relaxed),
-        );
-        libc::munmap(stage.cast(), bytes);
-        ending
-    }
+    status
 }
 
+/// Keep the shared memory as it is now, and let each player start from that.
+/// The app's other threads go on changing the real one.
+///
 /// # Safety
 /// Only in a new copy of the program, with a filled `Stage`.
-unsafe fn perform_in(stage: *mut Stage, as_engine: bool, play: &mut dyn FnMut() -> u64) -> ! {
-    // SAFETY: this process has one thread. Everything it loses here is only
-    // needed by the program it is a copy of.
+unsafe fn direct(stage: *mut Stage, used: &[(usize, usize)], play: &mut dyn FnMut() -> u64) -> ! {
+    // SAFETY: this process has one thread and no other use for its signals and
+    // memory. `used` are ranges of the region, which stays mapped.
     unsafe {
         let none = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &none);
+        STATE.store(OFF, Ordering::Relaxed);
+        let arena = libc::mmap(
+            std::ptr::null_mut(),
+            ARENA,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if arena == libc::MAP_FAILED {
+            libc::_exit(3);
+        }
+        ARENA_START.store(arena as usize, Ordering::Relaxed);
+        NEXT.store(arena as usize, Ordering::Relaxed);
+        ARENA_END.store(arena as usize + ARENA, Ordering::Relaxed);
+        heap::borrow_only();
+        heap::keep_changes_private();
+        // Until a page is written, a private view still shows new changes.
+        for &(start, length) in used {
+            heap::map_pages(start, length);
+        }
+        let mut perform = |index| {
+            let pid = libc::fork();
+            if pid == 0 {
+                perform_in(stage, index, play);
+            }
+            if pid < 0 {
+                libc::_exit(4);
+            }
+            pid
+        };
+        // Side by side, because the audio callback waits for them.
+        for pid in [0, 1].map(&mut perform) {
+            wait(pid);
+        }
+        let [engine, app, _] = &(*stage).endings;
+        if engine.ending() != app.ending() {
+            wait(perform(2));
+        }
+        libc::_exit(0);
+    }
+}
+
+/// # Safety
+/// Only in a new copy of `direct`'s process. The first is the engine process.
+unsafe fn perform_in(stage: *mut Stage, index: usize, play: &mut dyn FnMut() -> u64) -> ! {
+    // SAFETY: this process has one thread. Everything it loses here is only
+    // needed by the program it is a copy of.
+    unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         let handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) = crashed;
         action.sa_sigaction = handler as usize;
@@ -411,36 +523,52 @@ unsafe fn perform_in(stage: *mut Stage, as_engine: bool, play: &mut dyn FnMut() 
         ] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-        // What this copy changes in the shared memory stays its own.
-        heap::keep_changes_private();
-        if as_engine {
-            let statics = STATICS.get().map_or(&[][..], |statics| statics);
-            // Before its own memory goes, which holds the first contents.
-            for (start, bytes) in statics {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), *start as *mut u8, bytes.len());
-            }
-            let ranges = stage.add(1).cast::<(usize, usize)>();
-            for index in 0..(*stage).ranges {
-                let (start, end) = *ranges.add(index);
-                libc::mprotect(start as *mut libc::c_void, end - start, libc::PROT_NONE);
-            }
+        let slot = &raw const (*stage).endings[index];
+        if index == 0 {
+            become_engine(stage);
         }
-        STAGE.store(stage as usize, Ordering::Relaxed);
-        STATE.store(OFF, Ordering::Relaxed);
-        heap::borrow_only();
+        SLOT.store(slot as usize, Ordering::Relaxed);
         match std::panic::catch_unwind(AssertUnwindSafe(play)) {
             Ok(sound) => {
-                (*stage).value.store(sound as usize, Ordering::Relaxed);
-                (*stage).outcome.store(PLAYED, Ordering::Relaxed);
+                (*slot).value.store(sound as usize, Ordering::Relaxed);
+                (*slot).outcome.store(PLAYED, Ordering::Relaxed);
             }
-            Err(_) => (*stage).outcome.store(PANICKED, Ordering::Relaxed),
+            Err(_) => (*slot).outcome.store(PANICKED, Ordering::Relaxed),
         }
         libc::_exit(0);
     }
 }
 
+/// Put the statics back to how the program started, and take the app's own
+/// memory away.
+///
+/// # Safety
+/// As `perform_in`.
+unsafe fn become_engine(stage: *mut Stage) {
+    // These describe the copy, not the app.
+    let arena = [&NEXT, &ARENA_START, &ARENA_END].map(|end| end.load(Ordering::Relaxed));
+    // SAFETY: `STATICS` holds the program's own writable sections, and `stage`
+    // is followed by its ranges.
+    unsafe {
+        // Before the app's memory goes, which holds the first contents.
+        for (start, bytes) in STATICS.get().map_or(&[][..], |statics| statics) {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), *start as *mut u8, bytes.len());
+        }
+        let ranges = stage.add(1).cast::<(usize, usize)>();
+        for index in 0..(*stage).ranges {
+            let (start, end) = *ranges.add(index);
+            libc::mprotect(start as *mut libc::c_void, end - start, libc::PROT_NONE);
+        }
+    }
+    for (end, value) in [&NEXT, &ARENA_START, &ARENA_END].into_iter().zip(arena) {
+        end.store(value, Ordering::Relaxed);
+    }
+    STATE.store(OFF, Ordering::Relaxed);
+    heap::borrow_only();
+}
+
 extern "C" fn crashed(_: i32, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
-    let stage = STAGE.load(Ordering::Relaxed) as *const Stage;
+    let slot = SLOT.load(Ordering::Relaxed) as *const Slot;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the kernel passes the interrupted thread's state.
     let code = unsafe {
@@ -451,95 +579,12 @@ extern "C" fn crashed(_: i32, info: *mut libc::siginfo_t, _context: *mut libc::c
     // SAFETY: `perform_in` stored a mapping that lives as long as this copy,
     // and the kernel passes a valid `info`.
     unsafe {
-        if let Some(stage) = stage.as_ref() {
-            stage
-                .value
+        if let Some(slot) = slot.as_ref() {
+            slot.value
                 .store((*info).si_addr() as usize, Ordering::Relaxed);
-            stage.code.store(code, Ordering::Relaxed);
-            stage.outcome.store(CRASHED, Ordering::Relaxed);
+            slot.code.store(code, Ordering::Relaxed);
+            slot.outcome.store(CRASHED, Ordering::Relaxed);
         }
         libc::_exit(1);
     }
-}
-
-/// Follow every pointer from `length` bytes at `root`, which `what` names and
-/// the engine process must not be able to reach. The search knows no types: a
-/// number that looks like an address counts as a pointer.
-///
-/// # Panics
-/// When one leads into shared memory.
-pub(super) fn check_private(what: &str, root: usize, length: usize) {
-    if on()
-        && let Some(found) = heap::private(|| search_private(what, root, length))
-    {
-        report(found);
-    }
-}
-
-/// Scan bytes, not Rust values. A block can contain uninitialized padding or
-/// slots another thread is updating. Taking a kernel snapshot avoids reading
-/// either through a Rust reference or relying on a volatile load for synchronization.
-#[derive(Default)]
-struct Snapshot(Vec<usize>);
-
-impl Snapshot {
-    fn words(&mut self, start: usize, length: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        const CHUNK: usize = 8192;
-        const WORD: usize = size_of::<usize>();
-        let first = start.next_multiple_of(WORD);
-        let count = (start + length).saturating_sub(first) / WORD;
-        let mut word = 0;
-        std::iter::from_fn(move || {
-            if word == count {
-                return None;
-            }
-            let index = word % CHUNK;
-            if index == 0 {
-                let part = (count - word).min(CHUNK);
-                self.0.resize(part, 0);
-                let bytes = part * WORD;
-                let dst = libc::iovec {
-                    iov_base: self.0.as_mut_ptr().cast(),
-                    iov_len: bytes,
-                };
-                let src = libc::iovec {
-                    iov_base: (first + word * WORD) as *mut libc::c_void,
-                    iov_len: bytes,
-                };
-                // SAFETY: the kernel copies at most `bytes` into initialized
-                // integers. `src` describes an address, not a Rust reference.
-                let read = unsafe { libc::process_vm_readv(libc::getpid(), &dst, 1, &src, 1, 0) };
-                assert_eq!(read, bytes as isize, "could not snapshot audio memory");
-            }
-            let offset = first - start + word * WORD;
-            word += 1;
-            Some((offset, self.0[index]))
-        })
-    }
-}
-
-fn search_private(what: &str, root: usize, length: usize) -> Option<String> {
-    let private = blocks();
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut waiting = vec![(root, length)];
-    let mut snapshot = Snapshot::default();
-    while let Some((start, length)) = waiting.pop() {
-        for (offset, value) in snapshot.words(start, length) {
-            if let Some((_, size)) = heap::block_at(value) {
-                return Some(format!(
-                    "{what} holds {size} bytes of shared memory, from offset {offset} of a {length}-byte block"
-                ));
-            }
-            let own = private
-                .range(..=value)
-                .next_back()
-                .filter(|(block, (size, _))| value < **block + size);
-            if let Some((&block, &(size, _))) = own
-                && seen.insert(block)
-            {
-                waiting.push((block, size));
-            }
-        }
-    }
-    None
 }

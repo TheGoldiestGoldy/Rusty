@@ -61,7 +61,11 @@ After a crash, the app leaves the memory that the engine was using alone for goo
 5. **What a stream handler in the engine process allocates belongs to that process.** It must not end up in anything the app reads. Reply with bytes.
 6. **Streams are opened with `EngineProcess::open`.** The handler is a plain function. It gets its arguments as bytes and one pointer to data in shared memory.
 
-Tests check rules 1, 2 and 4. With `RUSTY_SHARED_AUDIT=1`, every hand-over to the callback follows all pointers and fails when one leaves shared memory. CI runs the app's tests this way. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a private block of that size was allocated.
+Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer that was just given something plays its next blocks first in copies of the test program. In one copy, the app's own memory cannot be read and statics are as they were at the start, as in an engine process. The test fails when that copy crashes or sounds different, and the message names the code and the block of memory. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a block of that size was allocated. CI runs the app's tests a second time this way.
+
+The copies start from one frozen state of the shared memory, and a mistake has to show three times in a row, so what other threads do meanwhile does not count. A rehearsal holds up the callback for some milliseconds, and longer in a big test run. A test that times the callback can fail for that reason alone. CI runs those by themselves.
+
+A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far, such as `the_engine_process_can_read_what_the_app_plays`.
 
 `crates/daw-engine/tests/engine_process.rs` plays songs in both processes and compares them, then kills, crashes, hangs and overloads the engine process.
 

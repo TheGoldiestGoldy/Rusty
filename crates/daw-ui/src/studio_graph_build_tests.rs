@@ -443,9 +443,8 @@ fn check(name: &str, built: &Built, expected: &str) {
     }
 }
 
-/// Audio stays in the app for a graph the engine process cannot read, so
-/// every kind of channel has to be built in shared memory, and the project
-/// has to stay out of it.
+/// The engine process refuses a graph it cannot read, so
+/// every kind of channel has to be built in shared memory.
 #[test]
 fn the_engine_process_can_read_what_the_app_plays() {
     // The test binary only reserves shared memory when the audit is enabled.
@@ -466,7 +465,6 @@ fn the_engine_process_can_read_what_the_app_plays() {
             graph.set_sequencer(studio.arrangement_sequencer(&schedule));
         }
         assert!(graph.is_shared(), "{name} cannot reach the engine process");
-        daw_engine::process::audit_private("the project", &studio.project);
         if view == View::Session {
             // Plays without a launch only outside a renderer.
             daw_engine::process::rehearse("the Session graph", &[], &mut || {

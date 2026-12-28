@@ -113,6 +113,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
         if in_scope() {
             allocate(layout)
         } else {
+            #[cfg(feature = "test-gates")]
+            if let Some(block) = super::audit::allocate_in_copy(layout) {
+                return block;
+            }
             // SAFETY: the caller's guarantees are passed on unchanged.
             private_block(unsafe { self.0.alloc(layout) }, layout.size())
         }
@@ -127,6 +131,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
             }
             block
         } else {
+            #[cfg(feature = "test-gates")]
+            if let Some(block) = super::audit::allocate_in_copy(layout) {
+                // Never used before, so the system zeroed it.
+                return block;
+            }
             // SAFETY: the caller's guarantees are passed on unchanged.
             private_block(unsafe { self.0.alloc_zeroed(layout) }, layout.size())
         }
@@ -136,6 +145,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
         if contains(block as usize) {
             free(block as usize, layout);
         } else {
+            #[cfg(feature = "test-gates")]
+            if super::audit::free_in_copy(block) {
+                return;
+            }
             #[cfg(feature = "test-gates")]
             super::audit::freed(block);
             // SAFETY: the block is not from the region, so `A` allocated it.
@@ -147,6 +160,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
         let from_region = contains(block as usize);
         if !from_region && !in_scope() {
             #[cfg(feature = "test-gates")]
+            if let Some(moved) = Layout::from_size_align(size, layout.align())
+                .ok()
+                .and_then(super::audit::allocate_in_copy)
+            {
+                if !moved.is_null() {
+                    // SAFETY: a new block of `size` bytes, and the caller's of
+                    // `layout.size()`.
+                    unsafe { moved.copy_from_nonoverlapping(block, layout.size().min(size)) };
+                }
+                return moved;
+            }
+            #[cfg(feature = "test-gates")]
             super::audit::freed(block);
             // SAFETY: `A` allocated the block; the caller's guarantees hold.
             return private_block(unsafe { self.0.realloc(block, layout, size) }, size);
@@ -156,13 +181,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
         };
         if from_region && reserved(layout) == reserved(grown) {
             if !BORROWED.load(Ordering::Relaxed) {
-                private(|| {
-                    lock().resize(
-                        block as usize - BASE.load(Ordering::Relaxed),
-                        layout.size(),
-                        size,
-                    )
-                });
+                private(|| lock().resize(layout.size(), size));
             }
             return block;
         }
@@ -291,9 +310,6 @@ struct Heap {
     by_length: BTreeSet<(usize, usize)>,
     /// Page ranges in use, by start.
     used: BTreeMap<usize, usize>,
-    /// Exact live allocations for the memory audit, excluding slab padding.
-    #[cfg(feature = "test-gates")]
-    allocations: BTreeMap<usize, usize>,
     /// Those of them the engine process was not told about yet.
     unmapped: BTreeSet<usize>,
     /// Everything from here on has never been used.
@@ -309,8 +325,6 @@ impl Heap {
             spans: BTreeMap::new(),
             by_length: BTreeSet::new(),
             used: BTreeMap::new(),
-            #[cfg(feature = "test-gates")]
-            allocations: BTreeMap::new(),
             unmapped: BTreeSet::new(),
             // Offset 0 holds `Returns`.
             top: Returns::BYTES,
@@ -329,15 +343,11 @@ impl Heap {
             Reserved::Pages(length) => self.take_pages(length, layout.align(), limit)?,
         };
         self.live += layout.size();
-        #[cfg(feature = "test-gates")]
-        self.allocations.insert(offset, layout.size());
         Some(offset)
     }
 
     fn free(&mut self, offset: usize, layout: Layout) {
         self.live -= layout.size();
-        #[cfg(feature = "test-gates")]
-        self.allocations.remove(&offset);
         match reserved(layout) {
             Reserved::Class(class) => self.classes[class].push(offset),
             Reserved::Pages(length) => {
@@ -349,10 +359,8 @@ impl Heap {
     }
 
     /// A block keeps its place and is now used up to another size.
-    fn resize(&mut self, _offset: usize, before: usize, after: usize) {
+    fn resize(&mut self, before: usize, after: usize) {
         self.live = self.live - before + after;
-        #[cfg(feature = "test-gates")]
-        self.allocations.insert(_offset, after);
     }
 
     fn refill(&mut self, class: usize, limit: usize) -> Option<()> {
@@ -546,6 +554,22 @@ pub(super) fn take_unmapped(everything: bool) -> Vec<(usize, usize)> {
     })
 }
 
+/// All page ranges (address, length) in use.
+#[cfg(feature = "test-gates")]
+pub(super) fn used_pages() -> Vec<(usize, usize)> {
+    private(|| {
+        let base = BASE.load(Ordering::Relaxed);
+        let heap = lock();
+        let used = heap
+            .used
+            .iter()
+            .map(|(start, length)| (base + start, *length));
+        std::iter::once((base, Returns::BYTES))
+            .chain(used)
+            .collect()
+    })
+}
+
 /// Put page ranges into this process's page table, so that the audio callback
 /// does not stop for a page fault on each new page.
 ///
@@ -575,19 +599,6 @@ pub(super) unsafe fn map_pages(address: usize, length: usize) {
 /// Bytes in use in the region.
 pub fn shared_bytes() -> usize {
     lock().live
-}
-
-/// The block of the region that `address` lies in (start, length).
-#[cfg(feature = "test-gates")]
-pub(super) fn block_at(address: usize) -> Option<(usize, usize)> {
-    if !contains(address) {
-        return None;
-    }
-    let base = BASE.load(Ordering::Relaxed);
-    let offset = address - base;
-    let heap = lock();
-    let (&start, &size) = heap.allocations.range(..=offset).next_back()?;
-    (offset < start + size).then_some((base + start, size))
 }
 
 /// Blocks the engine process dropped, on their way back to the app. Lies at
