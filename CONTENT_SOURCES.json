@@ -189,7 +189,7 @@
       "source_files": [
         "crates/daw-engine/tests/fixtures/README.md"
       ],
-      "notes": "A generated 440 Hz sine encoded as AIFF, CAF, FLAC, M4A, Matroska, MP3 and Ogg Vorbis, two of them with a title and a generated picture; not compiled into release binaries."
+      "notes": "A generated 440 Hz sine encoded as AIFF, CAF, FLAC, M4A, Matroska, MOV, MP3 and Ogg Vorbis, two of them with a title and a generated picture; not compiled into release binaries."
     }
   ],
   "sources": [

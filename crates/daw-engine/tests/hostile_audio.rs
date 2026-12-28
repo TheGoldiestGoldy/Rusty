@@ -181,6 +181,7 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
         ("tone.m4a", include_bytes!("fixtures/audio/tone.m4a").into()),
         ("tone.caf", include_bytes!("fixtures/audio/tone.caf").into()),
         ("tone.mkv", include_bytes!("fixtures/audio/tone.mkv").into()),
+        ("tone.mov", include_bytes!("fixtures/audio/tone.mov").into()),
         // These two carry a title and a picture.
         (
             "tagged.flac",
@@ -193,9 +194,18 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// Damage anywhere, or a lie in the header or further on: a zero, huge or
+/// How far into a file [`lie`] writes. An M4A keeps its tables, and a tagged
+/// file its texts, behind the header.
+fn reach(name: &str) -> usize {
+    match name {
+        "tone.m4a" | "tone.mkv" | "tone.mov" | "tagged.flac" | "tagged.mp3" => 1_024,
+        _ => 96,
+    }
+}
+
+/// Damage anywhere, or a lie in the first `reach` bytes: a zero, huge or
 /// negative length, channel count or sample rate, in either byte order.
-fn lie(bytes: &mut Vec<u8>, rng: &mut Rng) {
+fn lie(bytes: &mut Vec<u8>, reach: usize, rng: &mut Rng) {
     if rng.below(2) == 0 {
         damage_bytes(bytes, rng);
         return;
@@ -212,8 +222,6 @@ fn lie(bytes: &mut Vec<u8>, rng: &mut Rng) {
         0xFFFF_FFFF,
         4_294_967_291,
     ];
-    // An M4A keeps its tables, and a tagged file its texts, behind the header.
-    let reach = [96, 1_024][rng.below(2)];
     for _ in 0..=rng.below(3) {
         let width = [2, 4][rng.below(2)];
         if bytes.len() <= width {
@@ -289,7 +297,7 @@ fn damaged_audio_files_are_refused_or_finite() {
             name,
             |rng| {
                 let mut bytes = valid.clone();
-                lie(&mut bytes, rng);
+                lie(&mut bytes, reach(name), rng);
                 bytes
             },
             |bytes| {
@@ -420,6 +428,11 @@ fn a_length_the_file_cannot_back_is_refused_cheaply() {
     wide[table..table + 4].copy_from_slice(b"co64");
     lies.push(("wide.m4a", wide));
 
+    // How many frames a packet of uncompressed audio in a MOV holds.
+    let mov = include_bytes!("fixtures/audio/tone.mov");
+    let frames = at(mov, b"lpcm") + 64;
+    lies.push(("frames.mov", with_lie(mov, frames, LIE.to_be_bytes())));
+
     // A comment's length, and a picture's: its type, its data.
     let flac = include_bytes!("fixtures/audio/tagged.flac");
     let picture = at(flac, b"image/png");
@@ -442,10 +455,11 @@ fn a_length_the_file_cannot_back_is_refused_cheaply() {
     bytes.splice(data..data, packets);
     lies.push(("packets.caf", bytes));
 
-    // A text in a WAV, where every chunk around it claims to be as long.
+    // A text in a WAV. The chunks around it claim to be a little longer, or
+    // Symphonia would refuse it for that.
     let mut wav = b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \x10\0\0\0".to_vec();
     wav.extend_from_slice(&[1, 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0]);
-    wav.extend_from_slice(b"LIST\xFE\xFF\xFF\xFFINFOINAM\x00\xFF\xFF\xFFTone");
+    wav.extend_from_slice(b"LIST\0\xFF\xFF\xFFINFOINAM\0\xFE\xFF\xFFTone");
     lies.push(("text.wav", wav));
 
     let folder = Folder::new();
@@ -480,28 +494,37 @@ fn damaged_decoder_settings_are_refused_cheaply() {
     let mut alac = vec![0xFF, 0xFF, 0xFF, 0xF0, 0, 16, 40, 10, 14, 2, 0, 255];
     alac.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xBB, 0x80]);
 
-    // Vorbis: one codebook of 2^24 - 1 entries in 31 dimensions, described in
-    // a few bits: all entries of one length, and one value for everything.
-    let mut vorbis = b"\x01vorbis\0\0\0\0\x02\x80\xBB\0\0".to_vec();
-    vorbis.extend_from_slice(&[0; 12]);
-    vorbis.extend_from_slice(b"\xB8\x01\x05vorbis\0");
-    let (mut bits, mut used) = (0_u128, 0);
-    for (value, width) in [
-        (0x56_4342_u128, 24),
-        (31, 16),
-        (0xFF_FFFF, 24),
-        (1, 1),
-        (23, 5),
-        (0xFF_FFFF, 24),
-        (1, 4),
-    ] {
-        bits |= value << used;
-        used += width;
-    }
-    vorbis.extend_from_slice(&bits.to_le_bytes());
-    vorbis.extend_from_slice(&[0; 64]);
+    // Vorbis: one codebook, described in a few bits. All of its entries are
+    // `length` bits long, and one value stands for everything.
+    let vorbis = |dimensions: u128, entries: u128, length: u128| {
+        let mut settings = b"\x01vorbis\0\0\0\0\x02\x80\xBB\0\0".to_vec();
+        settings.extend_from_slice(&[0; 12]);
+        settings.extend_from_slice(b"\xB8\x01\x05vorbis\0");
+        let count_width = 128 - entries.leading_zeros();
+        let (mut bits, mut used) = (0_u128, 0);
+        for (value, width) in [
+            (0x56_4342, 24),
+            (dimensions, 16),
+            (entries, 24),
+            (1, 1),
+            (length - 1, 5),
+            (entries, count_width),
+            (1, 4),
+        ] {
+            bits |= value << used;
+            used += width;
+        }
+        settings.extend_from_slice(&bits.to_le_bytes());
+        settings.extend_from_slice(&[0; 64]);
+        settings
+    };
 
-    for (codec, settings) in [(CODEC_TYPE_ALAC, alac), (CODEC_TYPE_VORBIS, vorbis)] {
+    for (codec, settings) in [
+        (CODEC_TYPE_ALAC, alac),
+        // 2 GB in the smaller dimensions a decoder may meet, then too many.
+        (CODEC_TYPE_VORBIS, vorbis(31, 0xFF_FFFF, 24)),
+        (CODEC_TYPE_VORBIS, vorbis(33, 2, 1)),
+    ] {
         let mut params = CodecParameters::new();
         params
             .for_codec(codec)
@@ -543,7 +566,7 @@ fn an_instrument_with_damaged_samples_plays_finite_audio() {
         "instrument",
         |rng| {
             let mut bytes = bases[rng.below(bases.len())].clone();
-            lie(&mut bytes, rng);
+            lie(&mut bytes, 96, rng);
             bytes
         },
         |bytes| {
@@ -725,6 +748,6 @@ fn lie_or_cut(bytes: &mut Vec<u8>, rng: &mut Rng) {
     if rng.below(8) == 0 {
         bytes.truncate(rng.below(bytes.len()));
     } else {
-        lie(bytes, rng);
+        lie(bytes, 96, rng);
     }
 }

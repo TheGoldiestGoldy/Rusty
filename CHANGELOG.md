@@ -6,7 +6,7 @@
 
 ## 28 December 2026 · Damaged audio files
 
-- A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file. Files that are whole sound the same as before.
+- A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file, or loads the part it can read. Files that are whole sound the same as before.
 
 ## 28 December 2026 · Crossfade edits while playing
 
