@@ -31,6 +31,9 @@ TARGET_DIR="${RUSTY_PREVIEW_TARGET_DIR:-$HOME/.cache/rusty-factory-preview-targe
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 python3 scripts/generate-third-party-notices.py --check
+# Every worktree builds into this folder, and Cargo takes a file older than the
+# last build as unchanged. A new time makes it compile this worktree's code.
+find crates third_party -name '*.rs' -exec touch -- {} +
 cargo build --release -p daw-ui -p daw-plugin-host
 cargo build --release -p daw-engine --bin rusty-sfz-check
 BIN="$TARGET_DIR/release"

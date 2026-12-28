@@ -32,6 +32,9 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The licence bundle must match Cargo.lock before anything is installed.
 python3 scripts/generate-third-party-notices.py --check
+# Every worktree builds into this folder, and Cargo takes a file older than the
+# last build as unchanged. A new time makes it compile this worktree's code.
+find crates third_party -name '*.rs' -exec touch -- {} +
 cargo build --locked --release -p daw-ui -p daw-plugin-host "${FEATURES[@]}"
 BIN="$TARGET_DIR/release"
 ACTUAL="$("$BIN/daw-ui" --version)"
