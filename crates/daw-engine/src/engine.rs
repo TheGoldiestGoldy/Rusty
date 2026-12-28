@@ -612,6 +612,10 @@ pub struct Controller {
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
     master_output_pair: usize,
+    /// Whether this renderer could be the engine process, as its first graph
+    /// is shared. Tests then check what goes to it and comes back.
+    #[cfg(feature = "test-gates")]
+    audited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -748,6 +752,9 @@ impl Controller {
         update: crate::session::SessionSceneClockUpdate,
     ) -> Result<(), QueueError> {
         while self.retired_scene_clocks.pop().is_ok() {}
+        let update = crate::process::shared(|| Box::new(update));
+        self.audit("a scene clock", &update);
+        crate::process::publish();
         self.scene_clocks
             .push(QueuedSceneClock {
                 generation: self
@@ -758,7 +765,7 @@ impl Controller {
                     .telemetry
                     .arrangement_seek_revision
                     .load(Ordering::Acquire),
-                update: Box::new(update),
+                update,
                 graph_swaps: self.telemetry.graph_swaps.load(Ordering::Acquire),
             })
             .map_err(|_| QueueError::Full)
@@ -776,6 +783,13 @@ impl Controller {
             return Err(QueueError::Full);
         }
         while self.retired_session_mix.pop().is_ok() {}
+        let commands = if crate::process::is_shared(commands.as_ptr()) {
+            commands
+        } else {
+            crate::process::shared(|| commands.clone())
+        };
+        self.audit("a mixer update", &commands);
+        crate::process::publish();
         self.session_mix
             .push(SessionMixerUpdate {
                 epoch: self.epoch,
@@ -808,6 +822,8 @@ impl Controller {
 
     fn enqueue_track_capture(&mut self, pending: PendingTrackCapture) -> Result<(), QueueError> {
         while self.retired_captures.pop().is_ok() {}
+        self.audit("a take", &pending);
+        crate::process::publish();
         self.captures.push(pending).map_err(|_| QueueError::Full)
     }
 
@@ -816,12 +832,21 @@ impl Controller {
         &mut self,
         launch: crate::session::SessionLaunch,
     ) -> Result<(), QueueError> {
+        self.audit("a Session launch", &launch);
+        crate::process::publish();
         self.sessions.push(launch).map_err(|_| {
             self.telemetry
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
             QueueError::Full
         })
+    }
+
+    fn audit<T>(&self, _what: &str, _data: &T) {
+        #[cfg(feature = "test-gates")]
+        if self.audited {
+            crate::process::audit(_what, _data);
+        }
     }
 
     /// Schedule at a precise *absolute* engine frame.
@@ -874,11 +899,12 @@ impl Controller {
         self.collect_retired();
         let keys = graph.node_keys();
         let master_output_pair = graph.master_output_pair();
-        self.graphs
-            .push(Box::new(graph))
-            .map_err(|error| match error {
-                rtrb::PushError::Full(graph) => graph,
-            })?;
+        let graph = crate::process::shared(|| Box::new(graph));
+        self.audit("a graph", &graph);
+        crate::process::publish();
+        self.graphs.push(graph).map_err(|error| match error {
+            rtrb::PushError::Full(graph) => graph,
+        })?;
         self.last_nodes = keys;
         self.master_output_pair = master_output_pair;
         self.epoch += 1;
@@ -905,16 +931,19 @@ impl Controller {
         }
         self.collect_retired();
         graph.live_swap = Some(revision);
-        graph.set_previous(&self.last_nodes);
+        let graph = crate::process::shared(|| {
+            graph.set_previous(&self.last_nodes);
+            Box::new(graph)
+        });
         let keys = graph.node_keys();
-        self.graphs
-            .push(Box::new(graph))
-            .map_err(|error| match error {
-                rtrb::PushError::Full(mut graph) => {
-                    graph.live_swap = None;
-                    graph
-                }
-            })?;
+        self.audit("a live graph", &graph);
+        crate::process::publish();
+        self.graphs.push(graph).map_err(|error| match error {
+            rtrb::PushError::Full(mut graph) => {
+                graph.live_swap = None;
+                graph
+            }
+        })?;
         self.last_nodes = keys;
         Ok(())
     }
@@ -930,8 +959,11 @@ impl Controller {
         sequencer: ArrangementSequencer,
     ) -> Result<(), Box<ArrangementSequencer>> {
         self.collect_retired();
+        let sequencer = crate::process::shared(|| Box::new(sequencer));
+        self.audit("a sequencer", &sequencer);
+        crate::process::publish();
         self.sequencers
-            .push(Box::new(sequencer))
+            .push(sequencer)
             .map_err(|rtrb::PushError::Full(sequencer)| sequencer)
     }
 
@@ -944,6 +976,8 @@ impl Controller {
         while self.retired_session_mix.pop().is_ok() {}
         while self.retired_scene_clocks.pop().is_ok() {}
         while let Ok(graph) = self.retired.pop() {
+            // Now with everything it was given while it played.
+            self.audit("a retired graph", &graph);
             drop(graph);
             dropped += 1;
         }
@@ -1293,7 +1327,20 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         !graph.has_blocking_media(),
         "blocking media requires the offline renderer"
     );
-    create_render_engine(graph)
+    #[cfg(feature = "test-gates")]
+    let audited = graph.is_shared();
+    #[cfg(feature = "test-gates")]
+    if audited {
+        crate::process::audit("the first graph", &graph);
+    }
+    let created = crate::process::shared(|| create_render_engine(graph));
+    #[cfg(feature = "test-gates")]
+    let created = {
+        let (mut controller, engine) = created;
+        controller.audited = audited;
+        (controller, engine)
+    };
+    created
 }
 
 pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
@@ -1326,6 +1373,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let telemetry = Arc::new(EngineTelemetry::default());
     let last_nodes = graph.node_keys();
     let controller = Controller {
+        #[cfg(feature = "test-gates")]
+        audited: false,
         last_nodes,
         master_output_pair: graph.master_output_pair(),
         live_midi: LiveMidiSender::new(
@@ -2885,6 +2934,10 @@ impl RenderEngine {
         self.transport_tail = Some(Box::new(crate::transport_tail::TransportTail::new(
             self.graph.sample_rate(),
         )));
+    }
+
+    pub(crate) fn telemetry(&self) -> &Arc<EngineTelemetry> {
+        &self.telemetry
     }
 
     /// Worker threads rendering alongside the audio thread (0 = single-core).

@@ -127,6 +127,9 @@ jobs:
           RUSTY_REQUIRE_RT_TEST: "1"
           RUSTY_REQUIRE_X11_TEST: "1"
           RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+          # Fail when the audio callback could reach memory that only the app
+          # has. See docs/ENGINE_PROCESS.md.
+          RUSTY_SHARED_AUDIT: "1"
         # Playback asks for real-time priority, and the editor tests time its
         # replies. The runner's account has no permission for it by default.
         run: |

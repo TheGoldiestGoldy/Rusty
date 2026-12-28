@@ -34,7 +34,8 @@ pub(super) fn decode_table(bytes: &[u8]) -> Box<[i16]> {
 
 fn waves() -> &'static [i16] {
     static TABLE: OnceLock<Box<[i16]>> = OnceLock::new();
-    TABLE.get_or_init(|| decode_table(PIANO_BYTES))
+    // The engine process reads it.
+    TABLE.get_or_init(|| crate::process::shared(|| decode_table(PIANO_BYTES)))
 }
 
 #[derive(Clone, Copy)]

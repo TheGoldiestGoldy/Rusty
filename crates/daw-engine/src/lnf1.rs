@@ -130,9 +130,13 @@ pub type Lnf1ParamHandle = Arc<Lnf1ParamStore>;
 
 impl Lnf1ParamStore {
     pub fn new(params: Lnf1Params) -> Lnf1ParamHandle {
-        Arc::new(Self {
-            values: core::array::from_fn(|index| AtomicU32::new(params.values[index].to_bits())),
-            generation: AtomicU32::new(1),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                values: core::array::from_fn(|index| {
+                    AtomicU32::new(params.values[index].to_bits())
+                }),
+                generation: AtomicU32::new(1),
+            })
         })
     }
 

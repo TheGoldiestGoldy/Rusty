@@ -787,6 +787,7 @@ dependencies = [
  "pulseaudio",
  "rtrb 0.4.1",
  "rubato",
+ "serde",
  "serde_json",
  "syn 2.0.119",
  "winit",

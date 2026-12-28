@@ -247,8 +247,22 @@ pub fn opened_device_matches(raw: &DeviceId, expected: &DeviceId) -> bool {
 /// A port on the application client and the peers found when it opened.
 type JackPorts = Vec<(String, Vec<String>)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "JackPorts", into = "JackPorts")]
 pub struct JackRoute(Arc<Mutex<JackPorts>>);
+
+impl From<JackPorts> for JackRoute {
+    fn from(ports: JackPorts) -> Self {
+        Self(Arc::new(Mutex::new(ports)))
+    }
+}
+
+impl From<JackRoute> for JackPorts {
+    fn from(route: JackRoute) -> Self {
+        let ports = route.0.lock().unwrap_or_else(|error| error.into_inner());
+        ports.clone()
+    }
+}
 
 impl JackRoute {
     pub fn opened(before: &BTreeSet<String>, capture: bool, channels: usize) -> Option<Self> {

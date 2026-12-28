@@ -62,9 +62,11 @@ pub(super) fn effect_rack(
         sample_rate,
         tempo,
         |_, effect| {
-            let bank = banks
-                .entry((track_id, effect.uid))
-                .or_insert_with(|| Arc::new(daw_engine::EffectParams::from_effect(effect)));
+            let bank = banks.entry((track_id, effect.uid)).or_insert_with(|| {
+                daw_engine::process::shared(|| {
+                    Arc::new(daw_engine::EffectParams::from_effect(effect))
+                })
+            });
             bank.store_effect(effect);
             Arc::clone(bank)
         },

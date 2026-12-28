@@ -439,6 +439,7 @@ impl Boot {
                     );
                     config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
+                    let _shared = daw_engine::process::shared_scope();
                     let mut builder = GraphBuilder::new(rate);
                     builder.add_node(NodeSpec::master(MASTER_ID));
                     let driver = builder

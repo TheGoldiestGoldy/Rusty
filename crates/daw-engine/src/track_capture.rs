@@ -76,6 +76,7 @@ impl TrackCapture {
         master: bool,
         capacity: usize,
     ) -> (Self, Consumer<StereoFrame>, Arc<TrackCaptureStatus>) {
+        let _shared = crate::process::shared_scope();
         let (queue, consumer) = RingBuffer::new(capacity);
         let status = Arc::new(TrackCaptureStatus::default());
         let capture = Self {

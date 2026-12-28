@@ -305,6 +305,7 @@ fn wav_loop_points(path: &Path) -> Option<(u64, u64)> {
 
 /// Decode a sample file to interleaved i16 at its own rate.
 pub fn decode_zone_sample(path: &Path) -> Result<ZoneSample, String> {
+    let _shared = crate::process::shared_scope();
     let decoded = crate::audio_file::contained(|| decode_with_symphonia(path))
         .unwrap_or_else(|error| Err(format!("{}: {error}", path.display())));
     decoded.or_else(|error| {
@@ -577,6 +578,7 @@ pub fn load_multisample(
             });
         }
     });
+    let _shared = crate::process::shared_scope();
     let mut set = MultiSampleSet {
         name: sfz_path
             .file_stem()
@@ -640,12 +642,14 @@ pub type MultiSamplerHandle = Arc<MultiSamplerShared>;
 
 impl MultiSamplerShared {
     pub fn new(state: &daw_core::MultiSamplerState) -> MultiSamplerHandle {
-        let shared = Arc::new(Self {
-            gain: AtomicU32::new(0),
-            tune_st: AtomicU32::new(0),
-            release_scale: AtomicU32::new(0),
-            velocity_sens: AtomicU32::new(0),
-            active_voices: AtomicUsize::new(0),
+        let shared = crate::process::shared(|| {
+            Arc::new(Self {
+                gain: AtomicU32::new(0),
+                tune_st: AtomicU32::new(0),
+                release_scale: AtomicU32::new(0),
+                velocity_sens: AtomicU32::new(0),
+                active_voices: AtomicUsize::new(0),
+            })
         });
         shared.set(state);
         shared

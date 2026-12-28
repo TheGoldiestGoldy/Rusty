@@ -36,6 +36,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Turning a project into a graph | `daw-ui/src/studio_graph_build.rs`; `compiled_export_routing` in `studio.rs` prepares and runs it |
 | Commands, transport and scheduling | `daw-engine/src/engine.rs`, `transport_tail.rs` |
 | Multi-core rendering | `daw-engine/src/parallel.rs` |
+| Audio engine process and recovery | [Engine process](ENGINE_PROCESS.md), `daw-engine/src/process/`, `studio_audio_health.rs` |
 | Sound devices | `daw-engine/src/driver.rs`, `driver_devices.rs` |
 | Session launching | `daw-engine/src/session.rs`, `daw-ui/src/studio_session.rs` |
 | Which plug-ins may start | `daw-ui/src/studio_plugin_manager.rs` (`blocked_reason`) |

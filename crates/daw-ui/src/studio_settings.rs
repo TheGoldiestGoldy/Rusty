@@ -387,6 +387,15 @@ impl AppSettings {
     }
 }
 
+/// Where the audio engine runs; not a claim about its current scheduling.
+fn engine_note(own_process: bool) -> &'static str {
+    if own_process {
+        " · OWN PROCESS"
+    } else {
+        " · IN THE APP"
+    }
+}
+
 impl Studio {
     pub(super) fn offer_native_pipewire(&self) -> bool {
         #[cfg(not(feature = "native-pipewire"))]
@@ -610,6 +619,7 @@ impl Studio {
             self.buffer_frames,
             self.audio_health.stream_stalled,
         );
+        line.push_str(engine_note(driver.in_own_process()));
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
         let server = if info.sample_rate != wanted.unwrap_or(info.sample_rate) {
@@ -940,7 +950,7 @@ impl Studio {
         eg_lcd_backdrop(&painter, rect);
         painter.galley(rect.left_top() + Vec2::new(10.0, 4.0), galley, color);
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "predicted output is the backend's callback-to-output estimate. callback, backend and set buffer values are block durations, not latency measurements. LAST marks a stalled stream. none measures round-trip delay. XRUN reports come from the backend; GAPS counts inferred missed callbacks.");
+        response.help("STREAM STATUS", "predicted output is the backend's callback-to-output estimate. callback, backend and set buffer values are block durations, not latency measurements. LAST marks a stalled stream. none measures round-trip delay. XRUN reports come from the backend; GAPS counts inferred missed callbacks. OWN PROCESS means that a crash of the audio engine cannot close rusty.");
         self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);

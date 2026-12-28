@@ -119,6 +119,7 @@ impl StreamedAsset {
         peaks: PeakFile,
         publication: Option<CacheVersions>,
     ) -> io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         let pcm = Arc::new(pcm);
         let prepared = PreparedWindows::for_asset(id)?;
         let head = prepared.window(&pcm, frames, 0, id.sample_rate)?;
@@ -183,7 +184,7 @@ impl StreamedAsset {
         if self.blocking_reader()?.read_at(0, &mut pcm)? != count {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short media cache").into());
         }
-        Ok(pcm.into())
+        Ok(crate::process::shared(|| pcm.into()))
     }
 
     /// Open an independent blocking reader for offline/control use. The file
@@ -205,8 +206,10 @@ impl PreparedWindows {
             return Ok(index);
         }
         prepared.retain(|_, entry| entry.strong_count() > 0);
-        let index = Arc::new(Self {
-            windows: Mutex::default(),
+        let index = crate::process::shared(|| {
+            Arc::new(Self {
+                windows: Mutex::default(),
+            })
         });
         prepared.insert(id, Arc::downgrade(&index));
         Ok(index)
@@ -219,6 +222,7 @@ impl PreparedWindows {
         start: u64,
         sample_rate: NonZeroU32,
     ) -> io::Result<Arc<SampleWindow>> {
+        let _shared = crate::process::shared_scope();
         let mut windows = self
             .windows
             .lock()
@@ -511,7 +515,7 @@ impl MediaLoader {
         let Some(pending) = pending else {
             return Ok(AudioAsset::Resident(ResidentAsset::from_decoded(
                 source.id,
-                candidate.into(),
+                crate::process::shared(|| candidate.into()),
             )));
         };
         Ok(AudioAsset::Streamed(Arc::new(

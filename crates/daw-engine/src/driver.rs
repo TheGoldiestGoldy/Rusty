@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
+    ops::DerefMut,
     sync::{
         Arc,
         atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
@@ -21,22 +22,27 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::alsa_reserve::CardReservation;
 use crate::{
-    engine::{Controller, create_engine},
+    engine::{Controller, RenderEngine, create_engine},
     graph::AudioGraph,
+    process,
     realtime::{self, PriorityStatus},
 };
 
 #[path = "driver_devices.rs"]
 mod devices;
+#[path = "driver_process.rs"]
+mod in_process;
 pub use devices::{
     DeviceChoice, JACK_CONTROL_ARG, JackGraph, JackRoute, alsa_input_channels, direct_input_device,
     direct_input_devices, opened_device_matches, run_jack_control, set_jack_control_executable,
 };
 use devices::{alsa_channel_limit, device_key, devices_for_direction};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backend {
     Jack,
     Alsa,
@@ -45,7 +51,7 @@ pub enum Backend {
 }
 
 /// Why the opened stream did or did not receive a fixed buffer period.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferSelection {
     /// The fixed period was submitted in the stream request.
     Fixed,
@@ -58,19 +64,42 @@ pub enum BufferSelection {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverConfig {
     pub backend_preference: Backend,
     pub device_name_contains: Option<String>,
     /// An exact output selection disallows backend or device substitution.
+    #[serde(with = "device_id_text")]
     pub device_id: Option<cpal::DeviceId>,
     pub sample_rate: u32,
     /// JACK's quantum is server-controlled and cannot be overridden by CPAL.
     pub buffer_frames: u32,
     /// Ask for real-time scheduling for ALSA callback via RLIMIT_RTPRIO or RTKit.
     pub promote_realtime: bool,
+    /// Only used in the app itself: native PipeWire has no engine process.
     #[cfg(feature = "native-pipewire")]
+    #[serde(skip)]
     pub pipewire: crate::driver_pipewire::PipeWireConfig,
+}
+
+/// A device as the text its backend prints and parses.
+mod device_id_text {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(
+        id: &Option<cpal::DeviceId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        id.as_ref().map(ToString::to_string).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<cpal::DeviceId>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| text.parse().map_err(D::Error::custom))
+            .transpose()
+    }
 }
 
 impl Default for DriverConfig {
@@ -88,7 +117,7 @@ impl Default for DriverConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverInfo {
     pub backend: String,
     pub device: String,
@@ -142,7 +171,7 @@ impl DriverInfo {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum DriverError {
     InvalidConfig(String),
     NoDevice(String),
@@ -166,13 +195,77 @@ impl std::error::Error for DriverError {}
 /// three device blocks.
 const CLOSE_FADE_LIMIT: Duration = Duration::from_millis(120);
 
-pub struct AudioDriver {
+/// A stream opened by this process.
+struct LocalOutput {
     // Dropped on the owning control thread when AudioDriver is dropped.
-    _cpal: Option<Stream>,
+    stream: Stream,
     // Declared after the stream so the PCM closes before the card goes back.
     _card: Option<Arc<CardReservation>>,
+}
+
+impl LocalOutput {
+    /// The period of the open stream, if the backend reports one.
+    fn buffer_frames(&self) -> Option<u32> {
+        self.stream.buffer_size().ok()
+    }
+}
+
+/// Where the output stream runs.
+enum Output {
+    Here(LocalOutput),
+    EngineProcess(in_process::ProcessOutput),
     #[cfg(feature = "native-pipewire")]
-    _native: Option<crate::driver_pipewire::PipeWireStream>,
+    PipeWire(crate::driver_pipewire::PipeWireStream),
+}
+
+impl Output {
+    /// The engine process only sees graphs in shared memory.
+    fn can_play(&self, graph: &AudioGraph) -> bool {
+        !matches!(self, Self::EngineProcess(_)) || graph.is_shared()
+    }
+
+    fn buffer_frames(&self) -> Option<u32> {
+        match self {
+            Self::Here(output) => output.buffer_frames(),
+            Self::EngineProcess(output) => output.buffer_frames(),
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWire(_) => None,
+        }
+    }
+}
+
+/// What the graph asks of its output.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct OutputNeeds {
+    channels: usize,
+    /// See [`AudioGraph::spatial_workload_frames`].
+    workload: u64,
+}
+
+/// An opened output and what is known about it.
+#[derive(Serialize, Deserialize)]
+struct OpenedOutput<T> {
+    output: T,
+    info: DriverInfo,
+    fallback_reason: Option<String>,
+    jack_before: Option<BTreeSet<String>>,
+}
+
+impl<T> OpenedOutput<T> {
+    /// The output, and the rest without it.
+    fn split(self) -> (T, OpenedOutput<()>) {
+        let rest = OpenedOutput {
+            output: (),
+            info: self.info,
+            fallback_reason: self.fallback_reason,
+            jack_before: self.jack_before,
+        };
+        (self.output, rest)
+    }
+}
+
+pub struct AudioDriver {
+    output: Output,
     controller: Controller,
     info: DriverInfo,
     startup: Arc<StartupTiming>,
@@ -235,8 +328,7 @@ impl AudioDriver {
     /// Control thread only.
     pub fn fade_out(&mut self) {
         let telemetry = Arc::clone(self.telemetry());
-        if telemetry.health.panicked.load(Ordering::Relaxed)
-            || telemetry.health.device_lost.load(Ordering::Relaxed)
+        if telemetry.health.stopped()
             || self
                 .controller
                 .immediate(crate::EngineCommand::Stop)
@@ -301,9 +393,7 @@ impl AudioDriver {
             match crate::driver_pipewire::PipeWireStream::start(graph, desired, opened_ns) {
                 Ok((stream, controller, info, startup)) => {
                     return Ok(Self {
-                        _cpal: None,
-                        _card: None,
-                        _native: Some(stream),
+                        output: Output::PipeWire(stream),
                         controller,
                         info,
                         startup,
@@ -319,243 +409,60 @@ impl AudioDriver {
         Self::start_cpal(graph, desired, opened_ns, fallback_reason)
     }
 
+    /// CPAL consumes the graph when building the callback. Its fallback is
+    /// therefore limited to supported-device discovery.
     fn start_cpal(
         graph: AudioGraph,
         desired: &DriverConfig,
         opened_ns: u64,
         fallback_reason: Option<String>,
     ) -> Result<Self, DriverError> {
-        // CPAL consumes the graph when building the callback. Its fallback is
-        // therefore limited to supported-device discovery as before.
-        let order = match desired.backend_preference {
-            Backend::Jack => [Backend::Jack, Backend::PulseAudio, Backend::Alsa],
-            Backend::Alsa => [Backend::Alsa, Backend::PulseAudio, Backend::Jack],
-            Backend::PulseAudio | Backend::PipeWire => {
-                [Backend::PulseAudio, Backend::Alsa, Backend::Jack]
-            }
+        let needs = OutputNeeds {
+            channels: graph.required_output_channels(),
+            workload: graph.spatial_workload_frames(),
         };
-        let minimum_channels = graph.required_output_channels();
-        let jack_graph = (desired.backend_preference == Backend::Jack)
-            .then(JackGraph::open)
-            .flatten();
-        let jack_ports = jack_graph
-            .as_ref()
-            .and_then(|graph| graph.system_ports(false));
-        let mut selected = None;
-        let mut attempts: Vec<(Backend, String)> = Vec::new();
-        for backend in order {
-            match select_device(backend, desired, minimum_channels, jack_ports.as_deref()) {
-                Ok(value) => {
-                    selected = Some(value);
-                    break;
-                }
-                Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
-                    return Err(error);
-                }
-                Err(error) => attempts.push((backend, error.to_string())),
-            }
-        }
-        let requested_error = attempts
-            .iter()
-            .find(|(backend, _)| *backend == desired.backend_preference)
-            .map(|(_, error)| error.clone());
-        let native_reason = fallback_reason.clone();
-        // A selected fallback keeps the requested route's cause on the driver,
-        // so the UI can show the fallback and refuse to reuse it as if it were
-        // the requested route.
-        let fallback_reason = fallback_reason.or(requested_error);
-        let failure = |message: String| match &fallback_reason {
-            Some(reason) => format!(
-                "{:?} unavailable ({reason}). {message}",
-                desired.backend_preference
-            ),
-            None => message,
-        };
-        let (device, stream_config, mut info, card) = selected.ok_or_else(|| {
-            DriverError::NoDevice(route_failure_message(
-                desired.backend_preference,
-                native_reason.as_deref(),
-                &attempts,
-            ))
-        })?;
-        let workload = graph.spatial_workload_frames();
-        let opened_id = device.id().ok();
-        let jack_before = if info.backend == "Jack" {
-            jack_graph
-                .or_else(JackGraph::open)
-                .map(|graph| graph.stream_clients(false))
-        } else {
-            None
-        };
-        let channels = usize::from(info.channels);
-        let (controller, mut processor) = create_engine(graph);
-        // Multi-core rendering only with real-time workers (see `parallel`).
-        processor.set_render_pool(crate::parallel::RenderPool::start(
-            crate::parallel::default_workers(),
-            true,
-        ));
-        processor.soften_transport_cuts();
-        let render_workers = processor.render_workers();
-        let audio_telemetry = Arc::clone(controller.telemetry());
-        #[cfg(feature = "test-gates")]
-        crate::media::test_gates::install_pending_output_capture(&audio_telemetry);
-        let error_telemetry = Arc::clone(controller.telemetry());
-        let sample_rate = info.sample_rate;
-        let pulse_period = (info.backend == "PulseAudio").then(|| {
-            Arc::new(AtomicU32::new(
-                info.requested_fixed_buffer_frames.unwrap_or(0),
-            ))
-        });
-        let pulse_period_in_callback = pulse_period.clone();
-        let mut xruns = if pulse_period.is_some() {
-            crate::health::XrunDetector::for_pulse()
-        } else {
-            crate::health::XrunDetector::default()
-        };
-        let callback_tid = Arc::new(AtomicI32::new(0));
-        let tid_in_callback = Arc::clone(&callback_tid);
-        let startup = Arc::new(StartupTiming::new(opened_ns));
-        let startup_in_callback = Arc::clone(&startup);
-        let mut first_callback = true;
-        // Error handler runs outside the realtime render body.
-        let stream = device
-            .build_output_stream(
-                stream_config,
-                move |data: &mut [f32], info| {
-                    let timestamp = info.timestamp();
-                    let predicted = timestamp
-                        .playback
-                        .saturating_duration_since(timestamp.callback)
-                        .as_micros()
-                        .min(2_000_000) as u64;
-                    audio_telemetry
-                        .predicted_playback_delay_us
-                        .store(predicted, Ordering::Relaxed);
-                    // One bounded, nonblocking Linux gettid call per stream lifetime.
-                    if tid_in_callback.load(Ordering::Relaxed) == 0 {
-                        tid_in_callback.store(realtime::current_kernel_tid(), Ordering::Release);
-                    }
-                    let frames = (data.len() / channels.max(1)) as u32;
-                    let health = &audio_telemetry.health;
-                    let now_ns = crate::health::monotonic_ns();
-                    startup_in_callback.on_callback(&mut first_callback, now_ns);
-                    if let Some(period) = &pulse_period_in_callback {
-                        xruns.set_minimum_frames(period.load(Ordering::Relaxed));
-                    }
-                    let missed = xruns.on_callback(now_ns, frames, sample_rate);
-                    if missed > 0 {
-                        health.timing_gaps.fetch_add(missed, Ordering::Relaxed);
-                        health.xruns.fetch_add(missed, Ordering::Relaxed);
-                    }
-                    #[cfg(feature = "rt-guard")]
-                    assert_no_alloc::assert_no_alloc(|| {
-                        health.guarded_process(&mut processor, data, channels)
-                    });
-                    #[cfg(not(feature = "rt-guard"))]
-                    health.guarded_process(&mut processor, data, channels);
-                    #[cfg(feature = "test-gates")]
-                    crate::media::test_gates::maybe_capture_output(
-                        &audio_telemetry,
-                        data,
-                        processor.playing(),
-                    );
-                },
-                // Runs on a backend thread, never the render callback. The
-                // UI reads the counters and shows the message.
-                move |err| {
-                    error_telemetry.health.record_cpal_error(&err);
-                    eprintln!("Audio stream error: {err}");
-                },
-                None,
-            )
-            .map_err(|error| {
-                if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
-                    return DriverError::Cpal(failure(alsa_busy(&info.device_id)));
-                }
-                DriverError::Cpal(failure(format!(
-                    "Open {} output {} at {} Hz: {error}",
-                    info.backend, info.device_id, info.sample_rate
-                )))
-            })?;
-        let negotiated_period = stream.buffer_size().ok().filter(|frames| *frames > 0);
-        info.negotiated_buffer_frames = negotiated_period;
-        if let (Some(period), Some(frames)) = (&pulse_period, negotiated_period) {
-            period.store(frames, Ordering::Relaxed);
-        }
-        if workload > 0 {
-            let frames = info.spatial_buffer_frames(negotiated_period, 0);
-            info.check_spatial_workload(workload, frames)
-                .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
-        }
-        stream.play().map_err(|error| {
-            DriverError::Cpal(failure(format!(
-                "Start {} output {}: {error}",
-                info.backend, info.device_id
-            )))
-        })?;
-        if let Some(expected) = &desired.device_id
-            && !opened_id
-                .as_ref()
-                .is_some_and(|raw| opened_device_matches(raw, expected))
-        {
-            return Err(DriverError::NoDevice(format!(
-                "The selected output changed while opening {expected}"
-            )));
-        }
-        info.jack_route = jack_before
-            .as_ref()
-            .and_then(|before| JackRoute::opened(before, false, channels));
-        if info.backend == "Jack"
-            && let Some(expected) = &jack_ports
-            && !expected.is_empty()
-            && !info
-                .jack_route
-                .as_ref()
-                .is_some_and(|route| route.matches_system_ports(&expected[..channels]))
-        {
-            return Err(DriverError::NoDevice(
-                "The JACK playback ports changed or did not match their channel numbers".into(),
+        let process = process::engine().map_err(DriverError::Cpal)?;
+        if process.is_some() && !graph.is_shared() {
+            return Err(DriverError::InvalidConfig(
+                "playback graph was not built in shared audio memory".into(),
             ));
         }
-        // Control-thread operation only. Never performs D-Bus or priority syscalls
-        // from the real-time audio callback.
-        let mut tid = 0;
-        for _ in 0..30 {
-            tid = callback_tid.load(Ordering::Acquire);
-            if tid > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        info.rt_scheduling = if info.backend == "Jack" {
-            // PipeWire/JACK manages its own real-time callback policy.
-            realtime::query_thread_scheduler(tid)
-        } else if desired.promote_realtime {
-            realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY)
+        let (controller, engine, startup) = process::shared(|| {
+            let (controller, mut engine) = create_engine(graph);
+            engine.soften_transport_cuts();
+            (controller, engine, Arc::new(StartupTiming::new(opened_ns)))
+        });
+        let (output, opened) = if let Some(process) = &process {
+            let (output, opened) = in_process::open(
+                process,
+                &controller,
+                engine,
+                Arc::clone(&startup),
+                desired,
+                needs,
+                fallback_reason,
+            )?;
+            (Output::EngineProcess(output), opened)
         } else {
-            realtime::query_thread_scheduler(tid)
+            let opened = open_output(
+                Box::new(engine),
+                Arc::clone(&startup),
+                desired,
+                needs,
+                fallback_reason,
+            )?;
+            let (output, opened) = opened.split();
+            (Output::Here(output), opened)
         };
-        info.render_workers = render_workers;
-        let mut driver = Self {
-            _cpal: Some(stream),
-            _card: card,
-            #[cfg(feature = "native-pipewire")]
-            _native: None,
+        Ok(Self {
+            output,
             controller,
-            jack_before: jack_before.filter(|_| info.jack_route.is_none()),
-            info,
+            info: opened.info,
             startup,
-            fallback_reason: None,
-        };
-        // The freshly opened engine is stopped. Check the first measured
-        // callback before returning it to a caller that can start playback.
-        driver
-            .check_spatial_workload(workload)
-            .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
-        driver.fallback_reason = fallback_reason;
-        Ok(driver)
+            fallback_reason: opened.fallback_reason,
+            jack_before: opened.jack_before,
+        })
     }
-
     pub fn controller(&mut self) -> &mut Controller {
         &mut self.controller
     }
@@ -567,6 +474,19 @@ impl AudioDriver {
 
     pub fn info(&self) -> &DriverInfo {
         &self.info
+    }
+
+    /// Say whether the callback has stopped coming. A stream in the engine
+    /// process that does not come back is then closed without a long wait.
+    pub fn set_stalled(&self, stalled: bool) {
+        if let Output::EngineProcess(output) = &self.output {
+            output.set_stalled(stalled);
+        }
+    }
+
+    /// Whether a crash of the audio engine leaves this program running.
+    pub fn in_own_process(&self) -> bool {
+        matches!(self.output, Output::EngineProcess(_))
     }
 
     /// Use a fresh background snapshot, never a new synchronous server query.
@@ -587,7 +507,10 @@ impl AudioDriver {
 
     #[cfg(feature = "native-pipewire")]
     pub fn pipewire_capture(&self) -> Option<&crate::driver_pipewire::PipeWireCapture> {
-        self._native.as_ref().map(|stream| stream.capture())
+        match &self.output {
+            Output::PipeWire(stream) => Some(stream.capture()),
+            _ => None,
+        }
     }
 
     /// Time from entering `start` to the first output callback. `None` means
@@ -601,12 +524,8 @@ impl AudioDriver {
     }
 
     pub fn spatial_buffer_frames(&self) -> u32 {
-        self.info.spatial_buffer_frames(
-            self._cpal
-                .as_ref()
-                .and_then(|stream| stream.buffer_size().ok()),
-            self.observed_buffer_frames(),
-        )
+        self.info
+            .spatial_buffer_frames(self.output.buffer_frames(), self.observed_buffer_frames())
     }
 
     pub fn check_spatial_workload(&self, workload: u64) -> Result<(), DriverError> {
@@ -630,6 +549,7 @@ impl AudioDriver {
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
+            || !self.output.can_play(&graph)
             || self
                 .check_spatial_workload(graph.spatial_workload_frames())
                 .is_err()
@@ -656,6 +576,7 @@ impl AudioDriver {
     ) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
+            || !self.output.can_play(&graph)
             || self
                 .check_spatial_workload(graph.spatial_workload_frames())
                 .is_err()
@@ -674,6 +595,246 @@ impl AudioDriver {
     }
 
     pub fn stop(self) {}
+}
+
+/// Open the device and start its callback, which renders with `processor`.
+///
+/// Runs in the process that owns the sound card. When it fails, the callback
+/// and `processor` are dropped, though a sound server may take a moment.
+fn open_output<E>(
+    mut processor: E,
+    startup: Arc<StartupTiming>,
+    desired: &DriverConfig,
+    needs: OutputNeeds,
+    fallback_reason: Option<String>,
+) -> Result<OpenedOutput<LocalOutput>, DriverError>
+where
+    E: DerefMut<Target = RenderEngine> + Send + 'static,
+{
+    let order = match desired.backend_preference {
+        Backend::Jack => [Backend::Jack, Backend::PulseAudio, Backend::Alsa],
+        Backend::Alsa => [Backend::Alsa, Backend::PulseAudio, Backend::Jack],
+        Backend::PulseAudio | Backend::PipeWire => {
+            [Backend::PulseAudio, Backend::Alsa, Backend::Jack]
+        }
+    };
+    let minimum_channels = needs.channels;
+    let jack_graph = (desired.backend_preference == Backend::Jack)
+        .then(JackGraph::open)
+        .flatten();
+    let jack_ports = jack_graph
+        .as_ref()
+        .and_then(|graph| graph.system_ports(false));
+    let mut selected = None;
+    let mut attempts: Vec<(Backend, String)> = Vec::new();
+    for backend in order {
+        match select_device(backend, desired, minimum_channels, jack_ports.as_deref()) {
+            Ok(value) => {
+                selected = Some(value);
+                break;
+            }
+            Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
+                return Err(error);
+            }
+            Err(error) => attempts.push((backend, error.to_string())),
+        }
+    }
+    let requested_error = attempts
+        .iter()
+        .find(|(backend, _)| *backend == desired.backend_preference)
+        .map(|(_, error)| error.clone());
+    let native_reason = fallback_reason.clone();
+    // A selected fallback keeps the requested route's cause on the driver,
+    // so the UI can show the fallback and refuse to reuse it as if it were
+    // the requested route.
+    let fallback_reason = fallback_reason.or(requested_error);
+    let failure = |message: String| match &fallback_reason {
+        Some(reason) => format!(
+            "{:?} unavailable ({reason}). {message}",
+            desired.backend_preference
+        ),
+        None => message,
+    };
+    let (device, stream_config, mut info, card) = selected.ok_or_else(|| {
+        DriverError::NoDevice(route_failure_message(
+            desired.backend_preference,
+            native_reason.as_deref(),
+            &attempts,
+        ))
+    })?;
+    let opened_id = device.id().ok();
+    let jack_before = if info.backend == "Jack" {
+        jack_graph
+            .or_else(JackGraph::open)
+            .map(|graph| graph.stream_clients(false))
+    } else {
+        None
+    };
+    let channels = usize::from(info.channels);
+    // Multi-core rendering only with real-time workers (see `parallel`).
+    processor.set_render_pool(crate::parallel::RenderPool::start(
+        crate::parallel::default_workers(),
+        true,
+    ));
+    let render_workers = processor.render_workers();
+    let audio_telemetry = Arc::clone(processor.telemetry());
+    #[cfg(feature = "test-gates")]
+    crate::media::test_gates::install_pending_output_capture(&audio_telemetry);
+    let error_telemetry = Arc::clone(processor.telemetry());
+    let telemetry = Arc::clone(processor.telemetry());
+    let sample_rate = info.sample_rate;
+    let pulse_period = (info.backend == "PulseAudio").then(|| {
+        Arc::new(AtomicU32::new(
+            info.requested_fixed_buffer_frames.unwrap_or(0),
+        ))
+    });
+    let pulse_period_in_callback = pulse_period.clone();
+    let mut xruns = if pulse_period.is_some() {
+        crate::health::XrunDetector::for_pulse()
+    } else {
+        crate::health::XrunDetector::default()
+    };
+    let callback_tid = Arc::new(AtomicI32::new(0));
+    let tid_in_callback = Arc::clone(&callback_tid);
+    let mut first_callback = true;
+    // Error handler runs outside the realtime render body.
+    let stream = device
+        .build_output_stream(
+            stream_config,
+            move |data: &mut [f32], info| {
+                let timestamp = info.timestamp();
+                let predicted = timestamp
+                    .playback
+                    .saturating_duration_since(timestamp.callback)
+                    .as_micros()
+                    .min(2_000_000) as u64;
+                audio_telemetry
+                    .predicted_playback_delay_us
+                    .store(predicted, Ordering::Relaxed);
+                // One bounded, nonblocking Linux gettid call per stream lifetime.
+                if tid_in_callback.load(Ordering::Relaxed) == 0 {
+                    tid_in_callback.store(realtime::current_kernel_tid(), Ordering::Release);
+                }
+                let frames = (data.len() / channels.max(1)) as u32;
+                let health = &audio_telemetry.health;
+                let now_ns = crate::health::monotonic_ns();
+                startup.on_callback(&mut first_callback, now_ns);
+                if let Some(period) = &pulse_period_in_callback {
+                    xruns.set_minimum_frames(period.load(Ordering::Relaxed));
+                }
+                let missed = xruns.on_callback(now_ns, frames, sample_rate);
+                if missed > 0 {
+                    health.timing_gaps.fetch_add(missed, Ordering::Relaxed);
+                    health.xruns.fetch_add(missed, Ordering::Relaxed);
+                }
+                #[cfg(feature = "rt-guard")]
+                assert_no_alloc::assert_no_alloc(|| {
+                    health.guarded_process(&mut processor, data, channels)
+                });
+                #[cfg(not(feature = "rt-guard"))]
+                health.guarded_process(&mut processor, data, channels);
+                #[cfg(feature = "test-gates")]
+                crate::media::test_gates::maybe_capture_output(
+                    &audio_telemetry,
+                    data,
+                    processor.playing(),
+                );
+            },
+            // Runs on a backend thread, never the render callback. The
+            // UI reads the counters and shows the message.
+            move |err| {
+                error_telemetry.health.record_cpal_error(&err);
+                eprintln!("Audio stream error: {err}");
+            },
+            None,
+        )
+        .map_err(|error| {
+            if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
+                return DriverError::Cpal(failure(alsa_busy(&info.device_id)));
+            }
+            DriverError::Cpal(failure(format!(
+                "Open {} output {} at {} Hz: {error}",
+                info.backend, info.device_id, info.sample_rate
+            )))
+        })?;
+    let negotiated_period = stream.buffer_size().ok().filter(|frames| *frames > 0);
+    info.negotiated_buffer_frames = negotiated_period;
+    if let (Some(period), Some(frames)) = (&pulse_period, negotiated_period) {
+        period.store(frames, Ordering::Relaxed);
+    }
+    if needs.workload > 0 {
+        let frames = info.spatial_buffer_frames(negotiated_period, 0);
+        info.check_spatial_workload(needs.workload, frames)
+            .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
+    }
+    stream.play().map_err(|error| {
+        DriverError::Cpal(failure(format!(
+            "Start {} output {}: {error}",
+            info.backend, info.device_id
+        )))
+    })?;
+    if let Some(expected) = &desired.device_id
+        && !opened_id
+            .as_ref()
+            .is_some_and(|raw| opened_device_matches(raw, expected))
+    {
+        return Err(DriverError::NoDevice(format!(
+            "The selected output changed while opening {expected}"
+        )));
+    }
+    info.jack_route = jack_before
+        .as_ref()
+        .and_then(|before| JackRoute::opened(before, false, channels));
+    if info.backend == "Jack"
+        && let Some(expected) = &jack_ports
+        && !expected.is_empty()
+        && !info
+            .jack_route
+            .as_ref()
+            .is_some_and(|route| route.matches_system_ports(&expected[..channels]))
+    {
+        return Err(DriverError::NoDevice(
+            "The JACK playback ports changed or did not match their channel numbers".into(),
+        ));
+    }
+    // Control-thread operation only. Never performs D-Bus or priority syscalls
+    // from the real-time audio callback.
+    let mut tid = 0;
+    for _ in 0..30 {
+        tid = callback_tid.load(Ordering::Acquire);
+        if tid > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    info.rt_scheduling = if info.backend == "Jack" {
+        // PipeWire/JACK manages its own real-time callback policy.
+        process::limits::note_realtime(tid);
+        realtime::query_thread_scheduler(tid)
+    } else if desired.promote_realtime {
+        realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY)
+    } else {
+        realtime::query_thread_scheduler(tid)
+    };
+    info.render_workers = render_workers;
+    let output = LocalOutput {
+        stream,
+        _card: card,
+    };
+    // The freshly opened engine is stopped. Check the first measured
+    // callback before returning it to a caller that can start playback.
+    if needs.workload > 0 {
+        let observed = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
+        let frames = info.spatial_buffer_frames(output.buffer_frames(), observed);
+        info.check_spatial_workload(needs.workload, frames)
+            .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
+    }
+    Ok(OpenedOutput {
+        output,
+        jack_before: jack_before.filter(|_| info.jack_route.is_none()),
+        info,
+        fallback_reason,
+    })
 }
 
 /// Read the JACK server's rate without starting a server.

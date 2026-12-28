@@ -1218,11 +1218,8 @@ impl Studio {
             callback_progress(previous, callbacks, Instant::now(), Duration::from_secs(2));
         self.audio_health.callback_watch = Some((stream, count, at));
         self.audio_health.stream_stalled = stalled;
-        if stalled
-            && !self.audio_health.logged_stall
-            && !health.panicked.load(Ordering::Acquire)
-            && !health.device_lost.load(Ordering::Acquire)
-        {
+        driver.set_stalled(stalled);
+        if stalled && !self.audio_health.logged_stall && !health.stopped() {
             self.audio_health.logged_stall = true;
             eprintln!(
                 "[{}] audio output stalled: no callback for over 2 s",
@@ -1232,8 +1229,7 @@ impl Studio {
             self.status = "audio output stalled".into();
             self.audio_health.engine_failed = true;
         }
-        let explained =
-            health.panicked.load(Ordering::Acquire) || health.device_lost.load(Ordering::Acquire);
+        let explained = health.stopped();
         if stalled && !explained && !self.playing && self.session_performance.is_some() {
             // The transport watchdog only covers playback. After Stop, a dead
             // stream never confirms the end of the take, and the open take
@@ -1274,7 +1270,26 @@ impl Studio {
             );
         }
         self.audio_health.logged_gaps = gaps;
-        if health.panicked.load(Ordering::Acquire) {
+        if health.engine_lost.load(Ordering::Acquire) {
+            eprintln!("[{}] the audio engine process ended", unix_now());
+            let had_take = self.audio_take_present() || self.session_performance.is_some();
+            self.stop_after_stream_failure();
+            let outcome = if had_take {
+                self.interrupted_take_outcome().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            // Do not reopen silently; Play starts the next process.
+            self.output_warm_attempted = true;
+            self.error = Some(
+                format!(
+                    "the audio engine stopped. your project is safe; press play to go on. {outcome}"
+                )
+                .trim_end()
+                .to_owned(),
+            );
+            self.status = "audio engine stopped".into();
+        } else if health.panicked.load(Ordering::Acquire) {
             eprintln!("audio engine stopped: a panic was caught in the render callback");
             self.stop_after_stream_failure();
             self.audio_health.engine_failed = true;

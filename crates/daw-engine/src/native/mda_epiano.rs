@@ -102,7 +102,8 @@ fn keygroups() -> [Keygroup; 33] {
 fn waves() -> &'static [i16] {
     static TABLE: OnceLock<Box<[i16]>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut table = decode_table(EPIANO_BYTES);
+        // The engine process reads it.
+        let mut table = crate::process::shared(|| decode_table(EPIANO_BYTES));
         // Upstream crossfades the end of each loop into its start so the loop
         // point is seamless (first 28 slots).
         for (_, end, loop_len) in SLOTS.iter().take(28) {

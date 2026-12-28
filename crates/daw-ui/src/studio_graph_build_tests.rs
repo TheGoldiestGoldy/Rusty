@@ -443,6 +443,39 @@ fn check(name: &str, built: &Built, expected: &str) {
     }
 }
 
+/// Audio stays in the app for a graph the engine process cannot read, so
+/// every kind of channel has to be built in shared memory, and the project
+/// has to stay out of it.
+#[test]
+fn the_engine_process_can_read_what_the_app_plays() {
+    // The test binary only reserves shared memory when the audit is enabled.
+    if std::env::var_os("RUSTY_SHARED_AUDIT").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rusty-graph-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut studio = full_project(&dir);
+    for (view, name) in [
+        (View::Arrangement, "Arrangement"),
+        (View::Session, "Session"),
+    ] {
+        studio.view = view;
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        if view == View::Arrangement {
+            let schedule = studio.compiled_arrangement_schedule();
+            graph.set_sequencer(studio.arrangement_sequencer(&schedule));
+        }
+        daw_engine::process::audit("the graph", &graph);
+        assert!(graph.is_shared(), "{name} cannot reach the engine process");
+        daw_engine::process::audit_private("the project", &studio.project);
+        let (mut controller, _renderer) = daw_engine::create_engine(graph);
+        controller
+            .schedule_session_scene(studio.meter_clock_update().unwrap())
+            .unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn every_channel_kind_keeps_its_node_order_routes_and_sound() {
     let dir = std::env::temp_dir().join(format!("rusty-graph-order-{}", std::process::id()));

@@ -129,11 +129,13 @@ struct VoiceShared {
 
 impl VoiceShared {
     fn new(position: i64, direction: Direction) -> Arc<Self> {
-        Arc::new(Self {
-            position: AtomicI64::new(position),
-            sequence: AtomicU64::new(0),
-            direction: AtomicU32::new(direction.discriminant()),
-            active: AtomicBool::new(true),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                position: AtomicI64::new(position),
+                sequence: AtomicU64::new(0),
+                direction: AtomicU32::new(direction.discriminant()),
+                active: AtomicBool::new(true),
+            })
         })
     }
 
@@ -389,6 +391,7 @@ impl VoiceReader {
         if position >= self.frames {
             return Ok(());
         }
+        let _shared = crate::process::shared_scope();
         let low = position.saturating_sub(BRACKET_BEHIND as u64);
         let high = (position + BRACKET_AHEAD as u64).min(self.frames - 1);
         let base = match direction {
@@ -899,7 +902,7 @@ impl MediaTransport {
         Ok(Self {
             inner,
             handle: Some(handle),
-            underruns: Arc::new(AtomicU64::new(0)),
+            underruns: crate::process::shared(|| Arc::new(AtomicU64::new(0))),
         })
     }
 
@@ -934,6 +937,7 @@ impl MediaTransport {
         start: u64,
         direction: Direction,
     ) -> io::Result<(VoiceControl, VoiceReader)> {
+        let _shared = crate::process::shared_scope();
         let (control, mut voice, producer) = self.voice_parts(asset, start, direction);
         voice.windows.push((0, Arc::clone(asset.head())));
         let head_frames = asset.head().len() as u64;
@@ -981,6 +985,7 @@ impl MediaTransport {
         start: u64,
         direction: Direction,
     ) -> (VoiceControl, VoiceReader, VoiceProducer) {
+        let _shared = crate::process::shared_scope();
         let frames = asset.source_frame_count();
         let (producer, consumer) = RingBuffer::<u8>::new(self.inner.ring_bytes);
         let cursor = start.min(frames) as i64;
@@ -1169,6 +1174,7 @@ impl SeamReader {
         lookback_frames: u64,
         direction: Direction,
     ) -> io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         let frames = asset.source_frame_count();
         if loop_start >= frames {
             return Err(io::Error::other(

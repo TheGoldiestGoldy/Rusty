@@ -766,6 +766,7 @@ impl WarpedLaneClip {
         playhead: u64,
         map: Option<Arc<WarpPlaybackMap>>,
     ) -> io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         if placement.play.reversed || placement.play.rate != 1.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1094,6 +1095,8 @@ fn ensure_threads() -> io::Result<()> {
 }
 
 fn pool_worker() {
+    // What it adds to a voice stays next to what the callback reads of it.
+    let _shared = crate::process::shared_scope();
     loop {
         let jobs: Vec<Arc<Job>> = lock(&LIVE).clone();
         let mut progressed = false;

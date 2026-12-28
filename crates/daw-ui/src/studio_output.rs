@@ -144,9 +144,7 @@ impl Studio {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
-            let health = &parked.driver.telemetry().health;
-            let healthy = !health.panicked.load(Ordering::Relaxed)
-                && !health.device_lost.load(Ordering::Relaxed);
+            let healthy = !parked.driver.telemetry().health.stopped();
             if !alive || !healthy {
                 self.settings.confirmed_input_calibrations.clear();
             }
@@ -238,9 +236,12 @@ impl Studio {
                 self.switch_sample_rate(rate);
             }
         }
-        let mut builder = GraphBuilder::new(self.sample_rate);
-        builder.add_node(NodeSpec::master(MASTER_ID));
-        let Ok(graph) = builder.build() else {
+        let graph = daw_engine::process::shared(|| {
+            let mut builder = GraphBuilder::new(self.sample_rate);
+            builder.add_node(NodeSpec::master(MASTER_ID));
+            builder.build()
+        });
+        let Ok(graph) = graph else {
             return;
         };
         let config = self.driver_config();

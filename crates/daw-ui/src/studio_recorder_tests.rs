@@ -359,7 +359,7 @@ fn single_track_overflow_stops_at_common_prefix_and_ignores_recovered_capacity()
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -409,7 +409,7 @@ fn selected_channel_meters_before_arm_and_keeps_raw_samples_in_wav() {
         let (producer, mut consumer) = rtrb::RingBuffer::<StereoFrame>::new(4);
         let (done, _callback_done) = std::sync::mpsc::sync_channel(1);
         let clock = Arc::new(CaptureClock::default());
-        let monitor = Arc::new(RecordingMonitor::new());
+        let monitor = RecordingMonitor::shared();
         let mut sink = CaptureSink {
             timed_next_frame: None,
             physical_channels: 2,
@@ -1538,7 +1538,7 @@ impl ManualCapture {
                 track_id,
                 selected_channels: channels.byte_offsets(),
                 producer,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::clone(&peak),
             });
             consumers.push(FanoutLaneConsumer {
@@ -3524,7 +3524,7 @@ fn open_fake_single_input(
         selected_channels: channels.byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -4030,14 +4030,14 @@ fn shared_fanout_overflow_latches_common_prefix_and_does_not_resume() {
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -5315,7 +5315,7 @@ fn private_alsa_input_thread_becomes_realtime() {
         InputChannelMap::Stereo(0),
         48_000,
         128,
-        Arc::new(RecordingMonitor::new()),
+        RecordingMonitor::shared(),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -5756,7 +5756,7 @@ fn ordinary_capture_arm_boundary_keeps_post_boundary_samples_sample_accurately()
         ..CaptureClock::default()
     });
     let dropped = Arc::new(AtomicU64::new(0));
-    let monitor = Arc::new(RecordingMonitor::new());
+    let monitor = RecordingMonitor::shared();
     let mut sink = CaptureSink {
         timed_next_frame: None,
         physical_channels: 1,
@@ -5838,14 +5838,14 @@ fn ordinary_shared_gate_keeps_impulse_spanning_start_boundary_after_delayed_outp
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -5934,7 +5934,7 @@ fn calibrated_ordinary_start_uses_measured_offset_through_timed_gate() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -5989,7 +5989,7 @@ fn stop_during_in_flight_callback_linearizes_committed_prefix() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -6040,14 +6040,14 @@ fn stop_between_fanout_lane_deliveries_keeps_both_lanes_equal() {
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -6564,7 +6564,7 @@ fn backend_xrun_before_take_is_ignored_and_mid_take_xrun_freezes_prefix() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -6716,7 +6716,7 @@ fn overflow_with_blocked_writer_finalizes_off_ui_thread_and_cancels_queued_resta
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -9276,7 +9276,7 @@ fn failed_automatic_arm_keeps_live_monitor_silent_and_empty_detail_transaction_c
             studio
                 .track_monitors
                 .entry(1)
-                .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                .or_insert_with(RecordingMonitor::shared),
         );
         let mut graph = studio.compiled_graph().unwrap();
         let mut peak = 0.0_f32;
@@ -16765,14 +16765,14 @@ fn finalizer_and_teardown_spawn_failures_keep_writers_alive_until_callback_retir
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],

@@ -1,0 +1,73 @@
+# The audio engine process
+
+Rusty plays and records audio in a separate process. When that process crashes, hangs or is killed, the sound stops. The app and the open project carry on, and the next Play starts a new one.
+
+The code is in `crates/daw-engine/src/process/`, `driver_process.rs` and `crates/daw-ui/src/studio_capture_process.rs`.
+
+## What runs where
+
+| Process | Holds |
+| --- | --- |
+| **App** (`rusty`) | The project, undo, autosave and every window. Graph building, plug-in connections, disk readers, clip stretching, the writers that save takes, MIDI input, export and the browser's preview player |
+| **Engine** (`rusty-engine`) | The sound card: output and recording streams, the audio callback, the render workers and the state of every instrument and effect that is playing |
+| **Helper** (`rusty-helper`) | Nothing. It starts engine processes |
+
+Plug-ins have their own processes, as before. They are connected to the app, so a plug-in keeps its settings when the engine process ends.
+
+```mermaid
+flowchart LR
+  App[App: project, graphs, writers] -->|graphs, commands, live MIDI| Shared[(Shared memory)]
+  Shared --> Engine[Engine: callback, workers]
+  Engine -->|meters, takes, played graphs| Shared
+  Shared --> App
+  App -->|open, close| Engine
+  Helper -->|fork| Engine
+  App -->|start, kill| Helper
+  Engine --- Card[Sound card]
+```
+
+## How it works
+
+**Same program, same addresses.** `prepare` is the first thing `main` does. It maps one large block of shared memory and forks the helper, before the app has a second thread. An engine process is a fork of the helper. All three have the same code at the same addresses, and the shared block at the same address. PostgreSQL shares memory between its processes in the same way.
+
+**The engine code did not change.** The app builds a graph and hands it over by pointer through the same lock-free queues as before. The callback renders the same objects with the same code, so the output is the same, bit for bit. Knobs and meters are the same atomics.
+
+**The project is out of reach.** Only what is built inside `process::shared` lies in shared memory. The project, and everything else in the app, stays in memory that the engine process does not have. So does the bookkeeping of the shared block.
+
+**Real-time priority.** RealtimeKit gives real-time priority only to a process that the kernel kills when a real-time thread runs for 200 ms without a pause. The app must never accept that, because the kill would take unsaved work with it. The engine process does accept it. That is what lets the callback and the render workers run in real time on an ordinary Linux account. The kernel warns at 100 ms. The engine process then puts all its threads back to ordinary priority for a second, so an overloaded song stutters and does not lose its engine.
+
+## When something goes wrong
+
+| What happens | What Rusty does |
+| --- | --- |
+| The engine process ends | Playback stops with a message. A take keeps every frame that arrived. The next stream starts a new process |
+| It does not answer when a stream opens or closes | It is killed, and then as above |
+| A callback does not let go of a closed stream | The engine process ends itself, because the app is about to reuse that memory |
+| It ends four times within a minute | Rusty refuses to play until a minute has passed. It does not play in the app instead: what ends the engine would end the app too |
+| Isolation cannot be prepared at startup | Audio runs in the app, as it did before there was an engine process. The reason is printed |
+| The prepared helper cannot start a child | Rusty reports why audio could not start. It does not move playback into the app |
+| The app ends | The helper and the engine end with it |
+
+After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed.
+
+`RUSTY_ENGINE_PROCESS=0` keeps audio in the app, for comparing the two.
+
+## Rules for code
+
+1. **Build what the callback reads inside `process::shared`,** or `process::shared_scope` for the rest of a function. Constructors of engine data do it themselves. The graph build in `studio.rs` does it for everything it creates.
+2. **Never build project data in there.**
+3. **Nothing the callback reaches may be a file, a thread or a lock that the app takes too.** A standard lock wakes waiters only in its own process, so the app would wait forever.
+4. **A table the callback reads does not belong in a `static`.** The two processes have their own copies. Put a pointer to shared memory in the static.
+5. **What a stream handler in the engine process allocates belongs to that process.** It must not end up in anything the app reads. Reply with bytes.
+6. **Streams are opened with `EngineProcess::open`.** The handler is a plain function. It gets its arguments as bytes and one pointer to data in shared memory.
+
+Tests check rules 1, 2 and 4. With `RUSTY_SHARED_AUDIT=1`, every hand-over to the callback follows all pointers and fails when one leaves shared memory. CI runs the app's tests this way. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a private block of that size was allocated.
+
+`crates/daw-engine/tests/engine_process.rs` plays songs in both processes and compares them, then kills, crashes, hangs and overloads the engine process.
+
+## Limits
+
+- A bug that writes to random memory in the engine process can damage other engine data in the shared block. The in-memory project is not mapped there. This is crash isolation, not a security sandbox: both processes run as the same user.
+- Exports and freezes render in the app.
+- The bridge threads of plug-ins run in the app. On an ordinary account they have ordinary priority, as before.
+- Native PipeWire (`native-pipewire`, off by default) still runs in the app.

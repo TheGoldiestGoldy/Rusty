@@ -261,11 +261,14 @@ impl SamplerZoneSet {
         round_robin: daw_core::RoundRobinMode,
         seed: u32,
     ) -> Self {
+        let _shared = crate::process::shared_scope();
         // Defence in depth for states built in memory: a zone whose inclusive
         // bounds are reversed can never answer a note, and a round-robin
         // position of zero is not reachable, so both are dropped here as well
         // as refused by `SamplerState::validate` on load and save.
-        let zones: Vec<SamplerZoneSample> = zones.into_iter().filter(Self::usable).collect();
+        let mut kept = Vec::with_capacity(zones.len());
+        kept.extend(zones.into_iter().filter(Self::usable));
+        let zones = kept;
         let mut present = [false; 256];
         for zone in &zones {
             present[usize::from(zone.group)] = true;
@@ -316,9 +319,11 @@ pub type SamplerHandle = Arc<SamplerShared>;
 
 impl SamplerShared {
     pub fn new(params: SamplerParams) -> SamplerHandle {
-        Arc::new(Self {
-            params: ParamCells::new(params.to_cells()),
-            playhead: AtomicU32::new((-1.0_f32).to_bits()),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                params: ParamCells::new(params.to_cells()),
+                playhead: AtomicU32::new((-1.0_f32).to_bits()),
+            })
         })
     }
 

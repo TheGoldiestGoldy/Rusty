@@ -252,10 +252,12 @@ pub type NativeParamHandle = Arc<NativeParamStore>;
 
 impl NativeParamStore {
     pub fn new(values: &[f32]) -> NativeParamHandle {
-        let store = Arc::new(Self {
-            values: core::array::from_fn(|_| AtomicU32::new(0)),
-            changed: AtomicBool::new(false),
-            ladder_meter: AtomicU32::new(0),
+        let store = crate::process::shared(|| {
+            Arc::new(Self {
+                values: core::array::from_fn(|_| AtomicU32::new(0)),
+                changed: AtomicBool::new(false),
+                ladder_meter: AtomicU32::new(0),
+            })
         });
         store.set_values(values);
         store

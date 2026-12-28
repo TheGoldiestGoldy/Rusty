@@ -323,6 +323,7 @@ fn measure_input_latency(
     }
     // A private graph on the same backend/device selection path as normal
     // playback. It contains neither project audio nor any monitor node.
+    let _shared = daw_engine::process::shared_scope();
     let mut graph = GraphBuilder::new(rate);
     graph.add_node(NodeSpec::master(MASTER_ID));
     graph.add_node(NodeSpec::audio(
@@ -359,7 +360,7 @@ fn measure_input_latency(
         channels,
         rate,
         config.buffer_frames,
-        Arc::new(RecordingMonitor::new()),
+        RecordingMonitor::shared(),
     )?;
     input.stream.restore_jack_route(recovery.1.as_ref())?;
     loop {

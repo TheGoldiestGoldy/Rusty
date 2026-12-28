@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## Unreleased · Audio engine recovery
+
+- Playback and recording normally run in a separate process. If it stops, your open project stays in Rusty. Press Play to start the engine again.
+- The separate engine can ask RealtimeKit to run its render workers at real-time priority without imposing a real-time CPU limit on the editor.
+
 ## Unreleased · Guided scan status
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.

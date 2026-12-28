@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 pub const DEFAULT_RT_PRIORITY: i32 = 10;
 
 pub fn current_kernel_tid() -> i32 {
@@ -16,7 +18,7 @@ pub fn current_kernel_tid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PriorityStatus {
     AlreadyRealtime { scheduler: i32 },
     GrantedDirect,
@@ -76,6 +78,17 @@ pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> Priority
     request(tid, priority, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK)
 }
 
+/// Give a thread back the policy and priority it had.
+pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) {
+    let scheduling = libc::sched_param {
+        sched_priority: priority,
+    };
+    // SAFETY: a plain system call with a valid struct, on a control thread.
+    if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } != 0 {
+        request(tid, priority, policy);
+    }
+}
+
 fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     if tid <= 0 {
         return PriorityStatus::Unavailable;
@@ -92,12 +105,16 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     };
     // SAFETY: scheduling points to a valid struct, tid is a live Linux thread ID.
     // Crucially this call occurs on the control thread, NOT the RT audio callback.
-    if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0 {
-        return PriorityStatus::GrantedDirect;
+    let status = if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0 {
+        PriorityStatus::GrantedDirect
+    } else {
+        // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.
+        request_rtkit(tid, requested)
+    };
+    if status.is_realtime() {
+        crate::process::limits::note_realtime(tid);
     }
-
-    // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.
-    request_rtkit(tid, requested)
+    status
 }
 
 fn request_rtkit(tid: i32, requested: i32) -> PriorityStatus {

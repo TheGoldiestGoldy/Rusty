@@ -198,6 +198,8 @@ use studio_audio_health::*;
 #[path = "studio_buffer_change.rs"]
 mod studio_buffer_change;
 use studio_buffer_change::*;
+#[path = "studio_capture_process.rs"]
+mod studio_capture_process;
 
 #[path = "studio_persistence.rs"]
 mod studio_persistence;
@@ -2956,6 +2958,8 @@ impl Studio {
             .iter()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.session_capture.is_some());
+        // The audio engine process reads everything from here on.
+        let _shared = daw_engine::process::shared_scope();
         let clock = if session || has_performance {
             Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
@@ -5575,6 +5579,7 @@ impl Studio {
 /// Headless integration smoke test for the same MIDI synth and native PulseAudio
 /// backend used by the GUI's Play button. Deliberately short and low volume.
 pub fn smoke_audio() {
+    let _shared = daw_engine::process::shared_scope();
     let mut builder = GraphBuilder::new(48_000);
     let mut instrument = NodeSpec::midi(MIDI_OFFSET + 1);
     instrument.gain = 0.30;

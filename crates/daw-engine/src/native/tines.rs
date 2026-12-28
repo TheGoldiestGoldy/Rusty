@@ -22,6 +22,7 @@ const LAYERS: [(f32, f32); 4] = [(25., 60.), (61., 84.), (85., 103.), (104., 119
 /// inside the audio callback.
 fn warm_samples() {
     static WARM: Once = Once::new();
+    crate::process::share_static(PCM);
     WARM.call_once(|| {
         // Without the thread, only the first strikes are slower.
         let _ = std::thread::Builder::new()
