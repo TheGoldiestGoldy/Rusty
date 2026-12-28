@@ -284,6 +284,12 @@ impl MdaPiano {
     }
 }
 
+impl super::NativeDevice for MdaPiano {
+    fn steady_frames(&self) -> usize {
+        self.feed.frames_to_poll().min(self.cull_countdown as usize)
+    }
+}
+
 impl Instrument for MdaPiano {
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {

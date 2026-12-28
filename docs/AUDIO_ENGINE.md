@@ -145,9 +145,11 @@ Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RE
 
 ## Block rendering (maturity 1, third stage)
 
-`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a live-swap crossfade runs, the engine falls back to one frame at a time; gain and pan ramps render inside blocks (see Ramps inside blocks).
+`RenderEngine::process_interleaved` renders blocks of up to `MAX_BLOCK` (128) frames, cut at queued commands, Arrangement loop boundaries and worker transport boundaries. Each render level finishes before the next reads it. Inside a node, clip and instrument spans, effects, faders and meters process batches separately. Session launches and MIDI events cut instrument spans at the affected samples; arpeggiator ticks, active MIDI ramps and MIDI sent to live inserts keep their per-frame order.
 
-The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
+Idle samplers keep their clocks without scanning silent voices. The mixer skips a route only if its gain, signal and delay history guarantee that it contributes no audio. Resting EQ8 and unkeyed COMP can skip exact silence; feedback tails, sidechains, automation and observations still run if they can change the result. Tiny recursive UTILITY and reverb states settle during exact silence without changing the thread's floating-point mode.
+
+During a native live-swap fade, the new graph finishes its span before the old graph reads the sources it lent, and the same frame-by-frame blend applies to master, dry and auxiliary signals. Fades while stopped or involving a live plug-in keep the frame path. `tests/block_render.rs` and `tests/live_swap.rs` compare block-sized and one-frame callbacks.
 
 ## Tracks as nodes (maturity 1, second stage)
 
@@ -505,8 +507,8 @@ feeds two preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-w
 absolute/relative-gated integrated pool (one 0.1 LU histogram, so a long
 session costs O(760) per 100 ms hop instead of walking every block);
 `loudness::LiveTruePeak` runs a 12-tap-per-phase windowed-sinc 4x
-interpolator. Both are constructed with the graph and never allocate in the
-callback. Integrated loudness resets when
+interpolator. Both process the callback's render spans without allocating.
+Integrated loudness resets when
 playback starts from stop; momentary and short-term keep reading the signal.
 The offline export path keeps its FFT-based analyser, so the live meter is a
 display and the export summary remains the final measurement. `rt_no_alloc`

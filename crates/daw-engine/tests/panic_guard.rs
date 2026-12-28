@@ -101,7 +101,9 @@ impl Instrument for Meeting {
         }
         if on_worker {
             std::thread::sleep(Duration::from_millis(50));
-            self.threads.worker_frames.fetch_add(1, Ordering::Release);
+            self.threads
+                .worker_frames
+                .fetch_add(left.len(), Ordering::Release);
         }
     }
     fn note_on(&mut self, _: u8, _: u8) {}

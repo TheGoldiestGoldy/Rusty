@@ -421,6 +421,8 @@ impl June {
         }
     }
 }
+impl super::NativeDevice for June {}
+
 impl Instrument for June {
     fn release_tail_frames(&self) -> u64 {
         tail_frames(
