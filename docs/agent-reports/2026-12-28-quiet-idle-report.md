@@ -78,7 +78,7 @@ Seen and not changed: the tuner's strobe multiplies the deviation by the time si
 
 ## 6. Git state and deliverables
 
-- Branch `claude/quiet-idle`, from `main` at `ae87c6d8`, with `main` at `caeaa209` merged in. The checks in section 3 ran after that merge. The measurements in section 2 are from just before it, and it brought only scripts and a report.
+- Branch `claude/quiet-idle`, from `main` at `ae87c6d8`, with `main` at `caeaa209` merged in. The interface tests, Clippy, the format check and the script checks ran after that merge. The measurements and the one-off checks in section 3 are from before it. The merge brought only scripts, their tests and a report.
 - Changed files: those in section 1 with their tests, `CHANGELOG.md`, `docs/FEATURE_MATRIX.md`, `docs/JUNE_6_PLAN.md`, `docs/TINES_73_PLAN.md`, this report with two screenshots, and its index entry.
 - Secret and privacy check: the screenshots show a made-up song in an empty home folder.
 
