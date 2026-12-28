@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -163,6 +164,36 @@ class ExitCodeTests(unittest.TestCase):
         self.assertEqual(sorted(program for program, _ in results), sorted(programs))
         self.assertEqual(seen[paced], set())
         self.assertTrue(seen["/target/a-1"], "other programs still run side by side")
+
+
+class SharedFolderTests(unittest.TestCase):
+    def test_a_shared_build_folder_gets_this_checkouts_own_code(self):
+        # Cargo takes a file older than the last build as unchanged, even if
+        # another worktree made that build.
+        with tempfile.TemporaryDirectory() as folder:
+            root, shared = Path(folder, "checkout"), Path(folder, "shared")
+            shared.mkdir()
+            sources = [root / "crates/daw-ui/src/main.rs", root / "third_party/cpal/src/host/alsa/mod.rs"]
+            for source in sources:
+                source.parent.mkdir(parents=True)
+                source.write_text("")
+                os.utime(source, (1_000_000_000, 1_000_000_000))
+            last_build = time.time() - 60
+            old = []
+
+            def build(_):
+                old.extend(str(source) for source in sources if source.stat().st_mtime < last_build)
+                return []
+
+            with (warnings.catch_warnings(),
+                  mock.patch.multiple(test_local, ROOT=root, SHARED=shared, check_storage=lambda: None, build=build),
+                  mock.patch.dict(test_local.ENV), mock.patch("sys.argv", ["test-local.py", "-p", "daw-ui"]),
+                  mock.patch("builtins.print"), self.assertRaises(SystemExit) as done):
+                # The lock stays open until the program ends.
+                warnings.simplefilter("ignore", ResourceWarning)
+                test_local.main()
+            self.assertFalse(done.exception.code)
+            self.assertEqual(old, [])
 
 
 if __name__ == "__main__":
