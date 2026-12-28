@@ -144,7 +144,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         ENV.update(CARGO_TARGET_DIR=str(SHARED / "target"), CARGO_INCREMENTAL="0")
         # Another worktree may have built newer files into the shared folder.
-        for source in ROOT.glob("crates/**/*.rs"):
+        for source in (*ROOT.glob("crates/**/*.rs"), *ROOT.glob("third_party/**/*.rs")):
             source.touch()
     programs = build(packages)
     # Start with the longest.
