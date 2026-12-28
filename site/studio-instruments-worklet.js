@@ -25,7 +25,6 @@ class RustyInstrument extends AudioWorkletProcessor {
   constructor() {
     super();
     this.device = -1;
-    this.kind = -1;
     this.queue = new Array(MAX_EVENTS);
     this.head = 0;
     this.pending = 0;
@@ -70,7 +69,6 @@ class RustyInstrument extends AudioWorkletProcessor {
         break;
       }
       case "open":
-        this.kind = data.kind;
         this.device = engine.rusty_new(data.kind, data.preset, sampleRate);
         if (this.device < 0) throw new Error("the instrument did not start");
         this.left = engine.rusty_left(this.device) / Float32Array.BYTES_PER_ELEMENT;
@@ -103,10 +101,6 @@ class RustyInstrument extends AudioWorkletProcessor {
         this.cancel(this.frame(data.time), true);
         return;
       default:
-        if (data.type === "on" && data.sampled) {
-          engine.rusty_probe(this.device, data.note, data.velocity);
-          this.askForRecordings();
-        }
         this.schedule(data);
         return;
     }
@@ -114,9 +108,11 @@ class RustyInstrument extends AudioWorkletProcessor {
   }
 
   askForRecordings() {
-    const slots = [];
+    const first = shared.engine.rusty_wanted();
+    if (first < 0) return;
+    const slots = [first];
     for (let slot = shared.engine.rusty_wanted(); slot >= 0; slot = shared.engine.rusty_wanted()) slots.push(slot);
-    if (slots.length) this.port.postMessage({ type: "wanted", slots });
+    this.port.postMessage({ type: "wanted", slots });
   }
 
   frame(time) {

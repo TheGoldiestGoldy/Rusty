@@ -2,7 +2,9 @@
 //! Independent devices that share one memory, so a second Tines costs voices
 //! and not another copy of its recordings.
 use crate::instruments::Instrument;
+use crate::native::tines::sample_layers;
 use crate::native::{NativeKind, NativeParamHandle, NativeParamStore, build_native_instrument};
+use crate::native_samples;
 
 /// The longest block a device renders at once.
 pub const BLOCK: usize = 1024;
@@ -156,8 +158,9 @@ impl Device {
     /// Ask for a note's recordings without playing it.
     pub fn probe(&self, note: u8, velocity: u8) {
         if self.kind == NativeKind::Tines {
-            let store = NativeParamStore::new(&self.values);
-            build_native_instrument(self.kind, 8_000, store).note_on(note, velocity);
+            let (zone, band, ..) = sample_layers(note, velocity, &self.values);
+            native_samples::request_tines(zone, band);
+            native_samples::request_tines(zone, (band + 1).min(4));
         }
     }
 }

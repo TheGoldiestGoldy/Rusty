@@ -256,9 +256,10 @@ console.log(`PASS every preset ends after its last note (${longest.name} takes $
 
 // ------------------------------------------------- Tines, recordings missing
 if (decoder) {
-  const messages = [[0, { ...on(60, 40), sampled: true }], [0.4, { ...on(30, 100), sampled: true }], [0.4, off(60)], [0.8, off(30)]];
-  const strike = () => play({ instrument: "tines", preset: "0", seconds: 1.2, messages });
+  const messages = [[0, on(60, 40)], [0.4, on(30, 100)], [0.4, off(60)], [0.8, off(30)]];
+  const strike = () => play({ instrument: "tines", preset: "0", seconds: 1.2, messages, keep: true });
   const complete = strike();
+  complete.send({ type: "free" });
   // A second copy of the worklet has its own engine, as a second audio context does.
   await import(new URL("studio-instruments-worklet.js?second", site));
   const second = new Processor();
@@ -272,13 +273,23 @@ if (decoder) {
   };
   const files = assets.recordings.filter(({ instrument }) => instrument === "tines");
   files.filter(({ first }) => first).forEach(send);
+  const preview = play({ instrument: "tines", preset: "0", seconds: 0.01, messages: [], keep: true });
+  preview.send({ type: "probe", notes: [[60, 40], [30, 100]] });
+  const requested = (result) => result.voice.said.filter(({ type }) => type === "wanted").flatMap(({ slots }) => slots);
+  assert.deepEqual(requested(preview), [6, 21, 30], "prepare must request the same sample layers as playback");
+  preview.send({ type: "free" });
   const near = strike();
   assert.ok(loudest(near.left, 0, 0.4) > 0.001 && loudest(near.left, 0.4, 0.8) > 0.01, "every key sounds with the first recordings");
-  const wanted = near.voice.said.filter(({ type }) => type === "wanted").flatMap(({ slots }) => slots);
-  assert.deepEqual([...new Set(wanted)].sort((a, b) => a - b), [6, 21, 30]);
+  assert.deepEqual(requested(near), [], "render must not post sample requests");
+  near.send({ type: "collect" });
+  const wanted = requested(near);
+  assert.deepEqual(wanted, [6, 21, 30]);
+  near.send({ type: "free" });
   files.filter(({ first, slots }) => !first && slots.some((slot) => wanted.includes(slot))).forEach(send);
   const exact = strike();
-  assert.ok(!exact.voice.said.some(({ type }) => type === "wanted"));
+  exact.send({ type: "collect" });
+  assert.deepEqual(requested(exact), []);
   assert.equal(gap(exact.left, complete.left) + gap(exact.right, complete.right), 0);
+  exact.send({ type: "free" });
   console.log("PASS Tines plays every key at once and asks for the recordings it lacks");
 }

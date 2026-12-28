@@ -16,6 +16,18 @@ const ROOTS: [u8; 15] = [29, 35, 40, 45, 50, 55, 59, 62, 65, 71, 76, 81, 86, 91,
 const TOPS: [u8; 15] = [32, 37, 42, 47, 52, 57, 60, 63, 68, 73, 78, 83, 88, 93, 108];
 const LAYERS: [(f32, f32); 4] = [(25., 60.), (61., 84.), (85., 103.), (104., 119.)];
 
+pub(crate) fn sample_layers(key: u8, velocity: u8, params: &[f32]) -> (usize, usize, f32, f32) {
+    let zone = TOPS.partition_point(|&top| top < key).min(14);
+    let touch = (velocity as f32 / 127.).clamp(0., 1.);
+    let intensity = (touch - 0.75) * (2. * params[VELOCITY]) + 0.75;
+    let value = (127. * intensity + 64. * (params[BARK] - 0.5)).clamp(1., 127.);
+    let band = LAYERS.partition_point(|&(_, end)| value >= end);
+    let blend = LAYERS
+        .get(band)
+        .map_or(0., |&(lo, hi)| ((value - lo) / (hi - lo)).max(0.));
+    (zone, band, blend, touch)
+}
+
 type Pair = [f32; 2];
 
 /// Snap tiny decaying filter state to zero before it becomes subnormal.
@@ -72,14 +84,7 @@ struct Voice {
 
 impl Voice {
     fn strike(key: u8, vel: u8, p: &[f32], rate: f32) -> Self {
-        let zone = TOPS.partition_point(|&top| top < key).min(14);
-        let touch = (vel as f32 / 127.).clamp(0., 1.);
-        let intensity = (touch - 0.75) * (2. * p[VELOCITY]) + 0.75;
-        let v = (127. * intensity + 64. * (p[BARK] - 0.5)).clamp(1., 127.);
-        let band = LAYERS.partition_point(|&(_, end)| v >= end);
-        let blend = LAYERS
-            .get(band)
-            .map_or(0., |&(lo, hi)| ((v - lo) / (hi - lo)).max(0.));
+        let (zone, band, blend, touch) = sample_layers(key, vel, p);
         // Neighbouring layers are anything from unrelated to almost the same
         // wave. Scale the pair so the power holds steady across a crossfade.
         let rest = 1. - blend;

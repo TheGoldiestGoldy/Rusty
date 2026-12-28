@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[1]
-url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
+url = os.environ["RUSTY_SITE_URL"]
 reference = json.loads((root / "scripts/fixtures/site-instruments-reference.json").read_text())
 INSTRUMENTS = [instrument["id"] for instrument in reference["catalog"]]
 

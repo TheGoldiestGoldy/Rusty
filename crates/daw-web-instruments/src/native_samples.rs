@@ -78,10 +78,17 @@ pub(crate) fn epiano() -> &'static [u8] {
     loaded(EPIANO).expect("the page loads EPN-1 first")
 }
 
+pub(crate) fn request_tines(zone: usize, layer: usize) {
+    let slot = layer * ZONES + zone;
+    if loaded(slot).is_none() {
+        WANTED.set(WANTED.get() | 1 << slot);
+    }
+}
+
 pub(crate) fn tines(zone: usize, layer: usize) -> &'static [u8] {
     let region = |layer: usize| loaded(layer * ZONES + zone);
     region(layer).unwrap_or_else(|| {
-        WANTED.set(WANTED.get() | 1 << (layer * ZONES + zone));
+        request_tines(zone, layer);
         (0..LAYERS)
             .filter_map(|other| Some((other.abs_diff(layer), region(other)?)))
             .min_by_key(|(distance, _)| *distance)
