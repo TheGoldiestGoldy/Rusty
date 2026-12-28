@@ -76,7 +76,7 @@ Pick [JUNE-6](docs/JUNE_6.md) in the synth library. Try **Velvet Dusk**, hold a 
 </tr>
 </table>
 
-**In the box:** a piano, an electric piano, an analogue-style synth and an FM synth, a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
+**In the box:** a piano, an electric piano, an analogue-style synth, an FM synth, [JUNE-6](docs/JUNE_6.md) and [LDR-3](docs/LDR_3.md), a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
 
 **In and out:** record audio over a loop and combine the best takes. Map a hardware controller, sync to a MIDI clock, or play external gear. Export WAV, FLAC, stems, MIDI, or MP3 when LAME is installed.
 
@@ -252,6 +252,8 @@ Rusty is free software under the [GNU General Public License v3.0 or later](LICE
 For every binary release, the corresponding source is the repository tree at the same release tag on [TheGoldiestGoldy/Rusty](https://github.com/TheGoldiestGoldy/Rusty/tags). Release archives must keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` beside the binaries.
 
 [Rusty Tines 73](docs/TINES_73.md) uses [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) stereo samples by **Jeffrey Learman**, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The build converts the FLAC files to PCM without loss. Rusty adapts the CC0 key and velocity mapping and adds effects.
+
+LDR-3 adapts the MIT-licensed [rusted-moog](https://github.com/gpasquero/rusted-moog) by **gpasquero**. It includes the 37 original factory patches and one Rusty variation.
 
 PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. Nine of the factory drum kits are original synthesis. The other two are CC0 recordings: Big Rusty Drums and [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums), with their sources in [CONTENT_SOURCES.json](CONTENT_SOURCES.json). Interface fonts are Familjen Grotesk, Doto and Red Hat Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

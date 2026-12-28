@@ -48,6 +48,12 @@ jRhodes3d stereo recordings by Jeffrey Learman (Rusty Tines 73)
   Source: https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0
   Notice: crates/daw-engine/assets/tines/LICENSE [1e17d56c235f]
 
+LDR-3, adapted from rusted-moog by gpasquero
+  Licence: MIT
+  Linkage: Adapted DSP and normalized factory patches compiled into rusty
+  Source: https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493
+  Notice: crates/daw-engine/src/native/LICENSE-rusted-moog.txt [c4a687f69fc0]
+
 mda Piano, ePiano, JX10 and DX10 ports and sample tables
   Licence: MIT
   Linkage: Ported/vendored source and two sample tables compiled into rusty
@@ -1786,7 +1792,7 @@ zune-jpeg 0.5.15
   LICENSE-ZLIB: [d201d14804d3]
 
 
-PART 4. LICENCE AND NOTICE TEXTS (191 unique)
+PART 4. LICENCE AND NOTICE TEXTS (192 unique)
 ----------------------------------------
 
 ========================================================================
@@ -6960,6 +6966,32 @@ Control files and example clips are in the public domain using CC0:
 "To the extent possible under law, Jeffrey Learman has waived all copyright and related
 or neighboring rights to jRhodes control files and example clips.
 This work is published from: United States."
+
+========================================================================
+[c4a687f69fc0] first used by: LDR-3, adapted from rusted-moog by gpasquero
+========================================================================
+
+MIT License
+
+Copyright (c) 2026 gpasquero
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ========================================================================
 [123a331b5dbf] first used by: libc LICENSE-MIT

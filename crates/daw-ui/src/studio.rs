@@ -177,6 +177,10 @@ use studio_rack_plugins::*;
 mod test_cpu;
 
 #[cfg(test)]
+#[path = "studio_pulse_client_tests.rs"]
+mod pulse_client_tests;
+
+#[cfg(test)]
 #[path = "studio_durability_tests.rs"]
 mod durability_tests;
 
@@ -441,6 +445,13 @@ mod studio_tines;
 #[path = "studio_audition_keys.rs"]
 mod studio_audition_keys;
 
+#[path = "studio_ladder.rs"]
+mod studio_ladder;
+
+#[cfg(test)]
+#[path = "studio_ladder_tests.rs"]
+mod studio_ladder_tests;
+
 #[path = "studio_drum_rack.rs"]
 mod studio_drum_rack;
 use studio_drum_rack::*;
@@ -591,6 +602,8 @@ use studio_mastering::*;
 #[path = "studio_mastering_assist.rs"]
 mod studio_mastering_assist;
 use studio_mastering_assist::*;
+#[path = "studio_mix_bindings.rs"]
+mod studio_mix_bindings;
 
 #[path = "studio_take_lanes.rs"]
 mod studio_take_lanes;

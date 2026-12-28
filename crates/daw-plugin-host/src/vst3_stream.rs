@@ -1033,10 +1033,12 @@ fn audio_loop(
     Ok(())
 }
 
-/// Load a VST3 bundle once and report the class the host selected. This is the
-/// same loader/integrity path used for live work; the report is descriptive,
-/// not a compatibility promise.
+/// Report every audio class of a bundle, one line each.
 pub fn inspect(plugin_path: &Path) -> Result<(), String> {
+    let classes =
+        vst3_host::list_audio_classes(plugin_path).map_err(|e| format!("Load VST3: {e}"))?;
+    // Listing creates nothing. Loading the default class as well means a bundle
+    // that crashes or fails on load is caught here, where one failure blocks it.
     let mut host = Vst3Host::builder()
         .sample_rate(48_000.0)
         .block_size(BLOCK)
@@ -1044,25 +1046,25 @@ pub fn inspect(plugin_path: &Path) -> Result<(), String> {
         .output_channels(2)
         .build()
         .map_err(|e| format!("Construct VST3 host: {e}"))?;
-    let plugin = host
-        .load_plugin(plugin_path)
-        .map_err(|e| format!("Load VST3: {e}"))?;
-    let info = plugin.info();
-    println!(
-        "format=vst3\tname={}\tvendor={}\tversion={}\tcategory={}\tuid={}\taudio_in={}\taudio_out={}\tmidi_in={}\tmidi_out={}\tgui={}\tlatency_samples={}\ttail_samples={}",
-        info.name,
-        info.vendor,
-        info.version,
-        info.category,
-        info.uid,
-        info.audio_inputs,
-        info.audio_outputs,
-        info.has_midi_input,
-        info.has_midi_output,
-        info.has_gui,
-        plugin.latency_samples(),
-        plugin.tail_samples(),
+    drop(
+        host.load_plugin(plugin_path)
+            .map_err(|e| format!("Load VST3: {e}"))?,
     );
+    // One line per class, tab-separated, so plug-in text must hold neither.
+    let field = |text: &str| text.replace(|c: char| c.is_control(), " ");
+    let mut output = std::io::stdout().lock();
+    for class in classes {
+        writeln!(
+            output,
+            "format=vst3\tname={}\tvendor={}\tversion={}\tcategory={}\tuid={}",
+            field(&class.name),
+            field(&class.vendor),
+            field(&class.version),
+            field(&class.category),
+            class.uid,
+        )
+        .map_err(|e| format!("Report VST3 classes: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1470,7 +1472,7 @@ fn restore_state(plugin: &mut vst3_host::Plugin, state_path: Option<&Path>) -> R
         .map_err(|e| format!("Restore live VST3 state: {e}"))
 }
 
-fn load_live_plugin(
+pub(crate) fn load_live_plugin(
     host: &mut Vst3Host,
     path: &Path,
     class_id: Option<&str>,
@@ -1479,7 +1481,7 @@ fn load_live_plugin(
         Some(class) => host.load_plugin_class(path, class),
         None => host.load_plugin(path),
     }
-    .map_err(|e| format!("Load live VST3: {e}"))?;
+    .map_err(|e| format!("Load VST3: {e}"))?;
     if let Some(class) = class_id.filter(|class| !plugin.info().uid.eq_ignore_ascii_case(class)) {
         return Err(format!(
             "VST3 requested class {class}, loaded {}",

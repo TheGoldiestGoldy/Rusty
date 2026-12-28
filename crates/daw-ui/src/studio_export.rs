@@ -449,7 +449,13 @@ impl Studio {
             .node_output_latency(MASTER_ID)
             .unwrap_or_default()
             .max(latency_frames);
-        let tail_frames = tail_frames.saturating_add(graph.native_spatial_tail_frames());
+        let tail_frames = tail_frames
+            .saturating_add(graph.native_spatial_tail_frames())
+            .saturating_add(ladder_automation_tail(
+                &self.project,
+                self.sample_rate,
+                channel,
+            ));
         Ok(PluginExportGraph {
             graph,
             runtimes,
@@ -457,6 +463,141 @@ impl Studio {
             tail_frames,
         })
     }
+}
+
+fn export_lanes(track: &Track) -> impl Iterator<Item = &daw_core::AutomationLane> {
+    let clips = track
+        .clips
+        .iter()
+        .flat_map(|clip| clip.envelopes.iter().map(|e| &e.lane));
+    track
+        .automation
+        .iter()
+        .chain(clips)
+        .filter(|lane| lane.enabled && !lane.points.is_empty())
+}
+
+// Walk upstream from the stem. A nested group, input tap or automated send
+// can carry the synth even if the selected strip has no instrument itself.
+fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
+    let mut inputs = HashMap::<u64, Vec<u64>>::new();
+    for track in &project.tracks {
+        if let Some(group) = track.group_id {
+            inputs.entry(group).or_default().push(track.id);
+        }
+        if let Some(AudioInputTap::Track { track_id, .. }) = track.input_tap {
+            inputs.entry(track.id).or_default().push(track_id);
+        }
+        for send in &track.sends {
+            if send.level > 0. {
+                inputs.entry(send.return_id).or_default().push(track.id);
+            }
+        }
+        for lane in export_lanes(track) {
+            if let AutomationTarget::Send { return_id } = lane.target {
+                inputs.entry(return_id).or_default().push(track.id);
+            }
+        }
+    }
+    let mut pending = vec![channel];
+    let mut sources = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if sources.insert(id)
+            && let Some(incoming) = inputs.get(&id)
+        {
+            pending.extend(incoming);
+        }
+    }
+    sources
+}
+
+/// The graph already reserves the manual patch tail. Reserve the largest
+/// possible increase on any parallel path. Track and clip curves interpolate
+/// within their endpoints. Include inverted macro ranges in nested racks.
+fn ladder_automation_tail(project: &Project, rate: u32, channel: Option<u64>) -> u64 {
+    use daw_core::native_params::ladder::tail_seconds;
+    fn macros(
+        rack: &DeviceRack,
+        track: &Track,
+        uid: u64,
+        manual: &mut [f32],
+        automated: &mut [Option<f32>],
+    ) {
+        for child in rack.nested_racks() {
+            macros(child, track, uid, manual, automated);
+        }
+        for (index, control) in rack.macros.iter().enumerate() {
+            if control.mappings.is_empty() {
+                continue;
+            }
+            let target = AutomationTarget::DeviceParam {
+                device_uid: rack.uid,
+                param: index as u16,
+            };
+            let (mut lo, mut hi) = (control.value, control.value);
+            for lane in export_lanes(track).filter(|l| l.target == target) {
+                for point in &lane.points {
+                    lo = lo.min(point.value);
+                    hi = hi.max(point.value);
+                }
+            }
+            for m in rack.macro_destinations(index as u16) {
+                if let MacroTarget::Native { uid: id, param } = m.target
+                    && id == uid
+                    && let Some(value) = manual.get_mut(usize::from(param))
+                {
+                    *value = m.map(control.value);
+                    if lo != hi {
+                        let peak = m.map(lo).max(m.map(hi));
+                        let max = &mut automated[usize::from(param)];
+                        *max = Some(max.map_or(peak, |v| v.max(peak)));
+                    }
+                }
+            }
+        }
+    }
+    let sources = channel.map(|id| stem_sources(project, id));
+    let mut extra = 0_f32;
+    for track in &project.tracks {
+        if track.frozen.is_some() || sources.as_ref().is_some_and(|ids| !ids.contains(&track.id)) {
+            continue;
+        }
+        let mut check = |instrument: &BuiltinInstrument| {
+            if instrument.bank != daw_core::LDR3_BANK {
+                return;
+            }
+            let mut values = native_values_for(instrument, BuiltinKind::Ladder);
+            let mut mapped_peaks = vec![None; values.len()];
+            for rack in &track.racks {
+                macros(rack, track, instrument.uid, &mut values, &mut mapped_peaks);
+            }
+            // The graph applies saved macro values before reporting its tail.
+            let before = tail_seconds(&values);
+            for (value, peak) in values.iter_mut().zip(mapped_peaks) {
+                if let Some(peak) = peak {
+                    *value = value.max(peak);
+                }
+            }
+            for lane in export_lanes(track) {
+                if let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                    && device_uid == instrument.uid
+                    && let Some(v) = values.get_mut(usize::from(param))
+                {
+                    for point in &lane.points {
+                        *v = v.max(point.value);
+                    }
+                }
+            }
+            extra = extra.max(tail_seconds(&values) - before);
+        };
+        if let Some(instrument) = &track.instrument {
+            check(instrument);
+        }
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut check);
+        }
+    }
+    (extra * rate as f32).ceil() as u64
 }
 
 #[cfg(test)]

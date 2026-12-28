@@ -13,7 +13,7 @@ use std::ptr;
 use vst3::{ComPtr, Interface, Steinberg::*};
 
 const MAX_MODULE_INFO_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_CLASSES: usize = 4096;
+pub(crate) const MAX_CLASSES: usize = 4096;
 const MAX_COMPATIBILITY_ENTRIES: usize = 4096;
 const MAX_OLD_IDS_PER_ENTRY: usize = 4096;
 const MAX_TOTAL_OLD_IDS: usize = 16_384;
