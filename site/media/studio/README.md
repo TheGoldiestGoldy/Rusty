@@ -1,6 +1,6 @@
 # The website's instruments
 
-`window.rustyStudioInstruments` plays 62 of Rusty's factory presets on seven instruments. The sound comes from the app's own instrument code, compiled to WebAssembly. Nothing here imitates it.
+`window.rustyStudioInstruments` plays 62 of Rusty's factory presets on seven instruments. The browser runs the app's instrument code compiled to WebAssembly.
 
 | File | What it is |
 | --- | --- |
