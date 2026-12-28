@@ -17,7 +17,24 @@ const BLOCK = 128;
 
 // ---------------------------------------------------------------- the page
 const window = {};
-vm.runInNewContext(read("studio-instruments.js").toString(), { window, document: { baseURI: site.href }, URL, WeakMap });
+const sentByPage = [], pendingPieces = [], timers = new Map();
+let timerId = 0;
+class PageNode {
+  port = { postMessage: (data) => {
+    sentByPage.push(data);
+    if (data.type === "sample") pendingPieces.push([this, data]);
+    else if (data.request !== undefined) queueMicrotask(() => this.receive({ type: "done", request: data.request }));
+  } };
+  receive(data) { this.port.onmessage({ data }); }
+  connect() { this.connected = true; }
+  disconnect() { this.connected = false; }
+}
+vm.runInNewContext(read("studio-instruments.js").toString(), {
+  window, document: { baseURI: site.href }, URL, WeakMap, WebAssembly, AudioWorkletNode: PageNode,
+  fetch: async (url) => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(url.pathname.endsWith("piano.i16") ? 150000 : 0) }),
+  setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+  clearTimeout: (id) => timers.delete(id),
+});
 const api = window.rustyStudioInstruments;
 const plain = (value) => JSON.parse(JSON.stringify(value));
 assert.deepEqual(plain(api.catalog), reference.catalog, "run scripts/build-site-instruments.py");
@@ -35,6 +52,44 @@ for (const { id, presets, controls } of api.catalog) {
   for (const { min, max, step, readouts } of controls) assert.equal(readouts.length, Math.round((max - min) / step) + 1);
 }
 for (const call of [() => api.create({}, {}, "organ"), () => api.create({}, {}, "june", "99")]) await assert.rejects(call, { name: "RangeError" });
+const context = { audioWorklet: { addModule: async () => {} } };
+const pageVoice = await api.create(context, {}, "june");
+await pageVoice.prepare([{ note: 60.75, velocity: 62.75 }, { note: 128, velocity: -1 }]);
+assert.deepEqual(plain(sentByPage.at(-1).notes), [[61, 63], [127, 1]], "prepare uses the same key and velocity as noteOn");
+pageVoice.dispose();
+assert.equal(sentByPage.at(-1).type, "close");
+assert.ok(pageVoice.line.node.connected, "the node stays connected to finish the fade");
+pageVoice.line.node.receive({ type: "drained" });
+assert.equal(sentByPage.at(-1).type, "free");
+pageVoice.line.node.receive({ type: "closed" });
+assert.ok(!pageVoice.line.node.connected && !timers.size, "control acknowledgement disconnects and cancels the timeout");
+const stalledVoice = await api.create(context, {}, "june");
+stalledVoice.dispose();
+assert.equal(sentByPage.at(-1).type, "close");
+const timeout = timers.get(stalledVoice.timer);
+assert.equal(timeout.delay, 500);
+timeout.callback();
+assert.equal(sentByPage.at(-1).type, "free");
+assert.ok(!stalledVoice.line.node.connected && !timers.size, "disposing still frees and disconnects without an acknowledgement");
+
+const nextTask = () => new Promise(setImmediate);
+async function acknowledgePiece(offset, type = "done") {
+  await nextTask();
+  assert.equal(pendingPieces.length, 1, "only one sample piece can be in flight");
+  const [node, data] = pendingPieces.shift();
+  assert.equal(data.offset, offset);
+  assert.equal(data.bytes.byteLength, Math.min(65536, 150000 - offset));
+  node.receive({ type, request: data.request, message: "test upload failure" });
+}
+const failedUpload = assert.rejects(api.preload(context, "piano"), { code: "engine" });
+await acknowledgePiece(0);
+await acknowledgePiece(65536, "failed");
+await failedUpload;
+const retriedUpload = api.preload(context, "piano");
+for (const offset of [0, 65536, 131072]) await acknowledgePiece(offset);
+await retriedUpload;
+console.log("PASS the page acknowledges one bounded sample piece at a time and retries after a failed piece");
+
 const { assets } = vm.runInNewContext(`(() => { ${read("studio-instruments.js").toString().split("/* generated */")[1].split("/* end generated */")[0]} return { assets }; })()`);
 
 // ------------------------------------------------------------- the worklet
@@ -52,17 +107,33 @@ await import(new URL("studio-instruments-worklet.js", site));
 
 const loader = new Processor();
 const engine = read(assets.engine.path);
+const instantiate = WebAssembly.instantiate;
+let inProcess = false;
+const freed = [];
+WebAssembly.instantiate = async (...args) => {
+  const { instance } = await instantiate(...args);
+  return { instance: { exports: { ...instance.exports, rusty_free: (id) => {
+    freed.push({ id, inProcess });
+    instance.exports.rusty_free(id);
+  } } } };
+};
 await new Promise((resolve, reject) => {
   loader.heard = (message) => message.type === "done" ? resolve() : reject(new Error(message.message));
   loader.port.onmessage({ data: { type: "engine", bytes: engine, correlations: [...assets.tinesCorrelations] } });
 });
+WebAssembly.instantiate = instantiate;
 
-function hand(asset, bytes) {
-  for (let offset = 0; offset < bytes.length; offset += 1 << 17) {
-    const piece = Uint8Array.from(bytes.subarray(offset, offset + (1 << 17))).buffer;
-    loader.port.onmessage({ data: { type: "sample", slots: [...asset.slots], total: bytes.length, offset, bytes: piece } });
+const oversized = new Processor();
+oversized.port.onmessage({ data: { type: "sample", slots: [0], total: 65537, offset: 0, bytes: new ArrayBuffer(65537), request: 1 } });
+assert.equal(oversized.said.at(-1)?.type, "failed", "a sample control message must have a bounded copy");
+
+function hand(asset, bytes, receiver = loader) {
+  const size = 1 << 16;
+  for (let offset = 0; offset < bytes.length; offset += size) {
+    const piece = Uint8Array.from(bytes.subarray(offset, offset + size)).buffer;
+    receiver.port.onmessage({ data: { type: "sample", slots: [...asset.slots], total: bytes.length, offset, bytes: piece, request: offset } });
+    assert.deepEqual(receiver.said.at(-1), { type: "done", request: offset }, `${asset.path} piece ${offset} was refused`);
   }
-  assert.ok(!loader.said.some(({ type }) => type === "failed"), `${asset.path} was refused`);
 }
 // Node can't decode FLAC. Without a decoder here, the browser test covers Tines.
 const decoders = [["flac", "-s", "-d", "-c", "--force-raw-format", "--endian=little", "--sign=signed", "-"], ["ffmpeg", "-v", "error", "-i", "-", "-f", "s16le", "-"]];
@@ -207,14 +278,39 @@ for (const { id, presets } of api.catalog) {
 }
 console.log("PASS notes, cancels, cuts and changes happen on their frame");
 
-const faulty = play({ instrument: "june", preset: "1", seconds: 0.1, messages: [], keep: true });
-faulty.voice.render = () => { throw new Error("test processor fault"); };
-try {
-  faulty.voice.process([], [[new Float32Array(BLOCK), new Float32Array(BLOCK)]]);
-} catch (error) {
-  assert.equal(error.message, "test processor fault");
+const closing = play({ instrument: "june", preset: "1", seconds: 0.1, messages: [[0, on(60, 100)]], keep: true });
+const closingId = closing.voice.device;
+const output = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+const render = (voice) => {
+  inProcess = true;
+  try { return voice.process([], [output]); }
+  finally { inProcess = false; }
+};
+closing.send({ type: "close" });
+const beforeClose = freed.length;
+for (let i = 0; i < 4; i++) {
+  globalThis.currentFrame += BLOCK;
+  render(closing.voice);
 }
+assert.equal(freed.length, beforeClose, "fade completion must not free a device in process()");
+assert.equal(closing.voice.said.at(-1).type, "drained");
+assert.equal(loudest(output[0]) + loudest(output[1]), 0, "a drained device stays silent while awaiting control cleanup");
+closing.send({ type: "free" });
+assert.deepEqual(freed.slice(beforeClose), [{ id: closingId, inProcess: false }]);
+assert.equal(closing.voice.said.at(-1).type, "closed");
+
+const faulty = play({ instrument: "june", preset: "1", seconds: 0.1, messages: [], keep: true });
+const faultyId = faulty.voice.device;
+const beforeFault = freed.length;
+faulty.voice.render = () => { throw new WebAssembly.RuntimeError("test processor fault"); };
+assert.doesNotThrow(() => render(faulty.voice));
+assert.equal(faulty.voice.said.at(-1).type, "faulted");
+assert.equal(freed.length, beforeFault, "render errors must defer device cleanup to the control handler");
+assert.equal(loudest(output[0]) + loudest(output[1]), 0, "a failed device stays silent until cleanup");
+faulty.send({ type: "free" });
+assert.deepEqual(freed.slice(beforeFault), [{ id: faultyId, inProcess: false }]);
 assert.ok(loudest(june(0.2, [0, on(60, 100)])) > 0.02, "another voice must survive a processor failure");
+console.log("PASS fade and error retire only the affected device through control messages");
 
 // -------------------------------------------- every preset ends, every knob works
 let longest = { seconds: 0 };
@@ -232,7 +328,7 @@ for (const { id, presets, controls } of api.catalog) {
       for (const end = seconds + 0.5; seconds < end; seconds += BLOCK / rate) {
         globalThis.currentFrame += BLOCK;
         voice.process([], [output]);
-        peak = Math.max(peak, loudest(output[0]));
+        peak = Math.max(peak, loudest(output[0]), loudest(output[1]));
       }
     }
     send({ type: "free" });
@@ -269,7 +365,7 @@ if (decoder) {
   });
   const send = (asset) => {
     const { stdout } = spawnSync(decoder[0], decoder.slice(1), { input: read(asset.path), maxBuffer: 1 << 26 });
-    second.port.onmessage({ data: { type: "sample", slots: [...asset.slots], total: stdout.length, offset: 0, bytes: Uint8Array.from(stdout).buffer } });
+    hand(asset, stdout, second);
   };
   const files = assets.recordings.filter(({ instrument }) => instrument === "tines");
   files.filter(({ first }) => first).forEach(send);

@@ -88,7 +88,7 @@
     tinesCorrelations: [0.917082548,0.919216812,0.72640568,0.909751892,0.913713753,0.990014136,0.9947173,0.970095575,0.993573904,0.930018067,0.86997962,0.947708309,0.998122156,0.542318821,0.958206415,0.44567591,0.681669414,0.547602594,-0.201937526,0.937690139,0.953773379,0.943458736,0.965737641,0.988097131,1.0,1.0,1.0,1.0,1.0,1.0,0.457591355,0.3704032,0.735631764,0.015752075,0.88949281,0.847070217,0.789648473,0.879271269,0.961450994,0.878739893,0.847774684,0.962967455,0.955653131,0.964058161,0.767222345,0.16935581,0.327362031,0.752774119,0.62085551,0.793513298,0.635956764,0.813608348,0.898032963,0.959953606,0.971241474,0.920024693,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],
   } }; /* end generated */
   const here = document.currentScript?.src || document.baseURI;
-  const PIECE = 1 << 17;
+  const PIECE = 1 << 16;
   const hosts = new WeakMap();
 
   /** `code` is "unsupported", "network", "decode", "engine" or "worklet". */
@@ -138,21 +138,28 @@
       this.waiting = new Map();
       this.requests = 0;
       this.node = new AudioWorkletNode(context, "rusty-instrument", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      const fault = (message) => {
+        if (this.error) return;
+        this.end(new InstrumentError("engine", message));
+        tell({ type: "faulted", message });
+      };
       this.node.port.onmessage = ({ data }) => {
         const waiting = this.waiting.get(data.request);
         this.waiting.delete(data.request);
         if (data.type === "done") waiting?.resolve();
         else if (data.type === "failed" && waiting) waiting.reject(new InstrumentError("engine", data.message));
+        else if (data.type === "faulted") fault(data.message);
         else tell(data);
       };
-      this.node.onprocessorerror = () => {
-        const error = new InstrumentError("engine", "the audio processor stopped");
-        this.error = error;
-        for (const { reject } of this.waiting.values()) reject(error);
-        this.waiting.clear();
-        this.node.disconnect();
-        tell({ type: "failed", message: error.message });
-      };
+      this.node.onprocessorerror = () => fault("the audio processor stopped");
+    }
+    end(error) {
+      this.error ??= error;
+      for (const { reject } of this.waiting.values()) reject(this.error);
+      this.waiting.clear();
+    }
+    free() {
+      this.node.port.postMessage({ type: "free" });
     }
     send(message, transfer = []) {
       if (!this.error) this.node.port.postMessage(message, transfer);
@@ -210,16 +217,15 @@
       return turn;
     }
 
-    hand(asset, bytes) {
+    async hand(asset, bytes) {
       const total = bytes.byteLength;
-      let last;
+      if (!total) throw new InstrumentError("engine", "the recording is empty");
       for (let offset = 0; offset < total; offset += PIECE) {
         const piece = bytes.slice(offset, offset + PIECE);
-        const message = { type: "sample", slots: asset.slots, total, offset, bytes: piece };
-        if (offset + PIECE < total) this.line.send(message, [piece]);
-        else last = this.line.ask(message, [piece]);
+        // Wait for each piece to cross back through the page's message loop.
+        // A live strike cannot queue a whole recording ahead of sound rendering.
+        await this.line.ask({ type: "sample", slots: asset.slots, total, offset, bytes: piece }, [piece]);
       }
-      return last;
     }
 
     async load(instrument, onProgress) {
@@ -258,6 +264,9 @@
     return value;
   }
 
+  const key = (note) => clamp(Math.round(finite(note, "note")), 0, 127);
+  const strike = (velocity) => clamp(Math.round(finite(velocity, "velocity")), 1, 127);
+
   class Voice {
     constructor(shared, instrument, preset, onError) {
       this.instrument = instrument.id;
@@ -272,8 +281,13 @@
           this.wanted.push(...jobs);
           // The nearest velocity layer plays meanwhile, and the next strike asks again.
           for (const job of jobs) job.catch((error) => onError?.(error));
-        } else if (data.type === "closed") this.leave();
-        else if (data.type === "failed") onError?.(new InstrumentError("engine", data.message));
+        } else if (data.type === "drained") this.line.free();
+        else if (data.type === "closed") this.leave();
+        else if (data.type === "faulted") {
+          this.waitToLeave();
+          this.line.free();
+          onError?.(this.line.error);
+        } else if (data.type === "failed") onError?.(new InstrumentError("engine", data.message));
       });
     }
 
@@ -285,8 +299,8 @@
       const sampled = this.instrument === "tines";
       this.#send({
         type: "on",
-        note: clamp(Math.round(finite(note, "note")), 0, 127),
-        velocity: clamp(Math.round(finite(velocity, "velocity")), 1, 127),
+        note: key(note),
+        velocity: strike(velocity),
       }, time);
       if (sampled && !this.disposed) {
         this.collectThrough = Math.max(this.collectThrough ?? 0, time, this.shared.context.currentTime);
@@ -303,7 +317,7 @@
       }, 120);
     }
     noteOff(note, time = 0) {
-      this.#send({ type: "off", note: clamp(Math.round(finite(note, "note")), 0, 127) }, time);
+      this.#send({ type: "off", note: key(note) }, time);
     }
     allNotesOff(time = 0) { this.#send({ type: "release" }, time); }
     silence(time = 0) { this.#send({ type: "cut" }, time); }
@@ -323,7 +337,7 @@
     async prepare(notes = []) {
       if (this.disposed) return;
       this.wanted = [];
-      const pairs = Array.from(notes, ({ note, velocity }) => [finite(note, "note"), clamp(Math.round(finite(velocity, "velocity")), 1, 127)]);
+      const pairs = Array.from(notes, ({ note, velocity }) => [key(note), strike(velocity)]);
       // The list of missing recordings arrives just before the answer.
       await this.line.ask({ type: "probe", notes: pairs });
       await Promise.all(this.wanted);
@@ -331,17 +345,23 @@
 
     dispose() {
       if (this.disposed) return;
+      this.waitToLeave();
+      this.line.send({ type: "close" });
+    }
+    waitToLeave() {
       this.disposed = true;
       clearTimeout(this.collectTimer);
-      this.line.send({ type: "close" });
       // A stopped context never answers.
-      this.timer = setTimeout(() => {
-        this.line.send({ type: "free" });
+      this.timer ??= setTimeout(() => {
+        this.line.free();
         this.leave();
       }, 500);
     }
     leave() {
+      this.disposed = true;
+      clearTimeout(this.collectTimer);
       clearTimeout(this.timer);
+      this.line.end(new InstrumentError("engine", "the audio processor stopped"));
       this.line.node.disconnect();
     }
   }

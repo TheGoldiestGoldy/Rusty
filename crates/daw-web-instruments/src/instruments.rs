@@ -22,5 +22,17 @@ pub trait Instrument: Send + fmt::Debug {
     fn manual_native_parameter(&self, _param: usize) -> Option<f32> {
         None
     }
-    fn midi_message(&mut self, _channel: u8, _command: u8, _data1: u8, _data2: u8) {}
+    // Keep the single-part dispatch used by daw_engine::instruments::Instrument.
+    fn midi_message(&mut self, _channel: u8, command: u8, data1: u8, data2: u8) {
+        match command & 0xF0 {
+            0x80 => self.note_off(data1),
+            0x90 if data2 == 0 => self.note_off(data1),
+            0x90 => self.note_on(data1, data2),
+            0xB0 => self.control_change(data1, data2),
+            0xC0 => self.program_change(data1),
+            0xD0 => self.channel_pressure(data1),
+            0xE0 => self.pitch_bend(u16::from(data1) | (u16::from(data2) << 7)),
+            _ => {}
+        }
+    }
 }

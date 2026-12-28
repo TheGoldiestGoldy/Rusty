@@ -29,14 +29,13 @@ thread_local! {
 }
 
 fn with<T: Default>(id: usize, act: impl FnOnce(&mut Device) -> T) -> T {
-    // Drop the rack borrow before calling device code. A WebAssembly trap
-    // can interrupt the call without unwinding the device's stack.
-    let Some(mut device) = RACK.with_borrow_mut(|rack| rack.take(id)) else {
+    let Some(device) = RACK.with_borrow_mut(|rack| rack.get(id).map(std::ptr::from_mut)) else {
         return T::default();
     };
-    let result = act(&mut device);
-    RACK.with_borrow_mut(|rack| rack.restore(id, device));
-    result
+    // SAFETY: the rack owns this Box until a control message frees it. Device
+    // operations are synchronous and cannot reenter the rack. A trap leaves
+    // the Box in the rack and no outstanding RefCell borrow.
+    unsafe { act(&mut *device) }
 }
 
 /// `kind` is a position in [`NativeKind::ALL`]. Returns -1 when the kind, the

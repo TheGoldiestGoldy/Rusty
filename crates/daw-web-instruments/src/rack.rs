@@ -185,10 +185,4 @@ impl Rack {
     pub fn get(&mut self, id: usize) -> Option<&mut Device> {
         self.0.get_mut(id)?.as_deref_mut()
     }
-    pub fn take(&mut self, id: usize) -> Option<Box<Device>> {
-        self.0.get_mut(id)?.take()
-    }
-    pub fn restore(&mut self, id: usize, device: Box<Device>) {
-        self.0[id] = Some(device);
-    }
 }

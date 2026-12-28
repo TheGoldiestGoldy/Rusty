@@ -86,6 +86,54 @@ LIVE = """async () => {
     return { quiet, playing, silenced, disposed, first, bad, end, progress, preset: june.preset, state: context.state };
 }"""
 
+RETIRE = """async () => {
+    const addModule = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = async function (url) {
+        let source = await (await fetch(url)).text();
+        source = source.replace('case "open":', 'case "open": this.failRender = data.preset === 1;');
+        source = source.replace('engine.rusty_render(id, length);',
+            'if (this.failRender) throw new WebAssembly.RuntimeError("test processor fault"); engine.rusty_render(id, length);');
+        const script = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+        try { await addModule.call(this, script); } finally { URL.revokeObjectURL(script); }
+    };
+    const api = window.rustyStudioInstruments, context = new AudioContext();
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const waitFor = async (condition) => {
+        const deadline = performance.now() + 2000;
+        while (!condition() && performance.now() < deadline) await wait(10);
+    };
+    const watch = (voice) => {
+        const messages = [];
+        voice.line.node.port.addEventListener("message", ({ data }) => messages.push(data.type));
+        return messages;
+    };
+    try {
+        await context.resume();
+        const output = context.createAnalyser(), mix = context.createGain();
+        output.connect(context.destination);
+        mix.connect(context.destination);
+        const active = await api.create(context, mix, "june", "4");
+        const closing = watch(active);
+        active.noteOn(48, 100);
+        await active.prepare();
+        await wait(100);
+        active.dispose();
+        await waitFor(() => closing.includes("closed"));
+
+        const errors = [];
+        const faulty = await api.create(context, mix, "june", "1", { onError: (error) => errors.push(error.code) });
+        const fault = watch(faulty);
+        const healthy = await api.create(context, output, "june");
+        faulty.noteOn(55, 100);
+        healthy.noteOn(60, 100);
+        await waitFor(() => fault.includes("closed"));
+        const wave = new Float32Array(output.fftSize);
+        output.getFloatTimeDomainData(wave);
+        healthy.dispose();
+        return { closing, fault, errors, peak: Math.max(...wave.map(Math.abs)) };
+    } finally { await context.close(); }
+}"""
+
 FAIL = """async () => {
     const api = window.rustyStudioInstruments, context = new OfflineAudioContext(2, 48000, 48000);
     const tryIt = async (id) => { try { (await api.create(context, context.destination, id)).dispose(); return "ok"; } catch (error) { return error.code ?? String(error); } };
@@ -144,6 +192,15 @@ def live(browser):
     print(f"PASS four Tines voices share {len(tines)} of 65 recordings, and stop, change and leave cleanly")
 
 
+def retire(browser):
+    page, errors = open_page(browser)
+    got = page.evaluate(RETIRE)
+    assert got["closing"] == ["done", "drained", "closed"], got
+    assert got["fault"] == ["faulted", "closed"] and got["errors"] == ["engine"], got
+    assert got["peak"] > 0.005 and not errors, (got, errors)
+    print("PASS live fade and processor fault both acknowledge cleanup after rendering goes quiet")
+
+
 def failures(browser):
     for pattern, code, instrument in [
         ("**/instruments.wasm*", "network", "june"),
@@ -175,14 +232,14 @@ def failures(browser):
 
 
 with ThreadPoolExecutor(4) as pool:
-    checks = [pool.submit(with_browser, job) for job in (live, failures)]
+    checks = [pool.submit(with_browser, job) for job in (live, retire, failures)]
     compared = [pool.submit(compare, instrument) for instrument in INSTRUMENTS]
     for check in checks:
         check.result()
     results = [case for job in compared for case in job.result()]
 assert len(results) == len(reference["cases"])
 for name, gap, peak in results:
-    # Two of Chrome's FLAC samples in a million differ in the last bit.
+    # Tiny rounding differences can move a SYN-1 pulse to an adjacent sample.
     limit = 5e-3 if name == "syn/6" else 2e-4
     assert gap < limit and peak > 1e-3, f"{name}: {gap} from the engine, peak {peak}"
 furthest = max(results, key=lambda result: result[1])

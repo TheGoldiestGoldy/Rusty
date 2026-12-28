@@ -10,6 +10,9 @@ const RANK = { cut: 0, release: 0, preset: 1, param: 1, off: 2, on: 3 };
 const FADE_SECONDS = 0.005;
 const MAX_EVENTS = 2048;
 const MAX_BLOCK = 1024;
+const SAMPLE_PIECE = 1 << 16;
+const DRAINED = { type: "drained" };
+const FAULTED = { type: "faulted", message: "the audio processor stopped" };
 const CLOSED = { type: "closed" };
 const compareEvents = (a, b) => a.frame - b.frame || RANK[a.type] - RANK[b.type] || a.order - b.order;
 
@@ -31,6 +34,7 @@ class RustyInstrument extends AudioWorkletProcessor {
     this.count = 0;
     this.fade = 0;
     this.closing = false;
+    this.retiring = false;
     this.closed = false;
     this.port.onmessage = ({ data }) => {
       try {
@@ -46,6 +50,11 @@ class RustyInstrument extends AudioWorkletProcessor {
 
   receive(data) {
     if (this.closed) return;
+    if (data.type === "free") {
+      this.free();
+      return;
+    }
+    if (this.retiring || this.closing) return;
     if (data.type === "engine") {
       // The browser compiles away from the audio thread.
       WebAssembly.instantiate(data.bytes, {}).then(({ instance }) => {
@@ -58,16 +67,9 @@ class RustyInstrument extends AudioWorkletProcessor {
     }
     const engine = shared.engine;
     switch (data.type) {
-      case "sample": {
-        // A recording arrives in pieces, so copying one never holds up the sound.
-        if (data.offset === 0) this.stage = engine.rusty_stage(data.total);
-        new Uint8Array(engine.memory.buffer).set(new Uint8Array(data.bytes), this.stage + data.offset);
-        if (data.offset + data.bytes.byteLength < data.total) return;
-        const [first, ...others] = data.slots;
-        if (!engine.rusty_commit(first)) throw new Error("the recording was not accepted");
-        for (const slot of others) engine.rusty_share(slot, first);
+      case "sample":
+        this.acceptSample(data);
         break;
-      }
       case "open":
         this.device = engine.rusty_new(data.kind, data.preset, sampleRate);
         if (this.device < 0) throw new Error("the instrument did not start");
@@ -89,9 +91,6 @@ class RustyInstrument extends AudioWorkletProcessor {
           this.cut();
         }
         return;
-      case "free":
-        this.free();
-        return;
       case "release":
       case "cut":
         this.cancel(this.frame(data.time), data.type === "cut");
@@ -105,6 +104,29 @@ class RustyInstrument extends AudioWorkletProcessor {
         return;
     }
     if (data.request !== undefined) this.port.postMessage({ type: "done", request: data.request });
+  }
+
+  acceptSample({ total, offset, bytes, slots }) {
+    const length = bytes.byteLength;
+    if (!Number.isInteger(total) || total > 0x7fff_ffff || !Number.isInteger(offset) || offset < 0 ||
+        !length || length > SAMPLE_PIECE || offset + length > total || slots.length < 1 || slots.length > 2) {
+      throw new Error("invalid recording piece");
+    }
+    const engine = shared.engine;
+    if (offset === 0) {
+      const address = engine.rusty_stage(total);
+      if (!address) throw new Error("the recording did not fit");
+      this.upload = { address, total, next: 0 };
+    }
+    const upload = this.upload;
+    if (upload?.next !== offset || upload.total !== total) throw new Error("recording pieces arrived out of order");
+    new Uint8Array(engine.memory.buffer, upload.address + offset, length).set(new Uint8Array(bytes));
+    upload.next += length;
+    if (upload.next < total) return;
+    this.upload = null;
+    const [first, alias] = slots;
+    if (!engine.rusty_commit(first)) throw new Error("the recording was not accepted");
+    if (alias !== undefined) engine.rusty_share(alias, first);
   }
 
   askForRecordings() {
@@ -171,12 +193,22 @@ class RustyInstrument extends AudioWorkletProcessor {
     this.fade = this.fadeLength;
   }
 
+  retire(message) {
+    // Keep this processor silent until the page sends a control message to free it.
+    this.retiring = true;
+    this.port.postMessage(message);
+  }
+
   free() {
-    if (this.device >= 0) shared.engine.rusty_free(this.device);
+    const id = this.device;
     this.device = -1;
     this.closed = true;
     this.cancel(0, true);
-    this.port.postMessage(CLOSED);
+    try {
+      if (id >= 0) shared.engine.rusty_free(id);
+    } finally {
+      this.port.postMessage(CLOSED);
+    }
   }
 
   run(event) {
@@ -216,15 +248,17 @@ class RustyInstrument extends AudioWorkletProcessor {
   process(_, [output]) {
     if (this.closed) return false;
     if (this.device < 0) return true;
-    try {
-      this.render(output);
-    } catch (error) {
+    if (this.retiring) {
       output[0].fill(0);
       output[1]?.fill(0);
-      shared.engine.rusty_free(this.device);
-      this.device = -1;
-      this.closed = true;
-      throw error;
+      return true;
+    }
+    try {
+      this.render(output);
+    } catch {
+      output[0].fill(0);
+      output[1]?.fill(0);
+      this.retire(FAULTED);
     }
     return true;
   }
@@ -257,13 +291,13 @@ class RustyInstrument extends AudioWorkletProcessor {
         }
         this.fade -= length;
         if (!this.fade) {
-          engine.rusty_silence(id);
           if (this.closing) {
             left.fill(0, at + length);
             right?.fill(0, at + length);
-            this.free();
+            this.retire(DRAINED);
             return;
           }
+          engine.rusty_silence(id);
         }
       }
       at += length;

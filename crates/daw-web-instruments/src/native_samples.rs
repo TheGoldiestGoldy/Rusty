@@ -6,8 +6,8 @@
 //! has 75 regions, which arrive one at a time. Until a region is here, the
 //! nearest velocity layer of the same key zone plays instead, and the missing
 //! region is noted for the page to load.
-use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::sync::{Mutex, OnceLock};
 
 const ZONES: usize = 15;
 const LAYERS: usize = 5;
@@ -20,27 +20,59 @@ pub const SLOTS: usize = REGIONS + 2;
 static LOADED: [OnceLock<&'static [u8]>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 static CORRELATIONS: [OnceLock<f32>; REGIONS] = [const { OnceLock::new() }; REGIONS];
 
+// The shipped banks contain 85,137,846 unique decoded bytes. Reserve address
+// space in zero-initialized WebAssembly memory; each upload touches only the
+// pages that its pieces write. Warm voices never pay for a full Vec allocation
+// or zero-fill when an additional velocity layer arrives.
+const CAPACITY: usize = 82 << 20;
+static mut PCM: [u8; CAPACITY] = [0; CAPACITY];
+static UPLOAD: Mutex<Upload> = Mutex::new(Upload { written: 0, end: 0 });
+
+struct Upload {
+    written: usize,
+    end: usize,
+}
+
 thread_local! {
-    /// The recording the page is writing.
-    static STAGING: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WANTED: Cell<u128> = const { Cell::new(0) };
 }
 
-/// Make room for a recording and say where its bytes go.
+/// Point at the unwritten end of the bank. The worklet control port writes one
+/// recording at a time and publishes it only after every piece has arrived.
 pub fn stage(bytes: usize) -> *mut u8 {
-    STAGING.with_borrow_mut(|staging| {
-        *staging = vec![0; bytes];
-        staging.as_mut_ptr()
-    })
+    let mut upload = UPLOAD.lock().unwrap();
+    let start = upload.written;
+    upload.end = start;
+    let Some(end) = start
+        .checked_add(bytes)
+        .filter(|&end| end > start && end <= CAPACITY)
+    else {
+        return std::ptr::null_mut();
+    };
+    upload.end = end;
+    (&raw mut PCM).cast::<u8>().wrapping_add(start)
 }
 
-/// Keep the staged recording for good.
+/// Publish a completed recording. The committed prefix will never be written again.
 pub fn commit(slot: usize) -> bool {
-    let bytes = STAGING.take();
-    if bytes.is_empty() || !LOADED.get(slot).is_some_and(|place| place.get().is_none()) {
+    let mut upload = UPLOAD.lock().unwrap();
+    let Some(place) = LOADED.get(slot).filter(|place| place.get().is_none()) else {
+        return false;
+    };
+    let start = upload.written;
+    let end = upload.end;
+    if start == end {
         return false;
     }
-    LOADED[slot].set(bytes.leak()).is_ok()
+    let bytes = (&raw const PCM).cast::<u8>().wrapping_add(start);
+    // SAFETY: stage bounds this range within the initialized static array. The
+    // control caller has finished writing and later uploads start at or after end.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, end - start) };
+    if place.set(bytes).is_err() {
+        return false;
+    }
+    upload.written = end;
+    true
 }
 
 /// Upper key zones use one recording for two layers.
