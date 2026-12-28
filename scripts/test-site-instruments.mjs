@@ -308,9 +308,21 @@ assert.doesNotThrow(() => render(faulty.voice));
 assert.equal(faulty.voice.said.at(-1).type, "faulted");
 assert.equal(freed.length, beforeFault, "render errors must defer device cleanup to the control handler");
 assert.equal(loudest(output[0]) + loudest(output[1]), 0, "a failed device stays silent until cleanup");
+// A new voice can open after the failure while the old control message is in flight.
+const healthy = play({ instrument: "june", preset: "1", seconds: 0.2, messages: [[0, on(60, 100)]], keep: true });
+assert.notEqual(healthy.voice.device, faultyId, "the failed voice's slot is reserved until free");
+assert.ok(loudest(healthy.left) > 0.02, "another voice can start during a processor failure");
 faulty.send({ type: "free" });
 assert.deepEqual(freed.slice(beforeFault), [{ id: faultyId, inProcess: false }]);
-assert.ok(loudest(june(0.2, [0, on(60, 100)])) > 0.02, "another voice must survive a processor failure");
+render(healthy.voice);
+assert.ok(loudest(output[0]) > 1e-3, "the old control message must preserve the new voice");
+const reused = play({ instrument: "june", preset: "1", seconds: 0.1, messages: [[0, on(67, 100)]], keep: true });
+assert.equal(reused.voice.device, faultyId, "the old slot can be reused after control cleanup");
+faulty.send({ type: "free" });
+render(reused.voice);
+assert.ok(loudest(output[0]) > 1e-3, "a repeated free must preserve the reused slot");
+healthy.send({ type: "free" });
+reused.send({ type: "free" });
 console.log("PASS fade and error retire only the affected device through control messages");
 
 // -------------------------------------------- every preset ends, every knob works
