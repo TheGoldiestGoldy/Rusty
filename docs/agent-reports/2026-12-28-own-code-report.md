@@ -11,8 +11,8 @@ Worktrees on one computer share a build folder. Cargo decides by file times: a s
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Tests | `scripts/test-local.py` | It already gave the files in `crates` a new time before each build in the shared folder. Now it does the same for the patched crates in `third_party`. | Working |
-| Installers | `scripts/install-rusty-local.sh`, `scripts/install-rusty-factory-preview.sh` | Both give every Rust file in `crates` and `third_party` a new time before they build. Until now they did nothing about it. | Working |
-| Script tests | `scripts/tests/test_test_local.py`, `scripts/tests/test_installers.py` | A stand-in for Cargo checks that no Rust file is older than the last build. | Working |
+| Installers | `scripts/install-rusty-local.sh`, `scripts/install-rusty-factory-preview.sh` | Both give every Rust file in `crates` and `third_party` a new time before they build. Until now they did nothing about it. The preview installer also takes a lock, as the main one does, because files renewed during another build would look old again after it. | Working |
+| Script tests | `scripts/tests/test_test_local.py`, `scripts/tests/test_installers.py` | A stand-in for Cargo checks that no Rust file is older than the last build, and that an installer waits for another one. | Working |
 
 The installers checked only the revision that the program prints. That value forces a new build of `daw-ui`, but not of `daw-core`, `daw-engine` or the plug-in worker.
 
@@ -24,8 +24,8 @@ No interface change, so there are no screenshots.
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| New tests against the old scripts | `python3 -m unittest scripts/tests/test_installers.py scripts/tests/test_test_local.py` with the three scripts from `main` | 3 failed, as they should |
-| Script tests | `python3 -m unittest discover -s scripts/tests` | 100 passed |
+| New tests against the old scripts | `python3 -m unittest scripts/tests/test_installers.py scripts/tests/test_test_local.py` with the three scripts from `main` | All 4 new tests failed, as they should |
+| Script tests | `python3 -m unittest discover -s scripts/tests` | 101 passed |
 | Shell syntax | `bash -n` on both installers | Passed |
 | Source layout and licences | `scripts/check-source-layout.py`, `scripts/check-license-compliance.py` | Passed |
 | Rust format, tests, Clippy | No Rust file changed | Not run here, CI runs them |
@@ -34,7 +34,7 @@ No interface change, so there are no screenshots.
 
 ## 4. Known issues and limitations
 
-- An installer now always compiles Rusty's own crates and the patched ones again, also when nothing changed. Other dependencies stay cached.
+- An installer now always compiles Rusty's own crates, the patched ones and whatever uses those again, also when nothing changed. All other dependencies stay cached.
 - `test-local.py` compiles these crates again on every run in the shared folder. It did so before for Rusty's own crates.
 - Branches from before this change still carry the old scripts.
 

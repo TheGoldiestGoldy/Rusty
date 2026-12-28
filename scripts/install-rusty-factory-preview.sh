@@ -30,6 +30,11 @@ export RUSTY_BUILD_REVISION="$SHA"
 TARGET_DIR="${RUSTY_PREVIEW_TARGET_DIR:-$HOME/.cache/rusty-factory-preview-target}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+# One preview installer at a time, from the build to the switch.
+VERSIONS="$PREFIX/versions"
+mkdir -p "$VERSIONS"
+exec {install_lock}<"$VERSIONS"
+flock --exclusive "$install_lock"
 python3 scripts/generate-third-party-notices.py --check
 # Every worktree builds into this folder, and Cargo takes a file older than the
 # last build as unchanged. A new time makes it compile this worktree's code.
@@ -42,9 +47,8 @@ if [[ "$ACTUAL" != *"($SHA)"* ]]; then
   echo "Build identity mismatch: expected $SHA, binary reports $ACTUAL" >&2
   exit 3
 fi
-VERSIONS="$PREFIX/versions"
 DEST="$VERSIONS/$SHA"
-mkdir -p "$VERSIONS" "$HOME/.local/bin" "$APPS"
+mkdir -p "$HOME/.local/bin" "$APPS"
 if [[ ! -d "$DEST" ]]; then
   STAGE="$(mktemp -d "$VERSIONS/.staging-$SHA.XXXXXXXX")"
   trap 'rm -rf -- "$STAGE"' EXIT
