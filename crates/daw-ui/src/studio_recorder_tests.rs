@@ -5545,7 +5545,7 @@ fn quitting_during_a_take_leaves_an_autosave_with_its_clip() {
     install_blocked_active_take(&mut studio, &path, rate, 64, gate, None);
     studio.wait_for_recording_finalization();
     assert_eq!(studio.project.tracks[0].clips.len(), 1);
-    studio.autosave_take_before_exit();
+    studio.autosave_before_exit();
     let saved = list_autosaves(&studio.autosave_dir());
     assert_eq!(saved.len(), 1, "no autosave was written");
     let text = fs::read_to_string(&saved[0].path).unwrap();

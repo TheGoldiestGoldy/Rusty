@@ -1054,6 +1054,17 @@ fn assert_level(found: Option<f64>, expected: f64, what: &str) {
 }
 
 /// Save as the Save command does and read the file back.
+/// The file holds `level`, in the plug-in's state or beside it.
+fn assert_file_keeps(file: &Project, level: f64) {
+    let beside = file
+        .pending_plugin_values
+        .iter()
+        .flat_map(|entry| &entry.values)
+        .find(|(id, _)| *id == 7)
+        .map(|&(_, value)| value);
+    assert_level(beside.or_else(|| project_level(file)), level, "the file");
+}
+
 fn saved_file(studio: &mut Studio, folder: &Folder) -> Project {
     let path = folder.0.join("saved.rusty");
     studio.save_project_to(path.clone(), Some(false));
@@ -1423,6 +1434,45 @@ fn a_knob_turned_while_play_waits_survives_stop_and_play(place: Place) {
     });
 }
 
+/// No worker runs once the song is stopped, so only the file can keep the value.
+#[test]
+fn a_knob_turned_while_play_waits_survives_a_save_and_a_quit() {
+    for place in [Place::Channel, Place::Rack] {
+        for quitting in [false, true] {
+            with_stopped(place, |studio, folder| {
+                studio.recovery.set_state_root(folder.0.join("state"));
+                press_play(studio);
+                turn_knob(studio, place, &[0.5, 0.9]);
+                folder.release();
+                wait_for_plugin_starts(studio);
+                studio.stop_playback();
+                studio.dirty = false;
+                assert!(studio.has_unsaved_work());
+                let file = if quitting {
+                    assert!(studio.autosave_before_exit());
+                    studio.recovery.last_autosave_file().unwrap()
+                } else {
+                    let song = folder.0.join("Song.rusty");
+                    studio.start_save(song.clone());
+                    studio.wait_for_save();
+                    assert!(!studio.has_unsaved_work(), "{:?}", studio.error);
+                    song
+                };
+                let opened = if quitting {
+                    studio.recover_from(file)
+                } else {
+                    studio.load_project_path(file)
+                };
+                assert!(opened, "{:?}", studio.error);
+                // The fixture saved an earlier song where this one goes.
+                fs::remove_file(folder.0.join("saved.rusty")).unwrap();
+                fs::write(folder.hold(), "").unwrap();
+                plays_and_saves(studio, folder, 0.9);
+            });
+        }
+    }
+}
+
 #[test]
 fn a_channel_knob_turned_while_play_waits_survives_stop_and_play() {
     a_knob_turned_while_play_waits_survives_stop_and_play(Place::Channel);
@@ -1438,27 +1488,27 @@ fn a_rack_knob_turned_while_play_waits_survives_stop_and_play() {
     a_knob_turned_while_play_waits_survives_stop_and_play(Place::Rack);
 }
 
-fn saving_while_play_waits_keeps_a_turned_knob_unsaved(place: Place) {
+fn saving_while_play_waits_keeps_a_turned_knob(place: Place) {
     with_stopped(place, |studio, folder| {
         press_play(studio);
         turn_knob(studio, place, &[0.9]);
         let file = saved_file(studio, folder);
-        // The file cannot have the value yet, so Rusty must not call it saved.
-        assert_level(project_level(&file), 0.2, "the file");
-        assert!(studio.dirty, "a value was called saved");
-        assert!(studio.status.contains("not saved"), "{}", studio.status);
+        // No state can have the value yet, so the file carries it beside one.
+        assert_level(project_level(&file), 0.2, "the state in the file");
+        assert_file_keeps(&file, 0.9);
+        assert!(!studio.dirty, "{}", studio.status);
         plays_and_saves(studio, folder, 0.9);
     });
 }
 
 #[test]
-fn saving_while_play_waits_keeps_a_turned_channel_knob_unsaved() {
-    saving_while_play_waits_keeps_a_turned_knob_unsaved(Place::Channel);
+fn saving_while_play_waits_keeps_a_turned_channel_knob() {
+    saving_while_play_waits_keeps_a_turned_knob(Place::Channel);
 }
 
 #[test]
-fn saving_while_play_waits_keeps_a_turned_rack_knob_unsaved() {
-    saving_while_play_waits_keeps_a_turned_knob_unsaved(Place::Rack);
+fn saving_while_play_waits_keeps_a_turned_rack_knob() {
+    saving_while_play_waits_keeps_a_turned_knob(Place::Rack);
 }
 
 #[test]
@@ -1469,8 +1519,9 @@ fn stopping_the_wait_keeps_a_turned_knob() {
             turn_knob(studio, place, &[0.9]);
             studio.stop_playback();
             assert!(studio.plugin_starts.pending().is_none());
-            let _ = saved_file(studio, folder);
-            assert!(studio.dirty, "a value was called saved");
+            let file = saved_file(studio, folder);
+            assert_file_keeps(&file, 0.9);
+            assert!(!studio.dirty, "{}", studio.status);
             plays_and_saves(studio, folder, 0.9);
         });
     }
@@ -1488,8 +1539,9 @@ fn a_failed_start_keeps_a_turned_knob() {
         wait_for_plugin_starts(studio);
         assert_eq!(studio.live_plugin_errors.len(), 1);
         assert!(studio.live_plugin_runtimes.is_empty());
-        let _ = saved_file(studio, folder);
-        assert!(studio.dirty, "a value was called saved");
+        let file = saved_file(studio, folder);
+        assert_file_keeps(&file, 0.9);
+        assert!(!studio.dirty, "{}", studio.status);
         studio.stop_playback();
         plays_and_saves(studio, folder, 0.9);
     });
@@ -1499,8 +1551,9 @@ fn a_failed_start_keeps_a_turned_knob() {
 fn a_knob_turned_while_stopped_is_kept() {
     with_stopped(Place::Channel, |studio, folder| {
         turn_knob(studio, Place::Channel, &[0.9]);
-        let _ = saved_file(studio, folder);
-        assert!(studio.dirty, "a value was called saved");
+        let file = saved_file(studio, folder);
+        assert_file_keeps(&file, 0.9);
+        assert!(!studio.dirty, "{}", studio.status);
         plays_and_saves(studio, folder, 0.9);
     });
 }
@@ -1545,8 +1598,8 @@ fn a_knob_turned_after_an_undo_in_a_waiting_take(turns: &[f64]) {
         }
         let file = saved_file(&mut studio, &folder);
         assert_level(project_level(&file), 0.9, "the undone state");
-        assert!(studio.dirty, "a value was called saved");
-        assert!(studio.status.contains("not saved"), "{}", studio.status);
+        assert_file_keeps(&file, *turns.last().unwrap());
+        assert!(!studio.dirty, "{}", studio.status);
         folder.release();
         frames_until(&mut studio, "the value never reached the project", |s| {
             s.midi_take_present()
@@ -1784,7 +1837,7 @@ fn a_knob_a_slow_worker_has_not_taken_yet_is_not_called_saved() {
             let held = project_level(&studio.project);
             assert!(
                 held.is_some_and(|held| (held - 0.9).abs() < 0.01)
-                    || studio.has_unsaved_plugin_values(),
+                    || !studio.pending_plugin_values().is_empty(),
                 "{place:?}: the project holds {held:?} and calls it saved"
             );
             // `plays_and_saves` releases it again.
@@ -1930,7 +1983,7 @@ fn stop_starts_no_second_worker_for_a_held_knob() {
             let started = folder.pids().len();
             stop(studio);
             assert_eq!(folder.pids().len(), started, "Stop started a worker");
-            assert!(studio.has_unsaved_plugin_values() && studio.dirty);
+            assert!(!studio.pending_plugin_values().is_empty() && studio.dirty);
         });
     }
 }
@@ -1972,7 +2025,7 @@ fn stop_does_not_wait_for_a_held_knob_while_recording() {
         studio.stop_playback();
         assert!(!studio.audio_take_present());
         assert_level(project_level(&studio.project), 0.2, "asked for a state");
-        assert!(studio.has_unsaved_plugin_values() && studio.dirty);
+        assert!(!studio.pending_plugin_values().is_empty() && studio.dirty);
         fs::write(folder.hold(), "").unwrap();
         plays_and_saves(studio, folder, 0.9);
     });

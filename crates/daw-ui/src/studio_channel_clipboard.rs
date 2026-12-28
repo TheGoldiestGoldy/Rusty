@@ -35,6 +35,8 @@ impl EditFocus {
 #[derive(Debug, Clone)]
 pub(super) struct ChannelClipboard {
     pub(super) track: Track,
+    /// Plug-in values from the same moment that no state in `track` holds.
+    values: Vec<ByHand>,
 }
 
 /// The Copy / Duplicate / Paste entries at the top of a channel's menu.
@@ -190,7 +192,8 @@ impl Studio {
             "copied channel {}. ctrl+v pastes it as a new channel.",
             track.name
         );
-        self.channel_clipboard = Some(ChannelClipboard { track });
+        let values = self.values_beside_states(&track);
+        self.channel_clipboard = Some(ChannelClipboard { track, values });
     }
 
     pub(super) fn duplicate_channel(&mut self, id: u64) {
@@ -201,7 +204,8 @@ impl Studio {
         if !self.can_add_channel(&source) {
             return;
         }
-        let copy = self.duplicate_of(&source);
+        let values = self.values_beside_states(&source);
+        let copy = self.duplicate_of(&source, &values);
         let copy_id = copy.id;
         let name = copy.name.clone();
         let index = self.channel_insert_index(Some(id), &copy);
@@ -218,10 +222,10 @@ impl Studio {
     /// end). The selection stays where it was.
     pub(super) fn paste_channel(&mut self, after: Option<u64>) {
         self.edit_focus = EditFocus::Channel;
-        let Some(source) = self
-            .channel_clipboard
-            .as_ref()
-            .map(|clip| clip.track.clone())
+        let Some(ChannelClipboard {
+            track: source,
+            values,
+        }) = self.channel_clipboard.clone()
         else {
             self.status = "copy a channel first.".into();
             return;
@@ -229,7 +233,7 @@ impl Studio {
         if !self.can_add_channel(&source) {
             return;
         }
-        let copy = self.duplicate_of(&source);
+        let copy = self.duplicate_of(&source, &values);
         let name = copy.name.clone();
         let index = self.channel_insert_index(after, &copy);
         self.insert_channel(index, copy);
@@ -284,7 +288,7 @@ impl Studio {
     /// clip IDs, "<name> copy", not armed. Group membership is kept when the
     /// group still exists. Sidechain keys it uses are kept; tracks keyed from
     /// the source keep pointing at the source.
-    pub(super) fn duplicate_of(&mut self, source: &Track) -> Track {
+    fn duplicate_of(&mut self, source: &Track, values: &[ByHand]) -> Track {
         let mut copy = source.clone();
         self.project.rekey_copied_devices(&mut copy);
         // Take lanes own two IDs each (the lane and its take clip), and the
@@ -312,6 +316,7 @@ impl Studio {
         {
             self.session_input_channels.insert(copy.id, channels);
         }
+        self.keep_copied_values(&copy, values);
         copy.name = self.copy_name(&source.name);
         copy.armed = false;
         if copy.kind == TrackKind::Group {

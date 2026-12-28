@@ -8,6 +8,7 @@
 //! gets them, and its state is captured once it has them.
 
 use super::*;
+use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
 
 /// Values set by hand, here or in the plug-in's window, by parameter.
@@ -176,6 +177,43 @@ impl KeptValues {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
+
+    fn set(&mut self, track: u64, insert: &ClapLiveInsert, values: ByHand) {
+        if values.is_empty() {
+            return;
+        }
+        self.0.insert(
+            (track, insert.uid),
+            Kept {
+                bundle: insert.bundle.clone(),
+                classes: [insert.class_id.clone(), insert.class_id.clone()],
+                values,
+            },
+        );
+    }
+
+    /// Take over the values that the project file being opened carried.
+    pub(super) fn restore(&mut self, saved: Vec<PendingPluginValues>) {
+        self.clear();
+        for entry in saved {
+            let values: ByHand = entry
+                .values
+                .into_iter()
+                .filter(|(_, value)| value.is_finite())
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            self.0.insert(
+                (entry.track, entry.insert),
+                Kept {
+                    bundle: entry.bundle,
+                    classes: [entry.class_id.clone(), entry.class_id],
+                    values,
+                },
+            );
+        }
+    }
 }
 
 impl Studio {
@@ -187,14 +225,68 @@ impl Studio {
         }
     }
 
-    pub(super) fn has_unsaved_plugin_values(&self) -> bool {
-        self.project.tracks.iter().any(|track| {
-            let mut found = false;
-            visit_inserts(track, |insert| {
-                found |= !self.unsaved_plugin_values(track.id, insert).is_empty();
+    /// The values that the states in `track`, a copy of a channel made just
+    /// now, do not hold yet: one list per plug-in, in order.
+    pub(super) fn values_beside_states(&self, track: &Track) -> Vec<ByHand> {
+        let mut saved = HashMap::new();
+        for original in self
+            .project
+            .tracks
+            .iter()
+            .filter(|other| other.id == track.id)
+        {
+            visit_inserts(original, |insert| {
+                saved.insert(insert.uid, &insert.state);
             });
-            found
-        })
+        }
+        let mut lists = Vec::new();
+        visit_inserts(track, |insert| {
+            let mut values = self.unsaved_plugin_values(track.id, insert);
+            // A state taken for this copy holds all but what the plug-in has
+            // not processed. An older value could undo a preset in it.
+            if saved
+                .get(&insert.uid)
+                .is_some_and(|state| **state != insert.state)
+                && let Some(runtime) = self.running_insert(track.id, insert)
+            {
+                let untaken = runtime.control.untaken_params();
+                values.retain(|(id, _)| untaken.contains(id));
+            }
+            lists.push(values);
+        });
+        lists
+    }
+
+    /// `track` is a new copy of the channel that `lists` came from.
+    pub(super) fn keep_copied_values(&mut self, track: &Track, lists: &[ByHand]) {
+        let mut lists = lists.iter();
+        visit_inserts(track, |insert| {
+            if let Some(values) = lists.next() {
+                self.plugin_starts
+                    .kept
+                    .set(track.id, insert, values.clone());
+            }
+        });
+    }
+
+    /// Every value that no saved state holds, the way a project file carries it.
+    pub(super) fn pending_plugin_values(&self) -> Vec<PendingPluginValues> {
+        let mut pending = Vec::new();
+        for track in &self.project.tracks {
+            visit_inserts(track, |insert| {
+                let values = self.unsaved_plugin_values(track.id, insert);
+                if !values.is_empty() {
+                    pending.push(PendingPluginValues {
+                        track: track.id,
+                        insert: insert.uid,
+                        bundle: insert.bundle.clone(),
+                        class_id: insert.class_id.clone(),
+                        values,
+                    });
+                }
+            });
+        }
+        pending
     }
 
     /// A preset, undo or redo replaces everything set by hand before it.

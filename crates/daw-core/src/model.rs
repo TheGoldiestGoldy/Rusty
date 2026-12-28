@@ -68,6 +68,9 @@ pub struct Project {
     /// projects have none and read as side A.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ab_sides: Vec<DeviceAbSide>,
+    /// Always empty while a project is open. Older projects have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_plugin_values: Vec<crate::plugin_state::PendingPluginValues>,
     pub tracks: Vec<Track>,
 }
 
@@ -247,6 +250,7 @@ impl Project {
             markers: Vec::new(),
             midi_mappings: Vec::new(),
             ab_sides: Vec::new(),
+            pending_plugin_values: Vec::new(),
             tracks: Vec::new(),
         }
     }

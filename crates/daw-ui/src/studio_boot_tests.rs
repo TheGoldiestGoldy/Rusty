@@ -242,3 +242,57 @@ fn boot_window_paints_every_stage_and_the_failure() {
         });
     }
 }
+
+#[test]
+fn closing_the_loading_window_offers_nothing_to_recover() {
+    let dir = std::env::temp_dir().join(format!("rusty-boot-close-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let song = dir.join("Song.rusty");
+    let project = Project::new("Song", Tempo::default());
+    fs::write(&song, daw_core::project_to_json(&project, true).unwrap()).unwrap();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.recovery.set_state_root(dir.join("state"));
+    // The loader installs a song once the SoundFont list is known.
+    studio.install_soundfont_banks(Vec::new());
+    let mut boot = Boot {
+        seq: BootSequence::new(),
+        studio: Box::new(studio),
+        initial_project: Some(song.clone()),
+        initial_demo: false,
+        open_audio_settings_on_handoff: false,
+        details: vec![String::new(); BootStage::ALL.len()],
+        frames: 0,
+        rate: Some(48_000),
+        audio_rx: None,
+        second_buffer_deadline: None,
+        plugin_rx: None,
+        soundfont_rx: None,
+        soundfont_requested: None,
+        project_rx: None,
+        project_counter: Arc::default(),
+        project_waiting: None,
+        ready_painted: false,
+        shown_at: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while boot.studio.project_path.is_none() {
+        assert!(Instant::now() < deadline, "{:?}", boot.seq.failure());
+        std::thread::sleep(Duration::from_millis(2));
+        boot.pump_project(Instant::now());
+    }
+    let folder = boot.studio.autosave_dir();
+    let lock = folder.join("session.lock");
+    assert!(lock.is_file(), "a second window could open the song too");
+    // An autosave from days ago is not work to rescue.
+    let bytes = fs::read(&song).unwrap();
+    write_autosave(&folder, &bytes, 100, 5).unwrap();
+    let mut app = RustyApp {
+        phase: AppPhase::Loading(Box::new(boot)),
+        last_size: None,
+        startup: StartupTrace::new(Instant::now()),
+    };
+    eframe::App::on_exit(&mut app, None);
+    assert!(!lock.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

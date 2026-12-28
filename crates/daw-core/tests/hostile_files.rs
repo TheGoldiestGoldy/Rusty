@@ -149,6 +149,10 @@ fn projects_with_impossible_values_never_panic() {
         "project values",
         |rng| {
             let mut value = projects[rng.below(projects.len())].clone();
+            value["pending_plugin_values"] = serde_json::json!([{
+                "track": 1, "insert": 42, "bundle": "/x.clap", "class_id": "x",
+                "values": [[7, 0.9]]
+            }]);
             damage_json(&mut value, rng);
             serde_json::to_vec(&value).unwrap()
         },
