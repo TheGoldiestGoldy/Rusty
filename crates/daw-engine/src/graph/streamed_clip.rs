@@ -111,6 +111,10 @@ pub struct StreamedLaneClip {
 }
 
 impl StreamedLaneClip {
+    pub(super) fn app_work(&self) -> super::shared::AppWorkItem {
+        self._control.app_work()
+    }
+
     pub fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
         self.voice.account_windows(memory);
         if let Some(seam) = &self.seam {

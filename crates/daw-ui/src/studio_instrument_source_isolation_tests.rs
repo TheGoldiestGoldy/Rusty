@@ -124,12 +124,13 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
         rack_params::{DrumField, MultiSamplerParam},
         sampler_params::SamplerParam,
     };
-    use daw_engine::multisample::ZoneSample;
     let sample_ref = SampleRef::File {
         path: "native-automation-fixture.wav".into(),
     };
+    let folder = std::env::temp_dir().join(format!("rusty-automation-sfz-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
     let sfz = SampleRef::File {
-        path: "native-automation-fixture.sfz".into(),
+        path: folder.join("fixture.sfz"),
     };
     let mut drum = daw_core::DrumRackState::default();
     drum.pads[0].sample = Some(sample_ref.clone());
@@ -192,24 +193,32 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
         .collect();
     // As the loader does.
     let stereo: Arc<[StereoFrame]> = daw_engine::process::shared(|| stereo.into());
-    let multisample = daw_engine::process::shared(|| {
-        let regions =
-            daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
-                .unwrap()
-                .regions
-                .into_iter()
-                .map(|region| (region, 0))
-                .collect();
-        let zone = ZoneSample {
-            path: "a.wav".into(),
-            frames: pcm.len(),
-            data: pcm.as_slice().into(),
+    let mut writer = hound::WavWriter::create(
+        folder.join("a.wav"),
+        hound::WavSpec {
             channels: 1,
-            rate: 48_000,
-            file_loop: None,
-        };
-        Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]))
-    });
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    pcm.iter().for_each(|&s| writer.write_sample(s).unwrap());
+    writer.finalize().unwrap();
+    // Every list a region can have. The callback reads them all.
+    std::fs::write(
+        folder.join("fixture.sfz"),
+        "<control> set_cc20=127 <region> sample=a.wav lokey=0 hikey=127 locc1=0 hicc1=127 amp_velcurve_64=0.8 \
+         amplitude_oncc20=50 pan_oncc21=20 amp_veltrack_oncc22=10 ampeg_release_oncc23=1",
+    )
+    .unwrap();
+    // The loader itself, so that the check sees where it builds things.
+    let multisample = MultiSampleCache::default().get(&sfz, true).unwrap();
+    assert!(
+        multisample.unsupported.is_empty(),
+        "{:?}",
+        multisample.unsupported
+    );
     let shaped = AutomationSegment::Curve {
         bend: 0.75.try_into().unwrap(),
     };

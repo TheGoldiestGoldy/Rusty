@@ -6023,6 +6023,45 @@ fn stop_during_in_flight_callback_linearizes_committed_prefix() {
     drop(_hook);
 }
 
+/// The callback counts a frame before it hands it to the tracks. An engine
+/// process that ends in between must not cost the take its place in the song.
+#[test]
+fn an_engine_lost_between_two_tracks_leaves_takes_of_equal_length() {
+    let folder = std::env::temp_dir().join(format!("rusty-lost-frame-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let paths = [folder.join("one.wav"), folder.join("two.wav")];
+    let targets = [(1, InputChannelMap::Mono(0)), (2, InputChannelMap::Mono(1))];
+    let mut capture = ManualCapture::new(&paths, &targets, 2, 48_000, 256);
+    let bytes: Vec<u8> = [0.25_f32; 200]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    capture.feed_blocks(&bytes, &[50], 0);
+    assert!(capture.clock.commit_frame());
+    let frame = StereoFrame {
+        left: 0.5,
+        right: 0.5,
+    };
+    capture.sink.lanes[0].producer.push(frame).unwrap();
+    capture.clock.note_device_failure();
+    capture.stop.store(true, Ordering::Release);
+    for worker in capture.workers.drain(..) {
+        worker.join().unwrap().unwrap();
+    }
+    assert_eq!(capture.clock.expected_wav_frames(), 101);
+    for (path, last) in paths.iter().zip([0.5, 0.0]) {
+        let samples: Vec<f32> = hound::WavReader::open(partial_path(path))
+            .unwrap()
+            .into_samples()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(samples.len(), 101, "{}", path.display());
+        assert!(samples[..100].iter().all(|&sample| sample == 0.25));
+        assert_eq!(samples[100], last);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn stop_between_fanout_lane_deliveries_keeps_both_lanes_equal() {
     let (producer_one, mut consumer_one) = rtrb::RingBuffer::<StereoFrame>::new(8);

@@ -35,8 +35,8 @@ pub(crate) mod limits;
 mod server;
 mod socket;
 
-pub(crate) use client::share_static;
 pub use client::{EngineProcess, Failure, Stream, engine, prepare, publish, unavailable};
+pub(crate) use client::{engine_pid, share_static};
 pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope};
 
 /// In tests, check that the engine process could do what `play` does, by trying

@@ -152,6 +152,10 @@ impl VoiceShared {
         self.sequence.store(sequence, Ordering::SeqCst);
     }
 
+    fn retire(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
     fn request(&self) -> Option<(u32, i64, bool)> {
         let sequence = self.sequence.load(Ordering::SeqCst);
         if sequence & 1 != 0 {
@@ -177,7 +181,18 @@ impl VoiceControl {
     /// Retire the voice. The reader thread stops servicing it and reclaims
     /// its ring and file handles off the audio path. Idempotent.
     pub fn retire(&self) {
-        self.shared.active.store(false, Ordering::Release);
+        self.shared.retire();
+    }
+
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        let shared: std::sync::Weak<VoiceShared> = Arc::downgrade(&self.shared);
+        shared
+    }
+}
+
+impl crate::graph::shared::AppWork for VoiceShared {
+    fn end(&self) {
+        self.retire();
     }
 }
 

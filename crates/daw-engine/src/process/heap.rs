@@ -8,11 +8,11 @@
 //!
 //! Only the app allocates here, and only inside [`shared`]. Everything else,
 //! the open project included, stays in the app's own memory, which the engine
-//! process cannot see. The bookkeeping stays there too, so nothing the engine
-//! process does to the region can damage it.
+//! process cannot see. The bookkeeping stays there too.
 //!
 //! The engine process never frees this memory. What it drops goes back to the
-//! app through [`Returns`].
+//! app through [`Returns`], which lies in the region. After a crash the app
+//! does not use what is left in there.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -534,11 +534,10 @@ pub(super) fn collect_returns() {
     returns().take(free);
 }
 
-/// Forget blocks an engine process was still giving back when it ended.
-/// Call only while no engine process runs.
+/// Forget what an engine process was giving back when it ended. Call only
+/// while no engine process runs.
 pub(super) fn reset_returns() {
-    collect_returns();
-    returns().busy.store(false, Ordering::Release);
+    returns().discard();
 }
 
 /// Page ranges (address, length) the engine process has to map before it uses
@@ -643,11 +642,28 @@ impl Returns {
         self.busy.store(false, Ordering::Release);
     }
 
-    fn take(&self, mut free: impl FnMut(usize, Layout)) {
+    /// The engine process ended, maybe because it wrote to the wrong place. Do
+    /// not trust what it left: those blocks stay allocated.
+    fn discard(&self) {
+        let _taking = self.taking();
+        self.taken
+            .store(self.given.load(Ordering::Acquire), Ordering::Release);
+        self.busy.store(false, Ordering::Release);
+    }
+
+    fn taking(&self) -> std::sync::MutexGuard<'static, ()> {
         static TAKING: Mutex<()> = Mutex::new(());
-        let _taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        TAKING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, mut free: impl FnMut(usize, Layout)) {
+        let _taking = self.taking();
         let given = self.given.load(Ordering::Acquire);
         let mut taken = self.taken.load(Ordering::Relaxed);
+        if given.wrapping_sub(taken) > Self::SLOTS {
+            // Overwritten by a bug in the engine process.
+            return;
+        }
         while taken != given {
             let slot = &self.slots[taken % Self::SLOTS];
             let address = slot[0].load(Ordering::Relaxed);

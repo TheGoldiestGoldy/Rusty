@@ -529,6 +529,8 @@ pub fn load_multisample(
     boundary: Option<&Path>,
     progress: &LoadProgress,
 ) -> Result<MultiSampleSet, String> {
+    // The audio callback reads the regions, with their own lists.
+    let _shared = crate::process::shared_scope();
     let dir = sfz_path.parent().unwrap_or(Path::new("."));
     let mut parsed = crate::sfz_file::parse_sfz_file(sfz_path)?;
     // A Rusty track is one MIDI channel, so regions that only answer other
@@ -578,7 +580,6 @@ pub fn load_multisample(
             });
         }
     });
-    let _shared = crate::process::shared_scope();
     let mut set = MultiSampleSet {
         name: sfz_path
             .file_stem()

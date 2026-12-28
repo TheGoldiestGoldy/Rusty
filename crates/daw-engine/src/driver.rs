@@ -224,6 +224,14 @@ impl Output {
         !matches!(self, Self::EngineProcess(_)) || graph.is_shared()
     }
 
+    /// The process that has the stream open.
+    fn process(&self) -> u32 {
+        match self {
+            Self::EngineProcess(output) => output.process(),
+            _ => std::process::id(),
+        }
+    }
+
     fn buffer_frames(&self) -> Option<u32> {
         match self {
             Self::Here(output) => output.buffer_frames(),
@@ -493,8 +501,13 @@ impl AudioDriver {
     /// Without the original inventory we cannot safely attribute the client.
     pub fn retry_jack_route(&mut self, graph: &JackGraph) {
         if let Some(before) = &self.jack_before
-            && let Some(route) =
-                JackRoute::from_snapshot(graph, before, false, usize::from(self.info.channels))
+            && let Some(route) = JackRoute::from_snapshot(
+                graph,
+                before,
+                self.output.process(),
+                false,
+                usize::from(self.info.channels),
+            )
         {
             self.info.jack_route = Some(route);
             self.jack_before = None;
@@ -666,7 +679,7 @@ where
     let jack_before = if info.backend == "Jack" {
         jack_graph
             .or_else(JackGraph::open)
-            .map(|graph| graph.stream_clients(false))
+            .map(|graph| graph.stream_clients(std::process::id(), false))
     } else {
         None
     };

@@ -98,6 +98,22 @@ fn freed_pages_join_and_are_used_again() {
 }
 
 #[test]
+fn a_damaged_return_queue_is_left_alone() {
+    // SAFETY: zero is a valid empty queue, and `Box` frees it with this layout.
+    let queue = unsafe {
+        let place = std::alloc::alloc_zeroed(Layout::new::<Returns>());
+        Box::from_raw(place.cast::<Returns>())
+    };
+    queue.give(4096, layout(64, 8));
+    queue.given.store(usize::MAX / 2, Ordering::Relaxed);
+    queue.take(|_, _| panic!("freed what a damaged queue says"));
+    queue.busy.store(true, Ordering::Relaxed);
+    queue.discard();
+    queue.take(|_, _| panic!("freed what a lost engine left"));
+    assert!(!queue.busy.load(Ordering::Relaxed));
+}
+
+#[test]
 fn a_full_region_refuses() {
     let mut heap = Heap::new();
     let limit = Returns::BYTES + (1 << 20);

@@ -78,15 +78,15 @@ pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> Priority
     request(tid, priority, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK)
 }
 
-/// Give a thread back the policy and priority it had.
-pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) {
+/// Give a thread back the policy and priority it had. `false` when it was
+/// refused.
+pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) -> bool {
     let scheduling = libc::sched_param {
         sched_priority: priority,
     };
     // SAFETY: a plain system call with a valid struct, on a control thread.
-    if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } != 0 {
-        request(tid, priority, policy);
-    }
+    let given = unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0;
+    given || request(tid, priority, policy).is_realtime()
 }
 
 fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {

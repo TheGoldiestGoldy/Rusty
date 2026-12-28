@@ -2,8 +2,9 @@
 
 ## Unreleased · Audio engine recovery
 
-- Playback and recording normally run in a separate process. If it stops, your open project stays in Rusty. Press Play to start the engine again.
-- The separate engine can ask RealtimeKit to run its render workers at real-time priority without imposing a real-time CPU limit on the editor.
+- Playback and recording run in their own process. If it stops, Rusty and your open project stay. A take keeps what was recorded. Press Play to start the engine again.
+- On an ordinary Linux account, the threads that render your song can now get real-time priority. The system's limit on that priority can only end the audio engine, not Rusty.
+
 ## Unreleased · Browser studio
 
 - Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.

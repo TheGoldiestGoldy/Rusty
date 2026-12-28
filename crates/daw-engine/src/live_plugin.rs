@@ -1199,6 +1199,11 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        let stop: std::sync::Weak<AtomicBool> = Arc::downgrade(&self.stop);
+        stop
+    }
+
     /// Distance to the first frame of the next worker block.
     pub(crate) fn frames_until_block_start(&self) -> usize {
         let position_in_block = (self.position % LIVE_BLOCK as u64) as usize;

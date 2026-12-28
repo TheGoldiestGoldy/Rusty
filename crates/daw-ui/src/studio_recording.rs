@@ -1713,6 +1713,17 @@ fn write_take_from(
             None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
+    // The callback counts a frame before it hands it over, and the engine
+    // process can end in between. Silence takes the place of that one frame, so
+    // that the take and all its tracks have the length that was counted.
+    if passes.is_none()
+        && let Some(clock) = &capture_clock
+        && clock.failed.load(Ordering::Acquire)
+        && pass.frames != 0
+        && pass.frames + 1 == clock.expected_wav_frames()
+    {
+        pass.push(StereoFrame::ZERO)?;
+    }
     pass.finish()
 }
 
@@ -2869,7 +2880,9 @@ where
 
     let jack = id.host() == cpal::HostId::Jack;
     let graph = jack.then(daw_engine::driver::JackGraph::open).flatten();
-    let before = graph.as_ref().map(|graph| graph.stream_clients(true));
+    let before = graph
+        .as_ref()
+        .map(|graph| graph.stream_clients(std::process::id(), true));
     let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
     // Before the width queries below, which open the PCM.
     let card = daw_engine::alsa_reserve::reserve(id)
@@ -4289,7 +4302,13 @@ impl Studio {
         }
         self.retire_failed_input_monitors();
         let recording_tracks = self.recording_lane_track_ids();
-        let wanted = self.wanted_input_tracks();
+        // After the audio engine was lost, an input would start the next one.
+        // That is up to the user.
+        let wanted = if self.audio_health.inputs_held {
+            Vec::new()
+        } else {
+            self.wanted_input_tracks()
+        };
         // Close inputs nobody needs any more (disarmed and deselected), and
         // retire any competing probe for a lane owned by the active take.
         // Keep each retired JACK probe's peer mapping for the next open.
@@ -4435,6 +4454,7 @@ impl Studio {
             return;
         }
         toggle_track_arm(&mut self.project.tracks, track_id);
+        self.audio_health.inputs_held = false;
         self.dirty = true;
         self.volume_changed(track_id);
         self.ensure_input_monitoring();

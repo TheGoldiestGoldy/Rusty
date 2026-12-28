@@ -155,6 +155,13 @@ pub fn engine() -> Result<Option<Arc<EngineProcess>>, String> {
     }
 }
 
+/// The process that opens streams: the engine process if one runs.
+pub(crate) fn engine_pid() -> Option<u32> {
+    HOST.get()
+        .and_then(Host::running)
+        .map(|engine| engine.pid as u32)
+}
+
 /// Hand what was built in [`heap::shared`] so far to the engine process.
 ///
 /// Call this before the audio callback gets to use it. The callback would work
@@ -549,7 +556,9 @@ impl Stream {
             .engine
             .request(self.head(kind::CLOSE), &[], limit)
             .is_ok();
-        heap::collect_returns();
+        if closed {
+            heap::collect_returns();
+        }
         closed
     }
 }

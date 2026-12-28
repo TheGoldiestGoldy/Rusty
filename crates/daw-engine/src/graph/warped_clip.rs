@@ -899,6 +899,11 @@ impl WarpedLaneClip {
         })
     }
 
+    pub(super) fn app_work(&self) -> super::shared::AppWorkItem {
+        let job: std::sync::Weak<Job> = Arc::downgrade(&self.job);
+        job
+    }
+
     /// Callback frames that had to play silence because the worker was behind
     /// or still priming after a jump (always zero in [`WarpMode::Offline`]).
     pub fn underruns(&self) -> u32 {
@@ -1077,8 +1082,14 @@ impl WarpedLaneClip {
 
 impl Drop for WarpedLaneClip {
     fn drop(&mut self) {
-        self.job.shared.stop.store(true, Ordering::Release);
-        lock(&LIVE).retain(|job| !Arc::ptr_eq(job, &self.job));
+        super::shared::AppWork::end(&*self.job);
+    }
+}
+
+impl super::shared::AppWork for Job {
+    fn end(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        lock(&LIVE).retain(|job| !std::ptr::eq(&raw const **job, self));
     }
 }
 
@@ -2048,6 +2059,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(heard > 0, "audio never arrived after the jump");
+    }
+
+    /// A lost engine process keeps its graph for good. The app's threads and
+    /// plug-ins must not go on for it, or later songs run out of voices.
+    #[test]
+    fn a_graph_that_is_never_dropped_gives_back_its_voices_and_plugins() {
+        use crate::graph::{GraphBuilder, LaneClipSource, NodeSpec, Source, shared::AppWorkList};
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let voice = || voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 0, 0);
+        let (plugin, worker) = crate::live_plugin::live_plugin_pair();
+        let mut node = NodeSpec::master(1);
+        let clips = (0..MAX_WARPED_VOICES).map(|_| LaneClipSource::Warped(Box::new(voice())));
+        node.source = Source::prepared_clip_lane(clips.collect());
+        node.effects.add_live(plugin);
+        let mut builder = GraphBuilder::new(RATE);
+        builder.add_node(node);
+        let graph = builder.build().unwrap();
+
+        let work = AppWorkList::default();
+        work.add(graph.app_work());
+        std::mem::forget(graph);
+        assert!(!worker.stopped());
+        assert_eq!(lock(&LIVE).len(), MAX_WARPED_VOICES);
+        work.end();
+        assert!(worker.stopped(), "the plug-in runs on");
+        assert_eq!(lock(&LIVE).len(), 0, "the voices stay taken");
+        drop(voice());
     }
 
     /// Voice cap and idle cost. Past [`MAX_WARPED_VOICES`] construction fails;

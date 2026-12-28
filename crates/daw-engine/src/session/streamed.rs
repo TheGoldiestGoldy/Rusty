@@ -25,6 +25,10 @@ pub(super) struct StreamedLoop {
 }
 
 impl StreamedLoop {
+    pub(super) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        self._control.app_work()
+    }
+
     pub(super) fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
         self.voice.account_windows(memory);
     }

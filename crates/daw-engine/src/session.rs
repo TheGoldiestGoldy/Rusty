@@ -583,6 +583,13 @@ impl SessionLane {
         })
     }
 
+    pub(crate) fn app_work(&self, work: &mut Vec<crate::graph::shared::AppWorkItem>) {
+        work.extend(self.voices.iter().filter_map(|voice| match &voice.audio {
+            Some(SessionAudio::Streamed(audio)) => Some(audio.app_work()),
+            _ => None,
+        }));
+    }
+
     /// `active` names the clip already playing (by id) and the frame it
     /// started from; used when a graph is rebuilt during a performance.
     pub fn new(

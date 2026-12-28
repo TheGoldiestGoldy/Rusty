@@ -34,7 +34,9 @@ flowchart LR
 
 **The project is out of reach.** Only what is built inside `process::shared` lies in shared memory. The project, and everything else in the app, stays in memory that the engine process does not have. So does the bookkeeping of the shared block.
 
-**Real-time priority.** RealtimeKit gives real-time priority only to a process that the kernel kills when a real-time thread runs for 200 ms without a pause. The app must never accept that, because the kill would take unsaved work with it. The engine process does accept it. That is what lets the callback and the render workers run in real time on an ordinary Linux account. The kernel warns at 100 ms. The engine process then puts all its threads back to ordinary priority for a second, so an overloaded song stutters and does not lose its engine.
+**Real-time priority.** RealtimeKit gives real-time priority only to a process that the kernel kills when a real-time thread runs for 200 ms without a pause. The app must never accept that, because the kill would take unsaved work with it. The engine process does accept it. That is what lets the callback and the render workers run in real time on an ordinary Linux account. The kernel warns at 100 ms. The engine process then puts all its threads back to ordinary priority for a second, so an overloaded song stutters and does not lose its engine. If RealtimeKit refuses a thread afterwards, the engine process asks again later, with longer and longer pauses.
+
+Ordinary priority pauses the kernel's count. The count starts from zero again only when a real-time thread sleeps. A thread that never sleeps would come closer to the kill with every try, so after four warnings in a row right after priority came back, threads stay at ordinary priority until the stream is opened again.
 
 ## When something goes wrong
 
@@ -48,7 +50,11 @@ flowchart LR
 | The prepared helper cannot start a child | Rusty reports why audio could not start. It does not move playback into the app |
 | The app ends | The helper and the engine end with it |
 
-After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed.
+After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed. The plug-in processes, disk readers and stretched clips that the app runs for that graph are ended (`AppWork` in `graph/shared.rs`).
+
+Nothing starts the next engine process but the user: Play, Record, arming a track or listening to an input. Open inputs count too, so a selected audio track does not open its input until then.
+
+If the engine ends after it counted a recorded frame and before it handed the frame over, the take gets one silent frame in its place. All tracks of a take then have the same length.
 
 `RUSTY_ENGINE_PROCESS=0` keeps audio in the app, for comparing the two.
 
@@ -59,7 +65,8 @@ After a crash, the app leaves the memory that the engine was using alone for goo
 3. **Nothing the callback reaches may be a file, a thread or a lock that the app takes too.** A standard lock wakes waiters only in its own process, so the app would wait forever.
 4. **A table the callback reads does not belong in a `static`.** The two processes have their own copies. Put a pointer to shared memory in the static.
 5. **What a stream handler in the engine process allocates belongs to that process.** It must not end up in anything the app reads. Reply with bytes.
-6. **Streams are opened with `EngineProcess::open`.** The handler is a plain function. It gets its arguments as bytes and one pointer to data in shared memory.
+6. **What the app runs for a graph until the graph is dropped** needs an `AppWork`, because the graph of a lost engine never is.
+7. **Streams are opened with `EngineProcess::open`.** The handler is a plain function. It gets its arguments as bytes and one pointer to data in shared memory.
 
 Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer that was just given something plays its next blocks first in copies of the test program. In one copy, the app's own memory cannot be read and statics are as they were at the start, as in an engine process. The test fails when that copy crashes or sounds different, and the message names the code and the block of memory. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a block of that size was allocated. CI runs the app's tests a second time this way.
 

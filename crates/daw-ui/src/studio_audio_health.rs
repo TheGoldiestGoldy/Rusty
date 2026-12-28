@@ -560,6 +560,9 @@ pub(super) struct AudioHealthState {
     pub(super) pinned_output: Option<cpal::DeviceId>,
     pub(super) jack_output_to_restore: Option<daw_engine::driver::JackRoute>,
     pub(super) missing_jack_capture: Option<daw_engine::driver::JackRoute>,
+    /// The audio engine was lost. Inputs stay closed until the user plays,
+    /// records, arms a track or listens to an input.
+    pub(super) inputs_held: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
@@ -1281,6 +1284,7 @@ impl Studio {
             };
             // Do not reopen silently; Play starts the next process.
             self.output_warm_attempted = true;
+            self.audio_health.inputs_held = true;
             self.error = Some(
                 format!(
                     "the audio engine stopped. your project is safe; press play to go on. {outcome}"

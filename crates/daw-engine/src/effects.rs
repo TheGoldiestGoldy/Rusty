@@ -641,6 +641,13 @@ impl EffectRack {
         }
     }
 
+    pub(crate) fn app_work(&self, work: &mut Vec<crate::graph::shared::AppWorkItem>) {
+        work.extend(self.units.iter().filter_map(|unit| match &unit.unit {
+            EffectUnit::Live(plugin) => Some(plugin.app_work()),
+            _ => None,
+        }));
+    }
+
     pub(crate) fn retain_plugin_automation(&mut self, mut retained: impl FnMut(u64, u32) -> bool) {
         for unit in &mut self.units {
             if let EffectUnit::Live(plugin) = &mut unit.unit {

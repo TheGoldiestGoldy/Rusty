@@ -15,6 +15,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, PoisonError},
+    time::Instant,
 };
 
 use super::{
@@ -160,22 +161,25 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
     };
     let app = Arc::new(app);
     let streams = Streams::default();
-    let mut resting = false;
+    let mut rest = limits::Rest::default();
     loop {
         // Negative descriptors are never ready.
         let warned = warnings.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        match wait([app.as_raw_fd(), warned], resting.then_some(limits::REST)) {
+        match wait([app.as_raw_fd(), warned], rest.left(Instant::now())) {
             Ok([_, true]) => {
-                resting = true;
                 if let Some(warnings) = &warnings {
                     warnings.clear();
+                }
+                if !rest.warned(Instant::now()) {
+                    limits::forget_threads();
+                    eprintln!("Rusty audio engine: too busy for real-time priority");
                 }
                 continue;
             }
             Ok([true, _]) => {}
             Ok(_) => {
-                resting = false;
-                limits::step_up();
+                let all = limits::step_up();
+                rest.over(Instant::now(), all);
                 continue;
             }
             Err(_) => exit(),

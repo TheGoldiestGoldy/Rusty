@@ -615,6 +615,7 @@ pub struct Controller {
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
     master_output_pair: usize,
+    app_work: crate::graph::shared::AppWorkList,
 }
 
 #[derive(Clone, Copy)]
@@ -875,6 +876,11 @@ impl Controller {
         })
     }
 
+    /// What the app runs for the graphs this engine got.
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkList {
+        self.app_work.clone()
+    }
+
     /// Hand a freshly compiled graph to the running callback without reopening
     /// the device. The callback swaps it in at the next block boundary, stops the
     /// transport and clears pending events; send Seek/Play afterwards. Opening a
@@ -887,11 +893,13 @@ impl Controller {
         self.collect_retired();
         let keys = graph.node_keys();
         let master_output_pair = graph.master_output_pair();
+        let app_work = graph.app_work();
         let graph = crate::process::shared(|| Box::new(graph));
         crate::process::publish();
         self.graphs.push(graph).map_err(|error| match error {
             rtrb::PushError::Full(graph) => graph,
         })?;
+        self.app_work.add(app_work);
         self.last_nodes = keys;
         self.master_output_pair = master_output_pair;
         self.epoch += 1;
@@ -923,6 +931,7 @@ impl Controller {
             Box::new(graph)
         });
         let keys = graph.node_keys();
+        let app_work = graph.app_work();
         crate::process::publish();
         self.graphs.push(graph).map_err(|error| match error {
             rtrb::PushError::Full(mut graph) => {
@@ -930,6 +939,7 @@ impl Controller {
                 graph
             }
         })?;
+        self.app_work.add(app_work);
         self.last_nodes = keys;
         Ok(())
     }
@@ -1356,7 +1366,10 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let live_clock = LiveClock::new(graph.sample_rate());
     let telemetry = Arc::new(EngineTelemetry::default());
     let last_nodes = graph.node_keys();
+    let app_work = crate::graph::shared::AppWorkList::default();
+    app_work.add(graph.app_work());
     let controller = Controller {
+        app_work,
         last_nodes,
         master_output_pair: graph.master_output_pair(),
         live_midi: LiveMidiSender::new(

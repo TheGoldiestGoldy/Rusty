@@ -1,12 +1,74 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Whether the engine process can read a graph.
+//! What the engine process and the app each have of a graph.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, PoisonError, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::{AudioGraph, LaneClipSource, Source, StereoFrame};
 use crate::process;
 
+/// Something the app keeps running for a graph until the graph is dropped.
+pub(crate) trait AppWork: Send + Sync {
+    /// What dropping its part of the graph would do. The graph itself is not
+    /// touched. Doing it twice changes nothing.
+    fn end(&self);
+}
+
+/// Ends the bridge of a plug-in, and with it the plug-in's process.
+impl AppWork for AtomicBool {
+    fn end(&self) {
+        self.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) type AppWorkItem = Weak<dyn AppWork>;
+
+/// What the app runs for the graphs it handed to one engine. When the engine
+/// process is lost, its graphs are never dropped, so this has to end that work.
+#[derive(Clone, Default)]
+pub(crate) struct AppWorkList(Arc<Mutex<Vec<AppWorkItem>>>);
+
+impl AppWorkList {
+    pub fn add(&self, work: Vec<AppWorkItem>) {
+        let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A live swap moves plug-ins and voices to the next graph, so only
+        // what was dropped is over.
+        list.retain(|item| item.strong_count() != 0);
+        list.extend(work);
+    }
+
+    pub fn end(&self) {
+        let list = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        for work in list.iter().filter_map(Weak::upgrade) {
+            work.end();
+        }
+    }
+}
+
 impl AudioGraph {
+    /// Everything the app runs for this graph.
+    pub(crate) fn app_work(&self) -> Vec<AppWorkItem> {
+        let mut work = Vec::new();
+        for node in &self.nodes {
+            node.effects.app_work(&mut work);
+            if let Source::ClipLane(lane) = &node.source {
+                work.extend(lane.clips.iter().filter_map(|clip| match clip {
+                    LaneClipSource::Streamed(clip) => Some(clip.app_work()),
+                    LaneClipSource::Warped(clip) => Some(clip.app_work()),
+                    LaneClipSource::Resident(_)
+                    | LaneClipSource::Offline(_)
+                    | LaneClipSource::Beats(_) => None,
+                }));
+            }
+            if let Some(session) = &node.session {
+                session.app_work(&mut work);
+            }
+        }
+        work
+    }
+
     /// Whether this graph was built inside [`process::shared`], as far as a
     /// quick look tells: its own lists, and the audio that other code decoded
     /// and handed to it. A graph that was not cannot be sent to the engine process.

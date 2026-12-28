@@ -74,6 +74,7 @@ const TESTS: &[(&str, fn())] = &[
 /// Run by other tests in a copy of the program.
 const HELPERS: &[(&str, fn())] = &[
     ("hold_an_engine", hold_an_engine),
+    ("never_sleeps", never_sleeps),
     ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
@@ -1016,16 +1017,27 @@ fn ends_with_the_app() {
 
 /// Runs in the engine process: far longer than the kernel allows a real-time
 /// thread to run without a pause.
-fn overload(_: Request<'_>) -> Result<Opened, String> {
+fn overload(request: Request<'_>) -> Result<Opened, String> {
     struct Nothing;
     impl Kept for Nothing {}
-    let ran = std::thread::spawn(|| {
+    let busy = Duration::from_millis(u64::from_ne_bytes(request.args.try_into().unwrap()));
+    // Streams that were closed long ago have had more threads than there is
+    // room for. Asking RealtimeKit this often would only be refused.
+    for _ in 0..70 {
+        let closed = std::thread::spawn(|| {
+            realtime::request_realtime_for_tid(realtime::current_kernel_tid(), 5)
+        });
+        if closed.join().ok() != Some(realtime::PriorityStatus::GrantedDirect) {
+            break;
+        }
+    }
+    let ran = std::thread::spawn(move || {
         let tid = realtime::current_kernel_tid();
         if !realtime::request_realtime_for_tid(tid, 5).is_realtime() {
             return "refused".to_owned();
         }
         let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(800) {
+        while started.elapsed() < busy {
             std::hint::spin_loop();
         }
         let during = realtime::query_thread_scheduler(tid).is_realtime();
@@ -1041,11 +1053,22 @@ fn overload(_: Request<'_>) -> Result<Opened, String> {
 }
 
 fn steps_down() {
+    assert_overload(Duration::from_millis(800), "during false, after true");
+}
+
+/// The kernel's count goes on where it was when a thread never sleeps. Takes
+/// minutes, so it only runs by hand: `--one never_sleeps`.
+fn never_sleeps() {
+    assert_overload(Duration::from_secs(240), "during false, after false");
+}
+
+fn assert_overload(busy: Duration, expected: &str) {
     let engine = process::engine().unwrap().unwrap();
+    let args = (busy.as_millis() as u64).to_ne_bytes();
+    let limit = busy + Duration::from_secs(10);
     // SAFETY: `overload` uses nothing.
-    let (_stream, reply) =
-        unsafe { engine.open(overload, b"", std::ptr::null_mut(), Duration::from_secs(10)) }
-            .expect("the engine process survives");
+    let (_stream, reply) = unsafe { engine.open(overload, &args, std::ptr::null_mut(), limit) }
+        .expect("the engine process survives");
     let reply = String::from_utf8(reply).unwrap();
     if reply == "refused" {
         assert!(
@@ -1055,7 +1078,7 @@ fn steps_down() {
         eprintln!("not tested: this account gets no real-time priority");
         return;
     }
-    assert_eq!(reply, "during false, after true");
+    assert_eq!(reply, expected);
 }
 
 fn maps_pages_first() {

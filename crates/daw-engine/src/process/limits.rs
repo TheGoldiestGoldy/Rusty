@@ -7,26 +7,88 @@
 //! engine process can, because it holds none.
 //!
 //! The kernel warns before it kills. On the warning every real-time thread
-//! goes back to ordinary priority, which ends the count, so an overloaded song
-//! stutters instead of losing its engine. Priority comes back a little later.
+//! goes back to ordinary priority, so an overloaded song stutters instead of
+//! losing its engine. Priority comes back a little later.
+//!
+//! Ordinary priority only pauses the kernel's count. It starts again from zero
+//! when a real-time thread wakes from a sleep. A thread that never sleeps gets
+//! a little closer to the kill each time, so [`Rest`] stops trying.
 
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::atomic::{AtomicI32, AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The most RealtimeKit accepts by default (its `RTTimeUSecMax`).
 const KILL_AFTER_US: libc::rlim_t = 200_000;
 const WARN_AFTER_US: libc::rlim_t = 100_000;
-/// How long threads stay at ordinary priority after a warning.
-pub(super) const REST: Duration = Duration::from_secs(1);
+/// How long threads stay at ordinary priority after a warning. Doubles up to
+/// `LONGEST_REST` while that is not enough, which also keeps within the number
+/// of requests RealtimeKit answers (25 in 20 seconds).
+const REST: Duration = Duration::from_secs(1);
+const LONGEST_REST: Duration = Duration::from_secs(8);
+/// A warning this soon after priority came back is about a count that did not
+/// start again. A new count takes `WARN_AFTER_US`.
+const SOON: Duration = Duration::from_micros(WARN_AFTER_US / 2);
+/// Such warnings in a row before threads keep ordinary priority. Each costs a
+/// tick or two of the time between the warning and the kill, and a tick can
+/// take 10 ms.
+const MOST_SOON: u32 = 4;
 
 /// Threads that have real-time priority, with the policy and priority they had
 /// (see [`Realtime`]). The signal handler reads this.
 static THREADS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// Written on a warning, to wake the thread that ends the rest.
 static WARNED: AtomicI32 = AtomicI32::new(-1);
+
+/// When threads get their real-time priority back.
+#[derive(Debug, Default)]
+pub(super) struct Rest {
+    until: Option<Instant>,
+    length: Duration,
+    /// When priority came back last.
+    up: Option<Instant>,
+    soon: u32,
+}
+
+impl Rest {
+    /// How long to wait before [`step_up`]. `None` when nothing rests.
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        self.until.map(|until| until.saturating_duration_since(now))
+    }
+
+    /// The kernel warned. `false` when the threads should not get priority
+    /// again: then call [`forget_threads`].
+    pub fn warned(&mut self, now: Instant) -> bool {
+        if let Some(up) = self.up.take() {
+            if now.saturating_duration_since(up) < SOON {
+                self.soon += 1;
+                self.length = (self.length * 2).min(LONGEST_REST);
+            } else {
+                self.soon = 0;
+                self.length = REST;
+            }
+        }
+        if self.soon >= MOST_SOON {
+            *self = Self::default();
+            return false;
+        }
+        self.length = self.length.max(REST);
+        self.until = Some(now + self.length);
+        true
+    }
+
+    /// The rest is over. `all` says whether every thread got its priority.
+    pub fn over(&mut self, now: Instant, all: bool) {
+        self.up = Some(now);
+        self.until = None;
+        if !all {
+            self.length = (self.length * 2).min(LONGEST_REST);
+            self.until = Some(now + self.length);
+        }
+    }
+}
 
 /// The kernel's warnings, as something to wait for.
 pub(super) struct Warnings(OwnedFd);
@@ -129,6 +191,30 @@ impl Realtime {
     }
 }
 
+/// Whether a thread of this process has this ID. Safe in a signal handler.
+fn runs_here(tid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the thread exists.
+    unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == 0 }
+}
+
+/// Make room: closed streams leave threads behind that have ended.
+fn forget_ended() {
+    for slot in &THREADS {
+        let packed = slot.load(Ordering::Relaxed);
+        if Realtime::unpack(packed).is_some_and(|thread| !runs_here(thread.tid)) {
+            let _ = slot.compare_exchange(packed, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Leave every thread at the ordinary priority it has now. Threads of streams
+/// that open later get real-time priority as usual.
+pub(super) fn forget_threads() {
+    for slot in &THREADS {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Remember a thread that has real-time priority now, whoever gave it. JACK
 /// promotes its callback itself.
 pub(crate) fn note_realtime(tid: i32) {
@@ -154,6 +240,7 @@ pub(crate) fn note_realtime(tid: i32) {
         policy,
         priority: scheduling.sched_priority,
     };
+    forget_ended();
     let known = |slot: &&AtomicU64| {
         Realtime::unpack(slot.load(Ordering::Relaxed)).is_some_and(|known| known.tid == tid)
     };
@@ -171,17 +258,20 @@ pub(crate) fn note_realtime(tid: i32) {
     }
 }
 
-/// Every real-time thread to ordinary priority. The kernel stops counting a
-/// thread that is not real-time, so the kill never comes.
+/// Every real-time thread to ordinary priority. The kernel does not count the
+/// time of a thread that is not real-time.
 extern "C" fn step_down(_signal: libc::c_int) {
     // SAFETY: `__errno_location` points at this thread's own error number,
     // which has to look untouched to the code the signal interrupted.
     let saved = unsafe { *libc::__errno_location() };
     let ordinary = libc::sched_param { sched_priority: 0 };
     for slot in &THREADS {
-        if let Some(thread) = Realtime::unpack(slot.load(Ordering::Relaxed)) {
-            // SAFETY: a plain system call with a valid struct. A thread that
-            // has ended makes it fail, which changes nothing.
+        // The ID of a thread that ended may belong to another program by now.
+        if let Some(thread) =
+            Realtime::unpack(slot.load(Ordering::Relaxed)).filter(|thread| runs_here(thread.tid))
+        {
+            // SAFETY: a plain system call with a valid struct. If the thread
+            // ends just now, it fails, which changes nothing.
             // Without CAP_SYS_NICE, a demotion must keep RTKit's reset flag.
             let policy = libc::SCHED_OTHER | (thread.policy & libc::SCHED_RESET_ON_FORK);
             unsafe { libc::sched_setscheduler(thread.tid, policy, &ordinary) };
@@ -200,21 +290,78 @@ extern "C" fn step_down(_signal: libc::c_int) {
     }
 }
 
-/// Give the threads that still run their real-time priority back.
-pub(super) fn step_up() {
+/// Give the threads that still run their real-time priority back. `false` when
+/// one did not get it.
+pub(super) fn step_up() -> bool {
     // The kernel raised the warning level when it warned.
     if set_limit().is_err() {
-        return;
+        return false;
     }
+    forget_ended();
+    let mut all = true;
     for slot in &THREADS {
-        let packed = slot.load(Ordering::Relaxed);
-        let Some(thread) = Realtime::unpack(packed) else {
-            continue;
-        };
-        if std::path::Path::new(&format!("/proc/self/task/{}", thread.tid)).exists() {
-            crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy);
-        } else {
-            let _ = slot.compare_exchange(packed, 0, Ordering::Relaxed, Ordering::Relaxed);
+        if let Some(thread) = Realtime::unpack(slot.load(Ordering::Relaxed)) {
+            all &= crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy);
         }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn priority_comes_back_after_a_second_each_time_a_thread_slept() {
+        let (mut rest, mut now) = (Rest::default(), Instant::now());
+        for _ in 0..50 {
+            assert!(rest.warned(now));
+            assert_eq!(rest.left(now), Some(REST));
+            now += REST;
+            rest.over(now, true);
+            assert_eq!(rest.left(now), None);
+            now += 150 * MS;
+        }
+    }
+
+    #[test]
+    fn a_thread_that_never_sleeps_stops_getting_priority_before_the_kill() {
+        let (mut rest, mut now) = (Rest::default(), Instant::now());
+        let mut given = 0;
+        while rest.warned(now) {
+            now += rest.left(now).unwrap();
+            rest.over(now, true);
+            given += 1;
+            now += 2 * MS;
+        }
+        assert_eq!(given, MOST_SOON);
+        // A stream that opens later starts afresh.
+        assert!(rest.warned(now));
+        assert_eq!(rest.left(now), Some(REST));
+    }
+
+    #[test]
+    fn a_refused_thread_is_asked_for_again_within_what_rtkit_answers() {
+        let (mut rest, start) = (Rest::default(), Instant::now());
+        let mut now = start;
+        assert!(rest.warned(now));
+        let mut asked = Vec::new();
+        while asked.len() < 8 {
+            now += rest.left(now).expect("still waits for the refused thread");
+            asked.push(now);
+            rest.over(now, false);
+        }
+        // Eight threads each time, and eight more when the stream opened.
+        for &from in &asked {
+            let times = asked
+                .iter()
+                .filter(|&&at| at >= from && at < from + Duration::from_secs(20))
+                .count();
+            assert!(times <= 4, "{times} times in 20 seconds");
+        }
+        rest.over(now, true);
+        assert_eq!(rest.left(now), None);
     }
 }

@@ -27,7 +27,7 @@ mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
-mod shared;
+pub(crate) mod shared;
 mod spatial;
 mod streamed_clip;
 mod warped_clip;

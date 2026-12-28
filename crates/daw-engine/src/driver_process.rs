@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::{DriverConfig, DriverError, OpenedOutput, OutputNeeds, StartupTiming, open_output};
 use crate::{
     engine::{Controller, RenderEngine},
+    graph::shared::AppWorkList,
     process::{self, EngineProcess, Failure, Kept, Opened, Request},
 };
 
@@ -49,6 +50,8 @@ pub(super) struct ProcessOutput {
     /// `None` only while dropping.
     stream: Option<process::Stream>,
     lent: NonNull<Lent>,
+    app_work: AppWorkList,
+    process: u32,
     stalled: AtomicBool,
 }
 
@@ -60,6 +63,10 @@ impl ProcessOutput {
     /// The period of the open stream, if the backend reports one.
     pub fn buffer_frames(&self) -> Option<u32> {
         self.stream.as_ref()?.ask().filter(|&frames| frames > 0)
+    }
+
+    pub fn process(&self) -> u32 {
+        self.process
     }
 
     pub fn set_stalled(&self, stalled: bool) {
@@ -81,9 +88,12 @@ impl Drop for ProcessOutput {
             // SAFETY: came from `Box::into_raw` in `open`, and the engine
             // process does not use it any more.
             drop(unsafe { Box::from_raw(self.lent.as_ptr()) });
+        } else {
+            // The engine process ended in the middle of something. What it was
+            // lent may be half changed, so it is never touched again. Plug-ins
+            // and stretched clips would otherwise run on for it.
+            self.app_work.end();
         }
-        // Otherwise the engine process ended in the middle of something. What
-        // it was lent may be half changed, so it is never touched again.
     }
 }
 
@@ -120,12 +130,15 @@ pub(super) fn open(
             serde_json::from_str(&reason).unwrap_or(DriverError::Cpal(reason))
         }
         Failure::Lost => {
+            controller.app_work().end();
             DriverError::Cpal("The audio engine stopped while opening the output".into())
         }
     })?;
     let output = ProcessOutput {
         stream: Some(stream),
         lent,
+        app_work: controller.app_work(),
+        process: process.pid() as u32,
         stalled: AtomicBool::new(false),
     };
     let opened = serde_json::from_slice(&reply).map_err(internal)?;
