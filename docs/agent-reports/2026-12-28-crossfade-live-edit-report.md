@@ -6,7 +6,7 @@
 
 ## 1. What I implemented
 
-Changing a crossfade while the song played was not heard until another edit rebuilt the track. That applied to the curve in the clip menu and to dragging the crossfade's length.
+Changing a crossfade while the song played was not heard until another edit rebuilt that track. That applied to the curve in the clip menu and to dragging the crossfade's length. Now the curve is heard at once, and the length when the handle is released, because the app rebuilds the track then.
 
 A live edit keeps a track's playing clips when their state key is unchanged. The key left out the crossfade's length and curve, so the engine kept the old clips.
 
@@ -48,4 +48,4 @@ Nothing for this fix.
 
 ## 7. Next-agent handoff
 
-A new field that changes how a clip sounds belongs in `LaneClipPlacement`. Its key then follows by itself.
+A new field that changes how any clip sounds belongs in `LaneClipPlacement`. The compiler then stops at `hash_into` until the field is dealt with. The fields of stretched and Beats clips (`WarpParams`, `BeatSlice`) have no such guard: `derived_state_key` lists them by hand.

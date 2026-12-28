@@ -6,7 +6,7 @@
 
 ## 28 December 2026 · Crossfade edits while playing
 
-- Changing a crossfade's curve or length while the song plays is now heard at once. Before, the old crossfade kept playing until you made another edit.
+- Changing a crossfade while the song plays is now heard: a new curve at once, a new length when you let go of the handle. Before, the old crossfade could keep playing until you changed that track in another way.
 
 ## 27 December 2026 · Every plug-in in a VST3 file
 
