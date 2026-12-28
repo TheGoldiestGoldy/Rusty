@@ -6,11 +6,11 @@
 | --- | --- |
 | `site/studio-instruments.js` | The page's side. Load it as an ordinary script. It holds the catalogue |
 | `site/studio-instruments-worklet.js` | Keeps time on the audio thread |
-| `instruments.wasm` | `crates/daw-web-instruments`, 205 KB |
+| `instruments.wasm` | `crates/daw-web-instruments`, about 200 KB |
 | `piano.i16`, `epiano.i16` | The recordings of PNO-1 (1.2 MB) and EPN-1 (0.8 MB) |
 | `tines/*.flac` | 65 lossless recordings for Rusty Tines 73, 19 MB together |
 
-Nothing loads until a page calls `create` or `preload`. JUNE-6, LDR-3, SYN-1 and FM-1 only need the engine. PNO-1 and EPN-1 add their one file. Tines adds 4.4 MB before its first note, then single recordings as notes need them. One audio context keeps one engine and one copy of each recording, however many instruments play. That engine holds about 25 MB of memory once Tines can play its first note, and 90 MB with every Tines recording loaded.
+The page loads instrument assets when it calls `create` or `preload`. JUNE-6, LDR-3, SYN-1 and FM-1 need the engine. PNO-1 and EPN-1 add their one recording each. Tines adds 4.4 MB before its first note, then single recordings as notes need them. One engine per audio context reserves an 82 MiB address range for decoded recordings. Uploads fill the shared range in bounded pieces, with one copy per recording even when several voices play.
 
 ## Use it
 
