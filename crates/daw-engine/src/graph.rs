@@ -20,6 +20,8 @@ mod block;
 mod block_source;
 pub(crate) use block::BlockJob;
 mod device_rack;
+mod hybrid;
+pub(crate) use hybrid::PlaybackWorkers;
 mod instrument_rack;
 pub use device_rack::{PreparedRack, RackInsertNode};
 use instrument_rack::{MidiRackBlock, MidiRackLink, MidiRackMessage};
@@ -336,6 +338,8 @@ pub struct ClipLane {
     cued_block: u64,
     /// Arrangement loop to smooth at its wrap, if one is active.
     seam: Option<LoopSeam>,
+    /// Pages read ahead of playback, if this lane has a worker (`hybrid`).
+    prefetch: Option<Arc<hybrid::Pages>>,
 }
 
 /// The last `frames` frames before a loop's `end` crossfade into the audio
@@ -446,6 +450,7 @@ impl ClipLane {
             block: 0,
             cued_block: u64::MAX,
             seam: None,
+            prefetch: None,
         }
     }
 

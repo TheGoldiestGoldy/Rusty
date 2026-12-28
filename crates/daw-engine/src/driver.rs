@@ -390,10 +390,13 @@ impl AudioDriver {
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
         // Multi-core rendering only with real-time workers (see `parallel`).
-        processor.set_render_pool(crate::parallel::RenderPool::start(
-            crate::parallel::default_workers(),
-            true,
-        ));
+        // The hybrid playback experiment needs none and is measured without.
+        if !controller.reads_ahead() {
+            processor.set_render_pool(crate::parallel::RenderPool::start(
+                crate::parallel::default_workers(),
+                true,
+            ));
+        }
         processor.soften_transport_cuts();
         let render_workers = processor.render_workers();
         let audio_telemetry = Arc::clone(controller.telemetry());

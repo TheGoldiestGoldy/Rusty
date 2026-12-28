@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Playback with read-ahead workers equals playback without them, bit for bit,
+//! whether pages are ready, late or never come.
+use super::*;
+use crate::effects::EffectRack;
+use crate::engine::{
+    Controller, EngineCommand, RenderEngine, ScheduledCommand, create_playback_engine,
+};
+use crate::graph::{ClipPlayback, GraphBuilder, LaneClip, NodeSpec};
+use crate::monitor::{MonitorCursor, RecordingMonitor};
+use crate::session::{SessionClock, SessionLane};
+use assert_no_alloc::assert_no_alloc;
+use daw_core::CrossfadeCurve;
+use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+use std::time::Instant;
+
+mod bench;
+
+const RATE: u32 = 48_000;
+const MASTER: u32 = 900;
+const INPUT: u32 = 901;
+
+fn noise(seed: u32, frames: usize) -> Arc<[StereoFrame]> {
+    let mut state = seed;
+    (0..frames)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (state >> 9) as f32 / (1 << 22) as f32 - 1.0;
+            StereoFrame {
+                left: value * 0.4,
+                right: value * -0.3,
+            }
+        })
+        .collect()
+}
+
+fn clip(audio: &Arc<[StereoFrame]>, start: u64, end: u64) -> LaneClip {
+    LaneClip {
+        frames: Arc::clone(audio),
+        start_frame: start,
+        end_frame: end,
+        source_offset_frames: 0,
+        gain: 0.7,
+        fade_in_frames: 41,
+        fade_out_frames: 29,
+        crossfade_frames: 0,
+        crossfade_curve: CrossfadeCurve::EqualPower,
+        play: ClipPlayback::NORMAL,
+    }
+}
+
+/// Every kind of clip a worker may read: overlaps with and without a
+/// crossfade, a gap, reversed and pitched audio, and one that outlasts its file.
+fn busy_lane(track: u32, audio: &Arc<[StereoFrame]>) -> Source {
+    let shift = u64::from(track) * 7;
+    let mut crossfaded = clip(audio, 2_700 + shift, 6_100);
+    crossfaded.crossfade_frames = u64::MAX;
+    crossfaded.source_offset_frames = 500;
+    let mut reversed = clip(audio, 3_500, 5_000 + shift);
+    reversed.play = ClipPlayback::new(true, 1.0);
+    let mut pitched = clip(audio, 6_400 + shift, 9_000);
+    pitched.play = ClipPlayback::new(false, 1.37);
+    Source::clip_lane(vec![
+        clip(audio, shift, 3_000),
+        crossfaded,
+        reversed,
+        pitched,
+        clip(audio, 8_100, 40_000),
+    ])
+}
+
+/// Tracks into a master compressor, which would reveal a block that ran twice,
+/// ran late or did not run. A new `seed` is an edit of every clip. With a live
+/// `input` the compressor is left out, so its first sample stays recognizable.
+fn song(tracks: u32, seed: u32, input: Option<Source>) -> AudioGraph {
+    let audio = noise(seed, 20_000);
+    let mut builder = GraphBuilder::new(RATE);
+    for id in 1..=tracks {
+        let mut node = NodeSpec::audio(id, busy_lane(id, &audio));
+        node.state_key = u64::from(seed);
+        builder
+            .add_node(node)
+            .route(id, MASTER, 0.8 / tracks as f32);
+    }
+    let mut master = NodeSpec::master(MASTER);
+    if let Some(input) = input {
+        builder
+            .add_node(NodeSpec::audio(INPUT, input))
+            .route(INPUT, MASTER, 1.0);
+    } else {
+        let mut compressor = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+        compressor.threshold_db = -24.0;
+        master.effects = EffectRack::prepare(&[compressor], RATE);
+    }
+    builder.add_node(master);
+    builder.build().unwrap()
+}
+
+/// The pages of the graph's lanes, in node order.
+fn pages_of(graph: &AudioGraph) -> Vec<Arc<Pages>> {
+    let lanes = graph.nodes.iter().filter_map(|node| match &node.source {
+        Source::ClipLane(lane) => lane.prefetch.clone(),
+        _ => None,
+    });
+    lanes.collect()
+}
+
+/// (hits, misses) of all lanes so far.
+fn reads(pages: &[Arc<Pages>]) -> (u64, u64) {
+    let sum = |count: fn(&Pages) -> &AtomicU64| {
+        let counts = pages.iter().map(|pages| count(pages));
+        counts.map(|count| count.load(Ordering::Relaxed)).sum()
+    };
+    (sum(|pages| &pages.hits), sum(|pages| &pages.misses))
+}
+
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn is_ready(pages: &Pages, start: u64) -> bool {
+    let slot = pages.slots[pages.slot(start)].try_lock();
+    slot.is_ok_and(|page| page.start == start)
+}
+
+/// The same song with and without workers.
+struct Pair {
+    plain: (Controller, RenderEngine),
+    ahead: (Controller, RenderEngine),
+    pages: Vec<Arc<Pages>>,
+    workers: Vec<Arc<Control>>,
+}
+
+impl Pair {
+    fn new(threads: usize, song: impl Fn(usize) -> AudioGraph) -> Self {
+        let workers = PlaybackWorkers::start(threads, PAGES).unwrap();
+        let mut graph = song(1);
+        workers.prepare(&mut graph);
+        Self {
+            plain: create_playback_engine(song(0), None),
+            pages: pages_of(&graph),
+            workers: workers
+                .workers
+                .iter()
+                .map(|worker| Arc::clone(&worker.control))
+                .collect(),
+            ahead: create_playback_engine(graph, Some(workers)),
+        }
+    }
+
+    fn send(&mut self, command: EngineCommand) {
+        for controller in [&mut self.plain.0, &mut self.ahead.0] {
+            controller.immediate(command).unwrap();
+        }
+    }
+
+    fn seek(&mut self, frame: u64, revision: u64) {
+        for controller in [&mut self.plain.0, &mut self.ahead.0] {
+            controller.seek_arrangement(frame, revision).unwrap();
+        }
+    }
+
+    /// Stop or restart every worker, as a busy system would.
+    fn hold(&self, hold: bool) {
+        for worker in &self.workers {
+            worker.held.store(false, Ordering::Release);
+            worker.hold.store(hold, Ordering::Release);
+            eventually("a worker never stopped", || {
+                !hold || worker.held.load(Ordering::Acquire)
+            });
+        }
+    }
+
+    /// Wait until the workers have read all they would from `frame` on, so
+    /// that nothing but these pages is ready.
+    fn warm(&self, frame: u64) {
+        let start = frame - frame % PAGE as u64;
+        for pages in &self.pages {
+            pages.wanted.store(start, Ordering::Relaxed);
+        }
+        let ahead = || (0..PAGES).map(|page| start + (page * PAGE) as u64);
+        eventually("a page never came", || {
+            self.pages
+                .iter()
+                .all(|pages| ahead().all(|start| is_ready(pages, start)))
+        });
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        reads(&self.pages)
+    }
+
+    /// One callback on each engine. They must agree on every bit.
+    fn play(&mut self, frames: usize) -> Vec<f32> {
+        let mut plain = vec![0.0_f32; frames * 2];
+        let mut ahead = plain.clone();
+        self.plain.1.process_interleaved(&mut plain, 2);
+        assert_no_alloc(|| self.ahead.1.process_interleaved(&mut ahead, 2));
+        let differs = plain
+            .iter()
+            .zip(&ahead)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        let at = self.plain.1.project_frame();
+        assert_eq!(differs, None, "sample of a {frames}-frame block to {at}");
+        assert_eq!(at, self.ahead.1.project_frame());
+        ahead
+    }
+
+    /// Callbacks of uneven lengths, `frames` in all.
+    fn play_unevenly(&mut self, frames: usize) {
+        let mut left = frames;
+        for size in [128, 37, 300, 1, 64, 511].into_iter().cycle() {
+            if left == 0 {
+                break;
+            }
+            self.play(size.min(left));
+            left -= size.min(left);
+        }
+    }
+}
+
+#[test]
+fn ready_late_and_missing_pages_all_sound_the_same() {
+    let mut pair = Pair::new(2, |_| song(5, 7, None));
+    let lanes = pair.pages.len() as u64;
+    assert_eq!(lanes, 5);
+
+    // Ready pages are used, from the first block on.
+    pair.warm(0);
+    pair.send(EngineCommand::Play);
+    assert!(pair.play(128).iter().any(|sample| *sample != 0.0));
+    assert_eq!(pair.counts(), (lanes, 0));
+
+    // Automation, while workers come and go as they like.
+    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
+        for (at_engine_frame, command) in [
+            (
+                173,
+                EngineCommand::RampGain {
+                    node: 1,
+                    target_gain: 0.17,
+                    duration_frames: 2_130,
+                },
+            ),
+            (
+                227,
+                EngineCommand::RampPan {
+                    node: 2,
+                    target_pan: -0.65,
+                    duration_frames: 3_110,
+                },
+            ),
+            (4_001, EngineCommand::SetGain { node: 1, gain: 1.0 }),
+        ] {
+            controller
+                .schedule(ScheduledCommand {
+                    at_engine_frame,
+                    command,
+                })
+                .unwrap();
+        }
+    }
+    pair.play_unevenly(9_300);
+
+    // Laps of a loop with a seam, from pages and without any.
+    pair.send(EngineCommand::SetLoopCrossfade { frames: 51 });
+    pair.send(EngineCommand::SetArrangementLoop {
+        start: 1_203,
+        end: 2_951,
+        enabled: true,
+    });
+    pair.warm(2_800);
+    pair.seek(2_801, 1);
+    pair.play_unevenly(6_000);
+    pair.hold(true);
+    pair.play_unevenly(6_000);
+    pair.send(EngineCommand::SetArrangementLoop {
+        start: 1_203,
+        end: 2_951,
+        enabled: false,
+    });
+
+    // No worker runs: playback reads every clip itself after a jump.
+    let (hits, misses) = pair.counts();
+    pair.seek(16_384, 2);
+    pair.play(128);
+    assert_eq!(pair.counts(), (hits, misses + lanes));
+
+    // A worker stopped halfway through a page still holds it. This thread
+    // holds the page now, so a callback that waited for it would never return.
+    pair.hold(false);
+    pair.warm(24_576);
+    pair.hold(true);
+    let stuck = Arc::clone(&pair.pages[0]);
+    let page = stuck.slots[stuck.slot(24_576)].lock().unwrap();
+    let (hits, misses) = pair.counts();
+    pair.seek(24_576, 3);
+    pair.play(128);
+    assert_eq!(pair.counts(), (hits + lanes - 1, misses + 1));
+    // One that crashed there leaves the page unusable for good.
+    drop(page);
+    let crash = thread::spawn(move || {
+        let _page = stuck.slots[stuck.slot(24_576)].lock();
+        panic!("this test crashes a worker");
+    });
+    assert!(crash.join().is_err());
+    pair.seek(24_576, 4);
+    pair.play(128);
+    assert_eq!(pair.counts(), (hits + 2 * (lanes - 1), misses + 2));
+
+    // Stop, jump and start again.
+    pair.send(EngineCommand::Stop);
+    assert!(pair.play(61).iter().all(|sample| *sample == 0.0));
+    pair.send(EngineCommand::Seek { project_frame: 63 });
+    pair.send(EngineCommand::Play);
+    pair.play_unevenly(2_000);
+    pair.hold(false);
+    pair.play_unevenly(9_000);
+}
+
+/// Copying a page must leave the lane as reading it would. Otherwise a later
+/// jump, from a ready page or to one, skips clips that should sound.
+#[test]
+fn jumps_between_ready_and_missing_pages_find_every_clip() {
+    let mut pair = Pair::new(1, |_| song(2, 7, None));
+    pair.send(EngineCommand::Play);
+
+    // Ready past the first three clips, then back to where they sound.
+    pair.warm(8_192);
+    pair.hold(true);
+    pair.seek(8_192, 1);
+    pair.play(128);
+    assert_eq!(pair.counts(), (2, 0));
+    pair.seek(2_000, 2);
+    pair.play(48);
+    assert_eq!(pair.counts(), (2, 2));
+
+    // Read there, ready before them, then on past the last ready page.
+    pair.hold(false);
+    pair.warm(1_536);
+    pair.hold(true);
+    pair.seek(8_192, 3);
+    pair.play(128);
+    assert_eq!(pair.counts(), (2, 4));
+    pair.seek(1_536, 4);
+    pair.play(PAGES * PAGE);
+    let (_, misses) = pair.counts();
+    assert_eq!(misses, 4, "every page was ready");
+    pair.play(1_024);
+    assert_eq!(pair.counts().1, misses + 2 * 1_024 / 128);
+}
+
+#[test]
+fn a_live_edit_never_plays_pages_of_the_old_clips() {
+    let mut pair = Pair::new(1, |_| song(3, 7, None));
+    pair.warm(8_192);
+    pair.hold(true);
+    pair.seek(8_192, 1);
+    pair.send(EngineCommand::Play);
+    pair.play(128);
+    let (hits, misses) = pair.counts();
+    assert_eq!((hits, misses), (3, 0));
+
+    // Nothing about these tracks changed: they keep their pages.
+    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
+        assert!(controller.replace_graph_live(song(3, 7, None), 2).is_ok());
+    }
+    pair.play(128);
+    assert_eq!(pair.counts(), (hits + 3, misses));
+
+    // Other audio in the same places. The old pages for them are still there.
+    for controller in [&mut pair.plain.0, &mut pair.ahead.0] {
+        assert!(controller.replace_graph_live(song(3, 8, None), 3).is_ok());
+    }
+    pair.play_unevenly(1_000);
+    pair.hold(false);
+    pair.play_unevenly(6_000);
+}
+
+/// The app's cursor keeps a cushion between the clocks of two devices, the
+/// default one keeps none. Read-ahead must not add to either.
+#[test]
+fn live_input_is_heard_as_soon_as_without_workers() {
+    for clocked in [false, true] {
+        let inputs = [(); 2].map(|()| Arc::new(RecordingMonitor::new()));
+        let mut pair = Pair::new(1, |engine| {
+            let monitor = Arc::clone(&inputs[engine]);
+            let cursor = if clocked {
+                monitor.clocked_cursor(128)
+            } else {
+                MonitorCursor::default()
+            };
+            song(2, 7, Some(Source::LiveInput { monitor, cursor }))
+        });
+        pair.warm(0);
+        pair.send(EngineCommand::SetMonitoring(true));
+        let mut first = None;
+        for callback in 0..16 {
+            if callback == 12 {
+                assert!(first.is_some(), "heard while stopped, clocked: {clocked}");
+                pair.send(EngineCommand::Play);
+            }
+            for frame in 0..128 {
+                let value = if (callback, frame) == (4, 7) {
+                    0.5
+                } else {
+                    0.0
+                };
+                for input in &inputs {
+                    input.write(StereoFrame {
+                        left: value,
+                        right: value,
+                    });
+                }
+            }
+            // `play` compares every sample with the engine that has no workers.
+            let heard = pair.play(128);
+            let heard = heard.chunks(2).position(|frame| frame[0] != 0.0);
+            first = first.or(heard.map(|frame| (callback, frame)));
+        }
+        if !clocked {
+            assert_eq!(first, Some((4, 7)), "the frame it came in on");
+        }
+        assert!(pair.counts().0 > 0);
+    }
+}
+
+/// Reads of any length from any position, each checked against the lane.
+#[test]
+fn a_page_holds_what_the_lane_plays_there() {
+    let audio = noise(3, 20_000);
+    let Source::ClipLane(mut lane) = busy_lane(1, &audio) else {
+        unreachable!()
+    };
+    let workers = PlaybackWorkers::start(1, PAGES).unwrap();
+    let mut graph = song(1, 3, None);
+    workers.prepare(&mut graph);
+    let pages = pages_of(&graph).remove(0);
+    let mut state = 9_u32;
+    let mut random = |below: u64| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        u64::from(state >> 8) % below
+    };
+    for _ in 0..200 {
+        let position = random(42_000);
+        let len = random(Pages::run_from(position).min(MAX_BLOCK as u64)) as usize + 1;
+        let mut expected = [StereoFrame::ZERO; MAX_BLOCK];
+        lane.render_outside_seam(position, &mut expected[..len]);
+        let mut got = [StereoFrame::ZERO; MAX_BLOCK];
+        // The first read asks for the page. Once there it stays while no other
+        // read asks for a later one.
+        eventually("the page never came", || pages.read(position, &mut []));
+        assert!(pages.read(position, &mut got[..len]));
+        assert_eq!(got, expected, "{len} frames from {position}");
+    }
+}
+
+#[test]
+fn only_plain_playback_tracks_get_a_worker() {
+    let audio = noise(1, 2_000);
+    let lane = || Source::clip_lane(vec![clip(&audio, 0, 2_000)]);
+    let mut builder = GraphBuilder::new(RATE);
+    // Sends leave after the pages, so a track with one still qualifies.
+    builder
+        .add_node(NodeSpec::audio(1, lane()))
+        .add_node(NodeSpec::returns(10))
+        .route(1, 10, 0.0)
+        .route(1, MASTER, 1.0)
+        .route(10, MASTER, 1.0);
+    let mut processed = NodeSpec::audio(2, lane());
+    processed.effects = EffectRack::prepare(&[BuiltinEffect::new(BuiltinEffectKind::Eq3)], RATE);
+    builder.add_node(processed).route(2, MASTER, 1.0);
+    let clock = SessionClock::new(&daw_core::TempoMap::default(), RATE).unwrap();
+    let mut session = NodeSpec::audio(3, lane());
+    session.session = Some(SessionLane::new(Arc::new(clock), 0, Vec::new(), None));
+    builder.add_node(session).route(3, MASTER, 1.0);
+    builder
+        .add_node(NodeSpec::audio(4, Source::clip_lane(Vec::new())))
+        .route(4, MASTER, 1.0)
+        .add_node(NodeSpec::master(MASTER));
+    let mut graph = builder.build().unwrap();
+    PlaybackWorkers::start(1, PAGES)
+        .unwrap()
+        .prepare(&mut graph);
+    let ahead = graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(&node.source, Source::ClipLane(lane) if lane.prefetch.is_some()));
+    assert_eq!(ahead.map(|node| node.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn a_worker_forgets_lanes_that_no_graph_plays() {
+    let workers = PlaybackWorkers::start(1, PAGES).unwrap();
+    let audio = noise(1, 2_000);
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::clip_lane(vec![clip(&audio, 0, 2_000)]),
+        ))
+        .route(1, MASTER, 1.0)
+        .add_node(NodeSpec::master(MASTER));
+    let mut graph = builder.build().unwrap();
+    workers.prepare(&mut graph);
+    // Here, in the graph's clip and in the worker's copy.
+    assert_eq!(Arc::strong_count(&audio), 3);
+    drop(graph);
+    eventually("the worker kept the audio", || {
+        Arc::strong_count(&audio) == 1
+    });
+}
