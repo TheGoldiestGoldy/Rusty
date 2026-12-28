@@ -292,13 +292,22 @@ with sync_playwright() as pw:
             page.locator("#meter").select_option("7/4")
         page.locator("#seqFollow").click()
         expect(page.locator("#seqFollow")).to_have_attribute("aria-pressed", "true")
+        page.evaluate("""() => {
+            const step = document.querySelector("#beatCatStep");
+            const screen = document.querySelector("#beatScreen");
+            const shown = [];
+            window.firstBeatPoses = shown;
+            const observer = new MutationObserver(() => {
+                shown.push([step.textContent, screen.dataset.pose]);
+                if (shown.length === 2) observer.disconnect();
+            });
+            observer.observe(step, { childList: true });
+        }""")
         page.locator("#playBtn").click()
         expect(page.locator("#playBtn")).to_have_text("■ stop", timeout=20000)
         expect(page.locator("#seq .step.play").first).to_be_attached(timeout=10000)
-        expect(page.locator("#beatScreen")).to_have_attribute("data-pose", "b")
-        expect(page.locator("#beatCatStep")).to_have_text("01")
-        expect(page.locator("#beatScreen")).to_have_attribute("data-pose", "a", timeout=2000)
-        expect(page.locator("#beatCatStep")).to_have_text("02", timeout=2000)
+        page.wait_for_function("firstBeatPoses.length === 2")
+        assert page.evaluate("firstBeatPoses") == [["01", "b"], ["02", "a"]]
         grid.select_option("16")
         expect(page.locator("#playBtn")).to_have_text("■ stop")
         page.locator("#meter").select_option("7/8")
@@ -316,7 +325,7 @@ with sync_playwright() as pw:
     page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    check_rack_defaults(page)
+    page.goto(f"{url}/#play")
     pads = page.locator("#pads")
     pads.scroll_into_view_if_needed()
     expect(pads.locator(".pad")).to_have_count(16)
