@@ -28,6 +28,7 @@ pub mod media;
 pub mod midi_capture;
 pub mod midi_clock;
 pub mod midi_fx;
+pub mod mix_scan;
 pub mod monitor;
 pub mod multisample;
 pub mod native;

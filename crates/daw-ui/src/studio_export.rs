@@ -304,11 +304,52 @@ pub(super) fn stream_export(
 
 /// Mastering verification observes only the graph that produced this output.
 pub(super) fn stream_export_observed(
+    compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    start_frame: u64,
+    output_frames: u64,
+    unclamped: bool,
+    write: impl FnMut(&[f32], Option<&daw_engine::AudioGraph>) -> Result<(), String>,
+) -> Result<f32, String> {
+    stream_export_observed_with_mode(
+        compiled,
+        schedule,
+        start_frame,
+        output_frames,
+        unclamped,
+        false,
+        write,
+    )
+}
+
+/// Mastering verification variant that keeps non-finite graph samples intact
+/// until the MF02 validity scan sees them. It is never used for user exports.
+pub(super) fn stream_export_observed_raw(
+    compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    start_frame: u64,
+    output_frames: u64,
+    unclamped: bool,
+    write: impl FnMut(&[f32], Option<&daw_engine::AudioGraph>) -> Result<(), String>,
+) -> Result<f32, String> {
+    stream_export_observed_with_mode(
+        compiled,
+        schedule,
+        start_frame,
+        output_frames,
+        unclamped,
+        true,
+        write,
+    )
+}
+
+fn stream_export_observed_with_mode(
     mut compiled: PluginExportGraph,
     schedule: &ArrangementSchedule,
     start_frame: u64,
     output_frames: u64,
     unclamped: bool,
+    preserve_nonfinite: bool,
     mut write: impl FnMut(&[f32], Option<&daw_engine::AudioGraph>) -> Result<(), String>,
 ) -> Result<f32, String> {
     let Some(skip_frames) = start_frame.checked_add(compiled.latency_frames) else {
@@ -332,18 +373,33 @@ pub(super) fn stream_export_observed(
     }];
     if compiled.graph.has_live_latency() {
         let mut peak = 0.0_f32;
-        let render = daw_engine::offline::render_offline_aligned_observed(
-            compiled.graph,
-            start_frame..start_frame + output_frames,
-            &metronome_off,
-            !unclamped,
-            |samples, graph| {
-                peak = samples
-                    .iter()
-                    .fold(peak, |current, sample| current.max(sample.abs()));
-                write(samples, graph)
-            },
-        );
+        let render = if preserve_nonfinite {
+            daw_engine::offline::render_offline_aligned_observed_raw(
+                compiled.graph,
+                start_frame..start_frame + output_frames,
+                &metronome_off,
+                !unclamped,
+                |samples, graph| {
+                    peak = samples
+                        .iter()
+                        .fold(peak, |current, sample| current.max(sample.abs()));
+                    write(samples, graph)
+                },
+            )
+        } else {
+            daw_engine::offline::render_offline_aligned_observed(
+                compiled.graph,
+                start_frame..start_frame + output_frames,
+                &metronome_off,
+                !unclamped,
+                |samples, graph| {
+                    peak = samples
+                        .iter()
+                        .fold(peak, |current, sample| current.max(sample.abs()));
+                    write(samples, graph)
+                },
+            )
+        };
         let workers = finish_offline_plugins(compiled.runtimes);
         render.map_err(|error| error.to_string())?;
         workers?;
@@ -366,13 +422,23 @@ pub(super) fn stream_export_observed(
         }
         write(samples, Some(graph))
     };
-    let render = daw_engine::offline::render_offline_observed(
-        compiled.graph,
-        render_frames,
-        &metronome_off,
-        !unclamped,
-        consume,
-    );
+    let render = if preserve_nonfinite {
+        daw_engine::offline::render_offline_observed_raw(
+            compiled.graph,
+            render_frames,
+            &metronome_off,
+            !unclamped,
+            consume,
+        )
+    } else {
+        daw_engine::offline::render_offline_observed(
+            compiled.graph,
+            render_frames,
+            &metronome_off,
+            !unclamped,
+            consume,
+        )
+    };
     let workers = finish_offline_plugins(compiled.runtimes);
     render.map_err(|error| error.to_string())?;
     workers?;

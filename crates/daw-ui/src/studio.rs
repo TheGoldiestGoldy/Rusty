@@ -602,6 +602,8 @@ use studio_mastering::*;
 #[path = "studio_mastering_assist.rs"]
 mod studio_mastering_assist;
 use studio_mastering_assist::*;
+#[path = "studio_mastering_scan.rs"]
+mod studio_mastering_scan;
 #[path = "studio_mix_bindings.rs"]
 mod studio_mix_bindings;
 
