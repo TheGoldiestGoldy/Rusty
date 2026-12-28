@@ -20,7 +20,7 @@ pub struct AlignedTap {
 
 impl AlignedTap {
     pub fn new(range: Range<u64>) -> Option<Self> {
-        (range.start < range.end).then(|| Self {
+        (range.start < range.end).then_some(Self {
             next: range.start,
             lost: 0,
             spoiled: false,
