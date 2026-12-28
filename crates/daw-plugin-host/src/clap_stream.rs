@@ -1074,8 +1074,10 @@ impl MainJobs for ClapJobs {
     }
 
     fn save_state(&mut self, plugin: &mut PluginInstance<RustyHost>) -> Result<Vec<u8>, String> {
-        let ext = self.state_ext.ok_or("CLAP plugin has no state extension")?;
         let mut state = Vec::new();
+        let Some(ext) = self.state_ext else {
+            return Ok(state); // Nothing to save, which is not a failure.
+        };
         ext.save(plugin.plugin_shared_handle().as_raw(), &mut state)?;
         if state.len() > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
             return Err("CLAP state exceeds the native state limit".into());
@@ -1273,10 +1275,9 @@ fn audio_loop(
                     }
                     if let Some(state) = collected.state {
                         match state {
-                            Ok(state) => {
+                            Ok(part) => {
                                 status |= STATE_SAVED;
-                                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
-                                reply.extend_from_slice(&state);
+                                reply.extend_from_slice(&part);
                             }
                             Err(_) => status |= STATE_FAILED,
                         }
@@ -1533,12 +1534,9 @@ fn audio_loop(
                 output
                     .write_all(&[marker])
                     .map_err(|e| format!("Write live CLAP state marker: {e}"))?;
-                if let Ok(state) = state {
+                if let Ok(part) = state {
                     output
-                        .write_all(&(state.len() as u32).to_le_bytes())
-                        .map_err(|e| format!("Write live CLAP state length: {e}"))?;
-                    output
-                        .write_all(&state)
+                        .write_all(&part)
                         .map_err(|e| format!("Write live CLAP state: {e}"))?;
                 }
             }
@@ -1778,10 +1776,9 @@ fn audio_loop(
             append_param_list(list, infos, &mut reply)?;
         }
         match collected.state {
-            Some(Ok(state)) => {
+            Some(Ok(part)) => {
                 status |= STATE_SAVED;
-                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
-                reply.extend_from_slice(&state);
+                reply.extend_from_slice(&part);
             }
             Some(Err(_)) => status |= STATE_FAILED,
             None => {}

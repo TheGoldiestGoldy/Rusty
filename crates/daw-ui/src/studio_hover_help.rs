@@ -537,7 +537,10 @@ impl Studio {
         let rested = now - self.hover_help.changed_at;
         let after_rest = || {
             if rested < HOVER_HELP_TOOLTIP_DELAY && !layers.is_empty() {
-                ctx.request_repaint_after_secs((HOVER_HELP_TOOLTIP_DELAY - rested) as f32);
+                repaint::after(
+                    ctx,
+                    Duration::from_secs_f64(HOVER_HELP_TOOLTIP_DELAY - rested),
+                );
             }
             rested >= HOVER_HELP_TOOLTIP_DELAY
         };

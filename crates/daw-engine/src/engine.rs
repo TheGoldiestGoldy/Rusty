@@ -3493,6 +3493,9 @@ impl RenderEngine {
             }
         }
         chunks.into_remainder().fill(0.0);
+        if let Some(pool) = &self.pool {
+            pool.rest();
+        }
         self.publish_settled_live_input();
         let correlation = if corr_l2 > 0.0 && corr_r2 > 0.0 {
             let value = (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32;

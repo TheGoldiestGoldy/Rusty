@@ -624,7 +624,7 @@ impl Studio {
                 Err("measurement ended unexpectedly".into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::poll(ctx, Duration::from_millis(50));
                 return;
             }
         };
@@ -802,7 +802,7 @@ impl Studio {
             }
         } else if let Err(error) = selected {
             ui.label(error);
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ui.ctx(), Duration::from_millis(100));
         }
     }
 }

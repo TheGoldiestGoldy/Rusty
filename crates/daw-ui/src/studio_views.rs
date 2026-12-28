@@ -556,7 +556,7 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
         || studio.show_devices
         || studio.piano_tool_dialog.is_some()
         || studio.templates.dialog_open()
-        || studio.new_project_prompt.is_some()
+        || studio.asks_about_unsaved_work()
         || studio.recovery.sessions_open()
         || studio.recovery.recover_list().is_some()
         || studio.missing_media.is_open()
@@ -1009,12 +1009,12 @@ impl Studio {
                     // Right side: output meter, scope, then the hover readout,
                     // which takes whatever width is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dt = ui.input(|i| i.stable_dt);
+                        let dt = repaint::frame_time(ui.ctx());
                         let (peak_left, peak_right) = self.update_master_meters(dt);
                         // Motion rule FX-09: no repaints while stopped and silent.
                         let live = self.playing || !self.meters.master_idle();
                         if live {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                            repaint::motion(ui.ctx());
                         }
                         self.top_bar_meter_rect = Rect::NOTHING;
                         if ui.available_width() < metrics.meter {
@@ -1276,9 +1276,10 @@ impl Studio {
                 }
             } else {
                 ctx.data_mut(|data| data.insert_temp(wheel_id, pending));
-                ctx.request_repaint_after(Duration::from_secs_f64(
-                    (pending.deadline - now).max(0.016),
-                ));
+                repaint::after(
+                    ctx,
+                    Duration::from_secs_f64((pending.deadline - now).max(0.016)),
+                );
             }
         }
         if action == Some("delete_selection") {

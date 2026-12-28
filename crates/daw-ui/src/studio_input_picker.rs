@@ -554,7 +554,7 @@ pub(super) fn input_dropdown(
                 match devices {
                     None => {
                         ui.weak("looking for inputs…");
-                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                        repaint::poll(ui.ctx(), Duration::from_millis(100));
                     }
                     Some(Err(error)) => {
                         ui.colored_label(RECORDING_RED, format!("inputs unavailable: {error}"));
@@ -902,7 +902,7 @@ impl Studio {
                 })
                 .unwrap_or_default()
         } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ctx, Duration::from_millis(100));
             Default::default()
         };
         let session_only = entries.iter().any(|(_, choice)|

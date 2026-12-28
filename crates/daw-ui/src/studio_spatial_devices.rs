@@ -462,18 +462,22 @@ pub(super) fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
 pub(super) struct VisibleAnalysis {
     pub(super) reader: AnalysisReader,
     last_drawn: f64,
+    last_pass: u64,
 }
 
 impl VisibleAnalysis {
     pub(super) fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
-        self.last_drawn = ui.input(|input| input.time);
         self.reader.set_active(active);
-        if active {
-            ui.ctx().request_repaint_after(Duration::from_millis(32));
-            Some(&mut self.reader)
-        } else {
-            None
+        if !active {
+            self.last_drawn = f64::NEG_INFINITY;
+            return None;
         }
+        self.last_drawn = ui.input(|input| input.time);
+        self.last_pass = ui.ctx().cumulative_pass_nr();
+        // The analyser must consume its ring even when the playhead runs
+        // at 10 Hz. At 96 kHz that delay can already overwrite held peaks.
+        repaint::after(ui.ctx(), repaint::MOTION);
+        Some(&mut self.reader)
     }
 }
 
@@ -504,16 +508,20 @@ impl SpatialUi {
     }
 
     fn expire_hidden(&mut self, ctx: &egui::Context) {
-        let since_last_draw = ctx.input(|input| input.time);
+        let now = ctx.input(|input| input.time);
+        let pass = ctx.cumulative_pass_nr();
         for (_, entry) in self.readers.values_mut().flatten() {
-            let remaining = 0.10 - (since_last_draw - entry.last_drawn);
-            if remaining <= 0.0 {
+            if !entry.last_drawn.is_finite() {
+                continue;
+            }
+            let remaining = 0.10 - (now - entry.last_drawn);
+            if pass > entry.last_pass + 1 && remaining <= 0.0 {
                 entry.reader.set_active(false);
                 entry.last_drawn = f64::NEG_INFINITY;
             } else {
-                // A just-hidden card gets one final poll even when the rest
-                // of the UI becomes idle immediately after the view switch.
-                ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+                // Give a visible card this pass to redraw. Keep its expiry
+                // scheduled even if it is hidden and the rest of the UI rests.
+                repaint::after(ctx, Duration::from_secs_f64(remaining.max(0.0)));
             }
         }
     }
@@ -533,6 +541,7 @@ impl SpatialUi {
                 VisibleAnalysis {
                     reader,
                     last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
                 },
             ));
         }
@@ -654,7 +663,7 @@ impl Studio {
                 Err("impulse response reader stopped".into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(32));
+                repaint::poll(ctx, Duration::from_millis(32));
                 return;
             }
         };
@@ -698,6 +707,151 @@ pub(super) fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
 #[cfg(test)]
 mod spatial_device_tests {
     use super::*;
+
+    #[test]
+    fn hiding_the_spectrum_schedules_the_last_reader_poll() {
+        let (mut tap, reader) = daw_engine::analysis::analysis_tap(48_000);
+        let mut spatial = SpatialUi::default();
+        spatial.readers.insert(
+            1,
+            vec![(
+                1,
+                VisibleAnalysis {
+                    reader,
+                    last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
+                },
+            )],
+        );
+        let ctx = eg_test_context();
+        let mut frame = |time, shown| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                spatial.expire_hidden(ctx);
+                if shown {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        spatial.readers.get_mut(&1).unwrap()[0].1.show(ui, true);
+                    });
+                }
+            })
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        for time in [0.0, 0.02, 0.04, 0.06] {
+            frame(time, true);
+        }
+        let hidden_at = 0.08;
+        let due = frame(hidden_at, false);
+        assert!(due <= Duration::from_millis(100));
+        frame(hidden_at + due.as_secs_f64() + 0.001, false);
+        for _ in 0..daw_engine::analysis::N {
+            tap.capture(StereoFrame {
+                left: 1.0,
+                right: 1.0,
+            });
+        }
+        assert!(
+            spatial.readers.get_mut(&1).unwrap()[0]
+                .1
+                .reader
+                .spectrum(0.0, 0.0, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_visible_bypassed_analyzer_lets_the_window_settle() {
+        let (_, reader) = daw_engine::analysis::analysis_tap(48_000);
+        let mut spatial = SpatialUi::default();
+        spatial.readers.insert(
+            1,
+            vec![(
+                1,
+                VisibleAnalysis {
+                    reader,
+                    last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
+                },
+            )],
+        );
+        let ctx = eg_test_context();
+        let mut due = Duration::ZERO;
+        for time in [0.0, 0.02, 0.04, 0.06] {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            due = ctx
+                .run(input, |ctx| {
+                    spatial.expire_hidden(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        spatial.readers.get_mut(&1).unwrap()[0].1.show(ui, false);
+                    });
+                })
+                .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay;
+        }
+        assert_eq!(due, Duration::MAX);
+    }
+
+    #[test]
+    fn unfocused_spectrum_holds_a_peak_at_96_khz() {
+        let rate = 96_000;
+        let (mut tap, reader) = daw_engine::analysis::analysis_tap(rate);
+        let mut visible = VisibleAnalysis {
+            reader,
+            last_drawn: f64::NEG_INFINITY,
+            last_pass: 0,
+        };
+        let ctx = eg_test_context();
+        let mut time = 0.0;
+        let mut held = f32::NEG_INFINITY;
+        let mut draw = |time| {
+            let input = egui::RawInput {
+                focused: false,
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                repaint::begin_frame(ctx, true, true, false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let analysis = visible.show(ui, true).unwrap();
+                    if let Some((_, peaks)) = analysis.spectrum(0.0, 0.0, true) {
+                        held = peaks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    }
+                });
+            });
+            (
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                held,
+            )
+        };
+        for _ in 0..3 {
+            draw(time);
+            time += 0.01;
+        }
+        for index in 0..daw_engine::analysis::N {
+            let value = (std::f32::consts::TAU * 1000.0 * index as f32 / rate as f32).sin();
+            tap.capture(StereoFrame {
+                left: value,
+                right: value,
+            });
+        }
+        let (mut due, high) = draw(time);
+        assert!(high > -12.0, "test tone never reached the display: {high}");
+        for _ in 0..3 {
+            for _ in 0..(due.as_secs_f64() * f64::from(rate)).round() as usize {
+                tap.capture(StereoFrame::ZERO);
+            }
+            time += due.as_secs_f64();
+            let (next, peak) = draw(time);
+            assert_eq!(peak, high, "unfocused updates lost the held peak");
+            due = next;
+        }
+    }
 
     #[test]
     fn tuner_reads_armed_input_and_then_the_clip_lane() {

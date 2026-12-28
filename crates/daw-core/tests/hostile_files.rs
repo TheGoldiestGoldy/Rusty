@@ -149,6 +149,10 @@ fn projects_with_impossible_values_never_panic() {
         "project values",
         |rng| {
             let mut value = projects[rng.below(projects.len())].clone();
+            value["pending_plugin_values"] = serde_json::json!([{
+                "track": 1, "insert": 42, "bundle": "/x.clap", "class_id": "x",
+                "values": [[7, 0.9]]
+            }]);
             damage_json(&mut value, rng);
             serde_json::to_vec(&value).unwrap()
         },
@@ -321,6 +325,38 @@ fn damaged_saved_plugin_state_is_refused_or_bounded() {
 }
 
 #[test]
+fn a_state_just_over_the_limit_does_not_make_the_project_unreadable() {
+    use daw_core::plugin_state::{FORMAT_CLAP, MAX_PLUGIN_STATE_BYTES};
+
+    let mut project =
+        daw_core::Project::new("other work", daw_core::Tempo::from_bpm(120.0).unwrap());
+    project
+        .tracks
+        .push(daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi));
+    let bytes = project_to_json(&project, false).unwrap();
+    let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+    document["tracks"][0]["live_inserts"] = serde_json::json!([{
+        "uid": 2,
+        "bundle": "fixture.clap",
+        "class_id": "id",
+        "state": {
+            "format": FORMAT_CLAP,
+            "data_hex": "00".repeat(MAX_PLUGIN_STATE_BYTES + 1)
+        }
+    }]);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap().project;
+    assert_eq!(loaded.tracks[0].name, "keys");
+    let insert = &loaded.tracks[0].live_inserts[0];
+    assert!(
+        insert
+            .state
+            .as_ref()
+            .is_none_or(|blob| blob.decode(FORMAT_CLAP).is_err())
+    );
+}
+
+#[test]
 fn tines_out_of_range_saved_controls_do_not_change_parameter_metadata() {
     let mut project = daw_core::Project::new("tines", daw_core::Tempo::from_bpm(120.0).unwrap());
     let mut track = daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi);
@@ -338,4 +374,31 @@ fn tines_out_of_range_saved_controls_do_not_change_parameter_metadata() {
         assert!((0.0..=1.0).contains(&info.default));
     }
     assert!(daw_core::params::instrument_param_info(instrument, 16).is_none());
+}
+
+#[test]
+fn ladder_truncated_and_oversized_vectors_have_only_46_usable_controls() {
+    use daw_core::{BuiltinInstrument, LDR3_BANK, Project, Tempo, Track, TrackKind};
+    let mut project = Project::new("ladder", Tempo::default());
+    let mut track = Track::new(1, "instrument", TrackKind::Midi);
+    track.instrument = Some(BuiltinInstrument::native(
+        LDR3_BANK,
+        "walnut bass",
+        vec![0.4; 46],
+    ));
+    project.tracks.push(track);
+    let mut json: Value =
+        serde_json::from_slice(&project_to_json(&project, false).unwrap()).unwrap();
+    for count in [0, 1, 24, 46, 512] {
+        json["tracks"][0]["instrument"]["native_params"] = serde_json::json!(vec![44.; count]);
+        let loaded = load_project_bytes(&serde_json::to_vec(&json).unwrap())
+            .unwrap()
+            .project;
+        let instrument = loaded.tracks[0].instrument.as_ref().unwrap();
+        for index in 0..46 {
+            let value = daw_core::params::instrument_param_value(instrument, index).unwrap();
+            assert!((0.0..=1.0).contains(&value));
+        }
+        assert!(daw_core::params::instrument_param_value(instrument, 46).is_none());
+    }
 }

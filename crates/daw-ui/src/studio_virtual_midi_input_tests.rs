@@ -445,3 +445,39 @@ fn virtual_clock_messages_are_ignored_without_sync_and_follow_with_sync() {
         MidiPortSetting::default()
     );
 }
+
+#[test]
+fn a_key_press_wakes_a_window_that_looks_only_once_a_second() {
+    let client = format!("UX18 test {} wake", std::process::id());
+    let Some(mut controller) = VirtualController::new(&client) else {
+        return;
+    };
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.playing = true; // keep this input test away from audio devices
+    studio.midi_ports.insert(
+        controller.stable(),
+        MidiPortSetting {
+            track: true,
+            ..Default::default()
+        },
+    );
+    let ctx = egui::Context::default();
+    let (asked, wakes) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        let _ = asked.send(info.delay);
+    });
+    let mut due = Duration::ZERO;
+    for _ in 0..5 {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            studio.poll_midi_events();
+            studio.schedule_midi_polls(ctx);
+        });
+        due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert_eq!(studio.midi_connections.len(), 1);
+    assert_eq!(due, Duration::from_secs(1));
+    while wakes.try_recv().is_ok() {}
+    assert!(controller.send(&[0x90, 60, 100]));
+    let wait = Duration::from_secs(20);
+    assert_eq!(wakes.recv_timeout(wait), Ok(Duration::ZERO));
+}

@@ -1004,7 +1004,7 @@ mod modulation_face {
             idle_phase,
         );
         if idle_active {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            repaint::idle(ui.ctx(), Duration::from_millis(33));
         }
         ui.data_mut(|data| data.insert_temp(state_id, state));
         changed

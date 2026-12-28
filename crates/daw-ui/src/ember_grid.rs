@@ -2084,8 +2084,7 @@ pub(super) fn eg_empty_state(
             );
             ui.painter()
                 .circle_filled(mote, 1.0, EG_ASH.gamma_multiply(1.0 - phase * 0.6));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
+            repaint::idle(ui.ctx(), std::time::Duration::from_millis(33));
         }
         ui.vertical(|ui| {
             ui.add_space(1.0);

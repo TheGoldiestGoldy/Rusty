@@ -275,7 +275,7 @@ fn worker_handshake_rejects_legacy_and_mismatched_versions_before_writing() {
     worker.write_all(&wrong[..8]).unwrap();
     let error = read_live_worker_ready(&mut parent, timeout).unwrap_err();
     assert!(error.contains("version 3"), "{error}");
-    assert!(error.contains("required version 5"), "{error}");
+    assert!(error.contains("required version 6"), "{error}");
     worker.set_nonblocking(true).unwrap();
     assert!(
         matches!(std::io::Read::read(&mut worker, &mut probe), Err(ref e)

@@ -509,9 +509,10 @@ fn draw_row_lane(
                             track: id,
                             position: pos,
                         });
-                        ui.ctx().request_repaint_after(Duration::from_secs_f64(
-                            MIDI_LANE_DOUBLE_CLICK_DELAY,
-                        ));
+                        repaint::after(
+                            ui.ctx(),
+                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
+                        );
                     } else {
                         actions.seek_to = Some(frame);
                     }

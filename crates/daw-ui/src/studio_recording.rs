@@ -4242,7 +4242,7 @@ impl Studio {
             self.retire_failed_input_monitors();
             self.input_probes.clear();
             if !self.wanted_input_tracks().is_empty() {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::motion(ctx);
             }
             return;
         }
@@ -4276,7 +4276,7 @@ impl Studio {
             self.refresh_monitor_input_graph();
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(50));
+        repaint::motion(ctx);
         self.note_auto_inputs();
         for track_id in wanted {
             // The recorder owns the single shared stream for every active lane.
