@@ -455,6 +455,25 @@ fn a_length_the_file_cannot_back_is_refused_cheaply() {
     bytes.splice(data..data, packets);
     lies.push(("packets.caf", bytes));
 
+    // A CAF with one packet of MP3, which the table says is 2^40 bytes long.
+    let mut packet = b"caff\0\x01\0\0desc".to_vec();
+    packet.extend_from_slice(&32_u64.to_be_bytes());
+    packet.extend_from_slice(&48_000_f64.to_be_bytes());
+    packet.extend_from_slice(b".mp3");
+    // No flags, packets of any size with 1,152 frames, mono, compressed.
+    for field in [0_u32, 0, 1_152, 1, 0] {
+        packet.extend_from_slice(&field.to_be_bytes());
+    }
+    packet.extend_from_slice(b"pakt");
+    for field in [30_u64, 1, 1_152, 0] {
+        packet.extend_from_slice(&field.to_be_bytes());
+    }
+    packet.extend_from_slice(&[0xA0, 0x80, 0x80, 0x80, 0x80, 0]);
+    packet.extend_from_slice(b"data");
+    packet.extend_from_slice(&68_u64.to_be_bytes());
+    packet.extend_from_slice(&[0; 68]);
+    lies.push(("packet.caf", packet));
+
     // A text in a WAV. The chunks around it claim to be a little longer, or
     // Symphonia would refuse it for that.
     let mut wav = b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \x10\0\0\0".to_vec();
