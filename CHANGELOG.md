@@ -4,6 +4,10 @@
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
 
+## 28 December 2026 · Crossfade edits while playing
+
+- Changing a crossfade while the song plays is now heard: a new curve at once, a new length when you let go of the handle. Before, the old crossfade could keep playing until you changed that track in another way.
+
 ## 27 December 2026 · Every plug-in in a VST3 file
 
 - A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
