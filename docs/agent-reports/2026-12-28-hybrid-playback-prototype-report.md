@@ -39,7 +39,7 @@ No interface change, so no screenshots.
 
 **Conditions.** i7-10700F (8 cores, 16 threads), Linux 7.4.0-3-cachyos, `powersave` governor, a desktop in normal use. 48 kHz, 128 frames (2.67 ms) and two helper threads unless stated. The benchmark calls the engine on a timer, so a late callback is a missed deadline, not a dropout that anybody heard.
 
-**Figures.** Medians of three runs of 4 to 6 seconds, with the modes taking turns. Such a run has 1,500 to 2,250 callbacks, so p99.9 is only its second or third worst one. Percentages are shares of the time one callback may take; for processor use, shares of one core. A run during which another program compiled was repeated (three times).
+**Figures.** Medians of three runs of 4 to 6 seconds, with the modes taking turns. At 128 frames such a run has 1,500 to 2,250 callbacks, so p99.9 is only its second or third worst one. Percentages are shares of the time one callback may take; for processor use, shares of one core. A run during which another program compiled was repeated (three times).
 
 ### 48 tracks, steady playback, computer otherwise quiet
 
@@ -107,8 +107,9 @@ Late callbacks of 1,875, median and range of three runs:
 | 22 seeks | Heavy | 99 to 132 of 2,250 | 2 to 108 → 1 to 4 |
 | 22 seeks, 32 busy threads | Pitched | 10 to 44 of 2,250 | 0 → 0 |
 | 12 wraps of a half-second loop | Pitched | 28 to 38, 2 to 3 per wrap | 0 → 0 |
+| 12 wraps of a half-second loop | Heavy | 84 to 102, 7 to 9 per wrap | 22 to 174 → 2 |
 
-**Jumping costs extra processor time**, because the helpers have read pages for places that playback then leaves. The 22 seeks added 1.8 points of a core in the pitched song and 13.5 in the heavy one. The half-second loop added 1.1 points, a two-second loop 0.4.
+**Jumping costs extra processor time**, because the helpers have read pages for places that playback then leaves. The 22 seeks added 1.8 points of a core in the pitched song and 13.5 in the heavy one. The half-second loop added 1.1 and 10.1 points, a two-second loop 0.4 in the pitched song.
 
 ### Through the app's driver, on a private PulseAudio server
 
@@ -137,7 +138,7 @@ The plan asks for 5-minute runs on hardware. These are runs of seconds without h
 | --- | --- |
 | 48 tracks without real-time priority: p99 at least 20% below single thread | **Partly.** Layered −51%, pitched −55%, heavy −97%. Plain and insert songs gain nothing |
 | Real parallel work on different cores | Met: 106% of one core while on time |
-| p99.9 at most 80% of a period, no overrun | Met in steady playback on the quiet computer: at most 27% in any run, no overrun. **Not met** in the heavy song when seeking (81 to 100%, 1 to 3 overruns), nor on the busy computer with an ordinary callback |
+| p99.9 at most 80% of a period, no overrun | Met in steady playback on the quiet computer: at most 27% in any run, no overrun. **Not met** in the heavy song when seeking or looping (81 to 100%, 1 to 3 overruns), nor on the busy computer with an ordinary callback. With a real-time callback there, one of three heavy runs reached 85%, without an overrun |
 | All helpers stalled: same samples, no waiting | Met |
 | No added latency | Live input arrives on the same frame, bit for bit. No loopback measurement |
 | Processor use at most 1 point more, or 10% for heavy songs | Met in steady playback: median differences of 0.2 to 0.9 points, and of −0.1 and 1.4 points for the heavy song. **Not met** with frequent seeks or a half-second loop |
@@ -156,7 +157,7 @@ Code commit `9115bb1a10fd421d6722c3be95deb5382684c77c`. Tests ran with a private
 | Engine suite, experiment off | `cargo test -p daw-engine --features test-gates` | 1,022 passed, 0 failed, 21 ignored |
 | Engine suite, experiment on, real-time priority forbidden | The same with `RUSTY_EXPERIMENT_HYBRID=2` under `prlimit --rtprio=0:0` | 1,022 passed, 0 failed, 21 ignored |
 | Callback allocations in release | `cargo test -p daw-engine --release --test rt_no_alloc`, both ways | 100 passed, 1 ignored, each |
-| Same sound | Every paced run hashes its output: 282 runs of 18 workloads, all modes, with and without load | One output per workload |
+| Same sound | Every paced run hashes its output: 288 runs of 19 workloads, all modes, with and without load | One output per workload |
 | Tests can fail | 13 planted bugs, one at a time: stale page, lost clip position (two places), blocking lock, missing hand-over (three places), seek not passed on, dead pages kept, stretched clip dropped, real-time helpers, always on, position overflow | All 13 caught |
 | Clippy, format, layout, licences | The commands in `AGENTS.md`; Clippy for `daw-engine` | Passed |
 | Independent review of the code | Read-only, exact commits | Changes required on `fb3ade98`; approved on `9115bb1a` |
@@ -164,7 +165,7 @@ Code commit `9115bb1a10fd421d6722c3be95deb5382684c77c`. Tests ran with a private
 
 The tests cover ready, late and missing pages, a helper that stopped or crashed while holding a page, automation, seeks, loops with a seam, stop and restart, live edits, replaced graphs, live input, tracks with an insert or a Session lane, and callbacks of 1 to 2,048 frames.
 
-Benchmarks: `RUSTY_BENCH_MODE=ahead RUSTY_BENCH_SCENE=pitched RUSTY_BENCH_TRACKS=48 RUSTY_BENCH_REALTIME=1 cargo test --release -p daw-engine --lib -- --ignored --nocapture --exact graph::hybrid::tests::bench::paced`. `Setup` in `bench.rs` lists the settings. The 310 raw results are on the owner's computer in `Rustie-launch-plan/reference/2026-12-28-hybrid-playback-bench.jsonl` (SHA-256 `6356aad9e50fccb1…`).
+Benchmarks: `RUSTY_BENCH_MODE=ahead RUSTY_BENCH_SCENE=pitched RUSTY_BENCH_TRACKS=48 RUSTY_BENCH_REALTIME=1 cargo test --release -p daw-engine --lib -- --ignored --nocapture --exact graph::hybrid::tests::bench::paced`. `Setup` in `bench.rs` lists the settings. The 316 raw results are on the owner's computer in `Rustie-launch-plan/reference/2026-12-28-hybrid-playback-bench.jsonl` (SHA-256 `dc7c085d3d136c17…`).
 
 **Hardware and people**
 
