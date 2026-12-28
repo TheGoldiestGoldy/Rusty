@@ -2,11 +2,12 @@
 //! State-preserving live swaps (marathon 05, part B): a structural edit on
 //! one track keeps every other node's voices, tails and cursors.
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use daw_core::CrossfadeCurve;
 use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_engine::{
-    ArrangementSchedule, ArrangementSequencer, AudioGraph, EngineCommand, GraphBuilder, NodeSpec,
-    SamplerInstrument, SamplerParams, SamplerShared, Source, StereoFrame, create_engine,
-    effects::EffectRack, engine::LIVE_SWAP_FADE_FRAMES,
+    ArrangementSchedule, ArrangementSequencer, AudioGraph, ClipPlayback, EngineCommand,
+    GraphBuilder, LaneClip, NodeSpec, SamplerInstrument, SamplerParams, SamplerShared, Source,
+    StereoFrame, create_engine, effects::EffectRack, engine::LIVE_SWAP_FADE_FRAMES,
 };
 use std::sync::Arc;
 
@@ -235,6 +236,69 @@ fn removing_a_track_fades_only_that_track() {
     }
     let b_left = (edited[fade_end - 1] - a_only[fade_end - 1]).abs();
     assert!(b_left < 0.02, "B faded out ({b_left})");
+}
+
+/// Two clips of one recording on a track, the second at half volume. They
+/// overlap from frame 12,800 to 25,600, and the second fades in over the last
+/// `frames` of that. Every graph shares the recording, as in the app.
+fn overlapping_clips(
+    recording: &Arc<[StereoFrame]>,
+    (frames, curve): (u64, CrossfadeCurve),
+) -> AudioGraph {
+    let clip = |start_frame, crossfade_frames, gain| LaneClip {
+        frames: Arc::clone(recording),
+        start_frame,
+        end_frame: start_frame + 25_600,
+        source_offset_frames: 0,
+        gain,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames,
+        crossfade_curve: curve,
+        play: ClipPlayback::NORMAL,
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            A,
+            Source::clip_lane(vec![clip(0, 0, 1.0), clip(12_800, frames, 0.5)]),
+        ))
+        .route(A, MASTER, 1.0);
+    builder.add_node(NodeSpec::master(MASTER));
+    builder.build().unwrap()
+}
+
+#[test]
+fn a_crossfade_edit_during_playback_is_heard() {
+    use CrossfadeCurve::{EqualPower, Linear};
+    const WHOLE: u64 = u64::MAX;
+    let steady = StereoFrame {
+        left: 0.25,
+        right: 0.25,
+    };
+    let recording: Arc<[StereoFrame]> = vec![steady; 25_600].into();
+    let song = |crossfade| overlapping_clips(&recording, crossfade);
+    for (before, after) in [
+        ((WHOLE, EqualPower), (WHOLE, Linear)),
+        ((WHOLE, Linear), (4_000, Linear)),
+        ((4_000, EqualPower), (0, EqualPower)),
+        ((0, EqualPower), (WHOLE, EqualPower)),
+    ] {
+        let expected = render(song(after), None, 200);
+        let unedited = render(song(before), None, 200);
+        // The edit lands in the middle of the overlap.
+        let edited = render(song(before), Some((150, song(after))), 200);
+        let heard = 150 * BLOCK + LIVE_SWAP_FADE_FRAMES as usize;
+        assert!(
+            max_diff(&unedited[heard..], &expected[heard..]) > 0.01,
+            "{before:?} and {after:?} sound alike, so this proves nothing"
+        );
+        assert_eq!(
+            max_diff(&edited[heard..], &expected[heard..]),
+            0.0,
+            "{before:?} is still heard after an edit to {after:?}"
+        );
+    }
 }
 
 #[test]

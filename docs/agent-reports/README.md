@@ -2,6 +2,7 @@
 
 Each report applies to its own source snapshot. Local QA artifacts are described but not distributed. See [current status](../PROJECT_STATUS.md), [verification](../VERIFICATION.md) and [screenshots](../SCREENSHOTS.md).
 
+- [2026-12-28-crossfade-live-edit-report](2026-12-28-crossfade-live-edit-report.md)
 - [2026-12-28-ladder-quiet-tails-report](2026-12-28-ladder-quiet-tails-report.md)
 - [2026-12-27-ldr-3-sandbox-report](2026-12-27-ldr-3-sandbox-report.md)
 - [2026-12-27-june-6-report](2026-12-27-june-6-report.md)

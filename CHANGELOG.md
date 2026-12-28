@@ -9,6 +9,10 @@
 - Render clips, instruments and native effects in batches, preserving the exact sample positions of notes, launches and automation. Idle samplers and provably silent routes stop doing unnecessary work while audible tails and delay compensation continue.
 - Native graph edits crossfade in batches without stopping playback. Master meters keep reading the same wet and dry signals.
 
+## 28 December 2026 · Crossfade edits while playing
+
+- Changing a crossfade while the song plays is now heard: a new curve at once, a new length when you let go of the handle. Before, the old crossfade could keep playing until you changed that track in another way.
+
 ## 27 December 2026 · Every plug-in in a VST3 file
 
 - A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
