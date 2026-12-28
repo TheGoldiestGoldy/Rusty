@@ -50,4 +50,4 @@ None for this change.
 
 ## 7. Next-agent handoff
 
-A new script that builds into a shared folder needs the same step. Copy the `find … -exec touch` line from an installer and add the script to `scripts/tests/test_installers.py`.
+A new script that builds into a shared folder needs the same two steps in this order: take a lock, then renew the file times. Copy both from `scripts/install-rusty-local.sh` and add the script to `scripts/tests/test_installers.py`.

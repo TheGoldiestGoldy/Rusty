@@ -24,15 +24,15 @@ class OwnCodeTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root, self.home, tools = (Path(folder.name, name) for name in ("checkout", "home", "tools"))
-        sources = [self.root / "crates/daw-engine/src/lib.rs", self.root / "third_party/cpal/src/host/alsa/mod.rs"]
-        for place in (self.home, tools, self.root / "scripts", *(source.parent for source in sources)):
+        self.sources = [self.root / "crates/daw-engine/src/lib.rs", self.root / "third_party/cpal/src/host/alsa/mod.rs"]
+        for place in (self.home, tools, self.root / "scripts", *(source.parent for source in self.sources)):
             place.mkdir(parents=True)
         for script in INSTALLERS:
             shutil.copy(SCRIPTS / script, self.root / "scripts")
         Path(self.root, "scripts/generate-third-party-notices.py").write_text("")
-        for source in sources:
+        for source in self.sources:
             source.write_text("")
-            os.utime(source, (1_000_000_000, 1_000_000_000))
+        self.make_the_sources_old()
         last_build = Path(folder.name, "last-build")
         last_build.write_text("")
         os.utime(last_build, (time.time() - 60, time.time() - 60))
@@ -43,6 +43,10 @@ class OwnCodeTests(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": f"{tools}:{os.environ['PATH']}"}
         for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "test"]):
             self.git(*arguments)
+
+    def make_the_sources_old(self):
+        for source in self.sources:
+            os.utime(source, (1_000_000_000, 1_000_000_000))
 
     def git(self, *arguments):
         command = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *arguments]
@@ -65,9 +69,11 @@ class OwnCodeTests(unittest.TestCase):
         self.installs_its_own_code("install-rusty-factory-preview.sh")
 
     def test_only_one_installer_builds_at_a_time(self):
-        # Files that get their new time during another build look old after it.
+        # Files that get their new time during another build look old after it,
+        # so the wait comes first.
         for script, prefix in INSTALLERS.items():
             with self.subTest(script):
+                self.make_the_sources_old()
                 versions = self.home / ".local/opt" / prefix / "versions"
                 versions.mkdir(parents=True)
                 other = os.open(versions, os.O_RDONLY)
@@ -76,6 +82,7 @@ class OwnCodeTests(unittest.TestCase):
                     installer = self.install(script)
                     with self.assertRaises(subprocess.TimeoutExpired, msg="it must wait for the other one"):
                         installer.communicate(timeout=1)
+                    self.assertEqual({source.stat().st_mtime for source in self.sources}, {1_000_000_000})
                 finally:
                     os.close(other)
                 printed, _ = installer.communicate(timeout=60)
