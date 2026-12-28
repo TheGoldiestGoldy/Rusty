@@ -39,21 +39,18 @@ pub(crate) use client::share_static;
 pub use client::{EngineProcess, Failure, Stream, engine, prepare, publish, unavailable};
 pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope};
 
-/// Say that the audio callback never touches `data`, although something it does
-/// touch points there. Such data may stay in the app's own memory.
-pub(crate) fn app_only<T: ?Sized>(_data: &T) {
-    #[cfg(feature = "test-gates")]
-    audit::app_only(
-        (&raw const *_data).cast::<()>() as usize,
-        size_of_val(_data),
-    );
+/// In tests, check that the engine process could do what `play` does, by trying
+/// it in a copy of the program. `own` are addresses of things that belong to
+/// the test. See [`audit`].
+#[cfg(feature = "test-gates")]
+pub fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) {
+    audit::rehearse(what, own, play);
 }
 
-/// In tests, check that the engine process could read all of `_data`, which
-/// goes to or comes from an audio callback.
-pub fn audit<T>(_what: &str, _data: &T) {
-    #[cfg(feature = "test-gates")]
-    audit::check(_what, &raw const *_data as usize, size_of::<T>());
+/// Whether [`rehearse`] does anything.
+#[cfg(feature = "test-gates")]
+pub(crate) fn rehearsing() -> bool {
+    audit::on()
 }
 
 /// In tests, check that the engine process cannot reach any of `data`.

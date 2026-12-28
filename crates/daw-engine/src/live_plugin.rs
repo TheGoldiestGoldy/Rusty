@@ -2069,14 +2069,6 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         worker_id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         editor_failure: Arc::new(AtomicU32::new(0)),
     };
-    // Behind locks that only the bridge and the interface take.
-    crate::process::app_only(&*control.touched_notice);
-    crate::process::app_only(&*control.state_slot);
-    crate::process::app_only(&*control.params);
-    crate::process::app_only(&*control.manual_params);
-    crate::process::app_only(&*control.param_sender);
-    crate::process::app_only(&*control.unsent_params);
-    crate::process::app_only(&*control.editor_command);
     let rt = LivePluginEffect {
         to_worker: input_tx,
         from_worker: output_rx,

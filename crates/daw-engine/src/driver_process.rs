@@ -106,7 +106,6 @@ pub(super) fn open(
     })
     .map_err(internal)?;
     let lent = process::shared(|| Box::new(Lent { engine, startup }));
-    process::audit("an output stream", &lent);
     // SAFETY: `into_raw` never returns null. From here the engine process owns
     // it, until `ProcessOutput` or a refusal takes it back.
     let lent = unsafe { NonNull::new_unchecked(Box::into_raw(lent)) };

@@ -147,7 +147,6 @@ pub(super) fn open(
         });
         (lent, start)
     });
-    process::audit("a recording input", &lent);
     let order = serde_json::to_vec(&Order {
         device: device.to_string(),
         rate,

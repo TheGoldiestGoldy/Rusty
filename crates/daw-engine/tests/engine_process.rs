@@ -65,10 +65,20 @@ const TESTS: &[(&str, fn())] = &[
         "new_audio_costs_the_callback_no_page_faults",
         maps_pages_first,
     ),
+    (
+        "a_rehearsal_finds_what_the_engine_process_cannot_use",
+        rehearsals_find_mistakes,
+    ),
 ];
 
 /// Run by other tests in a copy of the program.
-const HELPERS: &[(&str, fn())] = &[("hold_an_engine", hold_an_engine)];
+const HELPERS: &[(&str, fn())] = &[
+    ("hold_an_engine", hold_an_engine),
+    ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
+    ("rehearse_private_audio", || rehearse_reading(audio())),
+    ("rehearse_a_private_meter", rehearse_a_private_meter),
+    ("rehearse_a_late_static", rehearse_a_late_static),
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -132,6 +142,59 @@ fn main() -> ExitCode {
         TESTS.len() - chosen.len(),
     );
     ExitCode::from(u8::from(!failed.is_empty()) * 101)
+}
+
+/// `RUSTY_SHARED_AUDIT` guards the whole app against data that only the app can
+/// read. It must find each kind, and nothing else.
+fn rehearsals_find_mistakes() {
+    for (helper, finding) in [
+        ("rehearse_shared_audio", None),
+        (
+            "rehearse_private_audio",
+            Some("40 bytes into 4000 bytes of the app"),
+        ),
+        (
+            "rehearse_a_private_meter",
+            Some("0 bytes into 4 bytes of the app"),
+        ),
+        ("rehearse_a_late_static", Some("sounds different")),
+    ] {
+        let mut run = this_program(helper);
+        let run = run.env("RUSTY_SHARED_AUDIT", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.success(), finding.is_none(), "{helper}: {said}");
+        assert!(
+            finding.is_none_or(|text| said.contains(text)),
+            "{helper}: {said}"
+        );
+    }
+}
+
+fn audio() -> Vec<f32> {
+    (0..1000).map(|index| index as f32).collect()
+}
+
+fn rehearse_reading(audio: Vec<f32>) {
+    process::rehearse("a clip", &[], &mut || {
+        audio[10..]
+            .iter()
+            .map(|sample| u64::from(sample.to_bits()))
+            .sum()
+    });
+}
+
+fn rehearse_a_private_meter() {
+    let meter = Box::new(AtomicU32::new(0));
+    process::rehearse("a meter", &[], &mut || {
+        meter.store(1, Ordering::Relaxed);
+        0
+    });
+}
+
+fn rehearse_a_late_static() {
+    static TABLE: AtomicU64 = AtomicU64::new(0);
+    TABLE.store(7, Ordering::Relaxed);
+    process::rehearse("a table", &[], &mut || TABLE.load(Ordering::Relaxed));
 }
 
 fn this_program(test: &str) -> Command {

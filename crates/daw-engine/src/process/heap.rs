@@ -41,6 +41,9 @@ static LENGTH: AtomicUsize = AtomicUsize::new(0);
 /// Set in the engine process, where nothing may be allocated here.
 static BORROWED: AtomicBool = AtomicBool::new(false);
 static HEAP: Mutex<Heap> = Mutex::new(Heap::new());
+/// The region's file, which only a rehearsal opens again.
+#[cfg(feature = "test-gates")]
+static FILE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 thread_local! {
     static SCOPE: Cell<u32> = const { Cell::new(0) };
@@ -472,6 +475,8 @@ fn map_region(length: usize) -> std::io::Result<usize> {
             libc::MAP_FAILED
         };
         let error = Error::last_os_error();
+        #[cfg(feature = "test-gates")]
+        FILE.store(libc::dup(file), Ordering::Relaxed);
         libc::close(file);
         if base == libc::MAP_FAILED {
             return Err(error);
@@ -480,6 +485,31 @@ fn map_region(length: usize) -> std::io::Result<usize> {
         // process would seem alive meanwhile.
         libc::madvise(base, length, libc::MADV_DONTDUMP);
         Ok(base as usize)
+    }
+}
+
+/// From now on no other process sees what this one changes in the region.
+///
+/// # Safety
+/// Only in a process with one thread, which holds no reference into the region
+/// that it still uses for shared state.
+#[cfg(feature = "test-gates")]
+pub(super) unsafe fn keep_changes_private() {
+    let base = BASE.load(Ordering::Relaxed) as *mut libc::c_void;
+    // SAFETY: replaces the region by a private view of the same contents.
+    let mapped = unsafe {
+        libc::mmap(
+            base,
+            LENGTH.load(Ordering::Relaxed),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_NORESERVE | libc::MAP_FIXED,
+            FILE.load(Ordering::Relaxed),
+            0,
+        )
+    };
+    if mapped != base {
+        // SAFETY: ends this copy before it can touch the real region.
+        unsafe { libc::_exit(2) };
     }
 }
 

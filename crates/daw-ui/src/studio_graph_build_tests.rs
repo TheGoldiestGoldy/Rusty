@@ -465,13 +465,33 @@ fn the_engine_process_can_read_what_the_app_plays() {
             let schedule = studio.compiled_arrangement_schedule();
             graph.set_sequencer(studio.arrangement_sequencer(&schedule));
         }
-        daw_engine::process::audit("the graph", &graph);
         assert!(graph.is_shared(), "{name} cannot reach the engine process");
         daw_engine::process::audit_private("the project", &studio.project);
-        let (mut controller, _renderer) = daw_engine::create_engine(graph);
+        if view == View::Session {
+            // Plays without a launch only outside a renderer.
+            daw_engine::process::rehearse("the Session graph", &[], &mut || {
+                let mut sum = 0_u64;
+                let mut block = [daw_engine::StereoFrame::ZERO; BLOCK];
+                for start in (0..FRAMES).step_by(BLOCK) {
+                    graph.render_block(start as u64, &mut block);
+                    for frame in block {
+                        let bits = frame.left.to_bits() ^ frame.right.to_bits().rotate_left(16);
+                        sum = sum.rotate_left(5) ^ u64::from(bits);
+                    }
+                }
+                sum
+            });
+        }
+        let (mut controller, mut renderer) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        // Long enough for the notes and clips of every channel to have started.
+        let mut song = vec![0.0; FRAMES * 2];
+        renderer.process_interleaved(&mut song, 2);
         controller
             .schedule_session_scene(studio.meter_clock_update().unwrap())
             .unwrap();
+        renderer.process_interleaved(&mut song, 2);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

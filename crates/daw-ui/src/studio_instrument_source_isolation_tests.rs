@@ -180,7 +180,7 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
     let pcm: Vec<i16> = (0..24_000)
         .map(|i| (8_000.0 * (i as f32 * 0.057).sin()) as i16)
         .collect();
-    let stereo: Arc<[StereoFrame]> = pcm
+    let stereo: Vec<StereoFrame> = pcm
         .iter()
         .map(|&sample| {
             let value = f32::from(sample) / 32_768.0;
@@ -189,24 +189,27 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
                 right: value,
             }
         })
-        .collect::<Vec<_>>()
-        .into();
-    let regions =
-        daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
-            .unwrap()
-            .regions
-            .into_iter()
-            .map(|region| (region, 0))
-            .collect();
-    let zone = ZoneSample {
-        path: "a.wav".into(),
-        frames: pcm.len(),
-        data: pcm.into(),
-        channels: 1,
-        rate: 48_000,
-        file_loop: None,
-    };
-    let multisample = Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]));
+        .collect();
+    // As the loader does.
+    let stereo: Arc<[StereoFrame]> = daw_engine::process::shared(|| stereo.into());
+    let multisample = daw_engine::process::shared(|| {
+        let regions =
+            daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
+                .unwrap()
+                .regions
+                .into_iter()
+                .map(|region| (region, 0))
+                .collect();
+        let zone = ZoneSample {
+            path: "a.wav".into(),
+            frames: pcm.len(),
+            data: pcm.as_slice().into(),
+            channels: 1,
+            rate: 48_000,
+            file_loop: None,
+        };
+        Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]))
+    });
     let shaped = AutomationSegment::Curve {
         bend: 0.75.try_into().unwrap(),
     };

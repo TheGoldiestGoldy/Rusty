@@ -342,6 +342,7 @@ impl SessionVoice {
         }
     }
     pub fn new(clip: &Clip) -> Self {
+        let _shared = crate::process::shared_scope();
         Self::new_grooved(clip, None, None, &TempoMap::default())
     }
 
@@ -503,6 +504,7 @@ impl SessionVoice {
         transport: &MediaTransport,
         placement: LaneClipPlacement,
     ) -> std::io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         self.audio = Some(SessionAudio::Streamed(Box::new(StreamedLoop::new(
             asset, transport, placement,
         )?)));
