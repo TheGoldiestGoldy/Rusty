@@ -16,7 +16,7 @@
 | Instruments | `site/studio-instruments.js`, `site/studio-instruments-worklet.js`, `crates/daw-web-instruments` | Rusty's instrument code plays through WebAssembly and one AudioWorklet host per audio context. The catalog offers 38 LDR-3, 8 JUNE-6, 4 Tines 73 and 3 presets each for PNO-1, EPN-1, SYN-1 and FM-1. |
 | Effects | `site/studio-mix.js`, `site/fx.js`, `site/fx-worklet.js` | Four independent strips, a shared output guard, stable parallel latency, selected-track meters and separate standalone effects |
 
-The browser keeps edits for the lifetime of the page. Tempo, meter and swing are held during a take. Recording from a stopped studio starts with one audible count-in bar. Recording while the kit is running uses its next safe downbeat. Export Loop copies editable note events into the destination cell, where they use the track's instrument and effects. The session starts with the existing Studio Pop drum groove in Intro. The other cells are available for building a track.
+The browser keeps edits for the lifetime of the page. Tempo, meter and swing are held during a take. Recording from a stopped studio starts with a one-bar count-in. The drum kit plays the count when it is available. If the kit fails to load, the on-screen count continues and pitched recording is still available. Recording while the kit is running uses its next safe downbeat. Export Loop copies editable note events into the destination cell, where they use the track's instrument and effects. The session starts with the existing Studio Pop drum groove in Intro. The other cells are available for building a track.
 
 ## 2. Current state and real screenshots
 
