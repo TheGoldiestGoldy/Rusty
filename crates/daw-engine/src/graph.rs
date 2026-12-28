@@ -1271,15 +1271,7 @@ impl Source {
                             }
                         }
                     }
-                    let clip = clip.placement();
-                    clip.start_frame.hash(h);
-                    clip.end_frame.hash(h);
-                    clip.source_offset_frames.hash(h);
-                    clip.gain.to_bits().hash(h);
-                    clip.fade_in_frames.hash(h);
-                    clip.fade_out_frames.hash(h);
-                    clip.play.reversed.hash(h);
-                    clip.play.rate.to_bits().hash(h);
+                    clip.placement().hash_into(h);
                 }
             }),
             Self::MidiSine { bend_range, .. } => hash_key(|h| {

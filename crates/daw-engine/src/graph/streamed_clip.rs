@@ -44,6 +44,28 @@ impl LaneClipPlacement {
         }
     }
 
+    /// Add the placement to the key that decides whether a live edit keeps the
+    /// playing lane. An edit of a field the key leaves out is not heard, so
+    /// the fields are named: a new one does not compile until it is handled.
+    pub(super) fn hash_into(self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            start_frame,
+            end_frame,
+            source_offset_frames,
+            gain,
+            fade_in_frames,
+            fade_out_frames,
+            crossfade_frames,
+            crossfade_curve,
+            play: ClipPlayback { reversed, rate },
+        } = self;
+        (start_frame, end_frame, source_offset_frames).hash(hasher);
+        (gain.to_bits(), fade_in_frames, fade_out_frames).hash(hasher);
+        (crossfade_frames, crossfade_curve as u8).hash(hasher);
+        (reversed, rate.to_bits()).hash(hasher);
+    }
+
     fn length(self) -> u64 {
         self.end_frame.saturating_sub(self.start_frame)
     }
