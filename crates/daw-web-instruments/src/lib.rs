@@ -105,6 +105,10 @@ pub extern "C" fn rusty_probe(id: usize, note: u8, velocity: u8) {
     with(id, |device| device.probe(note, velocity));
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn rusty_recording_capacity() -> usize {
+    native_samples::CAPACITY
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn rusty_stage(bytes: usize) -> *mut u8 {
     native_samples::stage(bytes)
 }

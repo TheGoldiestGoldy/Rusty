@@ -107,6 +107,7 @@ await import(new URL("studio-instruments-worklet.js", site));
 
 const loader = new Processor();
 const engine = read(assets.engine.path);
+const recordingBytes = assets.recordings.reduce((size, asset) => size + (asset.frames ? asset.frames * 4 : asset.bytes), 0);
 const instantiate = WebAssembly.instantiate;
 let inProcess = false;
 const freed = [];
@@ -119,18 +120,18 @@ WebAssembly.instantiate = async (...args) => {
 };
 await new Promise((resolve, reject) => {
   loader.heard = (message) => message.type === "done" ? resolve() : reject(new Error(message.message));
-  loader.port.onmessage({ data: { type: "engine", bytes: engine, correlations: [...assets.tinesCorrelations] } });
+  loader.port.onmessage({ data: { type: "engine", bytes: engine, recordingBytes, correlations: [...assets.tinesCorrelations] } });
 });
 WebAssembly.instantiate = instantiate;
 
 const oversized = new Processor();
-oversized.port.onmessage({ data: { type: "sample", slots: [0], total: 65537, offset: 0, bytes: new ArrayBuffer(65537), request: 1 } });
+oversized.port.onmessage({ data: { type: "sample", slots: [0], total: 65537, offset: 0, bytes: new Uint8Array(65537), request: 1 } });
 assert.equal(oversized.said.at(-1)?.type, "failed", "a sample control message must have a bounded copy");
 
 function hand(asset, bytes, receiver = loader) {
   const size = 1 << 16;
   for (let offset = 0; offset < bytes.length; offset += size) {
-    const piece = Uint8Array.from(bytes.subarray(offset, offset + size)).buffer;
+    const piece = Uint8Array.from(bytes.subarray(offset, offset + size));
     receiver.port.onmessage({ data: { type: "sample", slots: [...asset.slots], total: bytes.length, offset, bytes: piece, request: offset } });
     assert.deepEqual(receiver.said.at(-1), { type: "done", request: offset }, `${asset.path} piece ${offset} was refused`);
   }
@@ -361,7 +362,7 @@ if (decoder) {
   const second = new Processor();
   await new Promise((resolve) => {
     second.heard = resolve;
-    second.port.onmessage({ data: { type: "engine", bytes: engine, correlations: [...assets.tinesCorrelations] } });
+    second.port.onmessage({ data: { type: "engine", bytes: engine, recordingBytes, correlations: [...assets.tinesCorrelations] } });
   });
   const send = (asset) => {
     const { stdout } = spawnSync(decoder[0], decoder.slice(1), { input: read(asset.path), maxBuffer: 1 << 26 });

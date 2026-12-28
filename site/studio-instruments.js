@@ -194,7 +194,8 @@
         }),
       ]);
       this.line = new Line(this.context);
-      await this.line.ask({ type: "engine", bytes, correlations: assets.tinesCorrelations }, [bytes]);
+      const recordingBytes = assets.recordings.reduce((size, asset) => size + (asset.frames ? asset.frames * 4 : asset.bytes), 0);
+      await this.line.ask({ type: "engine", bytes, recordingBytes, correlations: assets.tinesCorrelations }, [bytes]);
     }
 
     /** Load a recording once. After a failure the next call tries again. */
@@ -224,7 +225,7 @@
         const piece = bytes.slice(offset, offset + PIECE);
         // Wait for each piece to cross back through the page's message loop.
         // A live strike cannot queue a whole recording ahead of sound rendering.
-        await this.line.ask({ type: "sample", slots: asset.slots, total, offset, bytes: piece }, [piece]);
+        await this.line.ask({ type: "sample", slots: asset.slots, total, offset, bytes: new Uint8Array(piece) }, [piece]);
       }
     }
 

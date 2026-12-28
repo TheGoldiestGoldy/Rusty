@@ -7,7 +7,11 @@
 //! nearest velocity layer of the same key zone plays instead, and the missing
 //! region is noted for the page to load.
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock};
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use std::cell::RefCell;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 const ZONES: usize = 15;
 const LAYERS: usize = 5;
@@ -24,55 +28,75 @@ static CORRELATIONS: [OnceLock<f32>; REGIONS] = [const { OnceLock::new() }; REGI
 // space in zero-initialized WebAssembly memory; each upload touches only the
 // pages that its pieces write. Warm voices never pay for a full Vec allocation
 // or zero-fill when an additional velocity layer arrives.
-const CAPACITY: usize = 82 << 20;
+pub(crate) const CAPACITY: usize = 82 << 20;
 static mut PCM: [u8; CAPACITY] = [0; CAPACITY];
-static UPLOAD: Mutex<Upload> = Mutex::new(Upload { written: 0, end: 0 });
 
 struct Upload {
     written: usize,
     end: usize,
 }
 
+impl Upload {
+    const EMPTY: Self = Self { written: 0, end: 0 };
+}
+
 thread_local! {
+    // One control port serializes uploads in this single-threaded WASM module.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    static UPLOAD: RefCell<Upload> = const { RefCell::new(Upload::EMPTY) };
     static WANTED: Cell<u128> = const { Cell::new(0) };
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn with_upload<T>(action: impl FnOnce(&mut Upload) -> T) -> T {
+    UPLOAD.with_borrow_mut(action)
+}
+
+// Native builds can access the static bank from different threads.
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn with_upload<T>(action: impl FnOnce(&mut Upload) -> T) -> T {
+    static UPLOAD: Mutex<Upload> = Mutex::new(Upload::EMPTY);
+    action(&mut UPLOAD.lock().unwrap())
 }
 
 /// Point at the unwritten end of the bank. The worklet control port writes one
 /// recording at a time and publishes it only after every piece has arrived.
 pub fn stage(bytes: usize) -> *mut u8 {
-    let mut upload = UPLOAD.lock().unwrap();
-    let start = upload.written;
-    upload.end = start;
-    let Some(end) = start
-        .checked_add(bytes)
-        .filter(|&end| end > start && end <= CAPACITY)
-    else {
-        return std::ptr::null_mut();
-    };
-    upload.end = end;
-    (&raw mut PCM).cast::<u8>().wrapping_add(start)
+    with_upload(|upload| {
+        let start = upload.written;
+        upload.end = start;
+        let Some(end) = start
+            .checked_add(bytes)
+            .filter(|&end| end > start && end <= CAPACITY)
+        else {
+            return std::ptr::null_mut();
+        };
+        upload.end = end;
+        (&raw mut PCM).cast::<u8>().wrapping_add(start)
+    })
 }
 
 /// Publish a completed recording. The committed prefix will never be written again.
 pub fn commit(slot: usize) -> bool {
-    let mut upload = UPLOAD.lock().unwrap();
-    let Some(place) = LOADED.get(slot).filter(|place| place.get().is_none()) else {
-        return false;
-    };
-    let start = upload.written;
-    let end = upload.end;
-    if start == end {
-        return false;
-    }
-    let bytes = (&raw const PCM).cast::<u8>().wrapping_add(start);
-    // SAFETY: stage bounds this range within the initialized static array. The
-    // control caller has finished writing and later uploads start at or after end.
-    let bytes = unsafe { std::slice::from_raw_parts(bytes, end - start) };
-    if place.set(bytes).is_err() {
-        return false;
-    }
-    upload.written = end;
-    true
+    with_upload(|upload| {
+        let Some(place) = LOADED.get(slot).filter(|place| place.get().is_none()) else {
+            return false;
+        };
+        let start = upload.written;
+        let end = upload.end;
+        if start == end {
+            return false;
+        }
+        let bytes = (&raw const PCM).cast::<u8>().wrapping_add(start);
+        // SAFETY: stage bounds this range within the initialized static array. The
+        // control caller has finished writing and later uploads start at or after end.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, end - start) };
+        if place.set(bytes).is_err() {
+            return false;
+        }
+        upload.written = end;
+        true
+    })
 }
 
 /// Upper key zones use one recording for two layers.

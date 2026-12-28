@@ -17,11 +17,14 @@ const CLOSED = { type: "closed" };
 const compareEvents = (a, b) => a.frame - b.frame || RANK[a.type] - RANK[b.type] || a.order - b.order;
 
 /** One engine and one set of recordings serve every instrument in the page's audio context. */
-const shared = { engine: null, samples: null };
+const shared = { engine: null, samples: null, pcm: null };
 
 function refreshMemoryView() {
   const buffer = shared.engine?.memory.buffer;
-  if (buffer && buffer !== shared.samples?.buffer) shared.samples = new Float32Array(buffer);
+  if (buffer && buffer !== shared.samples?.buffer) {
+    shared.samples = new Float32Array(buffer);
+    shared.pcm = new Uint8Array(buffer);
+  }
 }
 
 class RustyInstrument extends AudioWorkletProcessor {
@@ -58,7 +61,9 @@ class RustyInstrument extends AudioWorkletProcessor {
     if (data.type === "engine") {
       // The browser compiles away from the audio thread.
       WebAssembly.instantiate(data.bytes, {}).then(({ instance }) => {
-        shared.engine = instance.exports;
+        const engine = instance.exports;
+        if (data.recordingBytes > engine.rusty_recording_capacity()) throw new Error("the recording bank is too large");
+        shared.engine = engine;
         refreshMemoryView();
         data.correlations.forEach((value, region) => shared.engine.rusty_correlation(region, value));
         this.port.postMessage({ type: "done", request: data.request });
@@ -120,7 +125,7 @@ class RustyInstrument extends AudioWorkletProcessor {
     }
     const upload = this.upload;
     if (upload?.next !== offset || upload.total !== total) throw new Error("recording pieces arrived out of order");
-    new Uint8Array(engine.memory.buffer, upload.address + offset, length).set(new Uint8Array(bytes));
+    shared.pcm.set(bytes, upload.address + offset);
     upload.next += length;
     if (upload.next < total) return;
     this.upload = null;
