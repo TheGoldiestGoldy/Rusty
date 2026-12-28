@@ -26,8 +26,10 @@ No interface change, so no screenshots. Once the swap fade is over, the output e
 | Test before the fix | `cargo test -p daw-engine --test live_state -- a_crossfade_edit` | Failed: the old curve "is still heard" |
 | Live edit tests | `cargo test -p daw-engine --test live_state --test live_swap` | 11 passed |
 | Engine suite | `cargo test -p daw-engine --features test-gates` in a private home folder | 1,055 passed, 0 failed |
+| The other crates | `cargo test -p daw-ui -p daw-core -p daw-plugin-host -p rusty-test-clap` in a private home folder | 2,780 passed, 0 failed |
+| Callback allocations | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 100 passed, 1 ignored |
 | Through the app's edit path | Temporary `daw-ui` test, not committed: menu action, song compile, live swap, compare the sound | Passed with the fix. Without it the output was off by 0.07 at a level of 0.21 |
-| Format, Clippy, layout, licences | The commands in `AGENTS.md`; Clippy for `daw-engine` | Passed |
+| Format, Clippy, layout, licences | The commands in `AGENTS.md`, Clippy for the whole workspace | Passed |
 | App window | – | Not tested |
 | Audio output | – | Not tested. No sound device was used |
 
