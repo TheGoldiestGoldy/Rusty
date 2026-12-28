@@ -1,0 +1,75 @@
+# Rusty Agent Report: 28 December 2026 / Nothing moves while Rusty is idle
+
+> **Status:** Implemented. Owner acceptance is open.
+> **Workspace:** branch `claude/quiet-idle`, from `main` at `ae87c6d8`
+> **Agent and date:** Claude, 28 December 2026 (UTC)
+
+## 1. What I implemented
+
+The owner decided on 28 December 2026 that animations stop completely while Rusty is idle. Until now small details went on for up to a minute after the last input.
+
+The new rule: a small detail moves only while the playhead or a meter moves and Rusty has the focus. It uses the frames that these draw anyway and never asks for one of its own. During playback it still rests after a minute without input, as before.
+
+| Area | Exact files under `crates/daw-ui/src/` | Change | Status |
+| --- | --- | --- | --- |
+| The rule | `studio_repaint.rs` | `repaint::lively` answers whether a detail may move in this frame. It replaces `repaint::idle`, which asked for the next frame of a detail. | Working |
+| Toolbar display | `studio_oled.rs` | Stopped, it holds one pose. It used to show another picture every four seconds. | Working |
+| Faces | `studio_june.rs`, `studio_tines.rs`, `studio_beat_fx.rs` | JUNE-6 and Rusty Tines 73 blink, and FLANGER, PHASER and AUTO PAN sway, only with the music. The small "still" label in those three effects now appears only with reduced motion. | Working |
+| Empty lists | `ember_grid.rs` | The speck of dust above an empty crate drifts only with the music. | Working |
+| Tuner | `studio_spatial_devices.rs` | The strobe rests with the meters. It hears tones of about -80 dB, so a quiet hum kept it running. | Working |
+| Gain-reduction needle | `studio_devices.rs` | It asks for no more frames once it has arrived. A closed gate reports the same reduction for as long as nothing sounds, and kept the window drawing. | Working |
+| Text fields | `theme.rs` | The cursor stays lit instead of blinking. | Working |
+| Design rules | `.agents/skills/rusty-design/` | The skill asked for one idle animation on every screen. It now records the owner's decision. | Done |
+
+## 2. Current state and real screenshots
+
+- [Stopped, just after a click](quiet-idle/stopped.png)
+- [Playing](quiet-idle/playing.png)
+
+Both show the release build of this change with a made-up song, in a private home folder, on a private virtual screen, with a private and silent PulseAudio server.
+
+I took ten screenshots a second for six seconds and counted the different ones. JUNE-6 and FLANGER were open. The virtual screen has no graphics card, so the processor does all the drawing and the load is far above that of a real desktop. Only the ratio counts.
+
+| Moment | Before (`ae87c6d8`) | With this change |
+| --- | --- | --- |
+| Stopped, just after a click | 60 of 60 different, 272% of a core | **1 of 60**, 10% |
+| Playing | 59 of 60 different, 289% | 59 of 60, 274% |
+| Stopped again, three seconds later | 60 of 60 different, 267% | **1 of 60**, 11% |
+
+## 3. Verification
+
+| Check | Exact command or procedure | Observed result |
+| --- | --- | --- |
+| Red state | The new tests against the old code | The whole-window test failed ("June moved at 13.1 s"), and so did the ones for the details, the tuner and the needle |
+| Whole window | `a_stopped_window_shows_one_still_picture` draws the complete interface after a click and compares every frame | Passed |
+| Every screen, once | The same comparison as a temporary test over 58 screens: both views with each lower panel, all settings pages, every instrument, effect and MIDI effect | None moved within 8 seconds, and none asked for a frame sooner than the background check once a second |
+| Interface tests | `daw-ui`, the plug-in worker and the test plug-in, in a private home folder without sound devices | 2,323 passed, 0 failed. One plug-in test, `a_group_knob_turned_while_play_waits_survives_stop_and_play`, passed only in its second run, alone |
+| Rust format, Clippy | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| Scripts | `python3 -m unittest discover -s scripts/tests`, `check-source-layout.py`, `check-license-compliance.py` | 97 passed, both checks passed |
+| Running app | See section 2 | Verified |
+| Real graphics card, sound card, listening | | **Not tested** |
+| How it feels | | Owner acceptance, open |
+
+## 4. Known issues and limitations
+
+These still draw frames while nothing plays. None of them moves anything by itself:
+
+- An open spectrum, tuner or EQ curve listens for sound 30 times a second as long as the audio engine runs, because an instrument can be played while the song is stopped. The parameter list of an external plug-in checks for changes just as often.
+- Checks for devices, MIDI ports and audio health come once every one to five seconds.
+- "run leds" in the arpeggiator's preview runs until "stop" is pressed or the preview is hidden. It moves only after a click on that button.
+
+Seen and not changed: the tuner's strobe multiplies the deviation by the time since the start of the program. After a long session a tiny change of pitch makes it jump.
+
+## 5. What remains: next priorities
+
+- P1: The owner looks at a stopped and a playing window and accepts or corrects the result.
+
+## 6. Git state and deliverables
+
+- Branch `claude/quiet-idle`, from `main` at `ae87c6d8`. The pull request shows the exact commit.
+- Changed files: those in section 1 with their tests, `CHANGELOG.md`, `docs/FEATURE_MATRIX.md`, `docs/JUNE_6_PLAN.md`, `docs/TINES_73_PLAN.md`, this report with two screenshots, and its index entry.
+- Secret and privacy check: the screenshots show a made-up song in an empty home folder.
+
+## 7. Next-agent handoff
+
+Before a detail blinks, sways or drifts, ask `repaint::lively(ui.ctx())` and draw a still pose otherwise. `repaint::idle` from the report of 27 December is gone. Use `repaint::motion` for the playhead, meters and drags, and `repaint::after` or `repaint::poll` for work that waits. If a new face moves while stopped, add it to `a_stopped_window_shows_one_still_picture` in `studio_repaint_tests.rs`.

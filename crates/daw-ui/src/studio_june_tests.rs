@@ -147,6 +147,32 @@ fn june_song_export_follows_gate_and_release_automation() {
 }
 
 #[test]
+fn june_blinks_only_while_the_song_moves() {
+    let ctx = eg_test_context();
+    let draw = |time: f64, live: bool| {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            repaint::begin_frame(ctx, live, false, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                Panel::new(ui, 844.0, 272.0, 1.0).sunset(ui, DEFAULT_VALUES, true, 0);
+            });
+        })
+        .shapes
+    };
+    for frame in 0..3 {
+        draw(f64::from(frame) / 10.0, false);
+    }
+    let open = draw(2.0, false);
+    // The eyes close 3.84 s into every four seconds.
+    assert!(draw(3.9, false) == open, "stopped");
+    assert!(draw(7.9, true) != open, "playing");
+    assert!(draw(8.3, true) == open, "open again");
+}
+
+#[test]
 fn june_sunset_without_labels_encodes_all_macros_and_respects_reduced_motion() {
     let ctx = eg_test_context();
     ctx.style_mut(|s| s.animation_time = 0.0);

@@ -180,34 +180,187 @@ fn a_needle_falls_in_real_time_at_thirty_frames() {
     assert!((needle - 20.0 * (-1.0_f32).exp()).abs() < 0.1, "{needle}");
 }
 
+/// A closed gate reports the same reduction for as long as nothing sounds.
 #[test]
-fn an_idle_detail_draws_at_thirty_frames_and_rests_when_nobody_looks() {
+fn a_needle_that_has_arrived_asks_for_no_frame() {
     let ctx = quiet_context();
-    let draw = |time: f64, focused: bool, events: Vec<egui::Event>| {
+    let id = egui::Id::new("needle");
+    let mut last = (0.0, Duration::ZERO);
+    for frame in 0..60 {
+        last.1 = next_frame(&ctx, at(10.0 + f64::from(frame) / 30.0), |ctx| {
+            last.0 = eg_spring_needle(ctx, id, 24.0);
+        });
+    }
+    assert_eq!(last, (24.0, Duration::MAX));
+}
+
+/// The tuner hears a hum far below the meters. Its strobe rests with them.
+#[test]
+fn the_tuner_strobe_moves_only_with_the_meters() {
+    let ctx = quiet_context();
+    let draw = |time: f64, live: bool| {
+        ctx.run(at(time), |ctx| {
+            begin_frame(ctx, live, false, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let hum = Pitch {
+                    hz: 98.6,
+                    note: 43,
+                    cents: 10.6,
+                };
+                draw_tuner(ui, Some(hum));
+            });
+        })
+        .shapes
+    };
+    for frame in 0..3 {
+        draw(9.0 + f64::from(frame) / 10.0, false);
+    }
+    let still = draw(10.0, false);
+    assert!(draw(10.7, false) == still, "nothing on the meters");
+    let first = draw(11.0, true);
+    assert!(first != still && draw(11.7, true) != first, "a note sounds");
+}
+
+/// The whole window with one instrument and a FLANGER in the Channel.
+fn studio_with(kind: BuiltinKind) -> (egui::Context, Studio) {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::Alsa;
+    studio.settings.alsa_output = None;
+    studio.project.tracks = vec![Track::new(7, "keys", TrackKind::Midi)];
+    studio.selected_track = Some(7);
+    studio.assign_native_device(kind, 0);
+    studio.project.tracks[0]
+        .effects
+        .push(BuiltinEffect::new(BuiltinEffectKind::Flanger));
+    studio.detail = Detail::Channel;
+    studio.detail_height = 900.0;
+    (ctx, studio)
+}
+
+fn window_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> (Vec<egui::epaint::ClippedShape>, Duration) {
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(2600.0, 1600.0))),
+        events,
+        ..at(time)
+    };
+    let output = ctx.run(input, |ctx| studio.update_with_drop_release(ctx, None));
+    let due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    (output.shapes, due)
+}
+
+/// The owner chose this on 28 December 2026: nothing moves by itself while
+/// Rusty is idle, not even during the first minute after the last click.
+#[test]
+fn a_stopped_window_shows_one_still_picture() {
+    for kind in [BuiltinKind::June, BuiltinKind::Tines] {
+        let (ctx, mut studio) = studio_with(kind);
+        let mut time = 10.0;
+        for step in 0..5 {
+            let place = Pos2::new(900.0 + step as f32, 1200.0);
+            let moved = vec![egui::Event::PointerMoved(place)];
+            window_frame(&ctx, &mut studio, time, moved);
+            time += 0.15;
+        }
+        // Tooltips and fades that answer the pointer may finish.
+        for _ in 0..15 {
+            window_frame(&ctx, &mut studio, time, Vec::new());
+            time += 0.15;
+        }
+        let (still, _) = window_frame(&ctx, &mut studio, time, Vec::new());
+        // The eyes used to blink, and the toolbar picture to change, every 4 s.
+        for _ in 0..30 {
+            time += 0.15;
+            let (shapes, due) = window_frame(&ctx, &mut studio, time, Vec::new());
+            assert!(shapes == still, "{kind:?} moved at {time:.2} s");
+            assert!(due >= Duration::from_secs(1), "{kind:?} asked for {due:?}");
+        }
+    }
+}
+
+#[test]
+fn small_details_move_only_with_the_song_and_where_somebody_looks() {
+    let ctx = quiet_context();
+    let draw = |time: f64, live: bool, focused: bool, events: Vec<egui::Event>| {
         let input = egui::RawInput {
             events,
             focused,
             ..at(time)
         };
-        next_frame(&ctx, input, |ctx| {
-            begin_frame(ctx, false, false, false);
+        let mut may_move = false;
+        let output = ctx.run(input, |ctx| {
+            begin_frame(ctx, live, false, false);
+            may_move = lively(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 eg_empty_state(ui, EgGlyph::Crate, "empty", None);
             });
-        })
+        });
+        let due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (may_move, output.shapes, due)
     };
-    let moved = vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))];
-    draw(9.0, true, moved);
+    let moved = || vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))];
+    draw(9.0, false, true, moved());
     for frame in 1..4 {
-        draw(9.0 + f64::from(frame) / 10.0, true, Vec::new());
+        draw(9.0 + f64::from(frame) / 10.0, false, true, Vec::new());
     }
-    assert_eq!(draw(10.0, true, Vec::new()), Duration::from_millis(33));
-    assert_eq!(draw(10.1, false, Vec::new()), Duration::MAX, "unfocused");
-    assert_eq!(
-        draw(75.0, true, Vec::new()),
-        Duration::MAX,
-        "a minute later"
+    let (may_move, still, due) = draw(10.0, false, true, Vec::new());
+    assert!(!may_move, "stopped");
+    assert_eq!(due, Duration::MAX);
+    assert!(draw(11.3, false, true, Vec::new()).1 == still);
+
+    draw(12.0, true, true, moved());
+    for frame in 1..4 {
+        draw(12.0 + f64::from(frame) / 10.0, true, true, Vec::new());
+    }
+    let (may_move, first, due) = draw(12.5, true, true, Vec::new());
+    assert!(may_move, "playing");
+    assert_eq!(due, MOTION);
+    let (_, second, _) = draw(13.3, true, true, Vec::new());
+    assert!(
+        first != still && second != first,
+        "the speck of dust drifts"
     );
+
+    let (may_move, shapes, due) = draw(13.5, true, false, Vec::new());
+    assert!(!may_move, "behind another window");
+    assert_eq!(due, AWAY);
+    assert!(shapes == still);
+    assert!(
+        draw(75.0, true, true, Vec::new()).1 == still,
+        "a minute after the last move"
+    );
+}
+
+#[test]
+fn the_cursor_in_a_text_field_does_not_blink() {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    let mut text = String::from("kick");
+    let mut draw = |time: f64| {
+        let output = ctx.run(at(time), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            });
+        });
+        let due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (output.shapes, due)
+    };
+    for frame in 0..4 {
+        draw(f64::from(frame) / 10.0);
+    }
+    let (first, _) = draw(1.0);
+    // egui would hide it for half of every second.
+    for time in [1.6, 2.1, 2.6, 3.1] {
+        let (shapes, due) = draw(time);
+        assert!(shapes == first, "at {time} s");
+        assert_eq!(due, Duration::MAX);
+    }
 }
 
 #[test]

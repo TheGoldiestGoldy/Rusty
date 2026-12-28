@@ -27,7 +27,7 @@ The library copy at `~/.agents/skills/rusty-design/` is a convenience. When it d
 
 | Surface | Examples | Apply |
 | --- | --- | --- |
-| Device face | native instruments and effects (LNF-1, PNO-1, SYN-1, FM-1, EQ3, EQ8, COMP, DELAY, FILTER, reverbs, drum rack, sampler, MIDI FX), plug-in wrapper faces, rack macros | All of it: spec card, metaphor, at most four colour-wired controls per page, idle detail, physical verb, rubric |
+| Device face | native instruments and effects (LNF-1, PNO-1, SYN-1, FM-1, EQ3, EQ8, COMP, DELAY, FILTER, reverbs, drum rack, sampler, MIDI FX), plug-in wrapper faces, rack macros | All of it: spec card, metaphor, at most four colour-wired controls per page, one small detail, physical verb, rubric |
 | Menu or pop-up | library, browsers, settings, context menus, pickers, dialogs, help | Navigation stack, lists, copy, undo or hold, empty states. A metaphor is optional and quiet. |
 | Dense editor | arrangement, piano roll, session grid, mixer, automation lanes | The grammar only: honest data, palette roles, motion rules, no fuzz, copy and budget. No four-control cap and no characters in the work area. The detail strip for the current selection is a device-style page. |
 | Status and transport | top transport, status line, meters, audio health | Closed glyph set, segment or dot-matrix numerals, meter recipe, status colours |
@@ -44,7 +44,7 @@ Do these in order. Steps 1–3 come before any code.
 3. Test the metaphor. Each of the four parameters must have a visible part that moves. If one does not, try the next metaphor in the search order.
 4. Draw with the Ember/Grid tokens and painters on the 8 px grid, with 4 px half steps. Snap 1 px lines to physical pixels.
 5. Wire motion. Input writes state and paint reads state. The touched actor takes its new shape in the same frame; only its brightness flashes.
-6. Add exactly one idle detail, locked to the clock or tempo. Stop it after 60 s without input, and whenever the face is hidden, collapsed or bypassed, or reduced motion is on.
+6. Add at most one small detail that moves with the music, locked to the tempo. It rests whenever nothing plays, after 60 s without input, and whenever the face is hidden, collapsed or bypassed, or reduced motion is on.
 7. Write copy in lowercase with one-word labels, a number plus unit for values and plain verbs on anything that changes data.
 8. Score the screen with the rubric. Put the score and a screenshot of the running compiled app in your agent report.
 
@@ -65,7 +65,7 @@ page 1 <name> (control -> param id -> what moves on the stage)
   c4 ember  -> ... -> ...
 shift layer / pages 2-4: <name - job - up to four params each, or "none">
 signal layer: <the engine telemetry that drives it, or "none: omitted, not faked">
-idle: <the one living detail and its clock>
+detail: <the one small thing that moves with the music, or "none">
 trigger: <what a note or transient does, in frames>
 physical verb: <press, drag, flick, crank, grab, tap or hold, and its effect>
 bypass look / collapsed look / empty or error look:
@@ -82,12 +82,12 @@ When two rules conflict, the lower number wins. Book Part 2 has the evidence and
 2. **Colour is a wire.** Control n's colour appears only on what control n moves, its value pop-up and its knob. Colours bind to positions, not meanings. *Test:* hide the labels; you can still tell which control moves which shape.
 3. **Every graphic is a live readout.** Each moving part encodes a parameter, a signal or a state. *Test:* name the variable behind every animated element.
 4. **One metaphor per module.** Controls become parts of one concrete object. *Test:* describe the screen as a noun a child knows.
-5. **Motion explains cause; idle shows life.** Allow only causal motion and one idle detail. *Test:* pause input and signal; everything but the idle detail stops.
+5. **Motion explains cause.** Allow only causal motion, and one small detail while the music plays. Nothing moves by itself while Rusty is idle (owner, 28 December 2026). *Test:* stop the transport and let go of the mouse; once the meters have fallen, everything stands still.
 6. **Shallow depth, fast return.** Any function is at most two actions away, and the opener is the closer.
 7. **Many small tools.** A module that needs an internal mode switch becomes two modules.
 8. **Swap the block, keep the rest.** Replacing one device keeps its neighbours' settings.
 9. **A physical verb.** Each product area has at least one interaction named by a physical verb, with cartoon physics behind it. "Click" and "select" do not count.
-10. **Serious function, silly surface.** Humour lives in names, idle animation, empty states and hidden toys. It never sits on an action that changes or loses data. *Test:* remove every joke and the screen still reads clearly.
+10. **Serious function, silly surface.** Humour lives in names, small details, empty states and hidden toys. It never sits on an action that changes or loses data. *Test:* remove every joke and the screen still reads clearly.
 11. **No fuzz.** Use lines, circles, arcs, dots and rectangles with zero or full radius. No gradients for depth, shadows, glass, textures or blur.
 12. **Restraint.** Use colour only where it carries meaning, and at most six hues on a screen.
 13. **Honest data.** Draw real waveforms, levels, positions and counts. Never show an indeterminate spinner when progress is known, and never animate from a source that does not exist.
@@ -139,9 +139,9 @@ Device-face controls are bound to position. The owner chose this set on 11 Decem
 
 - egui is immediate mode, which is the book's `draw(state, t)` already. Inputs write state (the project, parameter atomics); paint reads it every frame. Never keep a stored tween that can drift from the real value.
 - An actor follows its control in the same frame. Never ease an actor's shape. Use `ctx.animate_value_with_time` only for brightness, pop-up fades, needles and reel speed.
-- Repaint only while something moves. Call `request_repaint()` while a drag or the signal is moving and `request_repaint_after` about 33 ms for idle-only motion. Make no request when the face is hidden, collapsed, bypassed or still. Stop idle loops after 60 s without input.
-- Read time from `ui.input(|i| i.time)`, and musical phase from the transport position the engine reports, so idle loops stay in time. Read meters and telemetry from the existing lock-free snapshots.
-- Reduced motion is `ctx.style().animation_time <= 0.0`, as in `studio_views.rs`. Keep causal motion; drop idle loops, wipes and bounces. A stopped object must also show a stop glyph or label.
+- Repaint only while something moves, through `studio_repaint.rs`: `repaint::motion` while a drag or the signal is moving. A small detail never asks for a frame. It moves only while `repaint::lively` says that the playhead or a meter moves, on the frames these draw anyway. Make no request when the face is hidden, collapsed, bypassed or still.
+- Read time from `ui.input(|i| i.time)`, and musical phase from the transport position the engine reports, so loops stay in time. Read meters and telemetry from the existing lock-free snapshots.
+- Reduced motion is `ctx.style().animation_time <= 0.0`, as in `studio_views.rs`. Keep causal motion; drop small details, wipes and bounces. A stopped object must also show a stop glyph or label.
 - Never flash more than three times a second, and never flash a large area.
 
 | Token | ms | Use |
@@ -154,8 +154,8 @@ Device-face controls are bound to position. The owner chose this set on 11 Decem
 | fade | 160 | pop-up out |
 | release | 300 | meter fall; peak holds 1000 |
 | scene | ≤ 100 | view or page change: a hard cut, or a 4–6 frame wipe |
-| blink | 2 frames every 3–7 s | eyes, cursor |
-| idle | 1 beat, 1 bar, or 2–4 s | breathing, bobbing |
+| blink | 2 frames every 3–7 s | eyes, while the music plays. The cursor in a text field does not blink |
+| detail | 1 beat, 1 bar, or 2–4 s | breathing, bobbing, while the music plays |
 
 Use five motion characters only:
 
@@ -177,7 +177,7 @@ Book Part 5 gives recipes R1–R10 with code, and `references/rusty-adaptation.m
 - **Settings.** One `name …… value` list per page, with values right-aligned in mono and toggles written as `on` / `off`. At most four pages, all in Settings.
 - **Destructive actions.** Prefer undo (`studio_history.rs`) with a 2 s `undo` pop-up. Otherwise, hold for 600 ms while an `EG_REC` ring fills. Add no new confirmation dialogs.
 - **Help.** The page's hover help gives four lines, one per colour. A first run gets at most one overlay of eight steps.
-- **Empty and loading.** An empty module shows a small object or character pose and one line saying what to do. Known progress shows a real bar or count. Unknown progress uses the module's idle loop, never a generic spinner.
+- **Empty and loading.** An empty module shows a small object or character pose and one line saying what to do. Known progress shows a real bar or count. Unknown progress may loop the module's small detail while the work runs, never a generic spinner.
 
 ## Voice and copy
 
@@ -208,7 +208,7 @@ Score each applicable row from 0 to 2. Ship at 83% or more of the applicable poi
 | 4 | four controls, one job | at most four primaries, job in five words |
 | 5 | metaphor | a concrete object with all four parameters visible on it |
 | 6 | shallow navigation | at most two actions everywhere; the opener closes |
-| 7 | idle life | one detail, clock-locked, yielding to input |
+| 7 | at rest | nothing moves by itself; one small detail follows the music and yields to input |
 | 8 | no fuzz | ruler and compass only |
 | 9 | palette | the roles above, at most six hues, colour only with meaning |
 | 10 | type and copy | lowercase, one-word labels, units on values |
@@ -226,6 +226,7 @@ Stop and fix the design if you catch yourself doing one of these:
 | sprinkle orange and mono on an ordinary egui form | start from the metaphor and its four actors |
 | animate a signal layer from a timer or a random source because telemetry is missing | omit the layer and say so in the spec card |
 | call `request_repaint()` on every frame unconditionally | repaint only while something moves |
+| let a face blink, sway or drift while nothing plays | ask `repaint::lively` first and draw a still pose otherwise |
 | ease an actor toward its control value | set it this frame and flash only the brightness |
 | put a fifth control on a page or add an "advanced" drawer | use page 2 or the shift layer, or split the device |
 | add a new colour, gradient, shadow or blur | use the palette roles; ask the owner for anything new |

@@ -68,56 +68,48 @@ fn seeded_shuffle_visits_twenty_per_bag_without_repeating_the_seam() {
 }
 
 #[test]
-fn bar_idle_loop_and_fast_tempo_boundaries() {
+fn bar_loop_and_fast_tempo_boundaries() {
     let mut state = OledState::new(42);
-    assert!(state.pose(0., None, false, false).2);
-    state.pose(3.99, None, false, false);
+    assert_eq!(state.pose(5., Some((3, 0.25)), false), (0.25, 1.));
+    state.pose(16., Some((3, 0.98)), false);
     assert_eq!(state.index, 0);
-    assert_eq!(state.pose(4., None, false, false), (0., 0., true));
+    state.pose(16.1, Some((4, 0.01)), false);
     assert_eq!(state.index, 1);
-    assert_eq!(
-        state.pose(5., Some((3, 0.25)), false, false),
-        (0.25, 1., false)
-    );
-    state.pose(16., Some((3, 0.98)), false, false);
+    state.pose(16.2, Some((5, 0.02)), false);
     assert_eq!(state.index, 1);
-    state.pose(16.1, Some((4, 0.01)), false, false);
+    state.pose(16.5, Some((5, 0.85)), false);
+    state.pose(16.6, Some((6, 0.03)), false);
     assert_eq!(state.index, 2);
-    state.pose(16.2, Some((5, 0.02)), false, false);
-    assert_eq!(state.index, 2);
-    state.pose(16.5, Some((5, 0.85)), false, false);
-    state.pose(16.6, Some((6, 0.03)), false, false);
+    state.pose(17., Some((6, 0.99)), false);
+    state.pose(17.5, Some((6, 0.01)), false);
     assert_eq!(state.index, 3);
-    state.pose(17., Some((6, 0.99)), false, false);
-    state.pose(17.5, Some((6, 0.01)), false, false);
-    assert_eq!(state.index, 4);
-    state.pose(18., None, false, false);
-    assert_eq!(state.index, 4);
+    state.pose(18., None, false);
+    assert_eq!(state.index, 3);
 }
 
 #[test]
 fn visibility_gaps_and_seeks_do_not_advance_the_scene() {
     let mut state = OledState::new(42);
     state.observe_frame(5, 3, Some(1.0));
-    state.pose(1.0, Some((4, 0.95)), false, false);
+    state.pose(1.0, Some((4, 0.95)), false);
     state.observe_frame(7, 3, Some(1.1)); // Hidden or recording during frame 6.
-    assert_eq!(state.pose(1.1, Some((5, 0.05)), false, false).1, 1.);
+    assert_eq!(state.pose(1.1, Some((5, 0.05)), false).1, 1.);
     assert_eq!(state.index, 0);
 
     state.observe_frame(8, 3, Some(1.2));
-    state.pose(1.2, Some((5, 0.95)), false, false);
+    state.pose(1.2, Some((5, 0.95)), false);
     state.observe_frame(9, 4, Some(1.3));
-    assert_eq!(state.pose(1.3, Some((9, 0.05)), false, false).1, 1.);
-    state.pose(1.4, Some((9, 0.60)), false, false);
-    state.pose(1.5, Some((12, 0.60)), false, false);
+    assert_eq!(state.pose(1.3, Some((9, 0.05)), false).1, 1.);
+    state.pose(1.4, Some((9, 0.60)), false);
+    state.pose(1.5, Some((12, 0.60)), false);
     assert_eq!(state.index, 0);
 
     state.observe_frame(10, 4, Some(2.0)); // UI frames were suspended.
-    assert_eq!(state.pose(2.0, Some((13, 0.1)), false, false).1, 1.);
+    assert_eq!(state.pose(2.0, Some((13, 0.1)), false).1, 1.);
     assert_eq!(state.index, 0);
-    state.pose(2.1, Some((13, 0.9)), false, false);
+    state.pose(2.1, Some((13, 0.9)), false);
     state.observe_frame(11, 4, Some(2.2));
-    state.pose(2.2, Some((14, 0.1)), false, false);
+    state.pose(2.2, Some((14, 0.1)), false);
     assert_eq!(state.index, 1);
 }
 
@@ -144,16 +136,17 @@ fn dense_scenes_and_fast_short_bars_use_a_slow_clock() {
 }
 
 #[test]
-fn still_and_timeout_hold_even_when_other_widgets_repaint() {
+fn stopped_and_still_hold_even_when_other_widgets_repaint() {
     let mut state = OledState::new(7);
-    state.pose(1., None, true, false);
-    let held = state.pose(61., None, false, false);
-    assert!(!held.2);
-    assert_eq!(state.pose(77., None, false, false), held);
-    assert_eq!(state.pose(80., Some((7, 0.25)), true, true), held);
-    assert_eq!(state.pose(82., Some((8, 0.8)), false, true), held);
+    let held = state.pose(1., None, false);
+    for time in [5., 9., 61., 77.] {
+        assert_eq!(state.pose(time, None, false), held);
+    }
+    assert_eq!(state.pose(80., Some((7, 0.25)), true), held);
+    assert_eq!(state.pose(82., Some((8, 0.8)), true), held);
     assert_eq!(state.index, 0);
-    assert!(state.pose(83., None, true, false).2);
+    assert_ne!(state.pose(83., Some((8, 0.8)), false), held);
+    assert_eq!(state.pose(83.1, None, false), held);
 }
 
 #[test]
@@ -196,10 +189,10 @@ fn physical_pixels_and_margins_survive_fractional_scaling() {
     }
 }
 #[test]
-fn native_still_and_minimized_frames_do_not_schedule_idle_wakes() {
+fn a_stopped_display_asks_for_no_frame_and_moves_with_the_song() {
     let ctx = eg_test_context();
     let mut state = OledState::new(1);
-    let mut draw = |now: f64, minimized: bool, still: bool| {
+    let mut draw = |now: f64, position: Option<(u64, f32)>, minimized: bool, still: bool| {
         let mut raw = egui::RawInput {
             time: Some(now),
             ..Default::default()
@@ -214,7 +207,7 @@ fn native_still_and_minimized_frames_do_not_schedule_idle_wakes() {
                 state.paint(
                     ui,
                     Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(100., 40.)),
-                    None,
+                    position,
                     4.0,
                     0,
                 );
@@ -232,21 +225,23 @@ fn native_still_and_minimized_frames_do_not_schedule_idle_wakes() {
         )
     };
     for time in 0..4 {
-        draw(time as f64, false, true);
+        draw(time as f64, None, false, false);
     }
-    let held = draw(5., false, true);
+    let held = draw(5., None, false, false);
     assert!(held.0.is_some());
     assert_eq!(held.1, Duration::MAX);
-    assert_eq!(held, draw(12., false, true));
-    let animated = draw(13., false, false);
-    assert_eq!(animated.1, OLED_IDLE_REPAINT);
-    assert_ne!(animated.0, draw(14., false, false).0);
-    assert_eq!(draw(17., false, false).1, OLED_TRANSITION_REPAINT);
-    assert_eq!(draw(17.12, false, false).1, OLED_IDLE_REPAINT);
-    draw(18., true, false);
-    assert_eq!(draw(19., true, false), (None, Duration::MAX));
-    draw(70., false, false);
-    assert_eq!(draw(80., false, false).1, Duration::MAX);
+    for time in [5.5, 9., 13., 70.] {
+        assert_eq!(held, draw(time, None, false, false), "at {time} s");
+    }
+    assert_eq!(held, draw(71., Some((2, 0.7)), false, true), "still");
+    // The playhead draws the frames, so the display asks for none of its own.
+    let first = draw(72., Some((2, 0.1)), false, false);
+    let second = draw(72.4, Some((2, 0.3)), false, false);
+    assert!(first.0 != held.0 && second.0 != first.0);
+    assert_eq!((first.1, second.1), (Duration::MAX, Duration::MAX));
+    assert_eq!(held, draw(73., None, false, false), "stopped again");
+    draw(74., None, true, false);
+    assert_eq!(draw(75., None, true, false), (None, Duration::MAX));
 }
 
 #[test]

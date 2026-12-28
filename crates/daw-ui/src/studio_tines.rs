@@ -158,7 +158,7 @@ fn controls(
     paint_tines(ui, stage, state.page, values, pressed);
 }
 
-// One small eye blink every four seconds. Do not schedule idle frames for
+// One small eye blink every four seconds while the song moves. Never for
 // offscreen panels, reduced motion, a drag or a resting application.
 fn blinking(ui: &egui::Ui) -> bool {
     if ui.ctx().style().animation_time <= 0. {
@@ -173,16 +173,7 @@ fn blinking(ui: &egui::Ui) -> bool {
         }
         now - *stamp
     });
-    if age >= 60. || input {
-        return false;
-    }
-    let phase = now.rem_euclid(4.);
-    let blink = phase < 0.12;
-    repaint::idle(
-        ui.ctx(),
-        Duration::from_secs_f64(if blink { 0.12 - phase } else { 4. - phase }),
-    );
-    blink
+    age < 60. && !input && now.rem_euclid(4.) < 0.12 && repaint::lively(ui.ctx())
 }
 
 fn paint_tines(ui: &egui::Ui, rect: Rect, page: usize, values: &[f32], pressed: bool) {
