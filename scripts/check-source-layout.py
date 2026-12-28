@@ -31,7 +31,7 @@ LONG_FILES = {
     "crates/daw-engine/src/bin/render-previews.rs": 4300,
     "crates/daw-engine/src/effects.rs": 3500,
     "crates/daw-engine/src/engine.rs": 6600,
-    "crates/daw-engine/src/graph.rs": 7900,
+    "crates/daw-engine/src/graph.rs": 7600,
     "crates/daw-engine/src/graph/warped_clip.rs": 2800,
     "crates/daw-engine/src/live_plugin.rs": 3300,
     "crates/daw-engine/src/session.rs": 3500,

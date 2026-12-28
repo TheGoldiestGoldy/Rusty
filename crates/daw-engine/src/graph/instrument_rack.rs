@@ -146,6 +146,24 @@ pub(super) struct MidiRackLink {
 }
 
 impl MidiRackLink {
+    pub(super) fn next_event(self, block: &MidiRackBlock, first: usize, end: usize) -> usize {
+        if let MidiRackRoute::Instrument(_) = self.route {
+            for frame in first..end {
+                if block.starts[frame] != block.starts[frame + 1] {
+                    return frame;
+                }
+            }
+        }
+        end
+    }
+
+    pub(super) fn gate_at(self, block: &MidiRackBlock, frame: usize) -> f32 {
+        match self.route {
+            MidiRackRoute::Instrument(_) => 1.0,
+            MidiRackRoute::Gate => block.gates[frame],
+        }
+    }
+
     pub(super) fn deliver(
         self,
         block: &MidiRackBlock,

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live graph swaps: edits while playing keep the transport running.
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     EngineCommand, GraphBuilder, NodeSpec, Source, create_engine, engine::LIVE_SWAP_FADE_FRAMES,
 };
 use std::sync::atomic::Ordering;
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
 
 fn tone_graph(gain: f32) -> daw_engine::AudioGraph {
     let mut builder = GraphBuilder::new(48_000);
@@ -54,6 +58,126 @@ fn a_live_swap_keeps_playing_rebases_the_timeline_and_crossfades() {
     // After the fade the old graph comes back to the control thread.
     assert!(out.len() > LIVE_SWAP_FADE_FRAMES as usize);
     assert_eq!(controller.collect_retired(), 1);
+}
+
+#[test]
+fn swap_fade_matches_frame_render_with_a_lent_source_and_changed_aux_pairs() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, CrossfadeCurve};
+    use daw_engine::{
+        ClipPlayback, LaneClip, ScheduledCommand, StereoFrame, effects::EffectRack,
+        parallel::RenderPool,
+    };
+    use std::sync::Arc;
+
+    const CHANNELS: usize = 6;
+    const WARM: usize = 1024;
+    /// Two clips that overlap from before the swap until after its fade.
+    fn overlap(recording: &Arc<[StereoFrame]>, crossfade_curve: CrossfadeCurve) -> Source {
+        let clip = |start_frame, end_frame, crossfade_frames| LaneClip {
+            frames: Arc::clone(recording),
+            start_frame,
+            end_frame,
+            source_offset_frames: start_frame / 3,
+            gain: 0.4,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames,
+            crossfade_curve,
+            play: ClipPlayback::NORMAL,
+        };
+        Source::clip_lane(vec![clip(0, 1_500, 0), clip(700, 2_000, u64::MAX)])
+    }
+    fn graph(before: bool, recording: &Arc<[StereoFrame]>) -> daw_engine::AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 211.0,
+                phase: 0.0,
+            },
+        );
+        tone.state_key = 3; // The running oscillator must lend the old graph its phase.
+        tone.pan = 0.3;
+        let mut aux = NodeSpec::returns(if before { 2 } else { 3 });
+        aux.gain = if before { 0.8 } else { 0.35 };
+        aux.latency_samples = if before { 11 } else { 17 };
+        builder.add_hardware_output(if before { 1 } else { 2 }, aux.id);
+        let mut master = NodeSpec::master(9);
+        master.effects = EffectRack::prepare(
+            &[BuiltinEffect::new(if before {
+                BuiltinEffectKind::VocalReverb
+            } else {
+                BuiltinEffectKind::Filter
+            })],
+            48_000,
+        );
+        // One lane keeps its clips and is lent to the old graph. The other's
+        // crossfade is edited, so each graph plays its own.
+        let edited = if before {
+            CrossfadeCurve::EqualPower
+        } else {
+            CrossfadeCurve::Linear
+        };
+        for (id, curve) in [(4, CrossfadeCurve::EqualPower), (5, edited)] {
+            builder.add_node(NodeSpec::audio(id, overlap(recording, curve)));
+            builder.route(id, 9, 0.6);
+        }
+        builder.route(1, aux.id, 0.55).route(1, 9, 0.7);
+        builder.add_node(tone).add_node(aux).add_node(master);
+        builder.build().unwrap()
+    }
+    let recording: Arc<[StereoFrame]> = (0..3_000)
+        .map(|frame| StereoFrame {
+            left: (frame as f32 * 0.05).sin(),
+            right: (frame as f32 * 0.03).cos(),
+        })
+        .collect();
+    let render = |size, workers| {
+        let (mut control, mut engine) = create_engine(graph(true, &recording));
+        engine.set_render_pool(RenderPool::start(workers, false));
+        control.immediate(EngineCommand::Play).unwrap();
+        for audio in [0.0; WARM * CHANNELS].chunks_mut(size * CHANNELS) {
+            assert_no_alloc(|| engine.process_interleaved(audio, CHANNELS));
+        }
+        let edited = graph(false, &recording);
+        assert!(control.replace_graph_live(edited, 1).is_ok());
+        control
+            .schedule(ScheduledCommand {
+                at_engine_frame: WARM as u64 + 73,
+                command: EngineCommand::SetMasterMonitor {
+                    before: true,
+                    gain_db: -6.0,
+                    mono: true,
+                },
+            })
+            .unwrap();
+        let mut output = vec![0.0; 512 * CHANNELS];
+        for audio in output.chunks_mut(size * CHANNELS) {
+            assert_no_alloc(|| engine.process_interleaved(audio, CHANNELS));
+        }
+        assert_eq!(control.collect_retired(), 1);
+        output
+    };
+    let frame = render(1, 0);
+    let fade = LIVE_SWAP_FADE_FRAMES as usize * CHANNELS;
+    assert!(
+        frame[..fade]
+            .chunks_exact(CHANNELS)
+            .any(|s| s[2] != 0.0 && s[4] != 0.0)
+    );
+    assert!(
+        frame[fade..]
+            .chunks_exact(CHANNELS)
+            .all(|s| s[2] == 0.0 && s[3] == 0.0)
+    );
+    for (size, workers) in [(31, 0), (128, 0), (300, 3)] {
+        let block = render(size, workers);
+        let difference = frame
+            .iter()
+            .zip(block)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(difference, None, "callback {size}, {workers} workers");
+    }
 }
 
 #[test]

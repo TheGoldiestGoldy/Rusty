@@ -309,9 +309,8 @@ impl NativeParamStore {
     }
 }
 
-/// Parameter polling shared by every native device. Polling runs once every
-/// `POLL_INTERVAL` rendered samples because the graph renders one sample at a
-/// time.
+/// Parameter polling shared by the native devices. The renderer must split
+/// calls at poll boundaries so that polling lands on the same samples.
 #[derive(Debug)]
 pub(crate) struct ParamFeed {
     store: NativeParamHandle,
@@ -338,6 +337,11 @@ impl ParamFeed {
             manual: values,
             overrides: [None; MAX_NATIVE_PARAMS],
         }
+    }
+
+    /// Keep a pre-render poll on the same frame as in the one-sample path.
+    fn frames_to_poll(&self) -> usize {
+        (self.countdown as usize).saturating_sub(1).max(1)
     }
 
     /// Returns true when new values arrived and derived state must update.
@@ -386,6 +390,13 @@ impl ParamFeed {
     }
 }
 
+trait NativeDevice: Instrument {
+    /// Longest bit-identical slice before a poll or voice-cull boundary.
+    fn steady_frames(&self) -> usize {
+        usize::MAX
+    }
+}
+
 /// Build a device instance. Construction may allocate (sample tables are
 /// decoded on first use); call it from the UI or graph-build thread only.
 pub fn build_native_instrument(
@@ -394,7 +405,7 @@ pub fn build_native_instrument(
     store: NativeParamHandle,
 ) -> Box<dyn Instrument> {
     let sample_rate = sample_rate.max(8_000) as f32;
-    let inner: Box<dyn Instrument> = match kind {
+    let inner: Box<dyn NativeDevice> = match kind {
         NativeKind::Piano => Box::new(mda_piano::MdaPiano::new(sample_rate, store)),
         NativeKind::Tines => Box::new(tines::Tines::new(sample_rate, store)),
         NativeKind::EPiano => Box::new(mda_epiano::MdaEPiano::new(sample_rate, store)),
@@ -429,7 +440,7 @@ impl NativeKind {
 /// Applies a device's output trim.
 #[derive(Debug)]
 struct Trimmed {
-    inner: Box<dyn Instrument>,
+    inner: Box<dyn NativeDevice>,
     gain: f32,
 }
 
@@ -448,7 +459,13 @@ impl Instrument for Trimmed {
         self.inner.manual_native_parameter(param)
     }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.inner.render(left, right);
+        let mut done = 0;
+        while done < left.len() {
+            let end = done + self.inner.steady_frames().min(left.len() - done);
+            self.inner
+                .render(&mut left[done..end], &mut right[done..end]);
+            done = end;
+        }
         for sample in left.iter_mut().chain(right.iter_mut()) {
             *sample *= self.gain;
         }

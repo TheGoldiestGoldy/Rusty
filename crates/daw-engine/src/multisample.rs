@@ -744,6 +744,8 @@ pub struct MultiSamplerInstrument {
     smooth: f32,
     level: f32,
     frames_rendered: u64,
+    /// False proves there are no active voices to scan.
+    sounding: bool,
 }
 
 impl std::fmt::Debug for MultiSamplerInstrument {
@@ -789,6 +791,7 @@ impl MultiSamplerInstrument {
             // A cold instrument can receive a note before rendering silence.
             level,
             frames_rendered: 0,
+            sounding: false,
         }
     }
 
@@ -944,6 +947,7 @@ impl MultiSamplerInstrument {
             off_fast: r.off_fast,
         };
         self.voices[slot] = voice;
+        self.sounding = true;
     }
 
     /// What the controllers add up to now.
@@ -1044,7 +1048,6 @@ impl Instrument for MultiSamplerInstrument {
         Some(MultiSamplerShared::get(cell))
     }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let set = Arc::clone(&self.set);
         let gain_target = self.overrides[0]
             .unwrap_or_else(|| MultiSamplerShared::get(&self.shared.gain))
             * self.volume
@@ -1053,6 +1056,20 @@ impl Instrument for MultiSamplerInstrument {
         let smooth = self.smooth;
         left.fill(0.0);
         right.fill(0.0);
+        if !self.sounding {
+            // The first note must get the same level it would after silence.
+            for _ in 0..left.len() {
+                let next = self.level + (gain_target - self.level) * smooth;
+                if next == self.level {
+                    break;
+                }
+                self.level = next;
+            }
+            self.frames_rendered += left.len() as u64;
+            self.shared.active_voices.store(0, Ordering::Relaxed);
+            return;
+        }
+        let set = &self.set;
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let zone = &set.zones[voice.zone as usize];
             let sample = &set.samples[zone.sample];
@@ -1131,10 +1148,9 @@ impl Instrument for MultiSamplerInstrument {
             *r *= self.level;
         }
         self.frames_rendered += left.len() as u64;
-        self.shared.active_voices.store(
-            self.voices.iter().filter(|v| v.active).count(),
-            Ordering::Relaxed,
-        );
+        let active = self.voices.iter().filter(|voice| voice.active).count();
+        self.sounding = active != 0;
+        self.shared.active_voices.store(active, Ordering::Relaxed);
     }
 
     fn note_on(&mut self, note: u8, velocity: u8) {
@@ -1237,6 +1253,7 @@ impl Instrument for MultiSamplerInstrument {
                 for voice in self.voices.iter_mut() {
                     voice.active = false;
                 }
+                self.sounding = false;
             }
             123 => self.all_notes_off(),
             _ => {}
@@ -1261,6 +1278,7 @@ impl Instrument for MultiSamplerInstrument {
         for voice in self.voices.iter_mut() {
             voice.active = false;
         }
+        self.sounding = false;
         self.cc = self.initial_cc;
         self.pedal = self.cc[64] >= 64;
         self.keys_down = 0;

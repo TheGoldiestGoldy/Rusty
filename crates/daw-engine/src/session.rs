@@ -1489,6 +1489,23 @@ impl SessionLane {
     }
 
     pub(crate) fn envelope_boundary(&self) -> u64 {
+        self.transition_boundary().min(self.curve_next)
+    }
+
+    pub(crate) fn next_event_frame(&self) -> u64 {
+        let note = if self.active.is_some() {
+            self.next_frame
+        } else {
+            u64::MAX
+        };
+        self.transition_boundary().min(note)
+    }
+
+    pub(crate) fn has_replay(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    fn transition_boundary(&self) -> u64 {
         let tick_frame = |tick| {
             if tick == i64::MAX {
                 u64::MAX
@@ -1498,8 +1515,7 @@ impl SessionLane {
         };
         let active = self.active.is_some();
         let cycle = if active { self.cycle_end } else { u64::MAX };
-        self.curve_next
-            .min(cycle)
+        cycle
             .min(self.pending.map_or(u64::MAX, |(frame, _, _)| frame))
             .min(tick_frame(self.follow_at))
             .min(tick_frame(self.repeat_next))
@@ -1565,6 +1581,17 @@ impl SessionLane {
         } else {
             self.prepare_events(frame, rate, source, effects, midi_fx, false);
         }
+        self.advance_audio(frame, rate, source)
+    }
+
+    /// Sample the lane and its gate after event dispatch. Between event
+    /// boundaries no update here changes the instrument or the effect rack.
+    pub(crate) fn advance_audio(
+        &mut self,
+        frame: u64,
+        rate: u32,
+        source: &Source,
+    ) -> (f32, StereoFrame) {
         let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);

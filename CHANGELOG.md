@@ -4,6 +4,11 @@
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
 
+## 28 December 2026 · Less processor work during playback
+
+- Playback uses roughly a third less processor time in our test songs, and they come out sample for sample the same as before. Silent tracks and idle samplers cost almost nothing.
+- On a computer where Rusty can use only one core for audio, large songs play with fewer dropouts.
+
 ## 28 December 2026 · Damaged audio files
 
 - A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file, or loads the part it can read. Files that are whole sound the same as before.
