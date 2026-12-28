@@ -474,7 +474,8 @@
     if (event.defaultPrevented || event.isComposing || event.repeat || event.metaKey ||
         event.ctrlKey || event.altKey || event.shiftKey) return;
     if (event.target.closest?.("input, textarea, select, [contenteditable], audio, video")) return;
-    if (event.code === "NumpadEnter" && event.target.closest?.("button, a[href]")) return;
+    if (event.code === "NumpadEnter" && !event.target.closest?.("#pads") &&
+        event.target.closest?.("button, a[href]")) return;
     const voice = shortcuts.get(event.code);
     if (voice === undefined) return;
     const rect = pads.getBoundingClientRect();

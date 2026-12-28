@@ -112,10 +112,17 @@ def cut(recording):
 def copy_recordings(tines):
     for name in ("piano.i16", "epiano.i16"):
         shutil.copyfile(ASSETS / "mda" / name, STUDIO / name)
-    shutil.copyfile(ASSETS / "mda/LICENSE.txt", STUDIO / "LICENSE-mda.txt")
-    shutil.copyfile(ROOT / "crates/daw-engine/src/native/LICENSE-rusted-moog.txt", STUDIO / "LICENSE-rusted-moog.txt")
     (STUDIO / "tines").mkdir(exist_ok=True)
-    shutil.copyfile(ASSETS / "tines/LICENSE", STUDIO / "tines/LICENSE")
+    notices = (
+        (ASSETS / "mda/LICENSE.txt", "LICENSE-mda.txt"),
+        (ROOT / "crates/daw-engine/src/native/LICENSE-rusted-moog.txt", "LICENSE-rusted-moog.txt"),
+        (ASSETS / "tines/LICENSE", "tines/LICENSE"),
+    )
+    for source, destination in notices:
+        lines = source.read_text(encoding="utf-8").splitlines()
+        (STUDIO / destination).write_text(
+            "\n".join(line.rstrip() for line in lines) + "\n", encoding="utf-8", newline="\n",
+        )
     if tines:
         with ProcessPoolExecutor() as pool:
             list(pool.map(cut, sorted(set(regions()))))

@@ -9,6 +9,7 @@ out.mkdir(exist_ok=True)
 
 def check_rack_defaults(page):
     page.goto(f"{url}/#play")
+    page.evaluate("document.fonts.ready")
     expect(page.locator("#bpm")).to_have_value("80")
     expect(page.locator("#swing")).to_have_value("63")
     expect(page.locator("#kitSelect")).to_have_value("Big Rusty Drums")
@@ -17,8 +18,10 @@ def check_rack_defaults(page):
     ]
     selectors = ["#padWave", "#padLevel", "#padTune", "#padPan", "#padRepeat", "#pads"]
     boxes = [page.locator(selector).bounding_box() for selector in selectors]
-    order = [(box["y"], box["x"]) for box in boxes]
-    assert order == sorted(order), order
+    wave, *controls, pads = boxes
+    assert wave["y"] + wave["height"] <= min(box["y"] for box in controls)
+    assert max(box["y"] + box["height"] for box in controls) <= pads["y"]
+    assert [box["x"] for box in controls] == sorted(box["x"] for box in controls)
     expect(page.locator("#seq .row-name")).to_have_count(10)
     expect(page.get_by_role("button", name="Audition Ride", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Audition Low Tom", exact=True)).to_be_visible()
@@ -39,6 +42,9 @@ def check_rack_defaults(page):
                 new KeyboardEvent('keydown', {code, bubbles: true, cancelable: true})
             )""", code), code
             expect(page.locator("#padName")).to_have_text(name.lower())
+    page.get_by_role("button", name="Kick pad", exact=True).click()
+    page.keyboard.press("NumpadEnter")
+    expect(page.locator("#padName")).to_have_text("mid tom")
     expect(page.locator("#pads .pad")).to_have_count(16)
     print("PASS recorded-kit defaults, rack alignment and all 32 physical drum shortcuts")
 
@@ -310,7 +316,7 @@ with sync_playwright() as pw:
     page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    page.goto(f"{url}/#play")
+    check_rack_defaults(page)
     pads = page.locator("#pads")
     pads.scroll_into_view_if_needed()
     expect(pads.locator(".pad")).to_have_count(16)

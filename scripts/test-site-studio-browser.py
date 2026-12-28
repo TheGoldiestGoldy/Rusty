@@ -26,11 +26,12 @@ INSTRUMENT_FIXTURE = """
         epiano: "EPN-1", syn: "SYN-1", fm: "FM-1"
     }), ([id, label]) => ({
         id, label, presets: [{ id: "fixture", label: "Fixture", values: { tone: 0.3 } }],
-        controls: [{ id: "tone", label: "Tone", min: 0, max: 1, step: 0.01 }],
+        controls: [{ id: "tone", label: "Tone", min: 0, max: 1, step: 0.01, help: "Shapes the tone." }],
     }));
     window.voiceEvents = [];
     window.rustyStudioInstruments = {
         catalog,
+        format(_instrument, _control, value) { return Math.round(100 * value) + "%"; },
         async create(context, destination, id) {
             const active = new Map();
             const hush = (time) => {
@@ -181,6 +182,38 @@ def desktop(browser, address):
     page.close()
 
 
+def edit_playing_clip(browser, address):
+    page, errors = browser_page(browser, address)
+    set_timing(page, "2/4", 180)
+    page.locator('.studio-section-key[data-section="intro"]').click()
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    clip = section(page, "chords", "intro")
+    clip.click()
+    expect(clip).to_have_attribute("aria-description", "empty clip")
+    page.locator('#studioRoll [data-pitch="60"][data-step="1"]').click()
+    expect(clip).to_have_attribute("aria-description", "1 note")
+    page.wait_for_function(
+        'voiceEvents.some(({ type, pitch, context }) => type === "on" && pitch === 60 && context === 1)',
+    )
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    assert not errors, errors
+    page.close()
+
+
+def instrument_readout(browser, address):
+    page, errors = browser_page(browser, address)
+    section(page, "bass", "intro").click()
+    tone = page.get_by_role("slider", name="Tone")
+    expect(tone).to_be_visible()
+    expect(tone).to_have_attribute("aria-description", "Shapes the tone.")
+    expect(page.locator("#studioParams output")).to_have_text("30%")
+    tone.press("End")
+    expect(page.locator("#studioParams output")).to_have_text("100%")
+    expect(tone).to_have_attribute("aria-valuetext", "100%")
+    assert not errors, errors
+    page.close()
+
+
 def record(browser, address, meter):
     page, errors = browser_page(browser, address)
     target = section(page, "chords", "hook")
@@ -296,6 +329,10 @@ def main():
                 browser = playwright.chromium.launch(executable_path=os.environ["CHROME_BIN"])
                 desktop(browser, address)
                 print("PASS desktop clip editing, linked drum bars, kit audio and last-requested launch")
+                edit_playing_clip(browser, address)
+                print("PASS first note added to an empty track sounds during playback")
+                instrument_readout(browser, address)
+                print("PASS native control readout and accessible description")
                 for meter in ("4/4", "6/8"):
                     record(browser, address, meter)
                     print(f"PASS {meter} record/export/undo with the test-only voice, live drums and isolated FX")

@@ -60,7 +60,7 @@ class Studio {
     }
     this.notes = new NoteEditor({
       before: () => this.remember(),
-      change: () => this.paintClip(this.target),
+      change: () => this.notesChanged(),
       on: (key, pitch, velocity) => this.noteOn(key, pitch, velocity),
       off: (key) => this.noteOff(key),
     });
@@ -475,8 +475,13 @@ class Studio {
       if (!Number.isFinite(initial)) continue;
       input.value = initial;
       input.setAttribute("aria-label", entry.label);
+      if (entry.help) input.setAttribute("aria-description", entry.help);
       const out = plain("output", "");
-      const show = () => { out.value = input.value + (entry.unit ? " " + entry.unit : ""); };
+      const show = () => {
+        out.value = engine.format?.(part.instrument, entry.id, Number(input.value)) ??
+          (input.value + (entry.unit ? " " + entry.unit : ""));
+        input.setAttribute("aria-valuetext", out.value);
+      };
       show();
       input.addEventListener("input", () => {
         this.voices.params(track, entry.id, Number(input.value), this.context?.currentTime ?? 0);
@@ -528,6 +533,17 @@ class Studio {
 
   trackHasNotes(track) {
     return SECTIONS.some((_, section) => hasNotes(this.clips.get(address(track, section))));
+  }
+
+  notesChanged() {
+    const target = this.target;
+    this.paintClip(target);
+    if (this.editingTake || !this.context || !(this.starting || this.clock.running)) return;
+    const { track } = this.selection;
+    if (!hasNotes(this.clips.get(target)) || this.voices.part(track).song) return;
+    this.voices.prepare(track, "song", this.context).catch(() => {
+      this.say(`can’t load ${this.instrumentLabel(track)}. the other tracks can play.`);
+    });
   }
 
   async start(section = 0, loop = false, capture = null) {
