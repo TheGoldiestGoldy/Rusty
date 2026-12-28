@@ -420,8 +420,7 @@ fn draw_midi_arp_preview(
         let remaining = steps[step].start + steps[step].duration - frame;
         let seconds =
             (remaining as f64 / f64::from(MidiFxPreviewClock::SAMPLE_RATE)).max(1.0 / 30.0);
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+        repaint::after(ui.ctx(), std::time::Duration::from_secs_f64(seconds));
         step
     });
 

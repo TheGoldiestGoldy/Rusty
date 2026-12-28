@@ -1,12 +1,37 @@
 # Rusty changelog
 
+## Unreleased · Guided scan status
+
+- Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
+
+## 28 December 2026 · Less work per audio callback
+
+- Render clips, instruments and native effects in batches, preserving the exact sample positions of notes, launches and automation. Idle samplers and provably silent routes stop doing unnecessary work while audible tails and delay compensation continue.
+- Native graph edits crossfade in batches without stopping playback. Master meters keep reading the same wet and dry signals.
+
+## 27 December 2026 · Every plug-in in a VST3 file
+
+- A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
+- When you insert one, the chooser has a search box and scrolls, so files with hundreds of plug-ins stay usable.
+- Rendering a clip through a VST3 uses the plug-in you chose.
+
 ## Unreleased · LDR-3
 
 - Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+- Ladder's filter and delay stop processing traces of an inaudible tail once the input is silent.
 
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
+
+## 27 December 2026 · Less work while idle
+
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
+
+## 27 December 2026 · Less drawing while idle
+
+- The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
+- MIDI notes and mapped controls wake the window without constant redraws while the controller is idle. A periodic poll checks for disconnected and returning ports. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
 
 ## 27 December 2026 · Guided mastering
 
@@ -15,19 +40,34 @@
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
 
+## 27 December 2026 · Less work between audio buffers
+
+- Render workers stop spinning when the audio callback finishes. They still wake when the next block needs them.
+- EQ3 clears inaudible filter tails after its input falls silent.
+- When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
+
 ## 27 December 2026 · Rusty JUNE-6
 
 - Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.
 - Loading a built-in instrument bypasses the previous instrument plug-in and keeps the track effects. Song export includes the JUNE-6 release, including changes written to automation.
 
+## 27 December 2026 · Your work survives closing
+
+- Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.
+- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
+- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
+- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
+- When a save changes the format of a project file, the original is kept in the project's `backups` folder.
+
 ## 27 December 2026 · Exports stay out of playback's way
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
 
-## 27 December 2026 · Less work per audio callback
+## 27 December 2026 · Large plug-in settings are saved
 
-- Render clips, instruments and native effects in batches, preserving the exact sample positions of notes, launches and automation. Idle samplers and provably silent routes stop doing unnecessary work while audible tails and delay compensation continue.
-- Native graph edits crossfade in batches without stopping playback. Master meters keep reading the same wet and dry signals.
+- A plug-in can keep up to 16 MiB of settings in a project. Before, Rusty could not save more than 256 KiB.
+- When a plug-in stops answering, saving names it and keeps the project marked unsaved. Before, the project counted as saved without the plug-in's latest settings.
+- Undo counts the settings of plug-ins inside racks towards its memory limit.
 
 ## 26 December 2026 · Afterburn piano and timing
 

@@ -225,7 +225,7 @@ impl Studio {
         {
             // Look for the device even when no track keeps an input open.
             self.capture_device_cache();
-            ctx.request_repaint_after(Duration::from_millis(250));
+            repaint::poll(ctx, Duration::from_millis(250));
         }
         let Some([headline, kept, next]) = self.loss_notice_text() else {
             return;

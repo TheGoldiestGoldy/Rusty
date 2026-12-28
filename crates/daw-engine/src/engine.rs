@@ -1200,6 +1200,12 @@ struct HeldSeek {
     past_wrap: bool,
 }
 
+#[derive(Clone, Copy)]
+enum RenderProcessingMode {
+    Live,
+    Offline { preserve_nonfinite: bool },
+}
+
 pub struct RenderEngine {
     graph: Box<AudioGraph>,
     /// Longest device callback seen on this stream, 0 away from a device.
@@ -2914,6 +2920,18 @@ impl RenderEngine {
             }
             return;
         };
+        // Node-tap exports need the graph's serial span observer. The pooled
+        // path runs node jobs directly and would otherwise leave the tap
+        // empty even though the audible block is rendered correctly.
+        if self.graph.has_node_tap() {
+            let out = &mut self.block[..len];
+            if with_audio {
+                self.graph.render_block(start, out);
+            } else {
+                self.graph.render_midi_block_at(start, midi_start, out);
+            }
+            return;
+        }
         let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
@@ -3339,7 +3357,14 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
-        self.process_interleaved_impl(data, channels, now_ns, true, None, true);
+        self.process_interleaved_impl(
+            data,
+            channels,
+            now_ns,
+            true,
+            None,
+            RenderProcessingMode::Live,
+        );
     }
 
     /// Offline-only [`Self::process_interleaved`]: the same block path, but
@@ -3349,12 +3374,45 @@ impl RenderEngine {
     /// Playback and mixdown export never use this path; they keep the clamp
     /// so export stays identical to what the listener hears.
     pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
-        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None, false);
+        self.process_interleaved_impl(
+            data,
+            channels,
+            live_clock_ns(),
+            false,
+            None,
+            RenderProcessingMode::Offline {
+                preserve_nonfinite: false,
+            },
+        );
     }
 
     /// Render a clamped offline mix without the live audition or clip meter.
     pub(crate) fn process_offline_interleaved(&mut self, data: &mut [f32], channels: usize) {
-        self.process_interleaved_impl(data, channels, live_clock_ns(), true, None, false);
+        self.process_interleaved_impl(
+            data,
+            channels,
+            live_clock_ns(),
+            true,
+            None,
+            RenderProcessingMode::Offline {
+                preserve_nonfinite: false,
+            },
+        );
+    }
+
+    /// Offline analysis path that preserves non-finite graph samples for the
+    /// worker's validity flags. It is never used for playback or file output.
+    pub(crate) fn process_offline_interleaved_raw(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_impl(
+            data,
+            channels,
+            live_clock_ns(),
+            false,
+            None,
+            RenderProcessingMode::Offline {
+                preserve_nonfinite: true,
+            },
+        );
     }
 
     pub(crate) fn process_export_interleaved(
@@ -3363,7 +3421,36 @@ impl RenderEngine {
         latency: &mut [u64],
         clamp: bool,
     ) {
-        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency), false);
+        self.process_interleaved_impl(
+            data,
+            2,
+            live_clock_ns(),
+            clamp,
+            Some(latency),
+            RenderProcessingMode::Offline {
+                preserve_nonfinite: false,
+            },
+        );
+    }
+
+    /// Export analysis path that preserves non-finite graph samples for the
+    /// worker's validity flags. It never writes a user export file.
+    pub(crate) fn process_export_interleaved_raw(
+        &mut self,
+        data: &mut [f32],
+        latency: &mut [u64],
+        clamp: bool,
+    ) {
+        self.process_interleaved_impl(
+            data,
+            2,
+            live_clock_ns(),
+            clamp,
+            Some(latency),
+            RenderProcessingMode::Offline {
+                preserve_nonfinite: true,
+            },
+        );
     }
 
     fn process_interleaved_impl(
@@ -3373,8 +3460,12 @@ impl RenderEngine {
         now_ns: u64,
         clamp: bool,
         mut latency: Option<&mut [u64]>,
-        apply_monitor: bool,
+        mode: RenderProcessingMode,
     ) {
+        let (apply_monitor, preserve_nonfinite) = match mode {
+            RenderProcessingMode::Live => (true, false),
+            RenderProcessingMode::Offline { preserve_nonfinite } => (false, preserve_nonfinite),
+        };
         if channels == 0 {
             data.fill(0.0);
             return;
@@ -3428,7 +3519,7 @@ impl RenderEngine {
         let shaped = |sample: f32| {
             if clamp {
                 sanitize(sample)
-            } else if sample.is_finite() {
+            } else if sample.is_finite() || preserve_nonfinite {
                 sample
             } else {
                 0.0
@@ -3534,6 +3625,9 @@ impl RenderEngine {
             }
         }
         chunks.into_remainder().fill(0.0);
+        if let Some(pool) = &self.pool {
+            pool.rest();
+        }
         self.publish_settled_live_input();
         let correlation = if corr_l2 > 0.0 && corr_r2 > 0.0 {
             let value = (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32;

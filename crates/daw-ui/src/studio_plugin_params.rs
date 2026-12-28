@@ -439,9 +439,10 @@ impl Studio {
             field.focused = focused;
             field.shown_pass = pass;
         }
-        // Values the plug-in moves itself show up within a frame or two.
+        // The visible list polls for values the plug-in moves itself.
+        // Hidden lists do not request refreshes or repaint time.
         control.request_param_refresh();
-        ui.ctx().request_repaint_after(Duration::from_millis(30));
+        repaint::after(ui.ctx(), repaint::MOTION);
         let mut gesture = None;
         // The list lives under its own absolute id: an instrument card's id
         // holds its chain position, which must not reach the scroll state.
@@ -487,7 +488,10 @@ impl Studio {
         };
         let now = ctx.input(|input| input.time);
         if !force && now < pending.deadline {
-            ctx.request_repaint_after(Duration::from_secs_f64((pending.deadline - now).max(0.0)));
+            repaint::after(
+                ctx,
+                Duration::from_secs_f64((pending.deadline - now).max(0.0)),
+            );
             return;
         }
         ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
@@ -532,7 +536,7 @@ impl Studio {
             deadline: now + PLUGIN_WHEEL_IDLE.as_secs_f64(),
         };
         ctx.data_mut(|data| data.insert_temp(wheel_param_gesture_id(), pending));
-        ctx.request_repaint_after(PLUGIN_WHEEL_IDLE);
+        repaint::after(ctx, PLUGIN_WHEEL_IDLE);
     }
 
     pub(super) fn apply_param_gesture(

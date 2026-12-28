@@ -380,7 +380,7 @@ impl Studio {
         swap.decode.poll();
         match swap.decode.status(&swap.sample) {
             NativeSampleStatus::Loading => {
-                ctx.request_repaint_after(Duration::from_millis(30));
+                repaint::poll(ctx, Duration::from_millis(30));
                 return;
             }
             NativeSampleStatus::Failed(error) => {
@@ -673,8 +673,8 @@ impl Studio {
             .instrument_key(track_id)
             .and_then(|key| self.instrument_handles.sampler(&key))
             .and_then(|handle| handle.playhead());
-        if playhead.is_some() || self.driver.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        if playhead.is_some() {
+            repaint::motion(ui.ctx());
         }
         let status = state
             .sample

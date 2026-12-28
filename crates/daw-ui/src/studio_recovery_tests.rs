@@ -3,6 +3,7 @@
 // keeps, when an autosave starts, and which lock and session rows change.
 
 use super::*;
+use crate::studio::backup_tests::finish_autosave;
 
 fn root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rusty-recovery-{name}-{}", std::process::id()));
@@ -144,7 +145,7 @@ fn quitting_a_saved_song_writes_no_autosave_and_releases_the_lock() {
     studio.write_own_lock();
     let lock = studio.autosave_dir().join("session.lock");
     assert!(lock.is_file());
-    assert!(!studio.autosave_take_before_exit());
+    assert!(!studio.autosave_before_exit());
     studio.close_session(true);
     assert!(!lock.exists());
     assert!(list_autosaves(&studio.autosave_dir()).is_empty());
@@ -157,7 +158,7 @@ fn moving_the_lock_removes_only_the_lock_this_window_left_behind() {
     let mut studio = studio_in(&dir);
     studio.write_own_lock();
     let first = studio.autosave_dir();
-    studio.project.name = "Renamed".into();
+    studio.project_path = Some(dir.join("Renamed.rusty"));
     studio.write_own_lock();
     let second = studio.autosave_dir();
     assert_ne!(first, second);
@@ -208,4 +209,237 @@ fn the_template_dialog_names_the_song_or_lists_the_templates() {
     assert_eq!(ui.entries[0].slug, "Drums");
     assert_eq!(studio.templates.scans(), 2);
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn song_bytes(studio: &Studio) -> Vec<u8> {
+    daw_core::project_to_json(&studio.project, false).unwrap()
+}
+
+#[test]
+fn unsaved_songs_with_one_name_never_share_an_autosave_folder() {
+    let dir = root("own-folder");
+    let mut first = studio_in(&dir);
+    let second = studio_in(&dir);
+    assert_eq!(first.project.name, second.project.name);
+    let folder = first.autosave_dir();
+    assert_ne!(folder, second.autosave_dir());
+    first.project.name = "Renamed".into();
+    assert_eq!(first.autosave_dir(), folder, "one session, one folder");
+    assert!(first.install_unsaved_project(Studio::empty_project()));
+    assert_ne!(first.autosave_dir(), folder, "the next song starts its own");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_crashed_sessions_autosaves_survive_later_work_on_the_same_song() {
+    let dir = root("crashed-song");
+    let mut studio = studio_in(&dir);
+    studio.project_path = Some(dir.join("Song.rusty"));
+    let crashed = studio.autosave_dir();
+    let bytes = song_bytes(&studio);
+    for written in [100, 200, 300] {
+        write_autosave(&crashed, &bytes, written, 5).unwrap();
+    }
+    let lock = session(crashed.clone(), "Song").lock;
+    fs::write(crashed.join("session.lock"), lock.to_json().to_string()).unwrap();
+
+    let own = studio.autosave_dir();
+    assert_ne!(own, crashed);
+    write_autosave(&crashed, &bytes, 400, 1).unwrap();
+    assert_eq!(
+        list_autosaves(&crashed).len(),
+        4,
+        "rotation removed evidence"
+    );
+    studio.write_own_lock();
+    assert!(lock_is_ours(&own));
+    // Dismissing hides the offer for this run only.
+    studio.recovery.refresh_sessions();
+    studio.recovery.remove_session(0);
+    studio.recovery.refresh_sessions();
+    assert!(
+        studio
+            .recovery
+            .sessions()
+            .iter()
+            .any(|s| s.dir == crashed && s.can_recover())
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recover_lists_folders_from_before_sessions_had_their_own() {
+    let dir = root("legacy-folder");
+    let mut studio = studio_in(&dir);
+    let bytes = song_bytes(&studio);
+    let folders = studio.recovery.autosaves_root();
+    let name = studio.project.name.clone();
+    write_autosave(&folders.join(autosave_folder(&name, &name)), &bytes, 100, 5).unwrap();
+    write_autosave(&folders.join("session-00000000000000ff"), &bytes, 200, 5).unwrap();
+    // Another window is still working in this one.
+    let live = folders.join("session-00000000000000aa");
+    write_autosave(&live, &bytes, 300, 5).unwrap();
+    let mut lock = session(live.clone(), "Live").lock;
+    lock.pid = std::os::unix::process::parent_id();
+    lock.start_time = process_start_time(lock.pid).unwrap();
+    fs::write(live.join("session.lock"), lock.to_json().to_string()).unwrap();
+
+    studio.recover_autosave();
+    let written: Vec<u64> = studio
+        .recovery
+        .recover_list()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.written)
+        .collect();
+    assert_eq!(written, [200, 100]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closed_sessions_leave_no_empty_folders_and_never_cost_another_its_song() {
+    let dir = root("many-launches");
+    let mut first = studio_in(&dir);
+    first.write_own_lock();
+    let song = write_autosave(&first.autosave_dir(), &song_bytes(&first), 100, 5).unwrap();
+    first.recovery.release_own_lock();
+    for _ in 0..30 {
+        let mut studio = studio_in(&dir);
+        studio.write_own_lock();
+        assert!(studio.install_unsaved_project(Studio::empty_project()));
+        studio.write_own_lock();
+        write_autosave(&studio.autosave_dir(), &song_bytes(&studio), 200, 5).unwrap();
+        let _ = fs::remove_file(studio.autosave_dir().join("autosave-200.rusty"));
+        studio.recovery.release_own_lock();
+    }
+    assert!(song.is_file(), "later launches deleted a song");
+    let folders = fs::read_dir(first.recovery.autosaves_root()).unwrap();
+    assert_eq!(folders.count(), 1, "empty folders are left behind");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Mark the lock in `folder` as one whose process has ended.
+fn crash(folder: &Path) {
+    let mut lock = read_session_lock(folder).expect("no lock");
+    lock.pid = u32::MAX;
+    fs::write(folder.join("session.lock"), lock.to_json().to_string()).unwrap();
+}
+
+#[test]
+fn a_second_crash_right_after_a_recovery_still_offers_the_song() {
+    for autosaved in [false, true] {
+        let dir = root(&format!("second-crash-{autosaved}"));
+        let mut studio = studio_in(&dir);
+        studio.project.name = "Precious".into();
+        let folder = studio.autosave_dir();
+        write_autosave(&folder, &song_bytes(&studio), 100, 5).unwrap();
+        studio.write_own_lock();
+        crash(&folder);
+
+        let mut second = studio_in(&dir);
+        second.recovery.refresh_sessions();
+        let session = second.recovery.sessions()[0].clone();
+        assert!(second.recover_session(&session), "{:?}", second.error);
+        if autosaved {
+            finish_autosave(&mut second);
+            assert!(!folder.join("session.lock").exists(), "offered twice");
+        }
+        crash(&second.autosave_dir());
+        let offered = scan_sessions(&second.recovery.autosaves_root());
+        let songs: Vec<_> = offered.iter().filter_map(|s| s.newest.as_ref()).collect();
+        assert!(!songs.is_empty(), "the song is offered no more");
+        let bytes = fs::read(&songs[0].path).unwrap();
+        let song = daw_core::load_project_bytes(&bytes).unwrap().project;
+        assert_eq!(song.name, "Precious");
+        // The autosave of the second window may still be on its way.
+        finish_autosave(&mut second);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_autosave_of_plugin_values_is_tried_again() {
+    let dir = root("values-retry");
+    let mut studio = studio_in(&dir);
+    let values = vec![daw_core::plugin_state::PendingPluginValues {
+        track: 1,
+        insert: 2,
+        bundle: "/x.clap".into(),
+        class_id: String::new(),
+        values: vec![(7, 0.9)],
+    }];
+    // A file where the folder belongs.
+    let folder = studio.autosave_dir();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    fs::write(&folder, b"in the way").unwrap();
+    let revision = studio.history.revision();
+    for works in [false, true] {
+        let snapshot = studio.history.snapshot(&mut studio.project);
+        studio.recovery.set_values_being_written(values.clone());
+        studio
+            .recovery
+            .start_autosave(snapshot, revision, folder.clone(), 5);
+        while matches!(studio.recovery.poll_autosave_job(), AutosavePoll::Running) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(studio.recovery.values_in_autosave() == values, works);
+        let _ = fs::remove_file(&folder);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recover_lists_the_newest_song_of_every_unsaved_session() {
+    let dir = root("every-session");
+    let mut studio = studio_in(&dir);
+    let bytes = song_bytes(&studio);
+    let folders = studio.recovery.autosaves_root();
+    let old = folders.join("session-00000000000000aa");
+    write_autosave(&old, &bytes, 100, 5).unwrap();
+    for (name, from) in [("bb", 1_000), ("cc", 2_000), ("dd", 3_000)] {
+        let folder = folders.join(format!("session-00000000000000{name}"));
+        for second in 0..5 {
+            write_autosave(&folder, &bytes, from + second, 5).unwrap();
+        }
+    }
+    studio.recover_autosave();
+    let list = studio.recovery.recover_list().unwrap();
+    assert_eq!(list.len(), 10);
+    assert_eq!(list[0].written, 3_004);
+    assert_eq!(list[9].written, 100, "the oldest session was pushed out");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn autosaves_wait_while_the_question_is_about_one_of_them() {
+    let dir = root("chosen");
+    let mut studio = studio_in(&dir);
+    studio.dirty = true;
+    studio.recovery.forget_autosaved_revision();
+    studio.recovery.last_autosave -= Duration::from_secs(120);
+    let ctx = egui::Context::default();
+    studio.new_project_prompt = Some(NewProjectTarget::Autosave(dir.join("a.rusty")));
+    studio.poll_autosave(&ctx);
+    assert!(studio.recovery.autosave_job.is_none());
+    studio.new_project_prompt = None;
+    studio.poll_autosave(&ctx);
+    assert!(studio.recovery.autosave_job.is_some());
+    finish_autosave(&mut studio);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_autosave_after_a_recovery_is_tried_again() {
+    let dir = root("recover-retry");
+    let mut studio = studio_in(&dir);
+    let song = write_autosave(&dir.join("old"), &song_bytes(&studio), 100, 5).unwrap();
+    assert!(studio.recover_from(song));
+    // As if that autosave had failed: nothing holds the song yet.
+    studio.recovery.autosave_job = None;
+    let revision = studio.history.revision();
+    assert!(!matches!(
+        studio.recovery.autosave_due(revision),
+        AutosaveDue::Saved
+    ));
+    let _ = fs::remove_dir_all(dir);
 }

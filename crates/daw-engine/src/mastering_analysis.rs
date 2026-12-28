@@ -156,7 +156,18 @@ impl MeasurePass {
                 *run = 0;
             }
         }
-        self.push(chunk);
+        // MF02 receives the raw chunk so its validity tap can count broken
+        // samples. Keep those values out of the musical meters, which expect
+        // finite audio and would otherwise poison every later statistic.
+        if chunk.iter().all(|sample| sample.is_finite()) {
+            self.push(chunk);
+        } else {
+            let sanitized = chunk
+                .iter()
+                .map(|&sample| if sample.is_finite() { sample } else { 0.0 })
+                .collect::<Vec<_>>();
+            self.push(&sanitized);
+        }
         Ok(())
     }
 

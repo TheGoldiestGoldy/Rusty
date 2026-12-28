@@ -530,7 +530,11 @@ fn scene_follow_queues_the_next_scene_on_its_boundary() {
     // Two bars at 120 BPM is 192000 frames; the launch grid is one bar, so
     // the request is queued inside the last bar before the boundary.
     studio.playhead_frame = 90_000;
-    studio.scene_follow_upkeep();
+    assert_eq!(
+        studio.scene_follow_upkeep(),
+        Some(Duration::from_millis(127)),
+        "6000 frames early, plus the margin"
+    );
     assert_eq!(
         studio.session_scene.map(|(scene, _)| scene),
         Some(1),

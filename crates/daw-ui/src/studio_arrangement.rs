@@ -585,8 +585,7 @@ impl Studio {
         {
             let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
             if now < deadline {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(deadline - now));
+                repaint::after(ui.ctx(), Duration::from_secs_f64(deadline - now));
             } else if !primary_down {
                 self.seek_to_frame(frame);
                 ui.ctx().request_repaint();

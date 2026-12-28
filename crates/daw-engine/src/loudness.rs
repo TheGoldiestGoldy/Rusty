@@ -231,6 +231,7 @@ pub struct TruePeakMeter {
     position: usize,
     sample_peak: f32,
     true_peak: f32,
+    emitted: u64,
 }
 
 impl TruePeakMeter {
@@ -248,10 +249,21 @@ impl TruePeakMeter {
             position: 0,
             sample_peak: 0.0,
             true_peak: 0.0,
+            emitted: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[StereoFrame]) {
+        self.push_observed(chunk, &mut |_, _| {});
+    }
+
+    /// `push`, also reporting each oversampled peak against the input frame
+    /// it belongs to, with the resampler delay removed.
+    pub(super) fn push_observed(
+        &mut self,
+        chunk: &[StereoFrame],
+        observe: &mut impl FnMut(u64, f32),
+    ) {
         for &StereoFrame { left, right } in chunk {
             self.sample_peak = self.sample_peak.max(left.abs()).max(right.abs());
             let index = self.position;
@@ -259,37 +271,45 @@ impl TruePeakMeter {
             self.input[1][index] = right;
             self.position += 1;
             if self.position == self.resampler.input_frames_next() {
-                self.flush();
+                self.flush(observe);
             }
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, observe: &mut impl FnMut(u64, f32)) {
         self.position = 0;
         self.resampler
             .process_into_buffer(&self.input, &mut self.output, None)
             .expect("buffers match the fixed resampler dimensions");
-        for channel in &self.output {
-            for &sample in channel {
-                self.true_peak = self.true_peak.max(sample.abs());
-            }
+        let delay = self.resampler.output_delay() as u64;
+        for (&left, &right) in self.output[0].iter().zip(&self.output[1]) {
+            let peak = left.abs().max(right.abs());
+            self.true_peak = self.true_peak.max(peak);
+            observe(self.emitted.saturating_sub(delay) / 4, peak);
+            self.emitted += 1;
         }
     }
 
     /// Finish the signal and return (true peak, sample peak).
-    pub fn peaks(mut self) -> (f32, f32) {
+    pub fn peaks(self) -> (f32, f32) {
+        self.peaks_observed(&mut |_, _| {})
+    }
+
+    /// `peaks`, reporting the flushed tail as `push_observed` does. Tail
+    /// frames can lie past the end of the signal.
+    pub(super) fn peaks_observed(mut self, observe: &mut impl FnMut(u64, f32)) -> (f32, f32) {
         if self.position > 0 {
             for channel in &mut self.input {
                 channel[self.position..].fill(0.0);
             }
-            self.flush();
+            self.flush(observe);
         }
         // FftFixedInOut retains an overlap from its last input block, even
         // when the signal ended exactly at a block boundary.
         for channel in &mut self.input {
             channel.fill(0.0);
         }
-        self.flush();
+        self.flush(observe);
         (self.true_peak.max(self.sample_peak), self.sample_peak)
     }
 

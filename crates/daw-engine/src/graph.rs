@@ -23,6 +23,7 @@ mod device_rack;
 mod instrument_rack;
 pub use device_rack::{PreparedRack, RackInsertNode};
 use instrument_rack::{MidiRackBlock, MidiRackLink, MidiRackMessage};
+mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
@@ -1890,6 +1891,10 @@ pub struct AudioGraph {
     key_out: Vec<StereoFrame>,
     pre_fx_out: Vec<StereoFrame>,
     pre_fx_out_index: Vec<usize>,
+    /// Offline scan tap for one node. Always `None` in live playback.
+    node_tap: Option<(usize, crate::mix_scan::node_spans::NodeSpans)>,
+    /// Set once the tap has been read, so the next render starts a fresh call.
+    node_tap_read: std::sync::atomic::AtomicBool,
     drum_outputs: Vec<StereoFrame>,
     drum_output_taps: Vec<Vec<(u8, usize)>>,
     /// Project-frame delay to each node's post-mixer output.
@@ -3152,15 +3157,58 @@ impl AudioGraph {
         self.render_block_scoped(project_frame, midi_frame, out, false);
     }
 
-    fn render_block_scoped(
+    /// Offline only. Reserves the node's PreFx and PostFx buffers and the tap
+    /// before the first block, so no render call allocates. `frames` is the
+    /// longest export call. False for a node this graph does not have.
+    pub(crate) fn install_node_tap(&mut self, node: usize, frames: usize) -> bool {
+        if node >= self.pre_fx_out_index.len() || node >= self.key_out_index.len() {
+            return false;
+        }
+        if self.pre_fx_out_index[node] == NO_KEY {
+            self.pre_fx_out_index[node] = self.pre_fx_out.len() / MAX_BLOCK;
+            let grown = self.pre_fx_out.len() + MAX_BLOCK;
+            self.pre_fx_out.resize(grown, StereoFrame::ZERO);
+        }
+        if self.key_out_index[node] == NO_KEY {
+            self.key_out_index[node] = self.key_out.len() / MAX_BLOCK;
+            let grown = self.key_out.len() + MAX_BLOCK;
+            self.key_out.resize(grown, StereoFrame::ZERO);
+        }
+        let spans = crate::mix_scan::node_spans::NodeSpans::new(frames);
+        self.node_tap = Some((node, spans));
+        true
+    }
+
+    /// Offline only. The tap's spans since it was last read. Call this after
+    /// every export call: the next render then starts afresh, so the export
+    /// loop needs no mutable graph. `None` without `install_node_tap`.
+    pub(crate) fn read_node_tap(&self) -> Option<&crate::mix_scan::node_spans::NodeSpans> {
+        let (_, spans) = self.node_tap.as_ref()?;
+        self.node_tap_read
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(spans)
+    }
+
+    fn render_block_scoped(&mut self, start: u64, midi: u64, out: &mut [StereoFrame], audio: bool) {
+        self.render_spans(start, midi, out, audio, |_, _, _| {});
+    }
+
+    pub(crate) fn render_spans(
         &mut self,
         start: u64,
         midi_start: u64,
         out: &mut [StereoFrame],
         with_audio: bool,
+        mut seen: impl FnMut(&Self, usize, usize),
     ) {
         let len = out.len().min(MAX_BLOCK);
         let mut done = 0;
+        if let Some((_, tap)) = &mut self.node_tap {
+            if std::mem::take(self.node_tap_read.get_mut()) {
+                tap.begin();
+            }
+            tap.rebase();
+        }
         while done < len {
             let span = self.limit_latency_span(len - done);
             let (job, levels) = self.block_job_at(
@@ -3179,6 +3227,13 @@ impl AudioGraph {
             }
             let master = self.master * MAX_BLOCK;
             out[done..done + span].copy_from_slice(&self.node_out[master..master + span]);
+            if let Some((node, tap)) = &mut self.node_tap {
+                let pre = self.pre_fx_out_index[*node] * MAX_BLOCK;
+                let post = self.key_out_index[*node] * MAX_BLOCK;
+                let pre = &self.pre_fx_out[pre..pre + span];
+                tap.push_span(done, pre, &self.key_out[post..post + span]);
+            }
+            seen(self, done, span);
             done += span;
         }
     }
@@ -3276,6 +3331,13 @@ impl AudioGraph {
     /// Delay from project time to a node's rendered output, including PDC.
     pub fn node_output_latency(&self, id: u32) -> Option<u64> {
         self.capture_node(id).map(|(_, latency)| latency)
+    }
+
+    /// (PreFx, PostFx) delays in frames. PreFx excludes the node's own effects latency.
+    pub fn node_tap_delays(&self, index: usize) -> Option<(u64, u64)> {
+        let post = *self.output_latency.get(index)? as u64;
+        let own = self.nodes.get(index)?.effects.latency_samples() as u64;
+        Some((post.checked_sub(own)?, post))
     }
 
     pub(crate) fn capture_node(&self, id: u32) -> Option<(usize, u64)> {
@@ -4607,6 +4669,8 @@ impl GraphBuilder {
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
             pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
             pre_fx_out_index,
+            node_tap: None,
+            node_tap_read: Default::default(),
             drum_outputs: vec![StereoFrame::ZERO; drum_output_count * MAX_BLOCK],
             drum_output_taps,
             output_latency: arrival,

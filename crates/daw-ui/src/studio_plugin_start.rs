@@ -190,6 +190,10 @@ pub(super) fn capture_insert_with(
     capture_running_insert(insert, rate, runtime, second_worker)?;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
+    if insert.state.is_none() {
+        // The plug-in keeps no state, so its values stay beside the project.
+        return Ok(());
+    }
     starts.state_captured(at, &before, &insert.state, &unsaved);
     if taken {
         runtime.values_saved();
@@ -202,6 +206,14 @@ pub(super) fn capture_insert_with(
         runtime.capture_later();
     }
     Ok(())
+}
+
+fn plugin_name(insert: &ClapLiveInsert) -> std::borrow::Cow<'_, str> {
+    insert
+        .bundle
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
 }
 
 /// Run `capture` for every enabled insert of `track` that has a worker of its
@@ -219,7 +231,10 @@ pub(super) fn capture_track(
             && let Some(runtime) = running_insert(runtimes, controls, id, insert)
             && let Err(error) = capture(insert, runtime)
         {
-            warnings.push(format!("{name}: kept previous plug-in state ({error})"));
+            warnings.push(format!(
+                "{} on {name}: kept previous plug-in state ({error})",
+                plugin_name(insert)
+            ));
         }
     };
     track.live_inserts.iter_mut().for_each(&mut each);
@@ -704,7 +719,7 @@ impl Studio {
             return;
         };
         let (request, project) = (waiting.request, waiting.project);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        repaint::after(ctx, repaint::MOTION);
         if project != self.project_generation {
             self.cancel_plugin_starts("the project changed while plug-ins started");
             return;

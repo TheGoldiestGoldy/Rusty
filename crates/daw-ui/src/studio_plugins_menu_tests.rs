@@ -475,3 +475,93 @@ fn inspection_result_completes_a_pending_insert() {
         .expect("inserted once inspection finished");
     assert_eq!(insert.class_id, "org.delay");
 }
+
+/// A bundle can hold hundreds of parts; the chooser has to stay on screen and
+/// find one by name.
+#[test]
+fn a_bundle_of_hundreds_is_searched_in_the_class_window() {
+    let (mut studio, audio, _) = studio_with_tracks();
+    let bundle = PathBuf::from("many.vst3");
+    studio.plugin_catalog.select(bundle.clone());
+    studio.plugin_catalog.set_classes(
+        (0..199)
+            .map(|index| {
+                PluginClass::parse(&format!(
+                    "format=vst3\tuid={index:032X}\tname=Part {index}\tcategory=Fx"
+                ))
+                .unwrap()
+            })
+            .collect(),
+    );
+    studio.apply_library_drop_at(
+        Some(audio),
+        LibraryItem::Plugin(bundle),
+        DeviceInsertPosition::Auto,
+    );
+    assert!(studio.plugin_windows.class_choice.is_some());
+
+    let ctx = eg_test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0));
+    let frame = |studio: &mut Studio, events: Vec<egui::Event>| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| studio.plugin_windows_ui(ctx),
+        );
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if clipped.clip_rect.intersects(text.visual_bounding_rect()) =>
+                {
+                    Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        shown = frame(&mut studio, Vec::new());
+    }
+    assert!(shown.iter().any(|(text, _)| text == "Part 0"), "{shown:?}");
+    assert!(
+        shown.iter().all(|(_, rect)| screen.contains_rect(*rect)),
+        "the list scrolls instead of leaving the screen: {shown:?}"
+    );
+
+    shown = frame(&mut studio, vec![egui::Event::Text("part 187".into())]);
+    for _ in 0..2 {
+        shown = frame(&mut studio, Vec::new());
+    }
+    let rows: Vec<_> = shown
+        .iter()
+        .filter(|(text, _)| text.starts_with("Part "))
+        .collect();
+    assert_eq!(rows.len(), 1, "{shown:?}");
+    let at = rows[0].1.center();
+    let click = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut studio, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut studio, vec![click(true)]);
+    frame(&mut studio, vec![click(false)]);
+
+    let inserts = &studio
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.id == audio)
+        .unwrap()
+        .live_inserts;
+    assert_eq!(inserts.len(), 1, "{}", studio.status);
+    assert_eq!(inserts[0].class_id, format!("{:032X}", 187));
+    assert!(studio.plugin_windows.class_choice.is_none());
+}

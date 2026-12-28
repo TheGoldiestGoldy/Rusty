@@ -15,6 +15,7 @@ use daw_engine::live_plugin::{
 };
 use daw_engine::plugin_editor::{EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL};
 use daw_engine::plugin_params::{OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS};
+use daw_engine::plugin_state_parts::OutgoingState;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -138,6 +139,8 @@ fn run_worker(
     let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
     let mut reply = Vec::with_capacity(1 + AUDIO_BYTES + 64);
 
+    // The state being sent, or why the last save failed.
+    let mut saving: Option<Result<OutgoingState, String>> = None;
     loop {
         let mut opcode = [0_u8; 1];
         if !read_exact_block(&mut input, &mut opcode, "opcode")? {
@@ -175,14 +178,16 @@ fn run_worker(
             } else {
                 changed
             };
+            if opcode & 1 != 0 {
+                saving = Some(instance.save_state().and_then(OutgoingState::new));
+            }
             write_reply(
                 &mut output,
                 &mut reply,
                 false,
                 &encoded_audio,
-                opcode,
                 report_values,
-                &instance,
+                &mut saving,
             )?;
         } else {
             if opcode & OPCODE_COMMAND != 0 {
@@ -196,14 +201,16 @@ fn run_worker(
             } else {
                 instance.changed_params()
             };
+            if opcode & 1 != 0 {
+                saving = Some(instance.save_state().and_then(OutgoingState::new));
+            }
             write_reply(
                 &mut output,
                 &mut reply,
                 true,
                 &encoded_audio,
-                opcode,
                 report_values,
-                &instance,
+                &mut saving,
             )?;
         }
     }
@@ -215,9 +222,8 @@ fn write_reply(
     reply: &mut Vec<u8>,
     control: bool,
     audio: &[u8; AUDIO_BYTES],
-    opcode: u8,
     report_values: Vec<(u32, f64)>,
-    instance: &Lv2Instance,
+    saving: &mut Option<Result<OutgoingState, String>>,
 ) -> Result<(), String> {
     reply.clear();
     let mut status = if control { STATUS_CONTROL } else { 0 };
@@ -225,16 +231,18 @@ fn write_reply(
     if !control {
         reply.extend_from_slice(audio);
     }
-    let want_state = opcode & 1 != 0;
-    if want_state {
-        match instance.save_state() {
-            Ok(bytes) => {
-                status |= STATE_SAVED;
-                reply.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                reply.extend_from_slice(&bytes);
+    match saving {
+        Some(Ok(state)) => {
+            status |= STATE_SAVED;
+            if state.write_part(reply) {
+                *saving = None;
             }
-            Err(_) => status |= STATE_FAILED,
         }
+        Some(Err(_)) => {
+            status |= STATE_FAILED;
+            *saving = None;
+        }
+        None => {}
     }
     let report = report(report_values);
     if let Some(bytes) = crate::stream_params::report_bytes(&report) {

@@ -314,7 +314,7 @@ impl Studio {
 
         if !recording_active {
             self.capture_device_cache();
-            ui.ctx().request_repaint_after(Duration::from_secs(2));
+            repaint::poll(ui.ctx(), Duration::from_secs(2));
         }
         let (devices, discovery_error) =
             match self.capture_devices.as_ref().map(|(_, result)| result) {
@@ -1655,7 +1655,7 @@ impl Studio {
 /// Needle ballistics: rises in about 30 ms, falls in about 300 ms, like the
 /// segment meters. Keeps repainting only while the needle is moving.
 pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32) -> f32 {
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let dt = repaint::frame_time(ctx);
     let previous: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
     let tau = if target_db > previous { 0.03 } else { 0.3 };
     let next = previous + (target_db - previous) * (1.0 - (-dt / tau).exp());
@@ -1666,7 +1666,7 @@ pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32
     };
     ctx.data_mut(|d| d.insert_temp(id, next));
     if (next - target_db).abs() > 0.0 || target_db > 0.0 {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        repaint::motion(ctx);
     }
     next
 }

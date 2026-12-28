@@ -149,6 +149,10 @@ fn projects_with_impossible_values_never_panic() {
         "project values",
         |rng| {
             let mut value = projects[rng.below(projects.len())].clone();
+            value["pending_plugin_values"] = serde_json::json!([{
+                "track": 1, "insert": 42, "bundle": "/x.clap", "class_id": "x",
+                "values": [[7, 0.9]]
+            }]);
             damage_json(&mut value, rng);
             serde_json::to_vec(&value).unwrap()
         },
@@ -317,6 +321,38 @@ fn damaged_saved_plugin_state_is_refused_or_bounded() {
                 assert!(state.len() <= MAX_PLUGIN_STATE_BYTES);
             }
         },
+    );
+}
+
+#[test]
+fn a_state_just_over_the_limit_does_not_make_the_project_unreadable() {
+    use daw_core::plugin_state::{FORMAT_CLAP, MAX_PLUGIN_STATE_BYTES};
+
+    let mut project =
+        daw_core::Project::new("other work", daw_core::Tempo::from_bpm(120.0).unwrap());
+    project
+        .tracks
+        .push(daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi));
+    let bytes = project_to_json(&project, false).unwrap();
+    let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+    document["tracks"][0]["live_inserts"] = serde_json::json!([{
+        "uid": 2,
+        "bundle": "fixture.clap",
+        "class_id": "id",
+        "state": {
+            "format": FORMAT_CLAP,
+            "data_hex": "00".repeat(MAX_PLUGIN_STATE_BYTES + 1)
+        }
+    }]);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap().project;
+    assert_eq!(loaded.tracks[0].name, "keys");
+    let insert = &loaded.tracks[0].live_inserts[0];
+    assert!(
+        insert
+            .state
+            .as_ref()
+            .is_none_or(|blob| blob.decode(FORMAT_CLAP).is_err())
     );
 }
 
