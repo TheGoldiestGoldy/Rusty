@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## Unreleased · Browser studio
+
+- Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.
+- Play the piano keys, record a four-bar take and export editable notes to an arrangement cell.
+- The drum rack starts with Big Rusty Drums at 80 BPM and 63% swing. The typing and numeric keypads play all sixteen pads, and the rack shows ten lanes on larger displays.
+
 ## Unreleased · Guided scan status
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.

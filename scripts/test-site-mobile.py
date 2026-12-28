@@ -6,12 +6,52 @@ from playwright.sync_api import sync_playwright, expect
 out = Path(os.environ.get("RUSTY_SITE_SCREENSHOTS", "/tmp/rusty-site-checks"))
 url = os.environ.get("RUSTY_SITE_URL", "http://127.0.0.1:8765")  # DevSkim: ignore DS162092 - local test server
 out.mkdir(exist_ok=True)
+
+def check_rack_defaults(page):
+    page.goto(f"{url}/#play")
+    expect(page.locator("#bpm")).to_have_value("80")
+    expect(page.locator("#swing")).to_have_value("63")
+    expect(page.locator("#kitSelect")).to_have_value("Big Rusty Drums")
+    assert page.locator("#kitSelect option").all_text_contents()[:2] == [
+        "Big Rusty Drums", "Virtuosity Drums"
+    ]
+    selectors = ["#padWave", "#padLevel", "#padTune", "#padPan", "#padRepeat", "#pads"]
+    boxes = [page.locator(selector).bounding_box() for selector in selectors]
+    order = [(box["y"], box["x"]) for box in boxes]
+    assert order == sorted(order), order
+    expect(page.locator("#seq .row-name")).to_have_count(10)
+    expect(page.get_by_role("button", name="Audition Ride", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Audition Low Tom", exact=True)).to_be_visible()
+    timeline = page.locator("#seq").bounding_box()
+    assert abs(boxes[-1]["y"] + boxes[-1]["height"] - timeline["y"] - timeline["height"]) <= 4
+
+    names = ("Floor Tom", "Crash", "Stack", "Ride", "Pedal Hat", "High Tom",
+             "Open Hat", "Ride Bell", "Brush Snare", "Low Tom", "Closed Hat",
+             "Mid Tom", "Kick", "Sidestick", "Snare", "Rimshot")
+    typing = [f"Digit{i}" for i in range(1, 5)] + [f"Key{c}" for c in "QWERASDFZXCV"]
+    keypad = ["Numpad" + key for key in ("0", "Divide", "Multiply", "Subtract",
+              "7", "8", "9", "Add", "4", "5", "6", "Enter", "1", "2", "3", "Decimal")]
+    page.locator("#pads").scroll_into_view_if_needed()
+    page.locator("#play").focus()
+    for codes in (typing, keypad):
+        for code, name in zip(codes, names):
+            assert page.evaluate("""code => !document.activeElement.dispatchEvent(
+                new KeyboardEvent('keydown', {code, bubbles: true, cancelable: true})
+            )""", code), code
+            expect(page.locator("#padName")).to_have_text(name.lower())
+    expect(page.locator("#pads .pad")).to_have_count(16)
+    print("PASS recorded-kit defaults, rack alignment and all 32 physical drum shortcuts")
+
+
 def check_grooves(page):
     page.goto(f"{url}/#play")
     meter = page.locator("#meter")
+    viewport = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 844})
     visible_voices = page.locator('#seq .step[data-step="0"]').evaluate_all(
         "steps => steps.map(step => Number(step.dataset.voice))"
     )
+    page.set_viewport_size(viewport)
     page.locator("#seqLanes").click()
     resolution = page.locator("#seqResolution")
     resolution.select_option("32")
@@ -149,7 +189,7 @@ def check_space_transport(page):
 
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ["CHROME_BIN"], args=["--no-sandbox"])
-    for check in (check_space_transport, check_grooves, check_refill_after_undo):
+    for check in (check_rack_defaults, check_space_transport, check_grooves, check_refill_after_undo):
         page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
         check(page)
         page.close()
@@ -163,10 +203,11 @@ with sync_playwright() as pw:
         page.goto(f"{url}/#play")
         steps = page.locator("#seq .step")
         default_steps = 8 if mobile else 16
+        default_lanes = 8 if mobile else 10
         grid = page.get_by_role("combobox", name="Step resolution")
         expect(grid).to_have_value(str(default_steps))
-        expect(steps).to_have_count(default_steps * 8)
-        expect(page.locator("#seq .step:visible")).to_have_count(default_steps * 8)
+        expect(steps).to_have_count(default_steps * default_lanes)
+        expect(page.locator("#seq .step:visible")).to_have_count(default_steps * default_lanes)
         expect(page.locator("#seq .seq-count")).to_have_count(default_steps)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
         first = page.get_by_role("button", name="Kick step 1", exact=True)
@@ -273,7 +314,7 @@ with sync_playwright() as pw:
     pads = page.locator("#pads")
     pads.scroll_into_view_if_needed()
     expect(pads.locator(".pad")).to_have_count(16)
-    assert pads.bounding_box()["y"] < page.locator(".pad-editor").bounding_box()["y"]
+    assert pads.bounding_box()["y"] > page.locator(".pad-editor").bounding_box()["y"]
     page.locator("#clearBtn").click()
     row = page.locator('#seq button[aria-label^="Closed Hat step "]')
     row.nth(0).scroll_into_view_if_needed()
@@ -315,7 +356,7 @@ with sync_playwright() as pw:
     page.locator("#seqLanes").click()
     expect(page.locator("#seq .row-name")).to_have_count(16)
     page.locator("#seqLanes").click()
-    expect(page.locator("#seq .row-name")).to_have_count(8)
+    expect(page.locator("#seq .row-name")).to_have_count(10)
     selector = page.locator("#kitSelect")
     expect(selector.locator("option")).to_have_count(11)
     for name in ("Studio Rock", "Tape Room", "Dry Break", "Live House"):
@@ -325,6 +366,16 @@ with sync_playwright() as pw:
         expect(page.locator("#padDuration")).to_contain_text(" ms")
     print("PASS mouse paint/erase, undo, keyboard, selected pad controls, lanes and four synthesized kits")
 
+    assert not errors, errors
+    # Fresh context so both recorded kits are observed cold, even when the
+    # preceding keyboard tests have already played the default kit.
+    page.close()
+    page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{url}/#play")
+    selector = page.locator("#kitSelect")
+    selector.select_option("Boom")
     clap = page.get_by_role("button", name="Clap step 1", exact=True)
     clap.press("Enter")
     expect(clap).to_have_attribute("aria-pressed", "true")
@@ -416,7 +467,7 @@ with sync_playwright() as pw:
     kick_pad.tap()
     level.press("Home")
     expect(page.locator("#padLevelOut")).to_have_text("0%")
-    selectors.select_option("Boom")
+    selectors.select_option("Big Rusty Drums")
     expect(level).not_to_have_value("0")
     selectors.select_option(edited_kit)
     expect(level).to_have_value("0")

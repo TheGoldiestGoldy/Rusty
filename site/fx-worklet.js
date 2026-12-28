@@ -318,15 +318,43 @@ class Chorus {
   }
 }
 
+// A persistent dry delay keeps parallel tracks and bypass transitions on the
+// limiter's 1.5 ms boundary. It uses exactly the limiter's rounded frame count.
+class StereoDelay {
+  constructor(frames) {
+    this.left = new Float64Array(frames);
+    this.right = new Float64Array(frames);
+    this.frames = frames;
+    this.pos = 0;
+  }
+  process(io) {
+    const { left, right, pos } = this;
+    const x = io[0], y = io[1];
+    io[0] = left[pos];
+    io[1] = right[pos];
+    left[pos] = x;
+    right[pos] = y;
+    this.pos = (pos + 1) % this.frames;
+  }
+}
+
 const DEVICES = { eq3: Eq3, comp: Compressor, limiter: Limiter, bitcrush: Bitcrusher, utility: Utility, chorus: Chorus };
 
 /** The six devices in series. A switched-off device crossfades to its input. */
 class Strip {
-  constructor(rate) {
+  constructor(rate, aligned = false) {
     this.glide = Math.round(GLIDE_S * rate);
-    this.slots = Object.entries(DEVICES).map(([id, Device]) => ({ id, device: new Device(rate), on: new Glide(1) }));
+    this.slots = Object.entries(DEVICES).map(([id, Device]) => ({
+      id, device: new Device(rate), on: new Glide(aligned ? 0 : 1), active: !aligned,
+    }));
     this.io = [0, 0];
+    const frames = this.slots[2].device.window - 1;
+    this.limiterDry = aligned ? new StereoDelay(frames) : null;
+    this.trackDry = aligned ? new StereoDelay(frames) : null;
+    this.dry = [0, 0];
+    this.bypassed = new Glide(0);
   }
+  bypass(on, frames = this.glide) { this.bypassed.set(on ? 1 : 0, frames); }
   set(id, values, on, frames = this.glide) {
     const slot = this.slots.find((s) => s.id === id);
     slot.device.set(values, frames);
@@ -338,14 +366,42 @@ class Strip {
     // would stay there, and the strip would be silent from then on.
     if (!Number.isFinite(io[0])) io[0] = 0;
     if (!Number.isFinite(io[1])) io[1] = 0;
-    for (const { device, on } of this.slots) {
-      const amount = on.next(), left = io[0], right = io[1];
-      if (amount === 0) continue;
-      device.process(io);
+    const dry = this.dry;
+    let trackLeft = 0, trackRight = 0;
+    if (this.trackDry) {
+      dry[0] = io[0];
+      dry[1] = io[1];
+      this.trackDry.process(dry);
+      trackLeft = dry[0];
+      trackRight = dry[1];
+    }
+    for (const slot of this.slots) {
+      const { id, device, on } = slot;
+      const amount = on.next();
+      let left = io[0], right = io[1];
+      if (id === "limiter" && this.limiterDry) {
+        dry[0] = left;
+        dry[1] = right;
+        this.limiterDry.process(dry);
+        left = dry[0];
+        right = dry[1];
+        device.process(io);
+      } else if (amount > 0) {
+        device.process(io);
+      } else if (slot.active && id === "chorus") {
+        device.lines[0].fill(0);
+        device.lines[1].fill(0);
+      }
+      slot.active = amount > 0;
       if (amount < 1) {
         io[0] = left + (io[0] - left) * amount;
         io[1] = right + (io[1] - right) * amount;
       }
+    }
+    const bypass = this.bypassed.next();
+    if (bypass > 0) {
+      io[0] += (trackLeft - io[0]) * bypass;
+      io[1] += (trackRight - io[1]) * bypass;
     }
     if (!Number.isFinite(io[0])) io[0] = 0;
     if (!Number.isFinite(io[1])) io[1] = 0;
@@ -364,13 +420,15 @@ class Strip {
 
 if (typeof registerProcessor === "function") {
   registerProcessor("rusty-strip", class extends AudioWorkletProcessor {
-    constructor() {
+    constructor(options) {
       super();
-      this.strip = new Strip(sampleRate);
+      this.strip = new Strip(sampleRate, !!options?.processorOptions?.aligned);
       this.blocks = 0;
       this.port.onmessage = ({ data }) => {
         if (data.bpm) this.strip.tempo(data.bpm, data.bar);
-        if (data.id) this.strip.set(data.id, data.values, data.on);
+        const frames = data.immediate ? 0 : undefined;
+        if (data.id) this.strip.set(data.id, data.values, data.on, frames);
+        if (typeof data.bypass === "boolean") this.strip.bypass(data.bypass, frames);
       };
     }
     process([input], [output]) {

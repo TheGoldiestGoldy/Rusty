@@ -293,7 +293,7 @@
       drag.y = event.clientY;
       turn(drag.u);
     });
-    for (const name of ["pointerup", "pointercancel"]) dial.addEventListener(name, () => { drag = null; });
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) dial.addEventListener(name, () => { drag = null; });
     dial.addEventListener("dblclick", () => { if (!unused()) write(k.rest); });
     dial.addEventListener("keydown", (event) => {
       if (unused()) return;
@@ -329,8 +329,8 @@
   const listeners = new Set(); // called with (id, device) after every change
   let touched = performance.now();
 
-  function makeDevice(host) {
-    const id = host.dataset.fx, spec = DEVICES[id];
+  function makeDevice(host, id = host.dataset.fx, notify = null) {
+    const spec = DEVICES[id];
     const values = Object.fromEntries(spec.knobs.map((k) => [k.id, k.rest]));
     for (const [key] of spec.keys || []) values[key] = false;
     if (spec.choice) values[spec.choice[0]] = 0;
@@ -419,7 +419,8 @@
     device.changed = () => {
       touched = performance.now();
       device.paint();
-      for (const listen of listeners) listen(id, device);
+      if (notify) notify(id, device);
+      else for (const listen of listeners) listen(id, device);
     };
     device.reduction = (amount) => {
       if (!meter) return;
@@ -504,6 +505,20 @@
     ORDER.forEach((id) => { if (devices[id]) { devices[id].on = true; devices[id].go(MOODS[name][id], ms); } });
   }
 
+  const modules = new WeakMap();
+  function loadWorklet(context) {
+    if (!context.audioWorklet) return Promise.reject(new Error("AudioWorklet unavailable"));
+    if (!modules.has(context)) {
+      const job = context.audioWorklet.addModule(new URL("fx-worklet.js?v=studio-1", here)).catch((error) => {
+        modules.delete(context);
+        throw error;
+      });
+      modules.set(context, job);
+    }
+    return modules.get(context);
+  }
+  window.rustySiteFx = { order: ORDER, moods: MOODS, makeDevice, loadWorklet };
+
   const rack = document.getElementById("fxRack");
   if (!rack) return;
   for (const id of ORDER) Object.assign(devices[id].values, MOODS.warm[id]);
@@ -532,8 +547,7 @@
     building ||= (async () => {
       const bus = await drums.audio();
       context = bus.context;
-      if (!context.audioWorklet) throw new Error("no AudioWorklet");
-      await context.audioWorklet.addModule(new URL("fx-worklet.js", here));
+      await loadWorklet(context);
       strip = new AudioWorkletNode(context, "rusty-strip", { outputChannelCount: [2] });
       strip.port.onmessage = ({ data }) => { devices.comp.reduction(data.comp); devices.limiter.reduction(data.limiter); };
       input = context.createGain();

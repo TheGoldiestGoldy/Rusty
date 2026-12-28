@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Browser checks for the studio using real drums and a test-only pitched voice."""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
+import os
+from pathlib import Path
+from socket import INADDR_LOOPBACK
+from threading import Thread
+from urllib.parse import urlunsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class SiteHandler(SimpleHTTPRequestHandler):
+    def log_message(self, _format, *_args):
+        pass
+
+
+# This exercises the integration contract only. Native instrument sound,
+# metadata, load sizes and preset fidelity have separate verification.
+INSTRUMENT_FIXTURE = """
+(() => {
+    const catalog = Array.from(Object.entries({
+        ladder: "LDR-3", june: "JUNE-6", tines: "Tines 73", piano: "PNO-1",
+        epiano: "EPN-1", syn: "SYN-1", fm: "FM-1"
+    }), ([id, label]) => ({
+        id, label, presets: [{ id: "fixture", label: "Fixture", values: { tone: 0.3 } }],
+        controls: [{ id: "tone", label: "Tone", min: 0, max: 1, step: 0.01 }],
+    }));
+    window.voiceEvents = [];
+    window.rustyStudioInstruments = {
+        catalog,
+        async create(context, destination, id) {
+            const active = new Map();
+            const hush = (time) => {
+                for (const nodes of active.values()) for (const node of nodes) node.stop(time);
+                active.clear();
+            };
+            return {
+                noteOn(pitch, velocity, time) {
+                    const gain = context.createGain();
+                    gain.gain.value = velocity / 2540;
+                    const node = context.createOscillator();
+                    node.frequency.value = 440 * 2 ** ((pitch - 69) / 12);
+                    node.connect(gain).connect(destination);
+                    node.start(time);
+                    if (!active.has(pitch)) active.set(pitch, new Set());
+                    active.get(pitch).add(node);
+                    node.onended = () => {
+                        active.get(pitch)?.delete(node);
+                        node.disconnect();
+                        gain.disconnect();
+                    };
+                    voiceEvents.push({ type: "on", id, pitch, velocity, time, context: context.testId });
+                },
+                noteOff(pitch, time) {
+                    for (const node of active.get(pitch) ?? []) node.stop(time);
+                    voiceEvents.push({ type: "off", id, pitch, time });
+                },
+                allNotesOff: hush,
+                setPreset() {},
+                setParam(id, value, time) { voiceEvents.push({ type: "param", id, value, time }); },
+                dispose() { hush(context.currentTime); },
+            };
+        },
+    };
+})();
+"""
+
+CAPTURE = """
+(() => {
+    window.audioCapture = { contexts: 0, strips: [], modules: [], samples: [] };
+    const Audio = window.AudioContext;
+    window.AudioContext = class extends Audio {
+        constructor(...args) {
+            super(...args);
+            this.testId = ++audioCapture.contexts;
+            const addModule = this.audioWorklet.addModule.bind(this.audioWorklet);
+            this.audioWorklet.addModule = (url) => {
+                audioCapture.modules.push(String(url));
+                return addModule(url);
+            };
+        }
+    };
+    const Worklet = window.AudioWorkletNode;
+    window.AudioWorkletNode = class extends Worklet {
+        constructor(context, name, options) {
+            super(context, name, options);
+            const strip = { name, context: context.testId, options, messages: [] };
+            audioCapture.strips.push(strip);
+            const send = this.port.postMessage.bind(this.port);
+            this.port.postMessage = (data) => {
+                strip.messages.push(structuredClone(data));
+                send(data);
+            };
+        }
+    };
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (time) {
+        audioCapture.samples.push(time);
+        start.call(this, time);
+    };
+})();
+"""
+
+
+def section(page, track, name):
+    return page.locator(f'.studio-cell[data-track="{track}"][data-section="{name}"]')
+
+
+def set_timing(page, meter, bpm):
+    page.locator("#bpm").evaluate("""(el, value) => {
+        el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+    }""", str(bpm))
+    page.locator("#meter").select_option(meter)
+
+
+def browser_page(browser, address, width=1280, height=900, instruments=True):
+    page = browser.new_page(viewport={"width": width, "height": height},
+                            is_mobile=width < 700, has_touch=width < 700, reduced_motion="reduce")
+    page.add_init_script(CAPTURE)
+    if instruments:
+        page.route("**/studio-instruments.js*", lambda route:
+                   route.fulfill(content_type="text/javascript", body=INSTRUMENT_FIXTURE))
+    else:
+        page.route("**/studio-instruments.js*", lambda route: route.abort())
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(address + "#studio")
+    expect(page.locator(".studio-cell")).to_have_count(16)
+    return page, errors
+
+
+def desktop(browser, address):
+    page, errors = browser_page(browser, address)
+    expect(page.locator("#studioPlay")).to_be_visible()
+    assert page.evaluate("audioCapture.contexts") == 0
+    intro = section(page, "drums", "intro")
+    intro.click()
+    expect(intro).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#grooveName")).to_have_text("studio pop")
+    bar4 = page.get_by_role("button", name="Edit bar 4", exact=True)
+    bar4.click()
+    expect(bar4).to_have_attribute("aria-description", "linked bar")
+    page.locator("#studioClear").click()
+    expect(bar4).to_have_attribute("aria-description", "independent bar")
+    expect(page.locator("#seq .step.on")).to_have_count(0)
+    page.locator("#studioUndo").click()
+    expect(bar4).to_have_attribute("aria-description", "linked bar")
+    expect(page.locator("#grooveName")).to_have_text("studio pop")
+    section(page, "drums", "groove").click()
+    expect(page.locator("#seq .step.on")).to_have_count(0)
+    page.get_by_role("button", name="Kick step 1", exact=True).click()
+    expect(section(page, "drums", "groove")).to_have_attribute("aria-description", "1 hit")
+    intro.click()
+    expect(page.locator("#grooveName")).to_have_text("studio pop")
+
+    groove = page.locator('.studio-section-key[data-section="groove"]')
+    hook = page.locator('.studio-section-key[data-section="hook"]')
+    set_timing(page, "2/4", 180)
+    page.locator("#studioPlay").click()
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    section(page, "chords", "outro").click()
+    expect(section(page, "chords", "outro")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    page.evaluate("""() => {
+        document.querySelector('.studio-section-key[data-section="groove"]').click();
+        document.querySelector('.studio-section-key[data-section="hook"]').click();
+    }""")
+    expect(page.locator("#studioCue")).to_contain_text("hook queued")
+    expect(page.locator("#studioPosition")).to_contain_text("playing hook")
+    expect(groove).not_to_have_attribute("aria-current", "true")
+    expect(hook).to_have_attribute("aria-current", "true")
+    page.locator("#studioPlay").click()
+    expect(page.locator("#studioCue")).to_have_text("")
+    assert page.evaluate("audioCapture.contexts") == 1
+    assert page.evaluate("audioCapture.samples.length") > 0
+    assert not errors, errors
+    page.close()
+
+
+def record(browser, address, meter):
+    page, errors = browser_page(browser, address)
+    target = section(page, "chords", "hook")
+    section(page, "drums", "hook").click()
+    page.get_by_role("button", name="Kick step 1", exact=True).click()
+    page.locator("#studioLink").click()
+    page.locator("#studioApply").click()
+    target.click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    expect(page.locator("#studioParams input")).to_have_value("0.3")
+    set_timing(page, meter, 240)
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioTake")).to_contain_text("recording ·")
+    page.locator("#studioKeys").scroll_into_view_if_needed()
+    page.locator("#studioKeys").focus()
+    for key in ("A", "D", "G"):
+        page.keyboard.down(key)
+    page.wait_for_timeout(160)
+    for key in ("A", "D", "G"):
+        page.keyboard.up(key)
+    expect(page.locator("#studioTake")).to_have_text("take · export to chords / hook")
+    expect(target).to_have_attribute("aria-description", "empty clip")
+    page.locator("#studioExport").click()
+    expect(target).to_have_attribute("aria-description", "3 notes")
+    expect(page.locator("#studioExport")).to_be_disabled()
+    shown = 0
+    for bar in range(1, 5):
+        page.get_by_role("button", name=f"Edit bar {bar}", exact=True).click()
+        shown += page.locator("#studioRoll .studio-note-mark").count()
+    assert shown == 3, "all captured notes should reopen in the bar where they were played"
+
+    audio = page.evaluate("({ ...audioCapture, voices: voiceEvents })")
+    assert audio["contexts"] == 1, audio
+    assert len(audio["strips"]) == 4, audio["strips"]
+    assert len(audio["modules"]) == 1, audio["modules"]
+    assert {event["pitch"] for event in audio["voices"] if event["type"] == "on"} == {60, 64, 67}
+    assert len(audio["samples"]) >= 4
+    page.locator("#studioUndo").click()
+    expect(target).to_have_attribute("aria-description", "empty clip")
+
+    page.locator('[data-studio-view="fx"]').click()
+    page.locator('#studioFxTracks [data-track="bass"]').click()
+    page.locator('#studioFxEditor [data-effect="bitcrush"]').click()
+    page.locator("#studioFxEditor").get_by_role("button", name="BITCRUSH power on or off").click()
+    page.locator("#studioFxEditor").get_by_role("slider", name="BITCRUSH bits").press("Home")
+    page.locator('#studioFxTracks [data-track="keys"]').click()
+    page.locator('#studioFxEditor [data-effect="bitcrush"]').click()
+    expect(page.locator("#studioFxEditor").get_by_role("button", name="BITCRUSH power on or off")).to_have_attribute("aria-pressed", "false")
+    page.locator('#studioFxTracks [data-track="bass"]').click()
+    expect(page.locator("#studioFxEditor").get_by_role("button", name="BITCRUSH power on or off")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#studioFxEditor").get_by_role("slider", name="BITCRUSH bits")).to_have_attribute("aria-valuenow", "1")
+    updates = page.evaluate("""audioCapture.strips.map(s => s.messages.filter(
+        m => m.id === "bitcrush" && m.on && m.values.bits === 1).length)""")
+    assert updates == [0, 1, 0, 0], updates
+    assert not errors, errors
+    page.close()
+
+
+def handover(browser, address):
+    page, errors = browser_page(browser, address)
+    set_timing(page, "2/4", 180)
+    page.locator("#clearBtn").click()
+    page.get_by_role("button", name="Kick step 1", exact=True).click()
+    page.locator("#playBtn").click()
+    expect(page.locator("#playBtn")).to_have_text("■ stop")
+    page.wait_for_function("audioCapture.samples.length >= 3")
+    section(page, "chords", "hook").click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    before = page.evaluate("audioCapture.samples.length")
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioTake")).to_contain_text("recording ·")
+    page.wait_for_function("count => audioCapture.samples.length >= count + 2", arg=before)
+    samples = page.evaluate("audioCapture.samples.slice(1)")
+    period = 2 * 60 / 180
+    assert all(abs(b - a - period) < 0.015 for a, b in zip(samples, samples[1:])), samples
+    page.locator("#studioPlay").click()
+    assert not errors, errors
+    page.close()
+
+
+def mobile(browser, address):
+    page, errors = browser_page(browser, address, 390, 844, instruments=False)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    expect(page.locator(".studio-section-key")).to_have_count(4)
+    section(page, "keys", "intro").tap()
+    expect(page.locator("#studioStatus")).to_contain_text("can’t load instruments")
+    expect(page.locator("#studioRecord")).to_be_disabled()
+    page.locator('[data-studio-view="notes"]').tap()
+    expect(page.locator("#studioRoll")).to_be_visible()
+    expect(page.locator("#studioKeys")).to_be_hidden()
+    page.locator("#studioPlay").tap()
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    assert page.evaluate("audioCapture.samples.length") > 0
+    page.locator("#studioPlay").tap()
+    expect(page.locator("#studioPosition")).to_have_text("stopped")
+    page.locator(".studio-standalone").tap()
+    expect(page.locator("#play")).to_be_visible()
+    expect(page.locator("#seq .row-name")).to_have_count(8)
+    assert not errors, errors
+    page.close()
+
+
+def main():
+    site = Path(__file__).resolve().parents[1] / "site"
+    handler = partial(SiteHandler, directory=site)
+    with ThreadingHTTPServer((str(IPv4Address(INADDR_LOOPBACK)), 0), handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        host, port = server.server_address
+        address = urlunsplit(("http", f"{host}:{port}", "/", "", ""))
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(executable_path=os.environ["CHROME_BIN"])
+                desktop(browser, address)
+                print("PASS desktop clip editing, linked drum bars, kit audio and last-requested launch")
+                for meter in ("4/4", "6/8"):
+                    record(browser, address, meter)
+                    print(f"PASS {meter} record/export/undo with the test-only voice, live drums and isolated FX")
+                handover(browser, address)
+                print("PASS standalone drum clock handover into a recording")
+                mobile(browser, address)
+                print("PASS mobile four-column arrangement, instrument failure and playable drums")
+                browser.close()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

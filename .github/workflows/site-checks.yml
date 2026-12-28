@@ -18,11 +18,14 @@ jobs:
         run: |
           for script in site/*.js site/manual/*.js; do node --check "$script"; done
           node scripts/test-site-fx.mjs
+          node scripts/test-site-fx-routing.mjs
+          node scripts/test-site-studio.mjs
           python -m pip install playwright==1.56.0
           export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
           python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
           python scripts/test-site-mobile.py
           python scripts/test-site-effects.py
+          python scripts/test-site-studio-browser.py
       - name: Check homepage and manual accessibility
         run: |
           deps="$RUNNER_TEMP/rusty-site-checks"
