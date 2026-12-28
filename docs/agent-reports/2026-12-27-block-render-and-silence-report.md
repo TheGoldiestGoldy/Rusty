@@ -1,8 +1,8 @@
 # Rustie Agent Report: 27 December 2026 / Do less work per audio callback
 
-> **Status:** Implemented, locally verified and benchmarked. Physical audio deadlines and listening not tested.
+> **Status:** Implemented, reviewed, verified and played on the owner's sound card. Nobody has listened to it yet.
 > **Workspace:** `Rusty-wt/block-render`
-> **Agent and date:** omp coding assistant, 27 December 2026
+> **Agent and date:** omp coding assistant, 27 and 28 December 2026
 
 ## 1. What I implemented
 
@@ -14,6 +14,40 @@
 | Analysis and tiny tails | `crates/daw-engine/src/{engine,loudness,effects}.rs` | Accumulate live meters over spans; clear tiny silent state in the K-weighting, UTILITY high-pass filters and reverb combs. No change to floating-point control registers. | Locally verified |
 
 ## 2. Current state and observed performance
+
+### Final version, 28 December
+
+**It sounds the same as `main`, bit for bit.** I built `main` at `db9f9c2f` and this branch at `5729be59` and compared them:
+
+- 463 small songs through the app's own song builder: every factory sound of the seven synths, the samplers and the drum rack, each instrument with moving controls, all 24 effects with random and moving controls, all MIDI effects, and 40 mixed songs with groups, sends and sidechains. Each was exported, and played live in callbacks of uneven size. No sample differed. One of the songs is silent.
+- 20 seconds of the 16-track, 128-track and Session scenes below. No sample differed.
+
+**It needs less processor time on the owner's sound card.** AIR 192|6 through PulseAudio, 44.1 kHz, buffer 256, seven render threads as in the app, 40 seconds a run. The two versions took turns, and no compiler ran at the same time. 100% is one processor core.
+
+| Scene | Runs each | `main` | This branch | Change | Gaps on `main` | Gaps here |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 tracks with drums, clips, EQ, compressors, sends and reverbs | 3 | 47% | 33% | -28% | 0, 0, 0 | 0, 0, 0 |
+| The same with 128 tracks | 3 | 198% | 127% | -36% | 0, 0, 0 | 0, 0, 0 |
+| 128 Session tracks, relaunched again and again | 3 | 142% | 82% | -42% | 0, 0, 0 | 0, 0, 0 |
+| The same while the song is edited 10 times a second and notes are played | 3 | 40% | 24% | -39% | 0, 0, 0 | 0, 0, 0 |
+
+With one render thread, as on a computer that does not grant realtime priority:
+
+| Scene | Runs each | `main` | This branch | Change | Gaps on `main` | Gaps here |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 tracks with drums, clips, EQ, compressors, sends and reverbs | 1 | 18% | 14% | -21% | 0 | 0 |
+| The same with 128 tracks | 2 | 83% | 74% | -10% | 668, 214 | 144, 173 |
+| 128 Session tracks, relaunched again and again | 1 and 2 | 71% | 54% | -24% | 138 | 0, 0 |
+
+Runs during which other programs compiled are left out of these tables. They went the same way:
+
+- Seven render threads: this branch never had a gap. `main` had 4 in one run of the 128-track scene.
+- One render thread, Session scene: `main` had 3 to 476 gaps in eight such runs, this branch 0, 2 and 27 in three.
+- One render thread, 128-track scene: `main` had 526 and 461, this branch 301, 124 and 379. That scene is still too much for one core, but clearly less far off: about 87% of the audio arrived in time instead of 67 to 78%.
+
+A further comparison is in the pull request: what the engine puts out in every test of the engine's and the app's own suites, against `main`.
+
+### Earlier measurements, 27 December
 
 No GUI changes. One offline graph run per revision, `cargo +1.97.0 run --release --locked -p daw-engine --example render_bench`, same synthetic arrangements and 10 s of rendered audio per row. Baseline `fd313e7093` predates the incorporated `b3bee19` main update; candidate code `e294a839b4`. These are wall times, not hardware callback times.
 
@@ -34,6 +68,13 @@ Investigated the Session tail with CPU-pinned, alternating runs. Six 2 s compari
 
 ## 3. Verification
 
+- **Final code `b69ee8e8`,** this branch with `main` at `4a9d9aff` merged: workspace Clippy with `-D warnings` clean; `daw-engine` with `test-gates` 1,075 passed; `daw-ui`, `daw-core`, `daw-plugin-host` and `rusty-test-clap` 2,780 passed; release `rt_no_alloc` 100 passed. Layout, licence, notice, script and format checks passed. All in a private home folder; the real profile did not change.
+- **Review comments:** MULTI-SAMPLER now takes its idle path right after All Sound Off, and its test plays a note after the silence. Both were open automated findings.
+- **Swap fades:** the test now also plays a clip lane that is lent to the old graph and one whose crossfade is edited.
+- **The comparison with `main`** used throwaway code that is not kept. Both programs were built after touching their crate roots, because worktrees share one build folder and Cargo can otherwise take another worktree's crates as its own.
+
+### Earlier checks, 27 December
+
 - At `e294a839b4`, isolated `daw-engine` tests: 63 focused library cases (master meters, quiet filters, hardware output, live swaps, rack), 39 integration cases (block parity, fades, parallel rendering, ramps, monitor, modulation), and all 99 release `rt_no_alloc` cases passed. Tests kept the user's profile unchanged.
 - The first hosted engine run failed `a_panic_on_the_audio_thread_waits_for_the_workers`: the fixture counted `Instrument::render` calls but asserted the number of frames. A two-frame render now makes one call. The fixture counts the rendered slice length after its simulated stall; the assertion still requires both frames to have finished before the guarded callback returns.
 - After LDR-3 landed on `main`, the hosted merge build failed because Ladder did not implement the block wrapper's `NativeDevice` trait. Ladder now uses the default span implementation: its existing per-sample parameter polling, arpeggiator and metering are unchanged. `iso-test "$PWD" -p daw-engine --features test-gates --test block_render --test ladder --test panic_guard`: **16 passed**, including a two-Ladder graph with uneven note edges. `iso-test "$PWD" -p daw-engine --release --test rt_no_alloc -- native`: **10 passed**. Profile unchanged; scoped Clippy, formatting, source layout and licensing passed.
@@ -44,19 +85,20 @@ Investigated the Session tail with CPU-pinned, alternating runs. Six 2 s compari
 ## 4. Known issues and limitations
 
 - Fades involving a live plug-in or stopped transport keep the frame path. Active arpeggiators, MIDI-FX ramps, performance replay and routed drum-pad extraction retain their sample-by-sample ordering. Tails and delay lines must still run when they can affect output.
-- Not tested: physical sound card, long-running hardware underruns, owner listening or cross-machine timing. The short headless timing tests are not hardware acceptance.
+- Not tested: listening, other sound cards, external plug-ins in the measurements, SoundFonts in the comparison with `main`, and hours of playback.
 - RTKit startup and thread-wide denormal modes are separate concerns. This change does not lower process resource limits or set FTZ/DAZ for Rust code; it only settles the named native DSP states on both the callback and render workers.
 
 ## 5. What remains: next priorities
 
-- Run hosted required checks and land only with owner approval.
-- On authorized hardware, compare deadline misses and underruns during repeated 128-track Session launches and live edits against the installed baseline, and verify the sound by listening.
+- The owner listens to it in the installed app: playback, live edits, Session launches and recording with monitoring.
+- Long sessions with external plug-ins on the owner's sound card.
 
 ## 6. Git state and deliverables
 
-- Branch `claude/block-render`, based on `b3bee19`; benchmarked code head `e294a839b42357f359f35315b533ecc73b5e6388` before this evidence-only report.
-- `CHANGELOG.md` and `docs/AUDIO_ENGINE.md` describe the user-facing changes. Benchmarks used only generated/synthetic fixtures; no user projects or settings are included. Temporary probe checkouts were removed after capturing results.
+- Branch `claude/block-render`, pull request #421. The code is `b69ee8e8` with `main` at `4a9d9aff` merged; later commits change only documents.
+- The sound card programs were built from `5729be59`. The engine code is the same; the merge only added the damaged-audio fix.
+- `CHANGELOG.md` and `docs/AUDIO_ENGINE.md` describe the change. Only generated sounds were used; no user project or setting is included.
 
 ## 7. Next-agent handoff
 
-Keep graph render-loop borrows limited to the disjoint dependency levels; borrowing all of `AudioGraph` during a job aliases mutable DSP state. Preserve the frame-parity and release no-allocation tests. Treat deadline tails as measurements with a host, revision and workload, not as a guarantee from offline render rates.
+Keep graph render-loop borrows limited to the disjoint dependency levels; borrowing all of `AudioGraph` during a job aliases mutable DSP state. `run_graph_job` in `engine.rs` is `unsafe` and its comment says what a caller must keep. Preserve the frame-parity and release no-allocation tests. Treat deadline tails as measurements with a host, revision and workload, not as a guarantee from offline render rates.

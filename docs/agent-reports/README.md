@@ -5,6 +5,7 @@ Each report applies to its own source snapshot. Local QA artifacts are described
 - [2026-12-28-damaged-audio-report](2026-12-28-damaged-audio-report.md)
 - [2026-12-28-crossfade-live-edit-report](2026-12-28-crossfade-live-edit-report.md)
 - [2026-12-28-ladder-quiet-tails-report](2026-12-28-ladder-quiet-tails-report.md)
+- [2026-12-27-block-render-and-silence-report](2026-12-27-block-render-and-silence-report.md)
 - [2026-12-27-ldr-3-sandbox-report](2026-12-27-ldr-3-sandbox-report.md)
 - [2026-12-27-june-6-report](2026-12-27-june-6-report.md)
 - [2026-12-27-repaint-pacing-report](2026-12-27-repaint-pacing-report.md)
