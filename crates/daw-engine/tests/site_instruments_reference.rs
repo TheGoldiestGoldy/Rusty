@@ -261,12 +261,12 @@ fn catalog(devices: &[Device]) -> Value {
 
 /// How alike neighbouring Tines velocity layers are. The engine measures this
 /// when it is built; see `daw_tines_pcm`.
-fn tines_correlations() -> Value {
+fn tines_correlations() -> Vec<f32> {
     daw_tines_pcm::PCM[75 * 8..75 * 12]
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|bytes| json!(f64::from(f32::from_le_bytes(*bytes))))
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect()
 }
 
@@ -374,11 +374,12 @@ fn the_website_is_compared_with_the_instruments_as_they_are_now() {
     let cases = cases(&devices);
     let audio = render_all(&cases);
     let phrase = json!(PHRASE);
+    let correlations = tines_correlations();
     if std::env::var_os("RUSTY_WRITE_SITE_INSTRUMENTS").is_some() {
         let mut text = format!(
             "{{\"rate\":{RATE},\"seconds\":{SECONDS},\"step\":{STEP},\"turn\":{TURN},\n\"phrase\":{phrase},\n\"catalog\":{},\n\"tinesCorrelations\":{},\n\"cases\":{{\n",
             catalog(&devices),
-            tines_correlations()
+            json!(correlations.iter().copied().map(f64::from).collect::<Vec<_>>())
         );
         for (i, (case, samples)) in cases.iter().zip(&audio).enumerate() {
             let samples: Vec<_> = sparse(samples).map(|v| format!("{v:.6}")).collect();
@@ -405,7 +406,11 @@ fn the_website_is_compared_with_the_instruments_as_they_are_now() {
     assert_eq!(committed["seconds"].as_f64(), Some(SECONDS));
     assert_eq!(committed["phrase"], phrase);
     assert_eq!(committed["catalog"], catalog(&devices));
-    assert_eq!(committed["tinesCorrelations"], tines_correlations());
+    // The sample-bank coefficients are stored as f32. JSON parsing can round
+    // the same decimal to either adjacent f64 without changing that f32.
+    let committed_correlations: Vec<f32> =
+        serde_json::from_value(committed["tinesCorrelations"].clone()).expect("Tines correlations");
+    assert_eq!(committed_correlations, correlations);
     assert_eq!(
         committed["cases"].as_object().map(|object| object.len()),
         Some(cases.len())
