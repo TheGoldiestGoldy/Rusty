@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sample-clock adaptation of rusted-moog's oscillator, noise, envelopes and ladder.
 //! Copyright (c) 2026 gpasquero. See ../LICENSE-rusted-moog.txt.
-use super::Patch;
+use super::{Patch, QUIET_TAIL};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
@@ -85,6 +85,11 @@ impl Env {
 struct Filter([f32; 4]);
 impl Filter {
     fn tick(&mut self, input: f32, normalized: f32, resonance: f32) -> f32 {
+        // Keep the four coupled poles intact until the whole tail is quiet.
+        if input == 0.0 && self.0.iter().all(|state| state.abs() < QUIET_TAIL) {
+            self.0 = [0.0; 4];
+            return 0.0;
+        }
         let g = (PI * normalized.min(0.49)).tan();
         let a = g / (1. + g);
         let b = 1. - a;
@@ -271,6 +276,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ladder_filter_tail_reaches_silence_before_the_next_transient() {
+        let cutoff = 200.0 / 48_000.0;
+        let resonance = 0.8;
+        let mut filter = Filter::default();
+        filter.tick(1.0, cutoff, resonance);
+        for _ in 0..240_000 {
+            filter.tick(0.0, cutoff, resonance);
+        }
+        assert_eq!(filter.tick(0.0, cutoff, resonance), 0.0);
+        let mut fresh = Filter::default();
+        for sample in 0..64 {
+            let input = if sample == 0 { 0.25 } else { 0.0 };
+            assert_eq!(
+                filter.tick(input, cutoff, resonance),
+                fresh.tick(input, cutoff, resonance)
+            );
         }
     }
 

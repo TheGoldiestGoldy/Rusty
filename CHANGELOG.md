@@ -9,6 +9,7 @@
 ## Unreleased · LDR-3
 
 - Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+- Ladder's filter and delay stop processing traces of an inaudible tail once the input is silent.
 
 ## 27 December 2026 · D-Bus reliability
 
