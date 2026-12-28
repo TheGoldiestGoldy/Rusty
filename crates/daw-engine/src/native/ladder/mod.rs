@@ -9,6 +9,9 @@ use spec::choice;
 use std::f32::consts::TAU;
 use voice::{Tables, Voice, random};
 
+// About -400 dBFS: settle silent recurrences before subnormal arithmetic.
+const QUIET_TAIL: f32 = 1e-20;
+
 #[derive(Debug)]
 struct Osc {
     wave: usize,
@@ -138,7 +141,14 @@ impl Line {
             }
         };
         let y = get(k) * (1. - delay.fract()) + get(k + 1) * delay.fract();
-        self.buf[self.write] = x + y * feedback;
+        // Clear what goes back into the delay; a rounded subnormal could
+        // otherwise keep circulating indefinitely after the input goes quiet.
+        let tail = if x == 0.0 && y.abs() < QUIET_TAIL {
+            0.0
+        } else {
+            y
+        };
+        self.buf[self.write] = x + tail * feedback;
         self.write = (self.write + 1) % n;
         self.valid = (self.valid + 1).min(n);
         y
@@ -531,6 +541,27 @@ mod tests {
             48000.,
             super::super::NativeParamStore::new(spec::PRESETS[0].values),
         )
+    }
+
+    #[test]
+    fn ladder_delay_tail_reaches_silence_before_the_next_transient() {
+        let delay = 3.0;
+        let feedback = 0.8;
+        let mut line = Line::new(16.0);
+        line.tick(1.0, delay, feedback);
+        for _ in 0..1_999 {
+            line.tick(0.0, delay, feedback);
+        }
+        let tail = [(); 3].map(|()| line.tick(0.0, delay, feedback));
+        assert_eq!(tail, [0.0; 3]);
+        let mut fresh = Line::new(16.0);
+        for sample in 0..24 {
+            let input = if sample == 0 { 0.25 } else { 0.0 };
+            assert_eq!(
+                line.tick(input, delay, feedback),
+                fresh.tick(input, delay, feedback)
+            );
+        }
     }
 
     #[test]
