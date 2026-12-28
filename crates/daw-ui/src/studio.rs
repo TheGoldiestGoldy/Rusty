@@ -433,6 +433,13 @@ mod studio_tines;
 #[path = "studio_audition_keys.rs"]
 mod studio_audition_keys;
 
+#[path = "studio_ladder.rs"]
+mod studio_ladder;
+
+#[cfg(test)]
+#[path = "studio_ladder_tests.rs"]
+mod studio_ladder_tests;
+
 #[path = "studio_drum_rack.rs"]
 mod studio_drum_rack;
 use studio_drum_rack::*;
