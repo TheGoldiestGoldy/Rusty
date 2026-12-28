@@ -3,10 +3,9 @@
 //! https://github.com/sfzinstruments/jlearman.jRhodes3d
 //! Key ranges and crossfades adapted from his CC0 stereo mapping.
 use super::{NativeParamHandle, ParamFeed};
-use crate::instruments::Instrument;
+use crate::{instruments::Instrument, native_samples};
 use daw_core::native_params::tines::*;
-use daw_tines_pcm::PCM;
-use std::{f32::consts::TAU, hint::black_box, sync::Once};
+use std::f32::consts::TAU;
 
 #[cfg(test)]
 #[path = "tines_tests.rs"]
@@ -16,35 +15,6 @@ const TAIL_SECONDS: f32 = 4.;
 const ROOTS: [u8; 15] = [29, 35, 40, 45, 50, 55, 59, 62, 65, 71, 76, 81, 86, 91, 96];
 const TOPS: [u8; 15] = [32, 37, 42, 47, 52, 57, 60, 63, 68, 73, 78, 83, 88, 93, 108];
 const LAYERS: [(f32, f32); 4] = [(25., 60.), (61., 84.), (85., 103.), (104., 119.)];
-
-/// The recordings are paged in from the executable on first use. Touch every
-/// page once on a helper thread, so the first strikes don't wait for the disk
-/// inside the audio callback.
-fn warm_samples() {
-    static WARM: Once = Once::new();
-    WARM.call_once(|| {
-        // Without the thread, only the first strikes are slower.
-        let _ = std::thread::Builder::new()
-            .name("tines-warm".into())
-            .spawn(|| {
-                for page in PCM.chunks(4096) {
-                    black_box(page[0]);
-                }
-            });
-    });
-}
-
-fn sample(zone: usize, layer: usize) -> &'static [u8] {
-    let i = (layer * 15 + zone) * 8;
-    let offset = |n: usize| u32::from_le_bytes(PCM[n..n + 4].try_into().unwrap()) as usize;
-    &PCM[offset(i)..offset(i + 4)]
-}
-
-/// How alike a region and the one a layer above it are, measured at build time.
-fn correlation(zone: usize, layer: usize) -> f32 {
-    let i = 75 * 8 + (layer * 15 + zone) * 4;
-    f32::from_le_bytes(PCM[i..i + 4].try_into().unwrap())
-}
 
 type Pair = [f32; 2];
 
@@ -113,7 +83,7 @@ impl Voice {
         // Neighbouring layers are anything from unrelated to almost the same
         // wave. Scale the pair so the power holds steady across a crossfade.
         let rest = 1. - blend;
-        let alike = correlation(zone, band);
+        let alike = native_samples::tines_correlation(zone, band);
         let norm = (rest * rest + blend * blend + 2. * alike * rest * blend)
             .sqrt()
             .recip();
@@ -127,11 +97,11 @@ impl Voice {
         Self {
             layers: [
                 Layer {
-                    bytes: sample(zone, band),
+                    bytes: native_samples::tines(zone, band),
                     gain: rest * norm / 32768.,
                 },
                 Layer {
-                    bytes: sample(zone, (band + 1).min(4)),
+                    bytes: native_samples::tines(zone, (band + 1).min(4)),
                     gain: blend * norm / 32768.,
                 },
             ],
@@ -331,7 +301,7 @@ impl std::fmt::Debug for Tines {
 }
 impl Tines {
     pub(super) fn new(rate: f32, store: NativeParamHandle) -> Self {
-        warm_samples();
+        native_samples::warm_tines();
         let feed = ParamFeed::new(store);
         Self {
             smooth: std::array::from_fn(|i| feed.values[i]),

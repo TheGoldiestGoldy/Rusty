@@ -4,7 +4,7 @@
 
 ## Recordings built into Rusty
 
-**Rusty Tines 73 · jRhodes3d stereo** by **Jeffrey Learman**, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). Original stereo FLAC recordings decoded to PCM at build time. Rusty adapts the CC0 stereo mapping. [Source at the bundled revision](https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0).
+**Rusty Tines 73 · jRhodes3d stereo** by **Jeffrey Learman**, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). Original stereo FLAC recordings decoded to PCM at build time. Rusty adapts the CC0 stereo mapping. The website plays copies cut to eight seconds with a fade, made by scripts/build-site-instruments.py. [Source at the bundled revision](https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0).
 
 ## Downloadable packs
 
