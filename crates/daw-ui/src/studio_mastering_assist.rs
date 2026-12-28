@@ -1200,7 +1200,7 @@ fn measure_render_observed(
 ) -> Result<Result<(), String>, String> {
     let mut last_sent = 0.0_f32;
     let mut tapped = Ok(());
-    stream_export_observed(compiled, schedule, start, frames, true, |samples, graph| {
+    stream_export_observed_raw(compiled, schedule, start, frames, true, |samples, graph| {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ASSIST_CANCELLED.into());
         }

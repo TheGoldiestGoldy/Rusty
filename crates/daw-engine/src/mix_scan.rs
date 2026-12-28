@@ -6,9 +6,9 @@
 //! a gap or a stale key proves nothing through `repeats`.
 //!
 //! `capture_node` taps one node's PreFx and PostFx; false means incomplete.
-//! Known limits: the block renderer writes node output after gain and pan
-//! without clamping it. Whether a non-finite source sample survives the
-//! earlier stages is not verified.
+//! The guided MF02 render uses the raw analysis path, so `Window::flags`
+//! observes non-finite and finite over-full-scale samples before the normal
+//! meter sanitizes them. User-facing exports keep the ordinary finite path.
 
 //! Bar-by-bar evidence from one offline render, for later mix briefs.
 //!
@@ -19,9 +19,9 @@
 //!
 //! `Report::windows`, `complete` and `repeats` take the current `ScanKey` and
 //! refuse a stale one. `Report::whole` does not check the key.
-//! `Window::flags` counts samples as the sink receives them. The offline render
-//! may already have replaced or limited them, so zero counts do not show that
-//! the master was clean. Raw master flags are not collected yet.
+//! `Window::flags` counts samples as the sink receives them. Another sink may
+//! already have replaced or limited its samples, so zero counts there do not
+//! show that the master was clean. The guided MF02 sink is the raw path.
 //! `Window::peak` is the
 //! linear sample peak, `Window::true_peak` the linear true peak and
 //! `Window::lufs` integrated LUFS. `Window::mean_square` is the mean squared

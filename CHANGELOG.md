@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · Guided scan status
+
+- Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
+
 ## 27 December 2026 · Every plug-in in a VST3 file
 
 - A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.

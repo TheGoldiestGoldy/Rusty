@@ -31,6 +31,14 @@ fn mix_mf02_tap_maps_node_latency_to_project_frames_once() {
 }
 
 #[test]
+fn mix_mf02_tap_rejects_a_partial_replay() {
+    let mut tap = AlignedTap::new(0..600).expect("range");
+    tap.block(0, 0, &block(0, 0), &mut |_, _| {});
+    tap.block(128, 0, &block(128, 0), &mut |_, _| {});
+    assert!(!tap.complete());
+}
+
+#[test]
 fn mix_mf02_tap_marks_a_skipped_block_incomplete() {
     assert!(AlignedTap::new(5..5).is_none());
     let mut tap = AlignedTap::new(100..900).expect("range");

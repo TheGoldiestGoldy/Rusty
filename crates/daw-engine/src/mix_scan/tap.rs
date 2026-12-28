@@ -48,6 +48,19 @@ impl AlignedTap {
             return;
         }
         let first = start.saturating_sub(latency);
+        let end = first.saturating_add(usable.len() as u64);
+        // An exact replay of a complete block is harmless and is already
+        // covered by `next`. A partial overlap cannot be attributed safely,
+        // because its samples may differ from the block that filled `next`.
+        // The first block may begin in preroll before the requested range.
+        // That overlap is expected while `next` is still at the range start.
+        if first < self.next && !(self.next == self.range.start && first < self.range.start) {
+            if end <= self.next {
+                return;
+            }
+            self.spoil();
+            return;
+        }
         let gap = first.min(self.range.end).saturating_sub(self.next);
         self.lost += gap;
         self.next += gap;

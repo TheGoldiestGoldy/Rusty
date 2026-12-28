@@ -86,6 +86,29 @@ pub fn render_offline_observed<E>(
     frames: u64,
     setup: &[EngineCommand],
     clamp: bool,
+    write: impl FnMut(&[f32], &AudioGraph) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_observed_with_mode(graph, frames, setup, clamp, false, write)
+}
+
+/// Offline analysis render that preserves non-finite graph samples for a
+/// validity scan. The caller must keep the result out of user-facing exports.
+pub fn render_offline_observed_raw<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    clamp: bool,
+    write: impl FnMut(&[f32], &AudioGraph) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_observed_with_mode(graph, frames, setup, clamp, true, write)
+}
+
+fn render_offline_observed_with_mode<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    clamp: bool,
+    preserve_nonfinite: bool,
     mut write: impl FnMut(&[f32], &AudioGraph) -> Result<(), E>,
 ) -> Result<f32, OfflineRenderError<E>> {
     let (_controller, mut engine) = start_offline(graph, setup);
@@ -95,7 +118,9 @@ pub fn render_offline_observed<E>(
     while left > 0 {
         let len = left.min(OFFLINE_BLOCK as u64) as usize;
         let chunk = &mut buffer[..len * 2];
-        if clamp {
+        if preserve_nonfinite {
+            engine.process_offline_interleaved_raw(chunk, 2);
+        } else if clamp {
             engine.process_offline_interleaved(chunk, 2);
         } else {
             engine.process_interleaved_unclamped(chunk, 2);
@@ -154,7 +179,19 @@ pub fn render_offline_aligned_observed<E>(
     clamp: bool,
     write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
 ) -> Result<(), OfflineRenderError<E>> {
-    render_offline_aligned_blocks(graph, range, setup, clamp, |_, _, _| {}, write)
+    render_offline_aligned_blocks_with_mode(graph, range, setup, clamp, false, |_, _, _| {}, write)
+}
+
+/// Aligned offline analysis render that preserves non-finite graph samples for
+/// a validity scan. The result must stay out of user-facing exports.
+pub fn render_offline_aligned_observed_raw<E>(
+    graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_blocks_with_mode(graph, range, setup, clamp, true, |_, _, _| {}, write)
 }
 
 /// [`render_offline_aligned_observed`] that also calls `block` once per export
@@ -170,16 +207,51 @@ pub(super) fn render_offline_aligned_blocks<E>(
     block: impl FnMut(u64, usize, &AudioGraph),
     write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
 ) -> Result<(), OfflineRenderError<E>> {
-    render_offline_aligned_stepped(graph, range, setup, clamp, OFFLINE_BLOCK, block, write)
+    render_offline_aligned_blocks_with_mode(graph, range, setup, clamp, false, block, write)
+}
+
+fn render_offline_aligned_blocks_with_mode<E>(
+    graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    preserve_nonfinite: bool,
+    block: impl FnMut(u64, usize, &AudioGraph),
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_stepped_with_mode(
+        graph,
+        range,
+        setup,
+        clamp,
+        preserve_nonfinite,
+        OFFLINE_BLOCK,
+        block,
+        write,
+    )
 }
 
 /// [`render_offline_aligned_blocks`] with at most `step` frames per export
 /// call, kept within `1..=OFFLINE_BLOCK`.
+#[cfg(test)]
 pub(super) fn render_offline_aligned_stepped<E>(
+    graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    step: usize,
+    block: impl FnMut(u64, usize, &AudioGraph),
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_stepped_with_mode(graph, range, setup, clamp, false, step, block, write)
+}
+
+fn render_offline_aligned_stepped_with_mode<E>(
     mut graph: AudioGraph,
     range: std::ops::Range<u64>,
     setup: &[EngineCommand],
     clamp: bool,
+    preserve_nonfinite: bool,
     step: usize,
     mut block: impl FnMut(u64, usize, &AudioGraph),
     mut write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
@@ -194,7 +266,15 @@ pub(super) fn render_offline_aligned_stepped<E>(
     let mut output_frame = range.start;
     while output_frame < range.end {
         let len = (range.end - output_frame).min(step as u64) as usize;
-        engine.process_export_interleaved(&mut buffer[..len * 2], &mut latency[..len], clamp);
+        if preserve_nonfinite {
+            engine.process_export_interleaved_raw(
+                &mut buffer[..len * 2],
+                &mut latency[..len],
+                clamp,
+            );
+        } else {
+            engine.process_export_interleaved(&mut buffer[..len * 2], &mut latency[..len], clamp);
+        }
         if let Some(error) = engine.graph().media_read_error() {
             return Err(OfflineRenderError::Media(std::io::Error::new(
                 error.kind(),
