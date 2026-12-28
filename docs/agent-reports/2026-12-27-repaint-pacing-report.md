@@ -1,6 +1,6 @@
 # Rustie Agent Report: 27 December 2026 / Draw fewer frames when Rusty rests
 
-> **Status:** Implemented in PR #420. The desktop measurements below cover the earlier `f9f875c` build.
+> **Status:** Initial rollout and review repairs in PR #420. Desktop smoke repeated with the fixes.
 > **Workspace:** `Rusty-wt/repaint`
 > **Agent and date:** omp coding assistant, 27 December 2026
 
@@ -21,7 +21,7 @@ The layout, controls, palette, and sources of the playhead and meter readings ar
 - [Stopped after 65 seconds](repaint/stopped.png)
 - [Playback](repaint/playing.png)
 
-Both captures show the running debug build at `f9f875c`, on a private Xvfb display with a private PulseAudio null sink. That build showed 2 XDamage timestamps in 4 s while stopped after 65 s, 118 in 4 s while playing and focused, and 39 in 4 s while playing and unfocused. XDamage is a visible-update proxy, not a GPU draw-time or real-hardware latency measurement. The subsequent cleanup removed an unused field and simplified two early returns.
+The captures show the debug build from `22793da69c` with the bypassed-analyzer repair, on a private Xvfb display with a private PulseAudio null sink. Over 4 seconds it showed 4 XDamage timestamps stopped (one reconnect poll per second), 107 playing and focused, and 40 playing and unfocused. The earlier `f9f875c` build measured 2, 118 and 39 respectively. XDamage is a visible-update proxy, not GPU draw time or hardware latency.
 
 Motion review: transport still shows real playback state, pressing Space visibly starts playback, and idle details could settle without changing the controls. Applicable checks: live readout 2/2, input response 2/2, idle and motion budget 2/2. Existing layout and style were not rescored. Reduced motion and label-hidden treatment were not manually checked across every device face. Owner feel and five-second review not tested.
 
@@ -29,7 +29,8 @@ Motion review: transport still shows real playback state, pressing Space visibly
 
 - At `8285b4f30`, 363 isolated tests passed for repaint pacing, scene follow, MIDI, OLEDs, modulation, beat effects and analysis devices. Before those fixes the wake-helper test missed its second event and the 96 kHz Spectrum test lost a held peak while unfocused. Both passed after the fixes. Profile fingerprints unchanged.
 - The next review found two missing idle polls. Before the repair, `iso-test "$PWD" -p daw-ui -- an_unplugged_controller_keeps_its_reconnect_poll hiding_the_spectrum_schedules_the_last_reader_poll` failed both tests. After the repair, 174 isolated tests passed with `iso-test "$PWD" -p daw-ui -- repaint_tests spatial_device_tests virtual_midi_input_tests studio_plugin_params studio_plugin_automation studio_midi_input midi_port scene_follow`. The real plug-in cases used `rusty-cargo +1.97.0 build --locked -p daw-plugin-host -p rusty-test-clap`. The owner's profile was unchanged.
-- Scoped Clippy with warnings denied, formatting, source layout and license checks passed on the repair. A new desktop launch could not get the required 2 GB of build room; the captures are still from `f9f875c`.
+- The final reviewer found that a visible but bypassed analyzer still scheduled an expiry poll every ~80 ms. `a_visible_bypassed_analyzer_lets_the_window_settle` reproduced it before the new repair. After clearing its expiry marker while retaining the reader, **175 focused isolated tests passed** with the same filters and the owner's profile was unchanged.
+- Scoped Clippy with warnings denied, formatting, source layout and license checks passed. Storage was 67.41 GB before the smoke build with the shared Cargo target; the next check read 70.52 GB. No new build started until the approved reclaim brought it to 67.77 GB. Final check: 69.43 GB of 70 GB.
 - Visual smoke: started the bundled demo with an isolated home, waited 65 s, started playback using Space and moved focus into another X11 window. The screenshots and damage-timestamp counts above are from the actual window.
 - Not tested: GPU drawing cost, audio heard on hardware, physical MIDI, and external plug-in windows.
 
@@ -46,7 +47,7 @@ Motion review: transport still shows real playback state, pressing Space visibly
 ## 6. Git state and deliverables
 
 - Branch `claude/repaint`, based on `b3bee19`. The first reviewed head was `8285b4f301f8b2fa774f81f4d033f9d012497750`; the accepted suggestion restoring the MIDI poll landed as `ad76601c855b30e6cdbeb37cca44fc15a97f47c2`. The follow-up preserves that change and updates plug-in value cadence, analyzer expiry, repaint tests, changelog and report index.
-- Artifacts: `docs/agent-reports/repaint/stopped.png` and `docs/agent-reports/repaint/playing.png`, from `f9f875c` using only the bundled demo and a private home. Neither capture uses the owner's project or profile.
+- Artifacts: `docs/agent-reports/repaint/stopped.png` and `docs/agent-reports/repaint/playing.png`, from `22793da69c` plus the bypassed-analyzer repair, using only the bundled demo and a private home. Neither capture uses the owner's project or profile.
 
 ## 7. Next-agent handoff
 

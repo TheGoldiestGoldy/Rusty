@@ -467,12 +467,13 @@ pub(super) struct VisibleAnalysis {
 
 impl VisibleAnalysis {
     pub(super) fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
-        self.last_drawn = ui.input(|input| input.time);
-        self.last_pass = ui.ctx().cumulative_pass_nr();
         self.reader.set_active(active);
         if !active {
+            self.last_drawn = f64::NEG_INFINITY;
             return None;
         }
+        self.last_drawn = ui.input(|input| input.time);
+        self.last_pass = ui.ctx().cumulative_pass_nr();
         // The analyser must consume its ring even when the playhead runs
         // at 10 Hz. At 96 kHz that delay can already overwrite held peaks.
         repaint::after(ui.ctx(), repaint::MOTION);
@@ -759,6 +760,41 @@ mod spatial_device_tests {
                 .spectrum(0.0, 0.0, false)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_visible_bypassed_analyzer_lets_the_window_settle() {
+        let (_, reader) = daw_engine::analysis::analysis_tap(48_000);
+        let mut spatial = SpatialUi::default();
+        spatial.readers.insert(
+            1,
+            vec![(
+                1,
+                VisibleAnalysis {
+                    reader,
+                    last_drawn: f64::NEG_INFINITY,
+                    last_pass: 0,
+                },
+            )],
+        );
+        let ctx = eg_test_context();
+        let mut due = Duration::ZERO;
+        for time in [0.0, 0.02, 0.04, 0.06] {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            due = ctx
+                .run(input, |ctx| {
+                    spatial.expire_hidden(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        spatial.readers.get_mut(&1).unwrap()[0].1.show(ui, false);
+                    });
+                })
+                .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay;
+        }
+        assert_eq!(due, Duration::MAX);
     }
 
     #[test]
