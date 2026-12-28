@@ -90,7 +90,7 @@ fn rendered_peak(dir: &Path, class: Option<&str>) -> f32 {
 
 #[test]
 #[ignore = "requires the in-tree VST3 fixture built by tests/fixtures/rusty-test-vst3"]
-fn export_uses_the_class_it_is_given() {
+fn a_clip_render_uses_the_class_it_is_given() {
     let dir = std::env::temp_dir().join(format!("rusty-vst3-classes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let peaks = [None, Some(GAIN), Some(QUIET)].map(|class| rendered_peak(&dir, class));

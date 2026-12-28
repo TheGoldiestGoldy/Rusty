@@ -269,13 +269,16 @@ pub struct AudioClass {
     pub category: String,
 }
 
-/// More classes than any real bundle exports; a damaged factory can claim billions.
-const MAX_FACTORY_CLASSES: i32 = 4096;
-
 /// List every audio processor in one bundle without creating any of them.
 pub fn list_audio_classes(path: &Path) -> Result<Vec<AudioClass>> {
     use vst3::{ComPtr, Steinberg::*};
 
+    // As when loading: a damaged moduleinfo.json refuses the bundle before any
+    // of its code runs, and only the classes it declares can be loaded.
+    let module_info = crate::internal::module_info::read(path)?;
+
+    // SAFETY: the module outlives the factory made from it and every call into
+    // it, and the host context outlives both (see the declaration order).
     unsafe {
         // Declared before the module and factory so it drops after them:
         // `setHostContext` keeps this pointer without an addRef.
@@ -300,8 +303,15 @@ pub fn list_audio_classes(path: &Path) -> Result<Vec<AudioClass>> {
         factory.getFactoryInfo(&mut factory_info);
         let vendor = crate::internal::utils::c_str_to_string(&factory_info.vendor);
 
+        let count = factory.countClasses();
+        let limit = crate::internal::module_info::MAX_CLASSES;
+        if !usize::try_from(count).is_ok_and(|count| count <= limit) {
+            return Err(crate::Error::PluginLoadFailed(format!(
+                "factory class count {count} is outside 0..={limit}"
+            )));
+        }
         let mut classes = Vec::new();
-        for index in 0..factory.countClasses().clamp(0, MAX_FACTORY_CLASSES) {
+        for index in 0..count {
             let mut info: PClassInfo = std::mem::zeroed();
             if factory.getClassInfo(index, &mut info) != kResultOk
                 || !crate::internal::utils::c_str_to_string(&info.category)
@@ -309,9 +319,16 @@ pub fn list_audio_classes(path: &Path) -> Result<Vec<AudioClass>> {
             {
                 continue;
             }
+            let uid = crate::internal::utils::format_class_uid(&info.cid);
+            if module_info
+                .as_ref()
+                .is_some_and(|declared| declared.resolve_class_id(&uid).is_none())
+            {
+                continue;
+            }
             let detail = class_detail(&factory, index);
             classes.push(AudioClass {
-                uid: crate::internal::utils::format_class_uid(&info.cid),
+                uid,
                 name: detail
                     .name
                     .unwrap_or_else(|| crate::internal::utils::c_str_to_string(&info.name)),

@@ -656,9 +656,12 @@ impl Studio {
                     if matches.peek().is_none() {
                         ui.weak("no part matches. try a shorter search.");
                     }
+                    // Seven rows, and a long name is cut short, never wrapped.
+                    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                     egui::ScrollArea::vertical()
-                        .max_height(280.0)
+                        .max_height(7.0 * row)
                         .show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                             for class in matches {
                                 let detail = [class.vendor.as_str(), class.category.as_str()]
                                     .into_iter()

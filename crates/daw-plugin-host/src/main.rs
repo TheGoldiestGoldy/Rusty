@@ -504,10 +504,10 @@ fn main() -> ExitCode {
         },
         Some("render-midi") if args.len() == 5 || args.len() == 6 => render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
-            args.get(5).and_then(|id| id.to_str())),
+            args.get(5).and_then(|id| id.to_str()).filter(|id| !id.is_empty())),
         Some("render-effect") if args.len() == 5 || args.len() == 6 => render_effect(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
-            args.get(5).and_then(|id| id.to_str())),
+            args.get(5).and_then(|id| id.to_str()).filter(|id| !id.is_empty())),
         Some("render-vst2-effect") if args.len() == 5 => vst2::render_effect(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         Some("render-vst2-midi") if args.len() == 5 => vst2::render_midi(

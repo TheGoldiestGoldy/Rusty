@@ -1034,12 +1034,23 @@ fn audio_loop(
     Ok(())
 }
 
-/// Load a VST3 bundle once and report the class the host selected. This is the
-/// same loader/integrity path used for live work; the report is descriptive,
-/// not a compatibility promise.
+/// Report every audio class of a bundle, one line each.
 pub fn inspect(plugin_path: &Path) -> Result<(), String> {
     let classes =
         vst3_host::list_audio_classes(plugin_path).map_err(|e| format!("Load VST3: {e}"))?;
+    // Listing creates nothing. Loading the default class as well means a bundle
+    // that crashes or fails on load is caught here, where one failure blocks it.
+    let mut host = Vst3Host::builder()
+        .sample_rate(48_000.0)
+        .block_size(BLOCK)
+        .input_channels(2)
+        .output_channels(2)
+        .build()
+        .map_err(|e| format!("Construct VST3 host: {e}"))?;
+    drop(
+        host.load_plugin(plugin_path)
+            .map_err(|e| format!("Load VST3: {e}"))?,
+    );
     // One line per class, tab-separated, so plug-in text must hold neither.
     let field = |text: &str| text.replace(|c: char| c.is_control(), " ");
     let mut output = std::io::stdout().lock();

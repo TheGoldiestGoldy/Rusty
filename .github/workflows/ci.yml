@@ -151,6 +151,7 @@ jobs:
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
           cargo test -p daw-plugin-host --locked --test vst3_classes -- --ignored
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked a_vst3_export_plays_the_chosen_class -- --ignored --nocapture
+          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked a_saved_vst3_insert_plays_its_own_class_live_and_in_export -- --ignored --nocapture
           (
             sudo prlimit --pid "$BASHPID" --rtprio=20:20
             RUSTY_REQUIRE_RT_TEST=1 RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::vst3_workers_have_real_time_priority_for_playback_only -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/rt.log"
