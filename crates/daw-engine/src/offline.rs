@@ -148,12 +148,43 @@ pub fn render_offline_aligned<E>(
 /// Aligned export with graph readings only for real output samples.
 /// Synthesized latency gaps and preroll carry no envelope evidence.
 pub fn render_offline_aligned_observed<E>(
+    graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_blocks(graph, range, setup, clamp, |_, _, _| {}, write)
+}
+
+/// [`render_offline_aligned_observed`] that also calls `block` once per export
+/// call, before latency trimming, as `(render_frame, frames, graph)`. This
+/// includes preroll, which gives `write` no graph. One call holds up to
+/// `OFFLINE_BLOCK` frames. If the engine splits it, buffers read from `graph`
+/// may cover only the last part, so `frames` alone does not prove node coverage.
+pub(super) fn render_offline_aligned_blocks<E>(
+    graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    block: impl FnMut(u64, usize, &AudioGraph),
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    render_offline_aligned_stepped(graph, range, setup, clamp, OFFLINE_BLOCK, block, write)
+}
+
+/// [`render_offline_aligned_blocks`] with at most `step` frames per export
+/// call, kept within `1..=OFFLINE_BLOCK`.
+pub(super) fn render_offline_aligned_stepped<E>(
     mut graph: AudioGraph,
     range: std::ops::Range<u64>,
     setup: &[EngineCommand],
     clamp: bool,
+    step: usize,
+    mut block: impl FnMut(u64, usize, &AudioGraph),
     mut write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
 ) -> Result<(), OfflineRenderError<E>> {
+    let step = step.clamp(1, OFFLINE_BLOCK);
     graph.keep_export_mix_clock();
     let (_controller, mut engine) = start_offline(graph, setup);
     let mut buffer = vec![0.0_f32; OFFLINE_BLOCK * 2];
@@ -162,7 +193,7 @@ pub fn render_offline_aligned_observed<E>(
     let mut render_frame = 0_u64;
     let mut output_frame = range.start;
     while output_frame < range.end {
-        let len = (range.end - output_frame).min(OFFLINE_BLOCK as u64) as usize;
+        let len = (range.end - output_frame).min(step as u64) as usize;
         engine.process_export_interleaved(&mut buffer[..len * 2], &mut latency[..len], clamp);
         if let Some(error) = engine.graph().media_read_error() {
             return Err(OfflineRenderError::Media(std::io::Error::new(
@@ -176,6 +207,7 @@ pub fn render_offline_aligned_observed<E>(
         if engine.graph().excessive_live_latency() {
             return Err(OfflineRenderError::ExcessivePluginLatency);
         }
+        block(render_frame, len, engine.graph());
         let output_before = output_frame;
         let mut offset = 0;
         while offset < len && output_frame < range.end {
@@ -217,6 +249,28 @@ pub fn render_offline_aligned_observed<E>(
         render_frame += len as u64;
     }
     Ok(())
+}
+
+/// Offline only. [`render_offline_aligned_blocks`] that also hands `block` the
+/// PreFx and PostFx frames of `node` for each export call, at render frames
+/// before latency trimming. `None` means a frame was lost or this graph has no
+/// such node: the caller must then mark its scan incomplete.
+pub(super) fn render_offline_node_tap<E>(
+    mut graph: AudioGraph,
+    node: usize,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    mut block: impl FnMut(u64, &AudioGraph, Option<(&[crate::StereoFrame], &[crate::StereoFrame])>),
+    write: impl FnMut(&[f32], Option<&AudioGraph>) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    // A refused install leaves no tap, so every call below reads `None`.
+    graph.install_node_tap(node, OFFLINE_BLOCK);
+    let tapped = move |frame: u64, frames: usize, graph: &AudioGraph| {
+        let spans = graph.read_node_tap().and_then(|tap| tap.taken(frames));
+        block(frame, graph, spans);
+    };
+    render_offline_aligned_blocks(graph, range, setup, clamp, tapped, write)
 }
 
 #[cfg(test)]

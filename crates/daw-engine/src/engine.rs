@@ -2906,6 +2906,18 @@ impl RenderEngine {
             }
             return;
         };
+        // Node-tap exports need the graph's serial span observer. The pooled
+        // path runs node jobs directly and would otherwise leave the tap
+        // empty even though the audible block is rendered correctly.
+        if self.graph.has_node_tap() {
+            let out = &mut self.block[..len];
+            if with_audio {
+                self.graph.render_block(start, out);
+            } else {
+                self.graph.render_midi_block_at(start, midi_start, out);
+            }
+            return;
+        }
         let job = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
