@@ -108,15 +108,16 @@ export class NoteEditor {
     this.drawHeld();
   }
 
-  end(key) {
+  end(key, cancelled = false) {
     this.pressing.delete(key);
-    this.actions.off(key);
+    this.actions.off(key, cancelled);
   }
 
   release() {
+    this.actions.cancel();
     this.holding = false;
     ui("Hold").setAttribute("aria-pressed", "false");
-    for (const key of this.pressing.keys()) this.end(key);
+    for (const key of this.pressing.keys()) this.end(key, true);
     this.drawHeld();
   }
 
@@ -155,7 +156,7 @@ export class NoteEditor {
       for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
         key.addEventListener(name, (event) => {
           const token = "pointer" + event.pointerId;
-          if (name === "pointercancel" && this.pressing.has(token)) { this.end(token); this.drawHeld(); }
+          if (name === "pointercancel" && this.pressing.has(token)) { this.end(token, true); this.drawHeld(); }
           else this.stop(token);
         });
       }
@@ -178,14 +179,18 @@ export class NoteEditor {
     this.drawRoll();
   }
 
-  place(pitch, step) {
+  notesAt(pitch, step) {
     const start = step * this.stride;
-    const existing = this.bar.notes.find((note) =>
+    return this.bar.notes.filter((note) =>
       note.pitch === pitch && note.start >= start && note.start < start + this.stride);
-    if (existing) this.selected = existing;
+  }
+
+  place(pitch, step) {
+    const existing = this.notesAt(pitch, step);
+    if (existing.length) this.selected = existing[(existing.indexOf(this.selected) + 1) % existing.length];
     else {
       this.actions.before();
-      this.selected = { pitch, start, duration: this.stride, velocity: 100 };
+      this.selected = { pitch, start: step * this.stride, duration: this.stride, velocity: 100 };
       this.bar.notes.push(this.selected);
       this.actions.change();
     }
@@ -219,19 +224,19 @@ export class NoteEditor {
       for (let step = 0; step < steps; step++) {
         const cell = document.createElement("button");
         const start = this.stride * step;
-        const note = this.bar.notes.find((note) => note.pitch === pitch &&
-          note.start >= start && note.start < start + this.stride);
+        const notes = this.notesAt(pitch, step);
         cell.type = "button";
         cell.className = "studio-note-cell";
         cell.dataset.pitch = pitch;
         cell.dataset.step = step + 1;
         cell.setAttribute("aria-label", pitchName(pitch) + " step " + (step + 1));
-        cell.setAttribute("aria-pressed", String(!!note));
+        cell.setAttribute("aria-pressed", String(notes.length > 0));
+        if (notes.length > 1) cell.setAttribute("aria-description", `${notes.length} notes. Activate again to select the next note.`);
         cell.classList.toggle("beat", start % this.map.beat === 0);
         const focused = focus?.pitch === pitch && focus?.step === step;
         cell.tabIndex = focused || (!focus && offset === 0 && step === 0) ? 0 : -1;
         if (focused) focusCell = cell;
-        if (note) {
+        for (const note of notes) {
           const mark = document.createElement("span");
           mark.className = "studio-note-mark" + (this.selected === note ? " selected" : "");
           mark.style.setProperty("--note-left", (note.start - start) * 100 / this.stride + "%");
@@ -242,9 +247,9 @@ export class NoteEditor {
         cell.addEventListener("click", () => this.place(pitch, step));
         cell.addEventListener("keydown", (event) => {
           const move = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [1, 0], ArrowDown: [-1, 0] }[event.key];
-          if (event.key === "Delete" && note) {
+          if (event.key === "Delete" && notes.length) {
             event.preventDefault();
-            this.selected = note;
+            if (!notes.includes(this.selected)) this.selected = notes[0];
             this.deleteSelected();
             this.roll.querySelector(`[data-pitch="${pitch}"][data-step="${step + 1}"]`)?.focus();
           }

@@ -182,6 +182,10 @@ const relaunched = june(4, ...song, [0.5, { type: "release", sent: 0.2 }], [0.5,
 assert.equal(gap(relaunched, june(4, ...song.slice(0, 2), [0.5, on(64, 90)])), 0);
 const held = june(4, [0, on(48, 100)], [9, off(48)], [0.5, { type: "release" }]);
 assert.equal(gap(held, june(4, [0, on(48, 100)], [0.5, off(48)])), 0);
+const restart = [[0.06, { type: "release", sent: 0.03 }], [0.16, on(60, 110, 0.08)]];
+const withoutOldLaunch = june(0.5, [0, on(48, 100)], ...restart);
+const withOldLaunch = june(0.5, [0, on(48, 100)], [0.23, { type: "release" }], ...restart);
+assert.equal(gap(withOldLaunch, withoutOldLaunch), 0, "a stopped launch must not release restarted notes");
 // Silence: a short fade, then nothing. The next note is clean.
 const cut = june(1, [0, on(48, 100)], [0.3, on(50, 100)], [0.25, { type: "cut" }], [0.5, on(60, 100, 0.4)]);
 assert.ok(loudest(cut, 0.24, 0.25) > 0.01);
@@ -202,6 +206,15 @@ for (const { id, presets } of api.catalog) {
   assert.equal(gap(fresh.left, changed.left), 0, `${id} kept part of its old preset`);
 }
 console.log("PASS notes, cancels, cuts and changes happen on their frame");
+
+const faulty = play({ instrument: "june", preset: "1", seconds: 0.1, messages: [], keep: true });
+faulty.voice.render = () => { throw new Error("test processor fault"); };
+try {
+  faulty.voice.process([], [[new Float32Array(BLOCK), new Float32Array(BLOCK)]]);
+} catch (error) {
+  assert.equal(error.message, "test processor fault");
+}
+assert.ok(loudest(june(0.2, [0, on(60, 100)])) > 0.02, "another voice must survive a processor failure");
 
 // -------------------------------------------- every preset ends, every knob works
 let longest = { seconds: 0 };

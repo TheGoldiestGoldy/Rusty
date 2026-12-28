@@ -214,6 +214,56 @@ def instrument_readout(browser, address):
     page.close()
 
 
+def nearby_notes(browser, address):
+    page, errors = browser_page(browser, address)
+    target = section(page, "bass", "intro")
+    target.click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    first = page.locator('#studioRoll [data-pitch="60"][data-step="1"]')
+    second = page.locator('#studioRoll [data-pitch="60"][data-step="2"]')
+    first.click()
+    second.click()
+    start = page.locator("#studioNoteStart")
+    start.fill("0.1")
+    start.blur()
+    expect(target).to_have_attribute("aria-description", "2 notes")
+    expect(first.locator(".studio-note-mark")).to_have_count(2)
+    first.click()
+    expect(start).to_have_value("0")
+    first.click()
+    expect(start).to_have_value("0.1")
+    first.press("Delete")
+    expect(target).to_have_attribute("aria-description", "1 note")
+    first.click()
+    expect(start).to_have_value("0")
+    assert not errors, errors
+    page.close()
+
+
+def cold_key_tap(browser, address):
+    page, errors = browser_page(browser, address)
+    section(page, "bass", "intro").click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    page.evaluate("""() => {
+        const api = window.rustyStudioInstruments;
+        const create = api.create;
+        api.create = async (...args) => {
+            await new Promise(resolve => setTimeout(resolve, 200));
+            return create(...args);
+        };
+    }""")
+    page.locator("#studioKeys").focus()
+    page.keyboard.press("A")
+    page.wait_for_function(
+        'voiceEvents.some(event => event.type === "off" && event.pitch === 60)', timeout=3000,
+    )
+    events = page.evaluate("voiceEvents.filter(event => event.pitch === 60)")
+    assert [event["type"] for event in events] == ["on", "off"], events
+    assert events[1]["time"] > events[0]["time"], events
+    assert not errors, errors
+    page.close()
+
+
 def record(browser, address, meter):
     page, errors = browser_page(browser, address)
     target = section(page, "chords", "hook")
@@ -251,8 +301,18 @@ def record(browser, address, meter):
     assert len(audio["modules"]) == 1, audio["modules"]
     assert {event["pitch"] for event in audio["voices"] if event["type"] == "on"} == {60, 64, 67}
     assert len(audio["samples"]) >= 4
+    page.locator('#studioRoll [data-pitch="72"][data-step="1"]').click()
+    expect(target).to_have_attribute("aria-description", "4 notes")
+    page.locator("#studioUndo").click()
+    expect(target).to_have_attribute("aria-description", "3 notes")
+    expect(page.locator("#studioExport")).to_be_disabled()
     page.locator("#studioUndo").click()
     expect(target).to_have_attribute("aria-description", "empty clip")
+    expect(page.locator("#studioAudition")).to_be_enabled()
+    expect(page.locator("#studioExport")).to_be_enabled()
+    page.locator("#studioExport").click()
+    expect(target).to_have_attribute("aria-description", "3 notes")
+    expect(page.locator("#studioExport")).to_be_disabled()
 
     page.locator('[data-studio-view="fx"]').click()
     page.locator('#studioFxTracks [data-track="bass"]').click()
@@ -289,6 +349,88 @@ def handover(browser, address):
     samples = page.evaluate("audioCapture.samples.slice(1)")
     period = 2 * 60 / 180
     assert all(abs(b - a - period) < 0.015 for a, b in zip(samples, samples[1:])), samples
+    page.locator("#studioPlay").click()
+    assert not errors, errors
+    page.close()
+
+
+def cancel_queued_audition(browser, address):
+    page, errors = browser_page(browser, address)
+    set_timing(page, "2/4", 180)
+    hook = section(page, "chords", "hook")
+    outro = section(page, "chords", "outro")
+    for cell in (outro, hook):
+        cell.click()
+        expect(page.locator("#studioRecord")).to_be_enabled()
+        page.locator('#studioRoll [data-pitch="64"][data-step="1"]').click()
+    expect(page.locator("#studioRecord")).to_be_enabled()
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioTake")).to_contain_text("recording ·")
+    page.locator("#studioKeys").focus()
+    page.keyboard.press("A")
+    expect(page.locator("#studioAudition")).to_be_enabled()
+    page.locator("#studioPlay").click()
+    set_timing(page, "2/4", 80)
+    intro = page.locator('.studio-section-key[data-section="intro"]')
+    intro.click()
+    expect(intro).to_have_attribute("aria-current", "true")
+    audition = page.locator("#studioAudition")
+    cue = page.locator("#studioCue")
+    for stop in (audition, page.locator("#studioCancelCue")):
+        audition.click()
+        expect(cue).to_contain_text("hook queued")
+        expect(audition).to_have_text("stop audition")
+        stop.click()
+        expect(cue).to_have_text("")
+        expect(audition).to_have_text("audition take")
+    page.wait_for_timeout(1600)
+    expect(intro).to_have_attribute("aria-current", "true")
+    page.locator("#studioPlay").click()
+    outro.click()
+    page.locator("#studioExport").click()
+    expect(page.locator("#studioQuestion")).to_contain_text("replace chords / hook")
+    page.locator("#studioRetarget").click()
+    expect(page.locator("#studioConfirm")).to_be_hidden()
+    expect(hook).to_have_attribute("aria-description", "1 note")
+    page.locator("#studioExport").click()
+    expect(page.locator("#studioQuestion")).to_contain_text("replace chords / outro")
+    page.locator("#studioDiscard").click()
+    expect(page.locator("#studioConfirm")).to_be_hidden()
+    expect(outro).to_have_attribute("aria-description", "1 note")
+    assert not errors, errors
+    page.close()
+
+
+def record_with_running_drums(browser, address):
+    page, errors = browser_page(browser, address)
+    drum_clip = section(page, "drums", "intro")
+    drum_clip.click()
+    page.locator("#studioClear").click()
+    page.get_by_role("button", name="Kick step 1", exact=True).click()
+    page.locator("#studioLink").click()
+    page.locator("#studioApply").click()
+    set_timing(page, "2/4", 180)
+    page.locator('.studio-section-key[data-section="intro"]').click()
+    expect(page.locator("#studioPosition")).to_contain_text("playing intro")
+    section(page, "chords", "hook").click()
+    expect(page.locator("#studioPreset")).to_have_value("fixture")
+    before = page.evaluate("audioCapture.samples.length")
+    page.locator("#studioRecord").click()
+    expect(page.locator("#studioPosition")).to_contain_text("playing hook")
+    expect(page.locator("#studioTake")).to_contain_text("recording ·")
+    page.locator("#studioKeys").focus()
+    page.keyboard.press("A")
+    expect(page.locator("#studioTake")).to_have_text("take · export to chords / hook")
+    samples = page.evaluate("start => audioCapture.samples.slice(start)", before)
+    assert len(samples) >= 4, samples
+    period = 2 * 60 / 180
+    assert all(abs(b - a - period) < 0.015 for a, b in zip(samples, samples[1:])), samples
+    expect(section(page, "drums", "hook")).to_have_attribute("aria-description", "empty clip")
+    page.wait_for_timeout(800)
+    assert page.evaluate("audioCapture.samples.length") == before + len(samples)
+    page.locator("#studioAudition").click()
+    page.wait_for_function("count => audioCapture.samples.length >= count + 2", arg=before + len(samples))
+    expect(section(page, "drums", "hook")).to_have_attribute("aria-description", "empty clip")
     page.locator("#studioPlay").click()
     assert not errors, errors
     page.close()
@@ -333,11 +475,19 @@ def main():
                 print("PASS first note added to an empty track sounds during playback")
                 instrument_readout(browser, address)
                 print("PASS native control readout and accessible description")
+                nearby_notes(browser, address)
+                print("PASS every note in a shared pitch and grid cell can be selected and removed")
+                cold_key_tap(browser, address)
+                print("PASS a short first key tap plays when its instrument finishes loading")
                 for meter in ("4/4", "6/8"):
                     record(browser, address, meter)
                     print(f"PASS {meter} record/export/undo with the test-only voice, live drums and isolated FX")
                 handover(browser, address)
                 print("PASS standalone drum clock handover into a recording")
+                cancel_queued_audition(browser, address)
+                print("PASS both audition cancel controls preserve the playing section")
+                record_with_running_drums(browser, address)
+                print("PASS the playing beat continues through a take into a section with empty drums")
                 mobile(browser, address)
                 print("PASS mobile four-column arrangement, instrument failure and playable drums")
                 browser.close()

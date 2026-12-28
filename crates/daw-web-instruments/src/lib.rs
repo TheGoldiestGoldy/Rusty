@@ -29,7 +29,14 @@ thread_local! {
 }
 
 fn with<T: Default>(id: usize, act: impl FnOnce(&mut Device) -> T) -> T {
-    RACK.with_borrow_mut(|rack| rack.get(id).map(act).unwrap_or_default())
+    // Drop the rack borrow before calling device code. A WebAssembly trap
+    // can interrupt the call without unwinding the device's stack.
+    let Some(mut device) = RACK.with_borrow_mut(|rack| rack.take(id)) else {
+        return T::default();
+    };
+    let result = act(&mut device);
+    RACK.with_borrow_mut(|rack| rack.restore(id, device));
+    result
 }
 
 /// `kind` is a position in [`NativeKind::ALL`]. Returns -1 when the kind, the

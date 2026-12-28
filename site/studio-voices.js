@@ -11,8 +11,9 @@ export const INSTRUMENT_NAMES = {
 };
 
 export class StudioVoices {
-  constructor(mix) {
+  constructor(mix, onError) {
     this.mix = mix;
+    this.onError = onError;
     this.parts = new Map(TRACKS.slice(1).map((id, i) => [id, {
       instrument: ["ladder", "june", "tines"][i], preset: null, overrides: {},
       live: null, song: null, loading: {}, generation: 0,
@@ -87,7 +88,17 @@ export class StudioVoices {
       if (generation !== part.generation) return null;
       const preset = this.preset(id);
       if (!preset) throw new Error("Preset unavailable");
-      const voice = await engine.create(context, this.mix.input(id), part.instrument, preset.id);
+      let voice;
+      voice = await engine.create(context, this.mix.input(id), part.instrument, preset.id, {
+        onError: (error) => {
+          if (!voice || part[role] !== voice) return;
+          if (error.code === "engine") {
+            part[role] = null;
+            voice.dispose();
+          }
+          this.onError?.(id, error);
+        },
+      });
       if (generation !== part.generation) {
         voice.dispose();
         return null;

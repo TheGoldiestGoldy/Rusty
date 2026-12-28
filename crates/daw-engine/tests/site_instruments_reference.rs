@@ -379,7 +379,13 @@ fn the_website_is_compared_with_the_instruments_as_they_are_now() {
         let mut text = format!(
             "{{\"rate\":{RATE},\"seconds\":{SECONDS},\"step\":{STEP},\"turn\":{TURN},\n\"phrase\":{phrase},\n\"catalog\":{},\n\"tinesCorrelations\":{},\n\"cases\":{{\n",
             catalog(&devices),
-            json!(correlations.iter().copied().map(f64::from).collect::<Vec<_>>())
+            json!(
+                correlations
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .collect::<Vec<_>>()
+            )
         );
         for (i, (case, samples)) in cases.iter().zip(&audio).enumerate() {
             let samples: Vec<_> = sparse(samples).map(|v| format!("{v:.6}")).collect();

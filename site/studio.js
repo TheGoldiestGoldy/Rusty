@@ -28,13 +28,18 @@ class Studio {
   constructor(drums) {
     this.drums = drums;
     this.mix = new StudioMix();
-    this.voices = new StudioVoices(this.mix);
+    this.voices = new StudioVoices(this.mix, (track, error) => {
+      const instrument = this.instrumentLabel(track);
+      this.say(error.code === "engine" ? `${instrument} stopped. restart playback or play a key to retry.` :
+        `${instrument} couldn’t load a recording. play the note again to retry.`);
+    });
     this.clock = new BarClock();
     this.clips = new Map();
     this.history = new Map();
     this.takeHistory = [];
     this.cells = new Map();
     this.down = new Map();
+    this.inputEpoch = 0;
     this.scheduledBars = [];
     this.bar = 0;
     this.view = "keys";
@@ -62,7 +67,8 @@ class Studio {
       before: () => this.remember(),
       change: () => this.notesChanged(),
       on: (key, pitch, velocity) => this.noteOn(key, pitch, velocity),
-      off: (key) => this.noteOff(key),
+      off: (key, cancelled) => this.noteOff(key, cancelled),
+      cancel: () => { this.inputEpoch++; },
     });
     this.drawArrangement();
     this.installHandlers();
@@ -78,14 +84,17 @@ class Studio {
     const [bpm, swing, meter] = this.controls.map((control) => control.value);
     return timing(Number(bpm), meter, Number(swing));
   }
-  get editingTake() { return this.take?.state === "ready" && !this.take.exported && this.target === this.take.target; }
+  get editingTake() { return this.take?.state === "ready" && !this.take.exported &&
+    !this.take.showArrangement && this.target === this.take.target; }
   get editClip() { return this.editingTake ? this.take.clip : this.clips.get(this.target); }
   get locked() { return this.recordPreparing || (this.take && this.take.state !== "ready"); }
 
   installHandlers() {
     ui("Play").addEventListener("click", () => this.toggle());
     ui("CancelCue").addEventListener("click", () => {
-      if (this.clock.cancelCue()) { this.preview = null; this.redrawTransport(); }
+      if (this.preview?.cue === this.clock.queued) this.cancelAudition();
+      else this.clock.cancelCue();
+      this.redrawTransport();
     });
     ui("Song").addEventListener("click", () => { this.clock.loop = false; this.redrawTransport(); });
     ui("Link").addEventListener("click", () => this.link());
@@ -96,8 +105,12 @@ class Studio {
     ui("Audition").addEventListener("click", () => this.auditionTake());
     ui("Export").addEventListener("click", () => this.exportTake());
     ui("Retarget").addEventListener("click", () => {
+      this.closeQuestion();
+      this.cancelAudition();
       this.take.target = this.target;
+      this.take.showArrangement = false;
       this.redrawEditor();
+      this.redrawTransport();
     });
     ui("Discard").addEventListener("click", () => this.discard());
     ui("Retry").addEventListener("click", () => this.loadCatalog());
@@ -260,6 +273,7 @@ class Studio {
   select(track, section) {
     if (track !== this.selection?.track) this.notes.release();
     this.selection = { track, section };
+    if (this.take?.target === this.target) this.take.showArrangement = false;
     this.fxTrack = track;
     this.bar = 0;
     this.closeQuestion();
@@ -344,7 +358,13 @@ class Studio {
     const previous = this.journal().pop();
     if (!previous) return;
     if (this.editingTake) this.take.clip = previous;
-    else this.clips.set(this.target, previous);
+    else {
+      this.clips.set(this.target, previous);
+      if (this.take?.exported === previous) {
+        this.take.exported = null;
+        this.take.showArrangement = true;
+      }
+    }
     this.paintClip(this.target);
     this.redrawEditor();
   }
@@ -578,14 +598,12 @@ class Studio {
       this.mix.sync(this.mapAtPlay);
       const inherited = capture ? this.drums.adoptStandalone() : null;
       if (capture && !inherited) this.drums.stop();
-      const drumClip = this.clips.get(address("drums", section));
-      const needsBacking = drumClip.bars.every(({ pattern }) => !pattern.some((row) => row.some(Boolean)));
-      this.backing = inherited && needsBacking ? { section, bar: inherited.bar } : null;
+      if (inherited) this.setBacking(section, 0, [inherited.bar]);
       const start = inherited?.time ?? (context.currentTime + 0.055 + (capture ? this.mapAtPlay.bar : 0));
       this.clock.start(start, this.mapAtPlay, section, loop);
       this.scheduledBars = [];
       this.window = null;
-      if (capture) this.beginTake(capture.target, start, 0);
+      if (capture) this.beginTake(capture.target, start, 0, section);
       this.timer = setInterval(() => this.tick(), 25);
       this.tick();
       this.frame = requestAnimationFrame(() => this.draw());
@@ -612,7 +630,7 @@ class Studio {
   launch(section) {
     if (this.locked) return;
     if (!this.clock.running) { this.start(section, true); return; }
-    if (this.preview) this.preview.end = this.clock.upcoming.serial;
+    this.cancelAudition();
     this.clock.cue(section);
     this.redrawTransport();
   }
@@ -640,11 +658,14 @@ class Studio {
       this.scheduledBars.push(window);
       if (launch) this.voices.hush(Math.max(start, from), "song");
       const bars = new Map();
+      const preview = this.preview;
+      const previewing = preview && section === preview.section &&
+        serial >= preview.serial && serial < (preview.end ?? Infinity);
       for (const track of TRACKS) {
-        const usePreview = this.preview?.target === address(track, section) &&
-          serial >= this.preview.serial && serial < (this.preview.end ?? Infinity);
-        const clip = usePreview ? this.preview.clip : this.clips.get(address(track, section));
-        const backing = track === "drums" && section === this.backing?.section && serial < BARS ? this.backing.bar : null;
+        const target = address(track, section);
+        const clip = previewing && preview.target === target ? preview.clip : this.clips.get(target);
+        const auditionDrums = previewing && preview.drums ? preview.drums[(serial - preview.serial) % preview.drums.length] : null;
+        const backing = track === "drums" ? auditionDrums ?? this.backingBar(section, serial) : null;
         bars.set(track, structuredClone(backing ?? clip.bars[bar]));
       }
       this.window = { serial, bars };
@@ -735,6 +756,7 @@ class Studio {
     const pending = this.clock.queued || committed;
     ui("Cue").textContent = pending ?
       `${SECTIONS[pending.section]} queued · downbeat ${pending.serial + 1}` : "";
+    ui("Audition").textContent = this.preview && this.preview.end === undefined ? "stop audition" : "audition take";
     ui("CancelCue").hidden = !this.clock.queued || !!this.locked;
     ui("Song").hidden = !on || !this.clock.loop || !!this.locked;
     for (const [index, key] of this.sectionKeys.entries()) {
@@ -778,10 +800,26 @@ class Studio {
     this.drawTake();
   }
 
-  beginTake(target, start, serial) {
+  beginTake(target, start, serial, section) {
     this.take = new LoopTake(target, start, serial, this.mapAtPlay);
+    if (this.backing?.section === section && this.backing.serial === serial) this.take.drums = this.backing.bars;
     this.second = null;
     this.setTimingLock();
+  }
+
+  emptyDrumClip(section) {
+    const destination = this.clips.get(address("drums", section));
+    return destination.bars.every(({ pattern }) => !pattern.some((row) => row.some(Boolean)));
+  }
+
+  setBacking(section, serial, bars) {
+    this.backing = this.emptyDrumClip(section) ? { section, serial, bars: structuredClone(bars) } : null;
+  }
+
+  backingBar(section, serial) {
+    if (section !== this.backing?.section || !this.backing) return null;
+    const offset = serial - this.backing.serial;
+    return offset >= 0 && offset < BARS ? this.backing.bars[offset % this.backing.bars.length] : null;
   }
 
   async record() {
@@ -810,9 +848,17 @@ class Studio {
       const voice = await this.voices.prepare(track, "live", this.context);
       if (token !== this.token) return;
       if (!voice) throw new Error("Recording sound unavailable");
-      if (this.preview) this.preview.end = this.clock.upcoming.serial;
+      this.cancelAudition();
+      const current = this.clock.current;
       const next = this.clock.cue(section);
-      if (next) this.beginTake(target, next.start, next.serial);
+      if (next) {
+        if (current && current.section !== section) {
+          const { bars } = this.clips.get(address("drums", current.section));
+          this.setBacking(section, next.serial, Array.from({ length: BARS },
+            (_, index) => bars[(current.bar + 1 + index) % BARS]));
+        }
+        this.beginTake(target, next.start, next.serial, section);
+      }
       else this.say("press record again from a stopped transport.");
     } catch {
       if (token === this.token) this.say("can’t load the recording sound. press record to retry.");
@@ -824,31 +870,46 @@ class Studio {
     }
   }
 
+  cancelAudition() {
+    if (!this.preview || this.preview.end !== undefined) return;
+    if (this.preview.cue && this.clock.queued === this.preview.cue) {
+      this.clock.cancelCue();
+      this.preview = null;
+    } else {
+      this.preview.end = this.clock.upcoming?.serial ?? 0;
+    }
+  }
+
   async auditionTake() {
     const take = this.take;
     const token = this.token;
-    const [track, name] = take.target.split("/");
+    const target = take.target;
+    const [track, name] = target.split("/");
     const section = SECTIONS.indexOf(name);
-    if (this.preview && !this.preview.end) {
-      this.preview.end = this.clock.upcoming.serial;
-      ui("Audition").textContent = "audition take";
+    if (this.preview && this.preview.end === undefined) {
+      this.cancelAudition();
+      this.redrawTransport();
       return;
     }
     try {
       const context = await this.audio();
-      if (!await this.voices.prepare(track, "song", context) || this.take !== take || token !== this.token) return;
+      if (!await this.voices.prepare(track, "song", context) || this.take !== take ||
+          take.target !== target || take.exported || token !== this.token) return;
+      const preview = { target, section, clip: structuredClone(take.clip),
+        drums: this.emptyDrumClip(section) ? take.drums : null };
       if (this.clock.running) {
         const next = this.clock.cue(section);
         if (!next) return;
-        this.preview = { target: take.target, clip: structuredClone(take.clip), serial: next.serial };
+        this.preview = { ...preview, serial: next.serial, cue: next };
       } else {
-        this.preview = { target: take.target, clip: structuredClone(take.clip), serial: 0 };
+        this.preview = { ...preview, serial: 0 };
         await this.start(section, true);
       }
-      ui("Audition").textContent = "stop audition";
       this.redrawTransport();
     } catch {
-      this.say("can’t audition this sound. press audition to retry.");
+      if (this.take === take && take.target === target && token === this.token) {
+        this.say("can’t audition this sound. press audition to retry.");
+      }
     }
   }
 
@@ -858,20 +919,22 @@ class Studio {
     const target = take.target;
     const previous = this.clips.get(target);
     const write = () => {
+      if (this.take !== take || take.target !== target || this.clips.get(target) !== previous ||
+          take.exported || !hasNotes(take.clip)) return;
       if (!this.history.has(target)) this.history.set(target, []);
       const journal = this.history.get(target);
-      journal.push(structuredClone(previous));
+      take.exported = structuredClone(previous);
+      journal.push(take.exported);
       if (journal.length > 32) journal.shift();
       this.clips.set(target, structuredClone(take.clip));
-      take.exported = true;
-      if (this.preview?.target === target) this.preview.end = this.clock.upcoming?.serial ?? 0;
-      ui("Audition").textContent = "audition take";
+      if (this.preview?.target === target) this.cancelAudition();
       this.paintClip(target);
       const [track] = target.split("/");
       if (this.clock.running) this.voices.prepare(track, "song", this.context).catch(() => {
         this.say("loop exported. its sound couldn’t load.");
       });
       this.redrawEditor();
+      this.redrawTransport();
       this.say("loop exported to " + describe(target) + ".");
     };
     if (hasNotes(previous)) this.confirm(`replace ${describe(target)} with this take?`, "replace loop", write);
@@ -879,44 +942,57 @@ class Studio {
   }
 
   discard() {
+    this.closeQuestion();
+    this.cancelAudition();
     this.take = null;
     this.takeHistory = [];
-    if (this.preview) this.preview.end = this.clock.upcoming?.serial ?? 0;
-    ui("Audition").textContent = "audition take";
     this.redrawEditor();
+    this.redrawTransport();
   }
 
   async noteOn(key, pitch, velocity) {
     const track = this.selection?.track;
     if (!track || track === "drums") return;
+    const epoch = this.inputEpoch;
+    const take = this.take;
     const press = { track, pitch, voice: null };
+    const current = () => this.inputEpoch === epoch && (this.down.get(key) === press || press.tapped);
     this.down.set(key, press);
     document.dispatchEvent(new Event("rusty-sequencer-start"));
     try {
       const context = this.context?.state === "running" && this.mix.context ? this.context : await this.audio();
-      if (this.down.get(key) !== press) return;
+      if (!current()) return;
       this.mix.mute(false);
       const voice = await this.voices.prepare(track, "live", context);
-      if (!voice || this.down.get(key) !== press) return;
+      if (!voice || !current()) return;
       const duplicate = [...this.down.values()].some((other) =>
         other !== press && other.voice === voice && other.pitch === pitch);
       press.voice = voice;
       const time = context.currentTime;
       if (!duplicate) voice.noteOn(pitch, velocity, time);
-      if (this.take?.target.startsWith(track + "/")) this.take.on(key, pitch, velocity, time);
+      const capture = this.take === take && take?.target.startsWith(track + "/") ? take : null;
+      capture?.on(key, pitch, velocity, time);
+      if (press.tapped) {
+        const end = time + 0.075;
+        if (!duplicate) voice.noteOff(pitch, end);
+        capture?.off(key, end);
+      }
     } catch {
-      if (this.down.get(key) === press) {
-        this.down.delete(key);
+      if (current()) {
+        if (this.down.get(key) === press) this.down.delete(key);
         this.say(`can’t load ${this.instrumentLabel(track)}. play a note to retry.`);
       }
     }
   }
 
-  noteOff(key) {
+  noteOff(key, cancelled) {
     const press = this.down.get(key);
     if (!press) return;
     this.down.delete(key);
-    if (!press.voice) return;
+    if (!press.voice) {
+      press.tapped = !cancelled;
+      return;
+    }
     const time = this.context.currentTime;
     const stillHeld = [...this.down.values()].some((other) =>
       other.voice === press.voice && other.pitch === press.pitch);

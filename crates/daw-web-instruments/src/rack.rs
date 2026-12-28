@@ -11,19 +11,12 @@ const QUIET: f32 = 1e-6;
 /// Longer than LDR-3's longest echo, which can bring a sound back.
 const QUIET_SECONDS: f32 = 1.5;
 
-/// One key. Two presses of it can overlap, and the note ends with the last.
-#[derive(Clone, Copy, Default)]
-struct Key {
-    down: u32,
-    presses: u32,
-}
-
 pub struct Device {
     kind: NativeKind,
     store: NativeParamHandle,
     values: Vec<f32>,
     instrument: Box<dyn Instrument>,
-    keys: [Key; 128],
+    keys: [u8; 128],
     quiet: usize,
     quiet_limit: usize,
     /// Nothing sounds, so nothing is rendered. A phone runs up to eight devices.
@@ -41,7 +34,7 @@ impl Device {
             instrument: build_native_instrument(kind, rate, store.clone()),
             store,
             values,
-            keys: [Key::default(); 128],
+            keys: [0; 128],
             quiet: 0,
             quiet_limit: (rate as f32 * QUIET_SECONDS) as usize,
             asleep: true,
@@ -62,8 +55,10 @@ impl Device {
         let Some(key) = self.keys.get_mut(usize::from(note)) else {
             return;
         };
-        key.down += 1;
-        key.presses += 1;
+        if *key == u8::MAX {
+            return;
+        }
+        *key += 1;
         self.asleep = false;
         self.quiet = 0;
         self.instrument.note_on(note, velocity.clamp(1, 127));
@@ -74,33 +69,36 @@ impl Device {
         let Some(key) = self.keys.get_mut(usize::from(note)) else {
             return false;
         };
-        if key.down == 0 {
+        if *key == 0 {
             return false;
         }
-        key.down -= 1;
-        if key.down == 0 {
-            // LDR-3 counts presses itself.
-            for _ in 0..std::mem::take(&mut key.presses) {
-                self.instrument.note_off(note);
-            }
+        *key -= 1;
+        // LDR-3 counts releases itself. The other instruments release all
+        // instances of the pitch together.
+        if *key == 0 || self.kind == NativeKind::Ladder {
+            self.instrument.note_off(note);
         }
         true
     }
 
     /// Let go of every key. Releases and echoes ring out.
     pub fn release_all(&mut self) {
-        for note in 0..128 {
-            while self.note_off(note) {}
-        }
         // An arpeggio can hold its chord after the keys are up.
         if self.kind == NativeKind::Ladder {
             self.instrument.all_notes_off();
+        } else {
+            for (note, &presses) in self.keys.iter().enumerate() {
+                if presses > 0 {
+                    self.instrument.note_off(note as u8);
+                }
+            }
         }
+        self.keys.fill(0);
     }
 
     /// Stop at once and forget everything but the parameters.
     pub fn silence(&mut self) {
-        self.keys = [Key::default(); 128];
+        self.keys.fill(0);
         self.instrument.reset();
         self.asleep = true;
         self.quiet = 0;
@@ -145,7 +143,7 @@ impl Device {
         }
         self.instrument.render(left, right);
         let loud = left.iter().chain(&*right).any(|x| x.abs() > QUIET);
-        if loud || self.keys.iter().any(|key| key.down > 0) {
+        if loud || self.keys.iter().any(|&key| key > 0) {
             self.quiet = 0;
         } else {
             self.quiet += frames;
@@ -165,7 +163,7 @@ impl Device {
 }
 
 #[derive(Default)]
-pub struct Rack(Vec<Option<Device>>);
+pub struct Rack(Vec<Option<Box<Device>>>);
 
 impl Rack {
     pub fn add(&mut self, device: Device) -> usize {
@@ -173,7 +171,7 @@ impl Rack {
             self.0.push(None);
             self.0.len() - 1
         });
-        self.0[id] = Some(device);
+        self.0[id] = Some(Box::new(device));
         id
     }
     pub fn remove(&mut self, id: usize) {
@@ -182,6 +180,12 @@ impl Rack {
         }
     }
     pub fn get(&mut self, id: usize) -> Option<&mut Device> {
-        self.0.get_mut(id)?.as_mut()
+        self.0.get_mut(id)?.as_deref_mut()
+    }
+    pub fn take(&mut self, id: usize) -> Option<Box<Device>> {
+        self.0.get_mut(id)?.take()
+    }
+    pub fn restore(&mut self, id: usize, device: Box<Device>) {
+        self.0[id] = Some(device);
     }
 }
