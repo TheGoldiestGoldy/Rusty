@@ -22,7 +22,7 @@
 - 463 small songs through the app's own song builder: every factory sound of the seven synths, the samplers and the drum rack, each instrument with moving controls, all 24 effects with random and moving controls, all MIDI effects, and 40 mixed songs with groups, sends and sidechains. Each was exported, and played live in callbacks of uneven size. No sample differed. One of the songs is silent.
 - 20 seconds of the 16-track, 128-track and Session scenes below. No sample differed.
 
-**It needs less processor time on the owner's sound card.** AIR 192|6 through PulseAudio, 44.1 kHz, buffer 256, seven render threads as in the app, 40 seconds a run. The two versions took turns, and no compiler ran at the same time. 100% is one processor core.
+**It needs less processor time on the owner's sound card.** AIR 192|6 through PulseAudio, 44.1 kHz, buffer 256, seven render threads as in the app, 40 seconds a run. The two versions took turns on a quiet computer. The last 17 runs also recorded that no compiler or test ran beside them; the first 16 did not, but their load was low. Processor figures are medians, and 100% is one core.
 
 | Scene | Runs each | `main` | This branch | Change | Gaps on `main` | Gaps here |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -39,11 +39,13 @@ With one render thread, as on a computer that does not grant realtime priority:
 | The same with 128 tracks | 2 | 83% | 74% | -10% | 668, 214 | 144, 173 |
 | 128 Session tracks, relaunched again and again | 1 and 2 | 71% | 54% | -24% | 138 | 0, 0 |
 
+128 tracks are still too much for one core, but clearly less far off: about 87% of the audio arrived in time instead of 67 to 78%.
+
 Runs during which other programs compiled are left out of these tables. They went the same way:
 
 - Seven render threads: this branch never had a gap. `main` had 4 in one run of the 128-track scene.
-- One render thread, Session scene: `main` had 3 to 476 gaps in eight such runs, this branch 0, 2 and 27 in three.
-- One render thread, 128-track scene: `main` had 526 and 461, this branch 301, 124 and 379. That scene is still too much for one core, but clearly less far off: about 87% of the audio arrived in time instead of 67 to 78%.
+- One render thread, Session scene: `main` had 3 to 597 gaps in nine such runs, this branch 0, 2 and 27 in three.
+- One render thread, 128-track scene: `main` had 526 and 461, this branch 301, 124 and 379.
 
 A further comparison is in the pull request: what the engine puts out in every test of the engine's and the app's own suites, against `main`.
 
@@ -68,7 +70,7 @@ Investigated the Session tail with CPU-pinned, alternating runs. Six 2 s compari
 
 ## 3. Verification
 
-- **Final code `b69ee8e8`,** this branch with `main` at `4a9d9aff` merged: workspace Clippy with `-D warnings` clean; `daw-engine` with `test-gates` 1,075 passed; `daw-ui`, `daw-core`, `daw-plugin-host` and `rusty-test-clap` 2,780 passed; release `rt_no_alloc` 100 passed. Layout, licence, notice, script and format checks passed. All in a private home folder; the real profile did not change.
+- **Final code `b69ee8e8`,** this branch with `main` at `4a9d9aff` merged: workspace Clippy with `-D warnings` clean; `daw-engine` with `test-gates` 1,075 passed; `daw-ui`, `daw-core`, `daw-plugin-host` and `rusty-test-clap` 2,780 passed; release `rt_no_alloc` 100 passed. One of the 2,780, `knob_values_round_trip_through_the_real_worker_and_plugin_changes_come_back`, missed its time limit in the full run and passed when the script repeated it alone. Layout, licence, notice, script and format checks passed. All in a private home folder; the real profile did not change.
 - **Review comments:** MULTI-SAMPLER now takes its idle path right after All Sound Off, and its test plays a note after the silence. Both were open automated findings.
 - **Swap fades:** the test now also plays a clip lane that is lent to the old graph and one whose crossfade is edited.
 - **The comparison with `main`** used throwaway code that is not kept. Both programs were built after touching their crate roots, because worktrees share one build folder and Cargo can otherwise take another worktree's crates as its own.
