@@ -4,6 +4,12 @@
 
 - Playback and recording normally run in a separate process. If it stops, your open project stays in Rusty. Press Play to start the engine again.
 - The separate engine can ask RealtimeKit to run its render workers at real-time priority without imposing a real-time CPU limit on the editor.
+## Unreleased · Browser studio
+
+- Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.
+- Play 62 factory presets across JUNE-6, LDR-3, Tines 73, PNO-1, EPN-1, SYN-1 and FM-1 in the browser.
+- Play the piano keys, record a four-bar take and export editable notes to an arrangement cell.
+- The drum rack starts with Big Rusty Drums at 80 BPM and 63% swing. The typing and numeric keypads play all sixteen pads, and the rack shows ten lanes on larger displays.
 
 ## Unreleased · Guided scan status
 

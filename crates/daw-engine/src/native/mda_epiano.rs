@@ -15,14 +15,12 @@
 use std::sync::OnceLock;
 
 use super::{NativeParamHandle, ParamFeed, mda_piano::decode_table};
-use crate::instruments::Instrument;
+use crate::{instruments::Instrument, native_samples};
 use daw_core::native_params::epiano::{PRESETS, polyphony};
 
 const NVOICES: usize = 32;
 const SILENCE: f32 = 0.0001;
 const SUSTAIN: i32 = 128;
-
-static EPIANO_BYTES: &[u8] = include_bytes!("../../assets/mda/epiano.i16");
 
 #[derive(Clone, Copy, Default)]
 struct Keygroup {
@@ -103,7 +101,7 @@ fn waves() -> &'static [i16] {
     static TABLE: OnceLock<Box<[i16]>> = OnceLock::new();
     TABLE.get_or_init(|| {
         // The engine process reads it.
-        let mut table = crate::process::shared(|| decode_table(EPIANO_BYTES));
+        let mut table = crate::process::shared(|| decode_table(native_samples::epiano()));
         // Upstream crossfades the end of each loop into its start so the loop
         // point is seamless (first 28 slots).
         for (_, end, loop_len) in SLOTS.iter().take(28) {

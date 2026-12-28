@@ -22,9 +22,9 @@
       "source": "https://github.com/sfzinstruments/jlearman.jRhodes3d/tree/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0",
       "license": "CC-BY-4.0",
       "status": "ships",
-      "files": ["crates/daw-engine/assets/tines/*.flac"],
+      "files": ["crates/daw-engine/assets/tines/*.flac", "site/media/studio/tines/*.flac"],
       "license_evidence": "crates/daw-engine/assets/tines/LICENSE",
-      "notes": "Original stereo FLAC recordings decoded to PCM at build time. Rusty adapts the CC0 stereo mapping."
+      "notes": "Original stereo FLAC recordings decoded to PCM at build time. Rusty adapts the CC0 stereo mapping. The website plays copies cut to eight seconds with a fade, made by scripts/build-site-instruments.py."
     },
     {
       "id": "mda-ports-and-tables",
@@ -34,7 +34,8 @@
       "license": "MIT",
       "status": "ships",
       "files": [
-        "crates/daw-engine/assets/mda/*.i16"
+        "crates/daw-engine/assets/mda/*.i16",
+        "site/media/studio/*.i16"
       ],
       "source_files": [
         "crates/daw-core/src/native_params/dx10.rs",

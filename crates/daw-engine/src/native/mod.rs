@@ -35,7 +35,7 @@ mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
 mod mda_piano;
-mod tines;
+pub(crate) mod tines;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
