@@ -145,6 +145,78 @@ fn synths(builder: &mut GraphBuilder, first_id: u32, count: u32) {
     }
 }
 
+/// Loaded multisamplers with no notes.
+fn idle_multisamplers(builder: &mut GraphBuilder, count: u32) {
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    let region = daw_core::sfz::parse_sfz("<region> sample=a.wav key=60", &mut |_| None)
+        .expect("valid SFZ")
+        .regions
+        .remove(0);
+    let sample = ZoneSample {
+        path: "a.wav".into(),
+        data: vec![8_000; 4_800].into(),
+        channels: 1,
+        rate: RATE,
+        frames: 4_800,
+        file_loop: None,
+    };
+    let set = std::sync::Arc::new(MultiSampleSet::from_parts(
+        "bench",
+        vec![(region, 0)],
+        vec![sample],
+    ));
+    for id in 1..=count {
+        let mut node = NodeSpec::midi(id);
+        node.source = Source::SoundFont {
+            instrument: Box::new(MultiSamplerInstrument::new(
+                RATE,
+                std::sync::Arc::clone(&set),
+                MultiSamplerShared::new(&Default::default()),
+            )),
+        };
+        builder.add_node(node);
+        builder.route(id, MASTER, 1.0);
+    }
+}
+
+fn idle_samplers(builder: &mut GraphBuilder, count: u32) {
+    use daw_engine::{SamplerInstrument, SamplerParams, SamplerShared};
+    let audio = clip_audio();
+    for id in 1..=count {
+        let mut node = NodeSpec::midi(id);
+        node.source = Source::SoundFont {
+            instrument: Box::new(SamplerInstrument::new(
+                RATE,
+                Some(audio.clone()),
+                SamplerShared::new(SamplerParams::default()),
+            )),
+        };
+        builder.add_node(node);
+        builder.route(id, MASTER, 1.0);
+    }
+}
+
+fn silent_tracks(builder: &mut GraphBuilder, count: u32) {
+    for id in 1..=count {
+        let mut node = NodeSpec::audio(id, Source::clip_lane(Vec::new()));
+        node.effects = mix_effects();
+        builder.add_node(node);
+        builder.route(id, MASTER, 1.0);
+        for bus in 0..6 {
+            builder.route(id, 800_000 + bus, 0.0);
+        }
+    }
+    for bus in 0..6 {
+        let mut node = NodeSpec::returns(800_000 + bus);
+        node.effects =
+            EffectRack::prepare(&[BuiltinEffect::new(BuiltinEffectKind::VocalReverb)], RATE);
+        builder.add_node(node);
+        builder.route(800_000 + bus, MASTER, 1.0);
+    }
+}
+
 fn master(builder: &mut GraphBuilder, reverb: bool) {
     let mut node = NodeSpec::master(MASTER);
     if reverb {
@@ -220,6 +292,27 @@ fn main() {
             "Track nodes: 48 tracks x 85 clips (4,080 clips), EQ8 + comp per track",
             Box::new(|b| {
                 track_lanes(b, 48, 85, true);
+                master(b, false);
+            }),
+        ),
+        (
+            "Idle: 32 MULTI-SAMPLER tracks",
+            Box::new(|b| {
+                idle_multisamplers(b, 32);
+                master(b, false);
+            }),
+        ),
+        (
+            "Idle: 32 SAMPLER tracks",
+            Box::new(|b| {
+                idle_samplers(b, 32);
+                master(b, false);
+            }),
+        ),
+        (
+            "Silent: 80 tracks with EQ8 + comp, six sends at zero, six reverbs",
+            Box::new(|b| {
+                silent_tracks(b, 80);
                 master(b, false);
             }),
         ),

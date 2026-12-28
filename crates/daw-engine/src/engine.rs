@@ -1048,6 +1048,14 @@ fn put_stereo_pair(frame: &mut [f32], first: usize, sample: StereoFrame) {
     }
 }
 
+/// Interpolate without changing any sample common to the two graphs.
+fn fade_sample(old: StereoFrame, new: StereoFrame, remaining: f32) -> StereoFrame {
+    StereoFrame {
+        left: old.left + (new.left - old.left) * (1.0 - remaining),
+        right: old.right + (new.right - old.right) * (1.0 - remaining),
+    }
+}
+
 /// Monitoring-only master comparison stage. The graph supplies an aligned
 /// pre-effects master tap delayed by the master chain's intrinsic latency;
 /// blending, attenuation and mono fold happen before the hardware write and
@@ -1248,6 +1256,8 @@ pub struct RenderEngine {
     /// Direct pairs for the per-frame path, including any live graph fade.
     aux_frame: [StereoFrame; crate::graph::MAX_OUTPUT_PAIRS],
     aux_pairs: usize,
+    /// Aligned direct outputs while the two graphs overlap in blocks.
+    fade_aux: Box<[[StereoFrame; crate::graph::MAX_OUTPUT_PAIRS]; crate::graph::MAX_BLOCK]>,
     /// Worker threads for multi-core block rendering, if enabled.
     pool: Option<crate::parallel::RenderPool>,
     /// The graph's sequencer must chase before its next event (after a
@@ -1390,6 +1400,9 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         meter_dry: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
         aux_frame: [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS],
         aux_pairs: 0,
+        fade_aux: Box::new(
+            [[StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS]; crate::graph::MAX_BLOCK],
+        ),
         pool: None,
         chase_pending: true,
         wrap_pending: false,
@@ -1611,11 +1624,15 @@ impl RenderEngine {
                 .iter_mut()
                 .zip(previous_aux)
             {
-                current.left = old.left + (current.left - old.left) * (1.0 - t);
-                current.right = old.right + (current.right - old.right) * (1.0 - t);
+                *current = fade_sample(old, *current, t);
             }
         }
         self.fade_left -= 1;
+        self.finish_crossfade();
+        fade_sample(previous, sample, t)
+    }
+
+    fn finish_crossfade(&mut self) {
         if self.fade_left == 0
             && let Some(mut old) = self.fading.take()
         {
@@ -1624,11 +1641,6 @@ impl RenderEngine {
                 // Unreachable: adoption reserved this slot.
                 std::mem::forget(old);
             }
-        }
-        // Written so a signal equal in both graphs passes bit-exactly.
-        StereoFrame {
-            left: previous.left + (sample.left - previous.left) * (1.0 - t),
-            right: previous.right + (sample.right - previous.right) * (1.0 - t),
         }
     }
 
@@ -2826,12 +2838,8 @@ impl RenderEngine {
                     old_wet
                 }
             });
-            let mix = |old: StereoFrame, new: StereoFrame| StereoFrame {
-                left: old.left + (new.left - old.left) * (1.0 - blend),
-                right: old.right + (new.right - old.right) * (1.0 - blend),
-            };
-            self.meter_wet[0] = previous.map_or(wet, |(old, _)| mix(old, wet));
-            self.meter_dry[0] = previous.map_or(dry, |(_, old)| mix(old, dry));
+            self.meter_wet[0] = previous.map_or(wet, |(old, _)| fade_sample(old, wet, blend));
+            self.meter_dry[0] = previous.map_or(dry, |(_, old)| fade_sample(old, dry, blend));
             if playing {
                 self.advance_project_frames(1);
             }
@@ -2906,15 +2914,26 @@ impl RenderEngine {
             }
             return;
         };
-        let job = self
+        let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
-        for level in self.graph.levels() {
-            if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
+        Self::run_graph_job(levels, Some(pool), &job);
+        self.graph.master_block(&mut self.block[..len]);
+    }
+
+    fn run_graph_job(
+        levels: &[Vec<usize>],
+        mut pool: Option<&mut crate::parallel::RenderPool>,
+        job: &crate::graph::BlockJob,
+    ) {
+        for level in levels {
+            if level.len() >= crate::parallel::MIN_PARALLEL_NODES
+                && let Some(pool) = pool.as_deref_mut()
+            {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
                 // only read earlier levels, all finished; the graph is not
                 // touched otherwise until `run_level` returns.
-                unsafe { pool.run_level(&job, level) };
+                unsafe { pool.run_level(job, level) };
             } else {
                 for &index in level {
                     // SAFETY: as above, on this thread alone.
@@ -2922,18 +2941,60 @@ impl RenderEngine {
                 }
             }
         }
+    }
+
+    fn render_fading_block(&mut self, len: usize, apply_monitor: bool) {
+        let start = self.project_frame;
+        let old = self.fading.as_mut().expect("a fading graph");
+        let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
+        Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job);
         self.graph.master_block(&mut self.block[..len]);
+
+        let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
+        Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job);
+        let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
+        old.master_block(&mut old_wet[..len]);
+        self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());
+        let mut previous_aux = [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS];
+        let previous_aux = &mut previous_aux[..self.aux_pairs];
+        // Keep monitor glides, physical output delays and pair sums in frame order.
+        for (at, &wet) in old_wet[..len].iter().enumerate() {
+            let current_dry = self.graph.master_dry_block(len)[at];
+            let previous_dry = old.master_dry_block(len)[at];
+            let remaining = (self.fade_left - at as u32) as f32 / LIVE_SWAP_FADE_FRAMES as f32;
+            let mut next_out = self.block[at];
+            let mut old_out = wet;
+            self.meter_wet[at] = fade_sample(old_out, next_out, remaining);
+            self.meter_dry[at] = fade_sample(previous_dry, current_dry, remaining);
+            if apply_monitor {
+                next_out = self.master_monitor.step(next_out, current_dry);
+                old_out = self.master_monitor.apply(old_out, previous_dry);
+            }
+            let aux = &mut self.fade_aux[at][..self.aux_pairs];
+            aux.fill(StereoFrame::ZERO);
+            previous_aux.fill(StereoFrame::ZERO);
+            let next_out = self.graph.align_fade_frame(at, next_out, aux);
+            let old_out = old.align_fade_frame(at, old_out, previous_aux);
+            self.block[at] = fade_sample(old_out, next_out, remaining);
+            for (next, &previous) in aux.iter_mut().zip(previous_aux.iter()) {
+                *next = fade_sample(previous, *next, remaining);
+            }
+        }
+        self.fade_left -= len as u32;
+        self.finish_crossfade();
     }
 
     /// Frames that can render as one block from here: up to `limit`, cut at
-    /// the next queued command and at the loop end. Returns 1 while a
-    /// live-swap crossfade runs, so that stays per-frame. Gain and pan ramps
-    /// render inside blocks (see [`Self::fill_ramp_curves`]).
+    /// the next queued command, loop end, or end of the fade. Keep worker
+    /// transport and a stopped graph's MIDI-only fade on the frame path.
     fn block_len(&self, limit: usize) -> usize {
-        if self.fading.is_some() {
-            return 1;
-        }
         let mut len = limit.min(crate::graph::MAX_BLOCK) as u64;
+        if let Some(old) = &self.fading {
+            if !self.playing || self.graph.has_live_latency() || old.has_live_latency() {
+                return 1;
+            }
+            len = len.min(u64::from(self.fade_left));
+        }
         if self.pending_len > 0
             && let Some(next) = self.pending[0]
         {
@@ -3087,7 +3148,8 @@ impl RenderEngine {
         }
     }
 
-    fn next_block(&mut self, limit: usize, apply_monitor: bool) -> usize {
+    /// Returns the rendered span and whether its direct pairs are in `fade_aux`.
+    fn next_block(&mut self, limit: usize, apply_monitor: bool) -> (usize, bool) {
         self.dispatch_due();
         self.dispatch_session_scene();
         if let Some((playback_start, end)) = self
@@ -3148,10 +3210,14 @@ impl RenderEngine {
         if len == 1 {
             self.block[0] = self.next_stereo_frame(apply_monitor);
             self.mix_count_in(len);
-            return 1;
+            return (1, false);
         }
         self.fill_ramp_curves(len);
-        if self.playing {
+        let fading = self.fading.is_some();
+        if fading {
+            self.render_fading_block(len, apply_monitor);
+            self.advance_project_frames(len as u64);
+        } else if self.playing {
             self.render_graph_block(len, true);
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
@@ -3162,26 +3228,27 @@ impl RenderEngine {
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }
-        self.meter_wet[..len].copy_from_slice(&self.block[..len]);
-        if self.playing || self.monitoring {
-            self.meter_dry[..len].copy_from_slice(self.graph.master_dry_block(len));
-        } else {
-            self.meter_dry[..len].fill(StereoFrame::ZERO);
-        }
-        if (self.playing || self.monitoring) && apply_monitor && self.fading.is_none() {
-            for i in 0..len {
-                let dry = self.graph.master_dry_block(len)[i];
-                let wet = self.block[i];
-                self.block[i] = self.master_monitor.step(wet, dry);
+        if !fading {
+            self.meter_wet[..len].copy_from_slice(&self.block[..len]);
+            let rendering = self.playing || self.monitoring;
+            if rendering {
+                self.meter_dry[..len].copy_from_slice(self.graph.master_dry_block(len));
+                if apply_monitor {
+                    for i in 0..len {
+                        let dry = self.meter_dry[i];
+                        let wet = self.block[i];
+                        self.block[i] = self.master_monitor.step(wet, dry);
+                    }
+                }
+                self.graph.align_hardware_block(&mut self.block[..len]);
+            } else {
+                self.meter_dry[..len].fill(StereoFrame::ZERO);
             }
-        }
-        if self.playing || self.monitoring {
-            self.graph.align_hardware_block(&mut self.block[..len]);
         }
         self.graph.clear_ramp_curves();
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         self.mix_count_in(len);
-        len
+        (len, fading)
     }
 
     fn update_track_capture(&mut self) {
@@ -3373,8 +3440,9 @@ impl RenderEngine {
         let mut corr_lr = 0.0_f64;
         let mut corr_l2 = 0.0_f64;
         let mut corr_r2 = 0.0_f64;
+        let mut monitored = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         while done < total {
-            let len = self.next_block(total - done, apply_monitor);
+            let (len, fading) = self.next_block(total - done, apply_monitor);
             if let Some(latency) = &mut latency {
                 self.graph
                     .copy_master_latency(&mut latency[done..done + len]);
@@ -3382,9 +3450,13 @@ impl RenderEngine {
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
-            let dry_frames = &self.meter_dry[..len];
+            // The mix meters use pre-clamp signals, like the offline analyzer.
+            let wet = &self.meter_wet[..len];
+            self.live_loudness.push_block(wet);
+            self.live_loudness_dry.push_block(&self.meter_dry[..len]);
+            self.live_true_peak.push_block(wet);
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
-                let wet = self.meter_wet[offset];
+                let wet = wet[offset];
                 let corr_left = if wet.left.is_finite() { wet.left } else { 0.0 };
                 let corr_right = if wet.right.is_finite() {
                     wet.right
@@ -3394,40 +3466,12 @@ impl RenderEngine {
                 corr_lr += f64::from(corr_left) * f64::from(corr_right);
                 corr_l2 += f64::from(corr_left) * f64::from(corr_left);
                 corr_r2 += f64::from(corr_right) * f64::from(corr_right);
-                // The live analysers see the graph's pre-clamp stereo output,
-                // the same signal the offline analyser measures, so clipping
-                // and loudness readings agree with export.
-                self.live_loudness.push_frame(
-                    if wet.left.is_finite() { wet.left } else { 0.0 },
-                    if wet.right.is_finite() {
-                        wet.right
-                    } else {
-                        0.0
-                    },
-                );
-                let dry = dry_frames[offset];
-                self.live_loudness_dry.push_frame(
-                    if dry.left.is_finite() { dry.left } else { 0.0 },
-                    if dry.right.is_finite() {
-                        dry.right
-                    } else {
-                        0.0
-                    },
-                );
-                self.live_true_peak.push_frame(
-                    if wet.left.is_finite() { wet.left } else { 0.0 },
-                    if wet.right.is_finite() {
-                        wet.right
-                    } else {
-                        0.0
-                    },
-                );
                 let (left, right) = if channels == 1 && master == 0 {
                     frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
                 } else if master == 0
                     && self.graph.aux_output_nodes().is_empty()
-                    && (len != 1 || self.aux_pairs == 0)
+                    && (self.aux_pairs == 0 || (len != 1 && !fading))
                     && channels >= 2
                 {
                     frame[0] = shaped(sample.left);
@@ -3442,6 +3486,12 @@ impl RenderEngine {
                     }
                     if len == 1 {
                         for (pair, &aux) in self.aux_frame[..self.aux_pairs].iter().enumerate() {
+                            put_stereo_pair(frame, pair * 2, aux);
+                        }
+                    } else if fading {
+                        for (pair, &aux) in
+                            self.fade_aux[offset][..self.aux_pairs].iter().enumerate()
+                        {
                             put_stereo_pair(frame, pair * 2, aux);
                         }
                     } else if rendering {
@@ -3462,10 +3512,8 @@ impl RenderEngine {
                         (0.0, 0.0)
                     }
                 };
-                // This detector feeds the live output clip latch only; offline
-                // renders keep the separate wet-mix analysis above.
                 if apply_monitor {
-                    self.output_true_peak.push_frame(left, right);
+                    monitored[offset] = StereoFrame { left, right };
                 }
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
@@ -3478,6 +3526,11 @@ impl RenderEngine {
                     self.scope_phase = ScopeRing::DECIMATION;
                 }
                 self.scope_phase -= 1;
+            }
+            // The live clip latch sees shaped device samples, before the
+            // transport tail. It stays separate from the wet-mix meter.
+            if apply_monitor {
+                self.output_true_peak.push_block(&monitored[..len]);
             }
         }
         chunks.into_remainder().fill(0.0);

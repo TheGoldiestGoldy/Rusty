@@ -325,6 +325,14 @@ impl AutomatedGain {
     pub fn copy_manual_from(&mut self, other: &Self) {
         self.manual = other.manual;
     }
+    pub fn moving(&self) -> bool {
+        let manual_moving = match &self.manual {
+            GainGlide::Geometric(ramp) => ramp.left != 0,
+            GainGlide::Linear(ramp) => ramp.left != 0,
+        };
+        manual_moving || self.automation.as_ref().is_some_and(|ramp| ramp.left != 0)
+    }
+
     #[cfg(test)]
     pub(crate) fn current(&self) -> f32 {
         self.automation

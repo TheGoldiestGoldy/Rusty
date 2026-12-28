@@ -490,6 +490,8 @@ impl Tines {
     }
 }
 
+impl super::NativeDevice for Tines {}
+
 impl Instrument for Tines {
     // Automation may open the spring even if the preset starts dry.
     fn release_tail_frames(&self) -> u64 {
