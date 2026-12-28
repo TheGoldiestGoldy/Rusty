@@ -621,7 +621,7 @@ fn a_saved_vst3_insert_plays_its_own_class_live_and_in_export() {
         chosen.class_id = "5C1D2E304B6F4A119D0E7A521F3B8C44".into();
         let mut track = Track::new(1, "audio", TrackKind::Audio);
         track.live_inserts.push(chosen);
-        let mut project = Project::default();
+        let mut project = Project::new("vst3 class", Tempo::default());
         project.tracks = vec![track];
         let saved = daw_core::project_to_json(&project, false).unwrap();
         let loaded = daw_core::load_project_bytes(&saved).unwrap().project;
