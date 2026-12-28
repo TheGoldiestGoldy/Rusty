@@ -9,6 +9,7 @@ members = [
     "crates/daw-stretch",
     "crates/daw-tines-pcm",
     "crates/daw-ui",
+    "crates/daw-web-instruments",
 ]
 
 [workspace.package]

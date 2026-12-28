@@ -1,0 +1,16 @@
+[package]
+name = "daw-web-instruments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Rusty's native instruments as WebAssembly for the website"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# The instruments' own unit tests run in daw-engine.
+test = false
+doctest = false
+
+[dependencies]
+daw-core.workspace = true

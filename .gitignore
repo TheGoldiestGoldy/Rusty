@@ -28,6 +28,7 @@ core.*
 *.m4a
 # The tour site's previews and drum-kit voices are published media.
 !site/media/**/*.mp3
+!site/media/studio/tines/*.flac
 # Recorded drum kits that are compiled into the program.
 !crates/daw-engine/assets/drums/**/*.flac
 !crates/daw-engine/assets/tines/*.flac

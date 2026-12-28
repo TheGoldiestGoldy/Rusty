@@ -17,10 +17,14 @@
   const VOICES = ["Kick", "Rim", "Snare", "Clap", "Snare B", "Low Tom", "Closed Hat", "Mid Tom",
     "Pedal Hat", "High Tom", "Open Hat", "Cowbell", "Conga", "Crash", "Shaker", "Ride"];
   const PAD_ORDER = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
-  const NUM_KEYS = "789456123";
-  const LETTER_KEYS = "qweasdzxc";
+  const TYPE_CODES = ["Digit1", "Digit2", "Digit3", "Digit4", ...[..."QWERASDFZXCV"].map((key) => "Key" + key)];
+  const KEYPAD_CODES = ["0", "Divide", "Multiply", "Subtract", "7", "8", "9", "Add",
+    "4", "5", "6", "Enter", "1", "2", "3", "Decimal"];
+  const KEYPAD_LABELS = ["0", "/", "*", "−", "7", "8", "9", "+", "4", "5", "6", "↵", "1", "2", "3", "."];
+  const wideRack = matchMedia("(min-width: 960px) and (min-height: 500px) and (pointer: fine)");
   const MAIN_ROWS = [0, 2, 3, 6, 10, 14, 1, 12];
-  const ROWS = [...new Set([...MAIN_ROWS, ...VOICES.keys()])];
+  const WIDE_ROWS = [...MAIN_ROWS, 15, 5];
+  const ROWS = [...new Set([...WIDE_ROWS, ...VOICES.keys()])];
   const HATS = new Set([6, 8, 10]);
   // Patterns always use thirty-second-note slots. The grid only chooses
   // which of those slots you can edit at once.
@@ -56,8 +60,8 @@
     .map((name) => [name, colors.getPropertyValue("--" + name).trim()]));
   const controls = [
     { id: "padLevel", key: "level", format: (n) => n + "%" },
-    { id: "padPan", key: "pan", format: (n) => n === 0 ? "center" : Math.abs(n) + (n < 0 ? " L" : " R") },
     { id: "padTune", key: "tune", format: (n) => (n > 0 ? "+" : "") + n + " st" },
+    { id: "padPan", key: "pan", format: (n) => n === 0 ? "center" : Math.abs(n) + (n < 0 ? " L" : " R") },
     { id: "padRepeat", key: "repeat", format: (n) => n + "×" },
   ];
   const settings = VOICES.map(() => ({ pan: 0, tune: 0, repeat: 1 }));
@@ -74,14 +78,19 @@
   let accentTicks = 8;
   let stride = 2;
   let steps = 16;
-  let kit = KITS[0];
+  let kit = Object.keys(RECORDED_KITS)[0];
   let activeKit = null;
   let kitRequest = 0;
   let ctx = null;
   let master = null;
   let analyser = null;
   let output = null; // the last node of the sequencer
-  let insert = null; // the effects strip, when the beat goes through it
+  let insert = null; // the standalone effects strip
+  let studioInsert = null;
+  let studioScope = null;
+  let studioPlaying = false;
+  let binding = null;
+  let standalone = null;
   const buffers = new Map();
   const loading = new Map();
   const envelopes = new WeakMap();
@@ -97,10 +106,12 @@
   let mousePainted = false;
   let tick = 0;
   let shown = -1;
+  let studioBeat = -1;
   let nextTime = 0;
   let timer = null;
   let playing = false;
   let starting = false;
+  let handover = null;
   let startToken = 0;
   let auditionGeneration = 0;
   let frame = 0;
@@ -137,7 +148,7 @@
       analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       master.connect(shelf).connect(rolloff).connect(glue).connect(limiter);
-      limiter.connect(insert || ctx.destination);
+      limiter.connect(studioInsert || insert || ctx.destination);
       limiter.connect(analyser);
       output = limiter;
     }
@@ -329,7 +340,7 @@
     scopePaint.stroke();
     let live = false;
     if (analyser && ctx?.state === "running") {
-      analyser.getFloatTimeDomainData(scopeData);
+      (studioScope || analyser).getFloatTimeDomainData(scopeData);
       let peak = 0;
       for (const v of scopeData) peak = Math.max(peak, Math.abs(v));
       live = peak > 0.0005;
@@ -353,7 +364,7 @@
     scopePaint.fillStyle = "rgba(0,0,0,.35)";
     for (let y = 3; y < height - 2; y += 3) scopePaint.fillRect(2, y, width - 4, 1);
     scopePaint.restore();
-    if (live && !reduceMotion.matches) scopeFrame = requestAnimationFrame(drawScope);
+    if ((live || studioPlaying) && !reduceMotion.matches) scopeFrame = requestAnimationFrame(drawScope);
     else if (live || voices.size) scopeFrame = setTimeout(() => { scopeFrame = 0; startScope(); }, 120);
   }
   function startScope() {
@@ -371,7 +382,7 @@
     }
   }
 
-  function trigger(voice, time, velocity = 1, sequenced = false) {
+  function trigger(voice, time, velocity = 1, sequenced = false, studio = false) {
     const name = activeKit;
     const sample = buffers.get(name)?.[voice];
     if (!sample) return;
@@ -386,7 +397,7 @@
     panner.pan.value = pan / 100;
     src.connect(gain).connect(panner).connect(master);
     const duration = sample.duration / src.playbackRate.value;
-    const hit = { src, time, cutoff: time + duration, sequenced, flash: null };
+    const hit = { src, time, cutoff: time + duration, sequenced, studio, flash: null };
     src.addEventListener("ended", () => {
       clearTimeout(hit.flash);
       voices.delete(hit);
@@ -434,47 +445,50 @@
 
   const shortcuts = new Map();
   PAD_ORDER.forEach((voice, slot) => {
+    const name = voiceName(voice);
     const button = document.createElement("button");
     button.type = "button";
     button.className = "pad";
-    button.setAttribute("aria-label", VOICES[voice] + " pad");
-    button.title = VOICES[voice];
+    button.setAttribute("aria-label", name + " pad");
+    button.title = name;
+    const letter = TYPE_CODES[slot].replace(/^(Digit|Key)/, "");
+    const keypad = KEYPAD_CODES[slot];
+    shortcuts.set("Numpad" + keypad, voice);
+    shortcuts.set(TYPE_CODES[slot], voice);
     const keys = document.createElement("span");
     keys.className = "pad-key";
-    const column = slot % 4;
-    const row = Math.floor(slot / 4);
-    if (column < 3 && row > 0) {
-      const index = (row - 1) * 3 + column;
-      const number = NUM_KEYS[index];
-      const letter = LETTER_KEYS[index];
-      shortcuts.set("Numpad" + number, voice);
-      shortcuts.set("Key" + letter.toUpperCase(), voice);
-      keys.textContent = number + " / " + letter.toUpperCase();
-      button.setAttribute("aria-keyshortcuts", number + " " + letter.toUpperCase());
-    }
+    keys.setAttribute("aria-hidden", "true");
+    keys.textContent = KEYPAD_LABELS[slot] + " / " + letter;
+    button.setAttribute("aria-keyshortcuts", [...new Set([letter, keypad === "Enter" ? keypad : KEYPAD_LABELS[slot]])].join(" "));
     const label = document.createElement("span");
-    label.textContent = VOICES[voice].toLowerCase();
-    button.append(keys, label);
+    label.textContent = name.toLowerCase();
+    button.append(label);
     button.addEventListener("click", () => audition(voice));
-    pads.appendChild(button);
+    const pad = document.createElement("div");
+    pad.className = "pad-slot";
+    pad.append(button, keys);
+    pads.appendChild(pad);
     padEls[voice] = button;
   });
   window.addEventListener("keydown", (event) => {
-    if (event.defaultPrevented || event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (event.defaultPrevented || event.isComposing || event.repeat || event.metaKey ||
+        event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (event.target.closest?.("input, textarea, select, [contenteditable], audio, video")) return;
+    if (event.code === "NumpadEnter" && !event.target.closest?.("#pads") &&
+        event.target.closest?.("button, a[href]")) return;
     const voice = shortcuts.get(event.code);
     if (voice === undefined) return;
     const rect = pads.getBoundingClientRect();
-    if (rect.bottom <= 0 || rect.top >= innerHeight) return;
+    if (!rect.height || rect.bottom <= 0 || rect.top >= innerHeight) return;
     event.preventDefault();
     audition(voice);
   });
 
-  for (const name of KITS) kitSelect.add(new Option(name, name));
   const recordedOptions = document.createElement("optgroup");
   recordedOptions.label = "Recorded kits";
   for (const name of Object.keys(RECORDED_KITS)) recordedOptions.appendChild(new Option(name, name));
   kitSelect.appendChild(recordedOptions);
+  for (const name of KITS) kitSelect.add(new Option(name, name));
   kitSelect.addEventListener("change", () => {
     kit = kitSelect.value;
     kitRequest++;
@@ -485,7 +499,7 @@
       pad.setAttribute("aria-label", name + " pad");
     });
     rowEls.forEach((_, voice) => labelRow(voice));
-    if (playing || starting) {
+    if (playing || starting || studioPlaying) {
       selectPad(selected);
       prepareKit();
     } else {
@@ -496,7 +510,8 @@
   selectPad(0);
 
   function rememberPattern() {
-    undo = { pattern: pattern.map((row) => row.slice()), groove: activeGroove };
+    if (binding) binding.remember();
+    else undo = { pattern: pattern.map((row) => row.slice()), groove: activeGroove };
     undoBtn.disabled = false;
     activeGroove = null;
     renderGrooveName();
@@ -549,7 +564,8 @@
     for (let s = 0; s < steps; s++) pattern[voice][s * stride] = !clear && s % 2 === offset;
     stepEls[voice]?.forEach((_, s) => renderStep(voice, s));
     renderHalfFill(voice);
-    if (!clear && !playing && !starting) audition(voice);
+    edited();
+    if (!clear && !playing && !starting && !studioPlaying) audition(voice);
     else selectPad(voice);
   }
 
@@ -557,16 +573,28 @@
     grooveName.textContent = activeGroove?.meter === meter.value ? activeGroove.groove[0] : "";
   }
 
-  function applyGroove(groove) {
+  function groovePattern(groove) {
     const hits = groove?.[1] ?? {};
-    pattern = VOICES.map((voice) => {
+    return VOICES.map((voice) => {
       const row = Array(MAX_TICKS).fill(false);
       for (const step of hits[slug(voice)] ?? []) row[(step - 1) * 2] = true;
       return row;
     });
+  }
+
+  function edited() {
+    if (!binding) return;
+    binding.bar.pattern = pattern;
+    binding.bar.groove = activeGroove;
+    binding.change();
+  }
+
+  function applyGroove(groove) {
+    pattern = groovePattern(groove);
     activeGroove = groove ? { groove, meter: meter.value } : null;
     renderGrooveName();
     renderPattern();
+    edited();
   }
 
   function drawGroove() {
@@ -588,6 +616,7 @@
     const s = Number(button.dataset.step);
     pattern[voice][s * stride] = on;
     renderStep(voice, s);
+    edited();
   }
 
   // Rusty-style rotary knob: 270 degree sweep, ticks, glowing ember arc.
@@ -724,7 +753,9 @@
       seq.appendChild(count);
       countEls.push(count);
     }
-    const rows = lanes.getAttribute("aria-pressed") === "true" ? ROWS : MAIN_ROWS;
+    const rows = lanes.getAttribute("aria-pressed") === "true" ? ROWS :
+      wideRack.matches ? WIDE_ROWS : MAIN_ROWS;
+    seq.style.setProperty("--rows", rows.length);
     rows.forEach((voice) => {
       const head = document.createElement("div");
       head.className = "row-head";
@@ -769,7 +800,7 @@
           rememberPattern();
           const on = !pattern[voice][s * stride];
           setStep(button, on);
-          if (on && !playing && !starting) audition(voice);
+          if (on && !playing && !starting && !studioPlaying) audition(voice);
           else selectPad(voice);
         });
         seq.appendChild(button);
@@ -796,7 +827,7 @@
     gesture = { id: event.pointerId, on, last: button };
     seq.setPointerCapture(event.pointerId);
     setStep(button, on);
-    if (on && !playing && !starting) audition(voice);
+    if (on && !playing && !starting && !studioPlaying) audition(voice);
     else selectPad(voice);
   });
 
@@ -833,13 +864,18 @@
   initialPool.previous = initialGroove;
   applyGroove(initialGroove);
   buildGrid();
-  ui("clearBtn").addEventListener("click", () => { rememberPattern(); applyGroove(); });
+  ui("clearBtn").addEventListener("click", () => {
+    if (binding) binding.clear();
+    else { rememberPattern(); applyGroove(); }
+  });
   ui("presetBtn").addEventListener("click", () => {
     const groove = drawGroove();
     rememberPattern();
     applyGroove(groove);
   });
   undoBtn.addEventListener("click", () => {
+    if (binding) { binding.undo(); return; }
+    if (!undo) return;
     pattern = undo.pattern;
     activeGroove = undo.groove;
     renderGrooveName();
@@ -854,6 +890,7 @@
     shown = -1;
     if (current >= 0) showStep(current, false);
   }
+  wideRack.addEventListener("change", rebuildView);
   lanes.addEventListener("click", () => {
     lanes.setAttribute("aria-pressed", String(lanes.getAttribute("aria-pressed") !== "true"));
     rebuildView();
@@ -872,46 +909,52 @@
   swing.addEventListener("input", () => { ui("swingOut").textContent = swing.value + "%"; });
   bpm.addEventListener("input", () => { ui("bpmOut").textContent = bpm.value + " bpm"; });
 
+  function scheduleTick(rows, index, time, length, swingOffset, accent, studio = false) {
+    const phase = index % 4;
+    const interval = length + (phase < 2 ? swingOffset : -swingOffset);
+    rows.forEach((row, voice) => {
+      if (!row[index]) return;
+      const repeats = settings[voice].repeat;
+      const span = index % 2 === 0 ? 2 * interval : interval;
+      const velocity = index % accent === 0 ? 1 : 0.82;
+      for (let i = 0; i < repeats; i++) {
+        trigger(voice, time + span * i / repeats, i === 0 ? velocity : velocity * 0.72, true, studio);
+      }
+    });
+  }
+
   function schedule() {
-    if (nextTime < ctx.currentTime) nextTime = ctx.currentTime + 0.025;
-    while (nextTime < ctx.currentTime + 0.1) {
+    if (nextTime < ctx.currentTime && handover === null) nextTime = ctx.currentTime + 0.025;
+    while (nextTime < ctx.currentTime + 0.1 && (handover === null || nextTime < handover - 1e-6)) {
       const length = 60 / Number(bpm.value) / 8;
       // Split the two lengths in each original sixteenth-note swing pair.
       // Moving the editor to a finer or coarser grid keeps the same timing.
       const swingOffset = length * (2 * Number(swing.value) / 100 - 1);
       const phase = tick % 4;
       const time = nextTime + Math.min(phase, 4 - phase) * swingOffset;
-      const interval = length + (phase < 2 ? swingOffset : -swingOffset);
-      pattern.forEach((row, voice) => {
-        if (!row[tick]) return;
-        const repeats = settings[voice].repeat;
-        const span = tick % 2 === 0 ? 2 * interval : interval;
-        const velocity = tick % accentTicks === 0 ? 1 : 0.82;
-        for (let i = 0; i < repeats; i++) {
-          trigger(voice, time + span * i / repeats, i === 0 ? velocity : velocity * 0.72, true);
-        }
-      });
+      scheduleTick(binding ? standalone.pattern : pattern, tick, time, length, swingOffset, accentTicks);
       visual.push({ tick, time });
       nextTime += length;
       tick = (tick + 1) % ticksPerBar;
     }
   }
 
-  function showStep(current, updateBuddy = true) {
-    const index = Math.floor(current / stride);
+  function showStep(current, updateBuddy = true, highlight = true) {
+    const index = highlight ? Math.floor(current / stride) : -1;
     const previous = Math.floor(shown / stride);
     const beat = Math.floor(current / ticksPerBeat);
     const changedBeat = beat !== Math.floor(shown / ticksPerBeat);
-    shown = current;
-    if (updateBuddy && beat >= 0 && changedBeat && !reduceMotion.matches) {
+    shown = highlight ? current : -1;
+    if (updateBuddy && beat >= 0 && (highlight ? changedBeat : beat !== studioBeat) && !reduceMotion.matches) {
+      studioBeat = beat;
       const beatScreen = ui("beatScreen");
       beatScreen.dataset.pose = beatScreen.dataset.pose === "b" ? "a" : "b";
       ui("beatCatStep").textContent = String(beat + 1).padStart(2, "0");
     }
     if (index === previous) return;
     if (previous >= 0) {
-      countEls[previous].classList.remove("play");
-      stepEls.forEach((row) => row[previous].classList.remove("play"));
+      countEls[previous]?.classList.remove("play");
+      stepEls.forEach((row) => row[previous]?.classList.remove("play"));
     }
     ui("rackPosition").textContent = index < 0 ? "step —" : `step ${index + 1} / ${steps}`;
     if (index < 0) return;
@@ -936,6 +979,13 @@
     frame = 0;
     let current = null;
     const now = ctx.currentTime;
+    if (handover !== null && now >= handover) {
+      handover = null;
+      playing = false;
+      clearInterval(timer);
+      visual.length = 0;
+      document.dispatchEvent(new Event("rusty-transport"));
+    }
     while (visual.length && visual[0].time <= now) current = visual.shift().tick;
     if (current !== null) showStep(current);
     if (scan) {
@@ -972,6 +1022,7 @@
   });
 
   async function start() {
+    document.dispatchEvent(new Event("rusty-standalone-start"));
     document.dispatchEvent(new Event("rusty-sequencer-start"));
     // Drop any preview requested before the pattern took over the kit.
     ++auditionGeneration;
@@ -1003,6 +1054,7 @@
     ++startToken;
     starting = false;
     playing = false;
+    handover = null;
     clearInterval(timer);
     resetClock(includeAuditions);
     playBtn.textContent = "▶ play";
@@ -1010,19 +1062,99 @@
     document.dispatchEvent(new Event("rusty-transport"));
   }
 
-  // fx.js plays the pattern through the effects with these.
+  function setRoute(node, studio = false) {
+    const before = studioInsert || insert || ctx?.destination;
+    if (studio) studioInsert = node;
+    else insert = node;
+    const after = studioInsert || insert || ctx?.destination;
+    if (output && before !== after) {
+      output.disconnect(before);
+      output.connect(after);
+    }
+  }
+
+  function attach(next) {
+    if (gesture && seq.hasPointerCapture(gesture.id)) seq.releasePointerCapture(gesture.id);
+    gesture = null;
+    mousePainted = false;
+    if (!binding && next) standalone = { pattern, groove: activeGroove, undo };
+    if (!binding && !next) return;
+    const selectedBar = next?.bar || standalone;
+    binding = next;
+    pattern = selectedBar.pattern;
+    activeGroove = selectedBar.groove;
+    if (!next) undo = standalone.undo;
+    playBtn.textContent = studioPlaying || playing ? "■ stop" : "▶ play";
+    playBtn.classList.toggle("down", studioPlaying || playing);
+    undoBtn.disabled = next ? !next.canUndo() : !undo;
+    renderGrooveName();
+    renderPattern();
+  }
+
+  // The standalone demo and studio use the same sample decoder, gain
+  // calibration, kit controls, sample scheduler and AudioContext.
   window.rustyDrums = {
     audio: async () => { await audio(); return { context: ctx }; },
-    route(node) {
-      if (node === insert) return;
-      if (output) {
-        output.disconnect(insert || ctx.destination);
-        output.connect(node || ctx.destination);
+    route: (node) => setRoute(node),
+    prepare: prepareKit,
+    attach,
+    adoptStandalone() {
+      if (!playing || nextTime < ctx.currentTime) return null;
+      const length = 60 / Number(bpm.value) / 8;
+      const remaining = tick ? ticksPerBar - tick : 0;
+      handover = nextTime + remaining * length;
+      return { time: handover, bar: { pattern: structuredClone(binding ? standalone.pattern : pattern) } };
+    },
+    cancelHandover() {
+      if (handover !== null) stop();
+    },
+    initialBar: () => ({ pattern: groovePattern(initialGroove), groove: { groove: initialGroove, meter: "4/4" } }),
+    emptyBar: () => ({ pattern: groovePattern(), groove: null }),
+    editorIsPlaying(tick, matches) {
+      showStep(tick, true, matches);
+    },
+    studioRoute(node, scope) {
+      studioScope = scope;
+      setRoute(node, true);
+      if (scope) startScope();
+    },
+    studioPlaying(value) {
+      studioPlaying = value;
+      if (binding || !value) {
+        const on = value || playing;
+        playBtn.textContent = on ? "■ stop" : "▶ play";
+        playBtn.classList.toggle("down", on);
       }
-      insert = node;
+      if (!value) {
+        for (const hit of voices) {
+          if (!hit.studio) continue;
+          clearTimeout(hit.flash);
+          choke(hit, ctx.currentTime);
+          hatHits.delete(hit);
+        }
+        studioBeat = -1;
+        showStep(-1);
+      }
+    },
+    studioCountIn(start, map) {
+      for (let tick = 0; tick < map.ticks; tick += map.beat) {
+        const first = tick === 0;
+        trigger(first ? VOICES.indexOf("Rim") : VOICES.indexOf("Closed Hat"),
+          start + tick * map.tick, first ? 0.9 : 0.65, true, true);
+      }
+    },
+    studioWindow(bar, start, from, to, { tick: length, swing, ticks, accent }) {
+      if (!bar) return;
+      const skew = length * (2 * swing / 100 - 1);
+      for (let index = 0; index < ticks; index++) {
+        const phase = index % 4;
+        const time = start + index * length + Math.min(phase, 4 - phase) * skew;
+        if (time >= from && time < to) scheduleTick(bar.pattern, index, time, length, skew, accent, true);
+      }
     },
     play: () => { if (!playing && !starting) start(); },
     stop: () => { if (playing || starting) stop(); },
+    hush: () => { ++auditionGeneration; if (voices.size) resetClock(true); },
     playing: () => playing || starting,
     bpm: () => Number(bpm.value),
     // Quarter notes in one bar of the chosen meter.
@@ -1038,7 +1170,8 @@
     if (playing || starting || voices.size) stop(true);
   });
   function togglePlayback() {
-    if (playing || starting) stop();
+    if (binding?.toggle) binding.toggle();
+    else if (playing || starting) stop();
     else start();
   }
 
@@ -1054,5 +1187,9 @@
     event.preventDefault();
     if (!event.repeat) togglePlayback();
   });
-  document.addEventListener("visibilitychange", () => { if (document.hidden && (playing || starting)) stop(); });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) return;
+    ++auditionGeneration;
+    if (playing || starting || voices.size) stop(true);
+  });
 })();

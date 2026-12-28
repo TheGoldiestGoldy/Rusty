@@ -32,7 +32,7 @@
     <div class="readout"><span>road</span><b>to beta 1</b></div>
   </div>
   <h1>make something you're proud of.</h1>
-  <p class="sub">The Rusty manual. Fourteen short chapters from first launch to a finished mix, with knobs you can turn along the way. Updated 26 December 2026.</p>
+  <p class="sub">The Rusty manual. Fourteen short chapters from first launch to a finished mix, with knobs you can turn along the way. Updated 28 December 2026.</p>
   <div class="go">
     <a class="key ember" href="#start">start here</a>
     <a class="key" href="#beats">make a beat</a>
@@ -194,7 +194,23 @@ cd Rusty
       <li><strong>Choose a groove</strong> (swing, shuffle, push, lazy or humanize) and set its amount. The notes stay straight until you press <em style="font-style:normal;color:var(--bone)">commit groove</em>, so you can change your mind.</li>
     </ol>
   </div>
-  <p>No install needed to get a feel for it: the <a href="../#play">drum sequencer on the home page</a> runs in your browser with the same eleven kits, and you can send it through the effects.</p>
+  <p>The <a href="../#play">browser drum rack</a> starts with Big Rusty Drums at 80 BPM and 63% swing.
+    It has the same eleven kits. Play all sixteen pads with <kbd>1 2 3 4</kbd>, <kbd>Q W E R</kbd>,
+    <kbd>A S D F</kbd>, <kbd>Z X C V</kbd> or the numeric keypad. Press <em class="k">all voices</em> to show every row.
+    The standalone beat can go through the effects demo.</p>
+  <div class="try">
+    <p class="try-title">play and record in the browser studio</p>
+    <ol>
+      <li><a href="../#studio">Open the studio</a> and press <em class="k">play</em> to hear Intro through Outro.
+        Press a section name to launch it on the next available downbeat. Pick a clip to edit its four bars.</li>
+      <li>Choose an instrument and preset. Play <kbd>A S D F G H J K</kbd> and <kbd>W E T Y U</kbd> or tap the piano keys.</li>
+      <li>Press <em class="k">record</em> and wait for the downbeat. Edit or audition the four-bar take, then press
+        <em class="k">export loop</em> to place it in the named cell. Undo restores the previous clip.</li>
+      <li>Open <em class="k">track fx</em> to shape one track across all sections. To repeat an edit across a clip,
+        link its bars. Unlink a bar to make a variation.</li>
+    </ol>
+    <p>The browser session stays in the open page. Export Loop transfers notes into the arrangement.</p>
+  </div>
 </section>
 
 <!-- 04 -->
@@ -210,6 +226,9 @@ cd Rusty
     <div><b>LNF-1</b><p>Rusty's own piano-style engine with twenty parameters that save with the track.</p></div>
     <div><b>sampler</b><p>One sample across the keyboard, with loop, envelope, resonant filter and glide. A multi-sampler handles zones and layers.</p></div>
   </div>
+  <p>The <a href="../#studio">browser studio</a> offers 62 presets across JUNE-6, LDR-3, Tines 73, PNO-1, EPN-1,
+    SYN-1 and FM-1. JUNE-6 and LDR-3 use their complete factory banks. Tines 73 uses the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/TINES_73.md">jRhodes3d recordings</a>
+    by Jeffrey Learman under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</p>
   <p>PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10, credited in the repository. SoundFont (.sf2) banks load into a 16-channel engine; Rusty does not ship a bank, so point it at one you already own.</p>
   <figure class="wide">
     <div class="frame"><img loading="lazy" src="../media/app/syn-1.webp" width="2256" height="544" alt="The SYN-1 synth panel with its preset display and rows of knobs in four colours"></div>
