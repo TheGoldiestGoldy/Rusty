@@ -6,7 +6,7 @@
 
 ## 28 December 2026 · Less processor work during playback
 
-- Playback uses roughly a third less processor time in our test songs, and songs sound the same as before. Silent tracks and idle samplers cost almost nothing.
+- Playback uses roughly a third less processor time in our test songs, and they come out sample for sample the same as before. Silent tracks and idle samplers cost almost nothing.
 - On a computer where Rusty can use only one core for audio, large songs play with fewer dropouts.
 
 ## 28 December 2026 · Damaged audio files

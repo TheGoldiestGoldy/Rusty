@@ -17,10 +17,11 @@
 
 ### Final version, 28 December
 
-**It sounds the same as `main`, bit for bit.** I built `main` at `db9f9c2f` and this branch at `5729be59` and compared them:
+**The songs I compared sound the same as on `main`, bit for bit.** The baseline is `main` at `0896e555`, built from commit `db9f9c2f`, which has exactly the same files. This branch was built at `5729be59`. `main` has since gained only the damaged-audio fix, which is in both by now.
 
 - 463 small songs through the app's own song builder: every factory sound of the seven synths, the samplers and the drum rack, each instrument with moving controls, all 24 effects with random and moving controls, all MIDI effects, and 40 mixed songs with groups, sends and sidechains. Each was exported, and played live in callbacks of uneven size. No sample differed. One of the songs is silent.
 - 20 seconds of the 16-track, 128-track and Session scenes below. No sample differed.
+- Not in this comparison: SoundFonts, external plug-ins, warped clips and live edits. The next comparison covers part of them.
 
 **It needs less processor time on the owner's sound card.** AIR 192|6 through PulseAudio, 44.1 kHz, buffer 256, seven render threads as in the app, 40 seconds a run. The two versions took turns on a quiet computer. The last 17 runs also recorded that no compiler or test ran beside them; the first 16 did not, but their load was low. Processor figures are medians, and 100% is one core.
 
@@ -70,7 +71,7 @@ Investigated the Session tail with CPU-pinned, alternating runs. Six 2 s compari
 
 ## 3. Verification
 
-- **Final code `b69ee8e8`,** this branch with `main` at `4a9d9aff` merged: workspace Clippy with `-D warnings` clean; `daw-engine` with `test-gates` 1,075 passed; `daw-ui`, `daw-core`, `daw-plugin-host` and `rusty-test-clap` 2,780 passed; release `rt_no_alloc` 100 passed. One of the 2,780, `knob_values_round_trip_through_the_real_worker_and_plugin_changes_come_back`, missed its time limit in the full run and passed when the script repeated it alone. Layout, licence, notice, script and format checks passed. All in a private home folder; the real profile did not change.
+- **Final code `b69ee8e8`,** this branch with `main` at `4a9d9aff` merged: workspace Clippy with `-D warnings` clean; `daw-engine` with `test-gates` 1,075 passed; `daw-ui`, `daw-core`, `daw-plugin-host` and `rusty-test-clap` 2,780 passed; release `rt_no_alloc` 100 passed. One of the 2,780, `knob_values_round_trip_through_the_real_worker_and_plugin_changes_come_back`, failed in the full run and passed when the script repeated it alone. It needs a separate plug-in process to answer in time; the pull request says how often it fails on both versions. Layout, licence, notice, script and format checks passed. All in a private home folder; the real profile did not change.
 - **Review comments:** MULTI-SAMPLER now takes its idle path right after All Sound Off, and its test plays a note after the silence. Both were open automated findings.
 - **Swap fades:** the test now also plays a clip lane that is lent to the old graph and one whose crossfade is edited.
 - **The comparison with `main`** used throwaway code that is not kept. Both programs were built after touching their crate roots, because worktrees share one build folder and Cargo can otherwise take another worktree's crates as its own.
