@@ -1481,6 +1481,7 @@ fn replacing_a_template_project_while_a_save_runs_defers_the_cleanup() {
         revision: 0,
         started: Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     });
     studio.discard_template_instance();
     assert!(

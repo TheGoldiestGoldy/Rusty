@@ -54,6 +54,12 @@
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
 
+## 27 December 2026 · Large plug-in settings are saved
+
+- A plug-in can keep up to 16 MiB of settings in a project. Before, Rusty could not save more than 256 KiB.
+- When a plug-in stops answering, saving names it and keeps the project marked unsaved. Before, the project counted as saved without the plug-in's latest settings.
+- Undo counts the settings of plug-ins inside racks towards its memory limit.
+
 ## 26 December 2026 · Afterburn piano and timing
 
 - The Afterburn film brings forward Dark Piano with hall reverb and compression, removes the early build-up hi-hats and tightens two shots.

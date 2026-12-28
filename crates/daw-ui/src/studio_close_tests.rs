@@ -157,6 +157,7 @@ fn closing_waits_for_a_save_that_already_runs() {
         revision: studio.history.revision(),
         started: Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     });
     studio.pending_after_save = Some(NewProjectTarget::Blank);
     for _ in 0..2 {
@@ -400,6 +401,7 @@ fn a_hanging_save_does_not_keep_the_window_for_ever() {
         revision: studio.history.revision(),
         started: Instant::now(),
         rx,
+        uncaptured: Vec::new(),
     });
     let commands = frame(&ctx, &mut studio, true, None);
     assert!(told(&commands, egui::ViewportCommand::CancelClose));

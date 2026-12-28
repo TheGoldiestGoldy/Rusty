@@ -54,6 +54,8 @@ pub(super) struct SaveJob {
     pub(super) revision: u64,
     pub(super) started: Instant,
     pub(super) rx: autosave_mpsc::Receiver<Result<SaveResult, String>>,
+    /// Plug-ins whose latest state the file lacks, and why.
+    pub(super) uncaptured: Vec<String>,
 }
 
 pub(super) struct SaveResult {
@@ -1402,6 +1404,7 @@ impl Studio {
             revision: self.history.revision(),
             started: Instant::now(),
             rx,
+            uncaptured: Vec::new(),
         });
     }
 
@@ -1456,6 +1459,12 @@ impl Studio {
                         result.skipped_media.join("; ")
                     ));
                 }
+                if !job.uncaptured.is_empty() {
+                    save_warnings.push(format!(
+                        "project saved without the latest settings of a plug-in, so it stays marked unsaved. {}",
+                        job.uncaptured.join("; ")
+                    ));
+                }
                 if !save_warnings.is_empty() {
                     self.error = Some(save_warnings.join(" "));
                 }
@@ -1463,15 +1472,21 @@ impl Studio {
                 if self.history.revision() == job.revision {
                     self.dirty = false;
                 }
-                if self.has_unsaved_work() {
-                    // Also a knob turned while the thread wrote.
+                if self.has_unsaved_work() || !job.uncaptured.is_empty() {
+                    // Also a knob turned while the thread wrote, and a state
+                    // the plug-in did not give.
                     self.dirty = true;
                 }
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
-                self.settle_recovered_session();
-                self.complete_pending_new_project();
+                if job.uncaptured.is_empty() {
+                    self.settle_recovered_session();
+                    self.complete_pending_new_project();
+                } else {
+                    // Keep the recovery copy and the specific plug-in error.
+                    self.pending_after_save = None;
+                }
                 self.close_after_save();
             }
             Err(error) => {
@@ -1576,7 +1591,7 @@ impl Studio {
         self.start_autosave();
         let mut written = self.recovery.wait_for_autosave(limit);
         let (revision, values) = (self.history.revision(), self.pending_plugin_values());
-        self.capture_live_plugin_states(None);
+        self.capture_plugin_states_for_save();
         self.history.sync(&mut self.project);
         if self.history.revision() != revision || self.pending_plugin_values() != values {
             self.start_autosave();

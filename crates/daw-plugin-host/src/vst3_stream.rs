@@ -990,15 +990,14 @@ fn audio_loop(
             reply.extend_from_slice(report);
         }
         match collected.state {
-            Some(Ok(state)) if state.len() <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES => {
+            Some(Ok(part)) => {
                 status |= STATE_SAVED;
                 if shared_audio {
                     reply.push(STATE_SAVED_MARKER);
                 }
-                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
-                reply.extend_from_slice(&state);
+                reply.extend_from_slice(&part);
             }
-            Some(_) => {
+            Some(Err(_)) => {
                 status |= STATE_FAILED;
                 if shared_audio {
                     reply.push(STATE_FAILED_MARKER);

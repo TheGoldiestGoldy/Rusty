@@ -325,6 +325,38 @@ fn damaged_saved_plugin_state_is_refused_or_bounded() {
 }
 
 #[test]
+fn a_state_just_over_the_limit_does_not_make_the_project_unreadable() {
+    use daw_core::plugin_state::{FORMAT_CLAP, MAX_PLUGIN_STATE_BYTES};
+
+    let mut project =
+        daw_core::Project::new("other work", daw_core::Tempo::from_bpm(120.0).unwrap());
+    project
+        .tracks
+        .push(daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi));
+    let bytes = project_to_json(&project, false).unwrap();
+    let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+    document["tracks"][0]["live_inserts"] = serde_json::json!([{
+        "uid": 2,
+        "bundle": "fixture.clap",
+        "class_id": "id",
+        "state": {
+            "format": FORMAT_CLAP,
+            "data_hex": "00".repeat(MAX_PLUGIN_STATE_BYTES + 1)
+        }
+    }]);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap().project;
+    assert_eq!(loaded.tracks[0].name, "keys");
+    let insert = &loaded.tracks[0].live_inserts[0];
+    assert!(
+        insert
+            .state
+            .as_ref()
+            .is_none_or(|blob| blob.decode(FORMAT_CLAP).is_err())
+    );
+}
+
+#[test]
 fn tines_out_of_range_saved_controls_do_not_change_parameter_metadata() {
     let mut project = daw_core::Project::new("tines", daw_core::Tempo::from_bpm(120.0).unwrap());
     let mut track = daw_core::Track::new(1, "keys", daw_core::TrackKind::Midi);

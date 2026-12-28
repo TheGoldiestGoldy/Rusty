@@ -9,6 +9,7 @@
 //! [`MainReply`]. The audio thread never waits for the main thread to finish a job.
 use daw_engine::plugin_editor::{EditorCommand, Notice};
 use daw_engine::plugin_params::{PluginParamInfo, PluginParamValue};
+use daw_engine::plugin_state_parts::OutgoingState;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -99,6 +100,8 @@ pub struct AudioLink {
     replies: Receiver<MainReply>,
     waker: Waker,
     state_in_flight: bool,
+    /// A saved state that is still being sent.
+    outgoing: Option<OutgoingState>,
     report_in_flight: bool,
     queued_report: Option<QueuedReport>,
 }
@@ -113,6 +116,8 @@ pub struct MainLink {
 /// What arrived from the main thread for one reply to Rusty.
 #[derive(Default)]
 pub struct Collected {
+    /// One part of the saved state, as it goes on the wire, or why there is
+    /// none.
     pub state: Option<Result<Vec<u8>, String>>,
     pub report: Vec<PluginParamValue>,
     pub report_received: bool,
@@ -129,6 +134,7 @@ pub fn link(waker: Waker) -> (AudioLink, MainLink) {
             replies: reply_rx,
             waker,
             state_in_flight: false,
+            outgoing: None,
             report_in_flight: false,
             queued_report: None,
         },
@@ -189,15 +195,26 @@ impl AudioLink {
         while let Ok(reply) = self.replies.try_recv() {
             self.take(reply, &mut out);
         }
+        if let Some(state) = &mut self.outgoing {
+            let mut part = Vec::new();
+            if state.write_part(&mut part) {
+                self.outgoing = None;
+                self.state_in_flight = false;
+            }
+            out.state = Some(Ok(part));
+        }
         out
     }
 
     fn take(&mut self, reply: MainReply, out: &mut Collected) {
         match reply {
-            MainReply::State(state) => {
-                self.state_in_flight = false;
-                out.state = Some(state);
-            }
+            MainReply::State(state) => match state.and_then(OutgoingState::new) {
+                Ok(state) => self.outgoing = Some(state),
+                Err(error) => {
+                    self.state_in_flight = false;
+                    out.state = Some(Err(error));
+                }
+            },
             MainReply::Report(values) => {
                 out.report_received = true;
                 self.report_in_flight = false;

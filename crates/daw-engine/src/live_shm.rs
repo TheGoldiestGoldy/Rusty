@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn geometry_is_stable_and_the_ring_holds_three_blocks() {
-        assert_eq!(SHM_VERSION, 5);
+        assert_eq!(SHM_VERSION, 6);
         assert_eq!(LIVE_MIDI_PACKET_BYTES, 2 + 4096 * 4);
         assert_eq!(SLOT_BYTES, 20400);
         assert_eq!(shm_region_bytes(), 64 + 3 * 20400);
