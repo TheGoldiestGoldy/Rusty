@@ -62,7 +62,7 @@ pub(super) fn marker_shortcuts_blocked(studio: &Studio, ctx: &egui::Context) -> 
         || studio.settings.open
         || studio.show_devices
         || studio.piano_tool_dialog.is_some()
-        || studio.new_project_prompt.is_some()
+        || studio.asks_about_unsaved_work()
         || studio.midi_detail_has_keys(ctx)
         || egui::Popup::is_any_open(ctx)
 }
@@ -76,7 +76,7 @@ pub(super) fn marker_external_keyboard_owner(studio: &Studio, ctx: &egui::Contex
             || studio.settings.open
             || studio.show_devices
             || studio.piano_tool_dialog.is_some()
-            || studio.new_project_prompt.is_some()
+            || studio.asks_about_unsaved_work()
             || studio.midi_detail_has_keys(ctx))
 }
 
@@ -1061,7 +1061,7 @@ impl Studio {
         let marker_modal_open = self.settings.open
             || self.show_devices
             || self.piano_tool_dialog.is_some()
-            || self.new_project_prompt.is_some();
+            || self.asks_about_unsaved_work();
         let marker_add_key = !marker_wants_keyboard
             && !marker_modal_open
             && ctx.input(|input| input.key_pressed(egui::Key::M) && !input.modifiers.command);

@@ -556,7 +556,7 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
         || studio.show_devices
         || studio.piano_tool_dialog.is_some()
         || studio.templates.dialog_open()
-        || studio.new_project_prompt.is_some()
+        || studio.asks_about_unsaved_work()
         || studio.recovery.sessions_open()
         || studio.recovery.recover_list().is_some()
         || studio.missing_media.is_open()

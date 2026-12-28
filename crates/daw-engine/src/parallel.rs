@@ -10,12 +10,12 @@
 //! The audio thread never allocates, locks or blocks here. Publishing a level
 //! is a few atomic stores plus `Thread::unpark` (an atomic swap, and a futex
 //! wake only for a worker that is parked). Workers spin briefly after a level
-//! so the next level of the same block finds them awake, then park until the
-//! next callback.
+//! so the next level of the same callback finds them awake, but park as soon
+//! as the callback is done.
 //!
 //! A worker that stalls mid-node stalls the audio thread, so workers run with
-//! real-time priority. [`RenderPool::start`] returns `None` when they cannot
-//! get it, and the engine then renders on the audio thread alone.
+//! real-time priority. [`RenderPool::start`] keeps only the workers that get
+//! it. If none do, the engine renders on the audio thread alone.
 //!
 //! A node that panics still counts as done, on a worker or on the audio
 //! thread. Only when the whole level is done does the panic continue on the
@@ -29,6 +29,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle, Thread},
     time::{Duration, Instant},
@@ -72,6 +73,8 @@ struct Shared {
     claim: AtomicU64,
     /// Nodes of the current generation finished.
     done: AtomicUsize,
+    /// No more levels are coming in this callback.
+    resting: AtomicBool,
     /// A node of the current level panicked. Published by `done`.
     panicked: AtomicBool,
     quit: AtomicBool,
@@ -167,6 +170,7 @@ impl RenderPool {
         let shared = Arc::new(Shared {
             claim: AtomicU64::new(0),
             done: AtomicUsize::new(0),
+            resting: AtomicBool::new(true),
             panicked: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             task: UnsafeCell::new(Task {
@@ -174,13 +178,10 @@ impl RenderPool {
                 level: std::ptr::null(),
             }),
         });
-        let granted = Arc::new(AtomicUsize::new(0));
-        let reported = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(workers);
+        let mut started = Vec::with_capacity(workers);
         for index in 0..workers {
             let shared = Arc::clone(&shared);
-            let granted = Arc::clone(&granted);
-            let reported = Arc::clone(&reported);
+            let (answer, kept) = mpsc::sync_channel(1);
             let handle = thread::Builder::new()
                 .name(format!("rusty-render-{index}"))
                 .spawn(move || {
@@ -192,35 +193,29 @@ impl RenderPool {
                     } else {
                         PriorityStatus::Unavailable
                     };
-                    if matches!(
-                        status,
-                        PriorityStatus::GrantedDirect
-                            | PriorityStatus::GrantedRtkit
-                            | PriorityStatus::AlreadyRealtime { .. }
-                    ) {
-                        granted.fetch_add(1, Ordering::Relaxed);
+                    let keep = !require_realtime || status.is_realtime();
+                    let _ = answer.send(keep);
+                    if keep {
+                        worker_loop(&shared);
                     }
-                    reported.fetch_add(1, Ordering::Release);
-                    worker_loop(&shared);
-                })
-                .ok()?;
-            handles.push(handle);
+                });
+            // Out of threads: render on the ones that started.
+            let Ok(handle) = handle else { break };
+            started.push((handle, kept));
         }
-        let threads = handles.iter().map(|h| h.thread().clone()).collect();
-        let pool = Self {
+        let handles: Vec<_> = started
+            .into_iter()
+            .filter_map(|(handle, kept)| kept.recv().unwrap_or(false).then_some(handle))
+            .collect();
+        if handles.is_empty() {
+            return None;
+        }
+        Some(Self {
             shared,
-            threads,
+            threads: handles.iter().map(|h| h.thread().clone()).collect(),
             handles,
             generation: 0,
-        };
-        // RTKit answers within its own timeout; wait for every worker's answer.
-        while reported.load(Ordering::Acquire) < workers {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if require_realtime && granted.load(Ordering::Relaxed) < workers {
-            return None; // Dropping the pool stops the workers.
-        }
-        Some(pool)
+        })
     }
 
     pub fn workers(&self) -> usize {
@@ -250,6 +245,7 @@ impl RenderPool {
         }
         self.generation = self.generation.wrapping_add(1) & 0xFFFF_FFFF;
         self.shared.done.store(0, Ordering::Relaxed);
+        self.shared.resting.store(false, Ordering::Relaxed);
         // Release: publishes the task and the reset count with the claim.
         self.shared
             .claim
@@ -269,6 +265,11 @@ impl RenderPool {
             resume_unwind(Box::new("a node panicked while rendering"));
         }
     }
+
+    /// Let idle workers park without waiting for the end of their spin.
+    pub(crate) fn rest(&self) {
+        self.shared.resting.store(true, Ordering::Relaxed);
+    }
 }
 
 fn worker_loop(shared: &Shared) {
@@ -283,12 +284,12 @@ fn worker_loop(shared: &Shared) {
             idle_since = Instant::now();
             continue;
         }
-        if idle_since.elapsed() < SPIN {
+        if !shared.resting.load(Ordering::Relaxed) && idle_since.elapsed() < SPIN {
             std::hint::spin_loop();
         } else {
             // A level published after this check unparks us; one published
             // before it is seen by the claim above on the next turn.
-            thread::park_timeout(Duration::from_millis(50));
+            thread::park();
             idle_since = Instant::now();
         }
     }

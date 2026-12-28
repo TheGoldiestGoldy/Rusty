@@ -262,7 +262,7 @@ impl Studio {
             plugin.file_name().unwrap_or_default().to_string_lossy()
         );
         self.error = None;
-        let selected_clap_class = self.plugin_catalog.class_id().cloned();
+        let selected_class = self.plugin_catalog.class_id().cloned();
         let limited = plugin_limits_on();
         let work = move || {
             let prepared = prepared_audio
@@ -282,9 +282,8 @@ impl Studio {
                         .arg(&plugin)
                         .arg(&input)
                         .arg(&out);
-                    if (is_clap || is_lv2)
-                        && let Some(id) = selected_clap_class.as_deref()
-                    {
+                    // Only inspected formats have one.
+                    if let Some(id) = selected_class.as_deref() {
                         command.arg(id);
                     }
                     // Tempo-synced effects must see the project tempo, as in playback.
@@ -480,23 +479,15 @@ impl Studio {
                 }
                 if !self.plugin_catalog.classes().is_empty() {
                     let selected = self.plugin_catalog.selected_class().cloned();
-                    if is_clap || is_lv2 {
-                        egui::ComboBox::from_id_salt("rustie_clap_class")
-                            .selected_text(selected.as_ref().map_or("select class", |c| &c.name))
-                            .show_ui(ui, |ui| {
-                                eg_menu_body(ui);
-                                let (classes, choice) = self.plugin_catalog.class_choice();
-                                for class in classes {
-                                    ui.selectable_value(
-                                        choice,
-                                        Some(class.id.clone()),
-                                        &class.name,
-                                    );
-                                }
-                            });
-                    } else if let Some(class) = selected {
-                        ui.label(&class.name);
-                    }
+                    egui::ComboBox::from_id_salt("rustie_clap_class")
+                        .selected_text(selected.as_ref().map_or("select class", |c| &c.name))
+                        .show_ui(ui, |ui| {
+                            eg_menu_body(ui);
+                            let (classes, choice) = self.plugin_catalog.class_choice();
+                            for class in classes {
+                                ui.selectable_value(choice, Some(class.id.clone()), &class.name);
+                            }
+                        });
                 }
             });
             if previous_class.as_ref() != self.plugin_catalog.class_id() {

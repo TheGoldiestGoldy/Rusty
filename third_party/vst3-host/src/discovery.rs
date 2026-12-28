@@ -201,6 +201,146 @@ pub fn discover_plugin_snapshots(
     crate::internal::module_info::discover_snapshots(path, current_class_id)
 }
 
+/// What a factory says about one class beyond the basic `PClassInfo`.
+struct ClassDetail {
+    /// The Unicode name, when the factory has one.
+    name: Option<String>,
+    /// Sub-categories such as `Fx|Delay`. Empty when absent.
+    category: String,
+    version: String,
+}
+
+/// # Safety
+///
+/// `factory` must be a live factory and `index` one of its classes.
+unsafe fn class_detail(
+    factory: &vst3::ComPtr<vst3::Steinberg::IPluginFactory>,
+    index: i32,
+) -> ClassDetail {
+    use vst3::Steinberg::*;
+    let text = crate::internal::utils::c_str_to_string;
+    let mut detail = ClassDetail {
+        name: None,
+        category: String::new(),
+        version: String::new(),
+    };
+    // Real version and sub-categories come from IPluginFactory2 and 3;
+    // `PClassInfo.category` is only "Audio Module Class".
+    if let Some(f2) = factory.cast::<IPluginFactory2>() {
+        let mut info: PClassInfo2 = std::mem::zeroed();
+        if f2.getClassInfo2(index, &mut info) == kResultOk {
+            detail.version = text(&info.version);
+            detail.category = text(&info.subCategories);
+        }
+    }
+    if let Some(f3) = factory.cast::<IPluginFactory3>() {
+        let mut info: PClassInfoW = std::mem::zeroed();
+        if f3.getClassInfoUnicode(index, &mut info) == kResultOk {
+            let utf16 = |value: &[u16]| {
+                let end = value.iter().position(|&ch| ch == 0).unwrap_or(value.len());
+                String::from_utf16_lossy(&value[..end])
+            };
+            detail.name = Some(utf16(&info.name)).filter(|name| !name.is_empty());
+            let version = utf16(&info.version);
+            if !version.is_empty() {
+                detail.version = version;
+            }
+            let category = text(&info.subCategories);
+            if !category.is_empty() {
+                detail.category = category;
+            }
+        }
+    }
+    detail
+}
+
+/// One audio processor a bundle offers.
+#[derive(Debug, Clone)]
+pub struct AudioClass {
+    /// Class id, hex-encoded, as `load_plugin_class` takes it.
+    pub uid: String,
+    /// Class display name.
+    pub name: String,
+    /// The factory's vendor.
+    pub vendor: String,
+    /// Version string, empty when the factory gives none.
+    pub version: String,
+    /// Sub-categories such as `Instrument|Synth`.
+    pub category: String,
+}
+
+/// List every audio processor in one bundle without creating any of them.
+pub fn list_audio_classes(path: &Path) -> Result<Vec<AudioClass>> {
+    use vst3::{ComPtr, Steinberg::*};
+
+    // As when loading: a damaged moduleinfo.json refuses the bundle before any
+    // of its code runs, and only the classes it declares can be loaded.
+    let module_info = crate::internal::module_info::read(path)?;
+
+    // SAFETY: the module outlives the factory made from it and every call into
+    // it, and the host context outlives both (see the declaration order).
+    unsafe {
+        // Declared before the module and factory so it drops after them:
+        // `setHostContext` keeps this pointer without an addRef.
+        let host_app = crate::internal::com_implementations::create_host_application();
+        let host_ctx = host_app.to_com_ptr::<vst3::Steinberg::Vst::IHostApplication>();
+        let context = host_ctx
+            .as_ref()
+            .map(|p| p.as_ptr() as *mut FUnknown)
+            .unwrap_or(std::ptr::null_mut());
+        let module = crate::internal::module_loader::load_module(path)?;
+        let factory =
+            ComPtr::<IPluginFactory>::from_raw(module.get_factory()?).ok_or_else(|| {
+                crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
+            })?;
+        if let Some(factory3) = factory.cast::<IPluginFactory3>() {
+            let result = factory3.setHostContext(context);
+            if result != kResultOk && result != kResultTrue {
+                log::warn!("IPluginFactory3::setHostContext failed while listing: {result:#x}");
+            }
+        }
+        let mut factory_info: PFactoryInfo = std::mem::zeroed();
+        factory.getFactoryInfo(&mut factory_info);
+        let vendor = crate::internal::utils::c_str_to_string(&factory_info.vendor);
+
+        let count = factory.countClasses();
+        let limit = crate::internal::module_info::MAX_CLASSES;
+        if !usize::try_from(count).is_ok_and(|count| count <= limit) {
+            return Err(crate::Error::PluginLoadFailed(format!(
+                "factory class count {count} is outside 0..={limit}"
+            )));
+        }
+        let mut classes = Vec::new();
+        for index in 0..count {
+            let mut info: PClassInfo = std::mem::zeroed();
+            if factory.getClassInfo(index, &mut info) != kResultOk
+                || !crate::internal::utils::c_str_to_string(&info.category)
+                    .contains("Audio Module Class")
+            {
+                continue;
+            }
+            let uid = crate::internal::utils::format_class_uid(&info.cid);
+            if module_info
+                .as_ref()
+                .is_some_and(|declared| declared.resolve_class_id(&uid).is_none())
+            {
+                continue;
+            }
+            let detail = class_detail(&factory, index);
+            classes.push(AudioClass {
+                uid,
+                name: detail
+                    .name
+                    .unwrap_or_else(|| crate::internal::utils::c_str_to_string(&info.name)),
+                vendor: vendor.clone(),
+                version: detail.version,
+                category: detail.category,
+            });
+        }
+        Ok(classes)
+    }
+}
+
 /// One class exported by a plugin's factory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClassInfo {
@@ -451,40 +591,12 @@ pub fn get_plugin_info(path: &Path) -> Result<PluginInfo> {
                 if class_category.contains("Audio Module Class") {
                     plugin_name = crate::internal::utils::c_str_to_string(&class_info.name);
 
-                    // Real version + sub-categories via IPluginFactory2 (PClassInfo.category
-                    // is just "Audio Module Class"; the useful sub-categories live in
-                    // PClassInfo2.subCategories). Left empty rather than faked when absent.
-                    if let Some(f2) = factory.cast::<IPluginFactory2>() {
-                        let mut info2: PClassInfo2 = std::mem::zeroed();
-                        if f2.getClassInfo2(i, &mut info2) == kResultOk {
-                            version = crate::internal::utils::c_str_to_string(&info2.version);
-                            category =
-                                crate::internal::utils::c_str_to_string(&info2.subCategories);
-                        }
+                    let detail = class_detail(&factory, i);
+                    if let Some(name) = detail.name {
+                        plugin_name = name;
                     }
-                    if let Some(f3) = factory.cast::<IPluginFactory3>() {
-                        let mut info3: PClassInfoW = std::mem::zeroed();
-                        if f3.getClassInfoUnicode(i, &mut info3) == kResultOk {
-                            let utf16 = |value: &[u16]| {
-                                let end =
-                                    value.iter().position(|&ch| ch == 0).unwrap_or(value.len());
-                                String::from_utf16_lossy(&value[..end])
-                            };
-                            let unicode_name = utf16(&info3.name);
-                            let unicode_version = utf16(&info3.version);
-                            if !unicode_name.is_empty() {
-                                plugin_name = unicode_name;
-                            }
-                            if !unicode_version.is_empty() {
-                                version = unicode_version;
-                            }
-                            let unicode_category =
-                                crate::internal::utils::c_str_to_string(&info3.subCategories);
-                            if !unicode_category.is_empty() {
-                                category = unicode_category;
-                            }
-                        }
-                    }
+                    category = detail.category;
+                    version = detail.version;
 
                     uid = crate::internal::utils::format_class_uid(&class_info.cid);
 

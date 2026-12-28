@@ -4872,7 +4872,7 @@ impl Studio {
                 && !self.settings.open
                 && self.computer_key_remap.is_none()
                 && self.piano_tool_dialog.is_none()
-                && self.new_project_prompt.is_none()
+                && !self.asks_about_unsaved_work()
                 && ctx.input(|input| input.key_pressed(egui::Key::K))
                 && !ctx.input(|input| input.modifiers.any())
             {
@@ -4890,7 +4890,7 @@ impl Studio {
             || self.settings.open
             || self.computer_key_remap.is_some()
             || self.piano_tool_dialog.is_some()
-            || self.new_project_prompt.is_some();
+            || self.asks_about_unsaved_work();
         if blocked {
             self.computer_keyboard_release_all();
             return;

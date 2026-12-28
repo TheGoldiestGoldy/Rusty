@@ -1,19 +1,49 @@
 # Rusty changelog
 
+## 27 December 2026 · Every plug-in in a VST3 file
+
+- A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
+- When you insert one, the chooser has a search box and scrolls, so files with hundreds of plug-ins stay usable.
+- Rendering a clip through a VST3 uses the plug-in you chose.
+
+## Unreleased · LDR-3
+
+- Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+- Ladder's filter and delay stop processing traces of an inaudible tail once the input is silent.
+
 ## 27 December 2026 · D-Bus reliability
 
 - Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
 
+## 27 December 2026 · Less work while idle
+
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
+
 ## 27 December 2026 · Guided mastering
 
+- Guided mastering checks for pending edits and sample rate changes before applying a chain. A take in progress blocks the change without adding an undo step.
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
+
+## 27 December 2026 · Less work between audio buffers
+
+- Render workers stop spinning when the audio callback finishes. They still wake when the next block needs them.
+- EQ3 clears inaudible filter tails after its input falls silent.
+- When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
 
 ## 27 December 2026 · Rusty JUNE-6
 
 - Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.
 - Loading a built-in instrument bypasses the previous instrument plug-in and keeps the track effects. Song export includes the JUNE-6 release, including changes written to automation.
+
+## 27 December 2026 · Your work survives closing
+
+- Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.
+- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
+- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
+- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
+- When a save changes the format of a project file, the original is kept in the project's `backups` folder.
 
 ## 27 December 2026 · Exports stay out of playback's way
 

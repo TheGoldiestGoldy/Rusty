@@ -3,6 +3,7 @@
 // session lock, the recovery offers and the media copied for a template.
 
 use super::*;
+use daw_core::plugin_state::PendingPluginValues;
 
 /// What the running autosave job turned out to be.
 pub(super) enum AutosavePoll {
@@ -20,6 +21,24 @@ pub(super) enum AutosaveDue {
     /// Less than a minute since the last one started.
     Wait,
     Now,
+}
+
+/// Start of the folder name of work that has no project folder of its own.
+pub(super) const SESSION_FOLDER: &str = "session-";
+
+/// Remove `dir` if it is a session folder with nothing in it. One that holds
+/// an autosave is never removed here: it may be the only copy of that work.
+pub(super) fn remove_empty_session_folder(dir: &Path) {
+    let own_name = dir.file_name().unwrap_or_default().to_string_lossy();
+    if own_name.starts_with(SESSION_FOLDER) {
+        // Fails for a folder that is not empty.
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn new_session_id() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(std::process::id())
 }
 
 pub(super) struct RecoveryState {
@@ -44,6 +63,25 @@ pub(super) struct RecoveryState {
     recover_list: Option<Vec<AutosaveEntry>>,
     /// The interrupted session that a recovered copy was just saved from.
     session_saved_as: Option<PathBuf>,
+    /// Names this session's own autosave folder. Random, so no other window
+    /// and no earlier session shares it.
+    session: u64,
+    /// Autosaves of the open project that this session wrote, oldest first.
+    written: Vec<PathBuf>,
+    /// The project file as this window last read or wrote it.
+    seen_file: Option<FileStamp>,
+    /// Plug-in values that file carries beside the saved states.
+    values_in_file: Vec<PendingPluginValues>,
+    /// The same for the newest autosave, and when that was last compared.
+    values_in_autosave: Vec<PendingPluginValues>,
+    /// What the running autosave will hold once it has been written.
+    values_being_written: Vec<PendingPluginValues>,
+    /// The crashed session this song was recovered from. Its lock stays until
+    /// an autosave or a save holds the song again, so a second crash still
+    /// offers it.
+    recovered_from: Option<StaleSession>,
+    values_compared: Instant,
+    closing: Closing,
 }
 
 impl Default for RecoveryState {
@@ -60,13 +98,20 @@ impl Default for RecoveryState {
             template_instance: None,
             recover_list: None,
             session_saved_as: None,
+            session: new_session_id(),
+            written: Vec::new(),
+            seen_file: None,
+            values_in_file: Vec::new(),
+            values_in_autosave: Vec::new(),
+            values_being_written: Vec::new(),
+            recovered_from: None,
+            values_compared: Instant::now(),
+            closing: Closing::No,
         }
     }
 }
 
 impl RecoveryState {
-    /// A project was installed at `revision`. The lock, the recovery offers
-    /// and pending cleanups belong to the window, so they stay.
     pub(super) fn reset_for_project(&mut self, revision: u64) {
         if let Some(job) = &mut self.autosave_job {
             // Let the old write finish without applying it to the new history.
@@ -74,6 +119,13 @@ impl RecoveryState {
         }
         self.autosaved_revision = revision;
         self.last_autosave = Instant::now();
+        self.session = new_session_id();
+        self.written.clear();
+        self.seen_file = None;
+        self.values_in_file.clear();
+        self.values_in_autosave.clear();
+        self.recovered_from = None;
+        self.closing = Closing::No;
     }
 
     /// Folder holding every project's autosaves and session locks.
@@ -81,6 +133,11 @@ impl RecoveryState {
         self.state_root
             .clone()
             .unwrap_or_else(|| {
+                // A test that sets no root must not reach the real profile.
+                if cfg!(test) {
+                    let own = format!("rusty-test-state-{}", std::process::id());
+                    return std::env::temp_dir().join(own);
+                }
                 std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_default()
@@ -108,6 +165,7 @@ impl RecoveryState {
             && lock_is_ours(&previous)
         {
             let _ = std::fs::remove_file(previous.join("session.lock"));
+            remove_empty_session_folder(&previous);
         }
         // A lock someone else wrote (a live window, or a crashed one not yet
         // recovered or dismissed) is evidence, never ours to replace. The
@@ -127,10 +185,10 @@ impl RecoveryState {
             && lock_is_ours(&dir)
         {
             let _ = std::fs::remove_file(dir.join("session.lock"));
+            remove_empty_session_folder(&dir);
         }
     }
 
-    /// Collect the running autosave's result, if it has one.
     pub(super) fn poll_autosave_job(&mut self) -> AutosavePoll {
         let Some(job) = self.autosave_job.as_ref() else {
             return AutosavePoll::Idle;
@@ -148,8 +206,10 @@ impl RecoveryState {
             return AutosavePoll::Idle;
         };
         match result {
-            Ok(_) => {
+            Ok(path) => {
+                self.written.push(path);
                 self.autosaved_revision = revision;
+                self.values_in_autosave = std::mem::take(&mut self.values_being_written);
                 AutosavePoll::Saved
             }
             Err(error) => AutosavePoll::Failed(error),
@@ -159,10 +219,10 @@ impl RecoveryState {
     pub(super) fn autosave_due(&self, revision: u64) -> AutosaveDue {
         if revision == self.autosaved_revision {
             AutosaveDue::Saved
-        } else if self.last_autosave.elapsed() < Duration::from_secs(60) {
-            AutosaveDue::Wait
-        } else {
+        } else if self.autosave_interval_over() {
             AutosaveDue::Now
+        } else {
+            AutosaveDue::Wait
         }
     }
 
@@ -216,7 +276,120 @@ impl RecoveryState {
 
     /// Wait for the running autosave, if any, and return the file it wrote.
     pub(super) fn wait_for_autosave(&mut self, limit: Duration) -> Option<PathBuf> {
-        self.autosave_job.take()?.rx.recv_timeout(limit).ok()?.ok()
+        let job = self.autosave_job.take()?;
+        let path = job.rx.recv_timeout(limit).ok()?.ok()?;
+        if job.revision.is_some() {
+            self.written.push(path.clone());
+        }
+        Some(path)
+    }
+
+    /// The newest autosave this session wrote for the open project.
+    pub(super) fn last_autosave_file(&self) -> Option<PathBuf> {
+        self.written.last().filter(|path| path.is_file()).cloned()
+    }
+
+    /// The user gave this session's edits up: delete what it autosaved.
+    pub(super) fn forget_autosaves(&mut self, limit: Duration) {
+        // A running one would appear after the clean-up.
+        let _ = self.wait_for_autosave(limit);
+        for path in self.written.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        let own = self.session_dir();
+        if !lock_is_foreign(&own) {
+            let _ = std::fs::remove_dir_all(own);
+        }
+    }
+
+    /// This session's own autosave folder.
+    pub(super) fn session_dir(&self) -> PathBuf {
+        self.autosaves_root()
+            .join(format!("{SESSION_FOLDER}{:016x}", self.session))
+    }
+
+    /// Whether another running window has the project at `path` open to write.
+    pub(super) fn open_elsewhere(&self, path: &Path) -> bool {
+        if self.state_root.is_none() {
+            return false;
+        }
+        let Ok(wanted) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        std::fs::read_dir(self.autosaves_root())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|folder| read_session_lock(&folder.path()))
+            .any(|lock| {
+                lock.pid != std::process::id()
+                    && lock.path.as_ref().is_some_and(|held| {
+                        std::fs::canonicalize(held).is_ok_and(|held| held == wanted)
+                    })
+                    && lock_is_live(&lock)
+            })
+    }
+
+    pub(super) fn seen_file(&self) -> Option<FileStamp> {
+        self.seen_file
+    }
+
+    pub(super) fn file_seen(&mut self, stamp: Option<FileStamp>) {
+        self.seen_file = stamp;
+    }
+
+    pub(super) fn values_in_file(&self) -> &[PendingPluginValues] {
+        &self.values_in_file
+    }
+
+    /// The project file now carries `values`, and so does every later autosave.
+    pub(super) fn set_values_in_file(&mut self, values: Vec<PendingPluginValues>) {
+        self.values_in_autosave.clone_from(&values);
+        self.values_in_file = values;
+    }
+
+    pub(super) fn values_in_autosave(&self) -> &[PendingPluginValues] {
+        &self.values_in_autosave
+    }
+
+    pub(super) fn set_values_being_written(&mut self, values: Vec<PendingPluginValues>) {
+        self.values_being_written = values;
+    }
+
+    pub(super) fn set_recovered_from(&mut self, session: StaleSession) {
+        self.recovered_from = Some(session);
+    }
+
+    pub(super) fn take_recovered_from(&mut self) -> Option<StaleSession> {
+        self.recovered_from.take()
+    }
+
+    /// True every few seconds: a turned plug-in knob changes no history
+    /// revision, so the values themselves have to be compared.
+    pub(super) fn compare_values_now(&mut self) -> bool {
+        let due = self.values_compared.elapsed() >= Duration::from_secs(5);
+        if due {
+            self.values_compared = Instant::now();
+        }
+        due
+    }
+
+    /// An autosave may run again.
+    pub(super) fn autosave_interval_over(&self) -> bool {
+        self.last_autosave.elapsed() >= Duration::from_secs(60)
+    }
+
+    /// No autosave holds the open song, whatever its revision.
+    pub(super) fn forget_autosaved_revision(&mut self) {
+        self.autosaved_revision = u64::MAX;
+    }
+
+    pub(super) fn closing(&self) -> Closing {
+        self.closing
+    }
+
+    pub(super) fn set_closing(&mut self, closing: Closing) {
+        self.closing = closing;
     }
 
     pub(super) fn has_template_instance(&self) -> bool {
