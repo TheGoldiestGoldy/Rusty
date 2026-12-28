@@ -19,6 +19,11 @@
 
 - Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
 
+## 27 December 2026 · Less drawing while idle
+
+- The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
+- MIDI notes and mapped controls wake the window without constant redraws while the controller is idle. A periodic poll checks for disconnected and returning ports. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
+
 ## 27 December 2026 · Guided mastering
 
 - Guided mastering checks for pending edits and sample rate changes before applying a chain. A take in progress blocks the change without adding an undo step.

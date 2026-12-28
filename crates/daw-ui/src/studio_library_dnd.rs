@@ -2790,7 +2790,7 @@ impl Studio {
                         .pending_superseded_by_newer_os_pad(pending)
             })
         {
-            ctx.request_repaint_after(Duration::from_millis(30));
+            repaint::poll(ctx, Duration::from_millis(30));
             return;
         }
         let received = self.library.pad_load.pending.as_ref().and_then(|pending| {
@@ -2814,7 +2814,7 @@ impl Studio {
                 self.prune_native_sample_cache();
             }
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(30));
+                repaint::poll(ctx, Duration::from_millis(30));
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.library.pad_load.take_pending();
@@ -3017,7 +3017,7 @@ impl Studio {
             return;
         };
         // Drag motion sends no event that egui knows.
-        ctx.request_repaint_after(Duration::from_millis(16));
+        repaint::after(ctx, Duration::from_millis(16));
         let Some(at) = at.filter(|at| ctx.content_rect().contains(*at)) else {
             return;
         };
@@ -3783,7 +3783,7 @@ impl Studio {
         }
         if self.library.pad_load.drop_classify.outstanding > 0 {
             self.library.pad_load.hover_paint = self.drop_hover_paint(ctx);
-            ctx.request_repaint_after(Duration::from_millis(30));
+            repaint::poll(ctx, Duration::from_millis(30));
         } else {
             self.library.pad_load.observed_editor = None;
             self.library.pad_load.hover_paint = None;

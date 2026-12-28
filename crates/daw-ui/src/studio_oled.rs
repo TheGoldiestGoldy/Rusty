@@ -235,10 +235,7 @@ impl OledState {
             } else {
                 OLED_IDLE_REPAINT
             };
-            // egui subtracts the predicted frame time from delayed requests.
-            let predicted = ui.input(|input| Duration::try_from_secs_f32(input.predicted_dt));
-            ui.ctx()
-                .request_repaint_after(interval + predicted.unwrap_or_default());
+            repaint::idle(ui.ctx(), interval);
         }
     }
 }

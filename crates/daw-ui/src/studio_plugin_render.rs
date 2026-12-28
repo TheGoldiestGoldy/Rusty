@@ -383,7 +383,7 @@ impl Studio {
                 } else {
                     "fallback: dry audio"
                 });
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                repaint::poll(ui.ctx(), Duration::from_millis(250));
             }
         }
     }

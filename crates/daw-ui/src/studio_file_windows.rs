@@ -223,7 +223,7 @@ impl Studio {
             ctx.request_repaint();
         }
         if self.file_window.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
             // Quitting now would drop a save that is still asking.
             if ctx.input(|input| input.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

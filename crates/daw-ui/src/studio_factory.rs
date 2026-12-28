@@ -3429,7 +3429,7 @@ impl Studio {
             self.status = "preview stopped".into();
         }
         if self.factory.poll() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
         }
         let library_sample = self
             .factory
@@ -3449,12 +3449,12 @@ impl Studio {
             };
         }
         if resolved_fallback || preview_busy || self.factory.previewer.is_resolving_raw() {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            repaint::motion(ctx);
         }
         self.poll_pad_swap(ctx);
         self.poll_os_drop_route(ctx);
         if self.poll_import_tempo() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ctx, Duration::from_millis(100));
         }
         if library_sample && self.factory.previewer.loading.is_none() {
             self.status = if let Some(error) = &self.factory.previewer.error {
@@ -3473,7 +3473,7 @@ impl Studio {
             self.soundfont_rebuild_pending = true;
         }
         if busy {
-            ctx.request_repaint_after(Duration::from_millis(60));
+            repaint::poll(ctx, Duration::from_millis(60));
         }
         if !busy && self.multi_samples.slots.len() > used.len() {
             self.multi_samples.retain(&used);
@@ -4878,7 +4878,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
             .and_then(|key| self.instrument_handles.multi(&key));
         let voices = handle.map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
-            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            repaint::poll(ui.ctx(), Duration::from_millis(60));
         }
         let mut changed = false;
         chassis_frame().show(ui, |ui| {

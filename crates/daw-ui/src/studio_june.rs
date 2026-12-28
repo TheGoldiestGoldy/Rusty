@@ -490,8 +490,10 @@ impl Panel {
         let blink = idle && age % 4.0 > 3.84;
         if idle {
             let delay = if blink { 4.0 } else { 3.85 } - age % 4.0;
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(delay.max(0.01)));
+            repaint::idle(
+                ui.ctx(),
+                std::time::Duration::from_secs_f64(delay.max(0.01)),
+            );
         }
         for x in [308.0, 332.0] {
             s.painter.rect_filled(
