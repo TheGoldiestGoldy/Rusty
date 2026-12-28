@@ -79,6 +79,18 @@ class FilterDevSkimSarifTests(unittest.TestCase):
         ]
         self.assertEqual(self.filter(approved, *retained), ({"DS121708": 1}, retained))
 
+    def test_checksum_findings_are_omitted_only_in_the_flac_reader(self):
+        reader = "third_party/symphonia/core/src/checksum/mod.rs"
+        reviewed = [finding("DS126858", reader, 1, "x"), finding("DS109733", reader, 1, "x")]
+        retained = [
+            finding("DS126858", "third_party/symphonia/core/src/io/mod.rs", 1, "x"),
+            finding("DS126858", "third_party/cpal/src/lib.rs", 1, "x"),
+            finding("DS109733", "crates/daw-core/src/project.rs", 1, "x"),
+            finding("DS154189", reader, 1, "x"),
+        ]
+        expected = {"DS126858": 1, "DS109733": 1}
+        self.assertEqual(self.filter(*reviewed, *retained), (expected, retained))
+
     def test_license_exception_requires_a_public_commit_permalink(self):
         path = "CONTENT_SOURCES.json"
         url = "https://github.com/" + "owner/repo/blob/" + "a1" * 20

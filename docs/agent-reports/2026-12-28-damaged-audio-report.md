@@ -15,6 +15,7 @@ FLAC was the mild case. One damaged count in an **M4A** or **CAF** file asks for
 | Reader | `third_party/symphonia/` (eight crates), `Cargo.toml`, `Cargo.lock` | Copies of the published 0.5.5 crates with small changes: memory grows with what is read, tables and codec settings have limits, and the MKV loop ends. `RUSTY-PATCH.md` lists each change | Working |
 | Tests | `crates/daw-engine/tests/hostile_audio.rs`, `tests/fixtures/audio/` | A case for each change in the copies. The random damage now also covers M4A, CAF, MKV, MOV and tagged FLAC and MP3 files, and reaches 1,024 bytes into those that keep their tables or texts there | Working |
 | Licences | `scripts/check-license-compliance.py` and its test, `THIRD_PARTY_NOTICES.md`, `CONTENT_SOURCES.json` | The copies need their MPL-2.0 text and headers | Working |
+| Security scan | `scripts/filter-devskim-sarif.py` and its test | DevSkim reported 48 uses of MD5 in the copies. It is the checksum a FLAC file holds of its own samples, so four files are listed as reviewed for two rules | Working |
 
 **Why copies and not a newer Symphonia.** Version 0.6.1 has these limits, but it decodes some files differently: every MP3 in an existing song would play about 25 ms earlier. Details are in `RUSTY-PATCH.md`.
 
