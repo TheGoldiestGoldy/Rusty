@@ -43,13 +43,13 @@ No running-app screenshot was captured. UI visual qualification was not tested.
 ## 5. What remains: next priorities
 
 - **P0:** Run the remaining local/release checks; formatting, source-layout, license, focused tests and `rt_no_alloc` have passed, while clippy is blocked by unrelated existing warnings.
-- **P0:** Obtain independent Astra review of exact commit `183ac55367` when the review service is available, then fix/recheck every finding.
+- **P0:** Obtain independent Astra review of exact commit `f7bbc8fb67` when the review service is available, then fix/recheck every finding.
 - **P1:** Run disposable-profile visual qualification at required sizes and DPI, then install from clean `main` and launch once.
 - **P1:** Add focused telemetry tests for wrong node, stale publication, graph generation isolation and rack/session boundaries if the brief requires them.
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `main` at `183ac55367`.
+- Branch and HEAD: `main` at `f7bbc8fb67`.
 - Committed: Yes. Pushed: No.
 - Changed/untracked files: `crates/daw-engine/src/engine.rs`, `crates/daw-engine/src/native_scope.rs`, `crates/daw-engine/src/graph.rs`, `crates/daw-engine/src/graph/block.rs`, `crates/daw-ui/src/studio.rs`, `studio_meters.rs`, `studio_june.rs`, `studio_ladder.rs`, `studio_piano.rs`, `studio_piano_tool_tests.rs`, `studio_piano_tools.rs`, `studio_native_scope.rs`, `studio_native_window.rs`, `CHANGELOG.md`, this report.
 - New screenshots: None.
