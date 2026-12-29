@@ -1795,7 +1795,15 @@ impl RenderEngine {
         self.project_frame = held.project_frame;
         self.timeline_frame = held.project_frame;
         self.arrangement_origin = (self.engine_frame, held.project_frame);
-        self.arrangement_seek_revision = held.revision;
+        if held.revision < self.arrangement_seek_revision {
+            // A live graph that came after this seek was taken before it. The
+            // app waits for that graph's revision, which plays from here.
+            self.telemetry
+                .live_swap_frame
+                .store(held.project_frame, Ordering::Relaxed);
+        } else {
+            self.arrangement_seek_revision = held.revision;
+        }
         self.chase_pending = true;
     }
 
