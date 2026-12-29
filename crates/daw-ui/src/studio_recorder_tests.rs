@@ -1487,9 +1487,17 @@ fn feed_fake_sink_with_backpressure(sink: &mut CaptureFanoutSink, bytes: &[u8], 
 }
 
 fn take_fake_fanout_sink() -> CaptureFanoutSink {
-    TEST_FANOUT_QUEUE
+    let mut sink = TEST_FANOUT_QUEUE
         .with(|queue| queue.borrow_mut().as_mut().and_then(Vec::pop))
-        .expect("fake fanout sink was not opened")
+        .expect("fake fanout sink was not opened");
+    // Not where the input opens: tests limit how long that holds up the window.
+    daw_engine::process::rehearse("a recording input", &[], &mut || {
+        let silence = [0; 4096];
+        let bytes = silence.len() / (4 * sink.physical_channels) * 4 * sink.physical_channels;
+        sink.write_at(&silence[..bytes], sink.clock.elapsed_ns());
+        0
+    });
+    sink
 }
 
 fn fake_capture_source(id: &str, label: &str, channels: usize) -> CaptureSource {
@@ -17212,22 +17220,24 @@ fn playing_return_keeps_frame_zero_destination_across_deferred_publication() {
     assert!(studio.publication_rebuild_job.is_some());
     let ctx = eg_test_context();
     let mut frame = eframe::Frame::_new_kittest();
-    std::thread::sleep(Duration::from_millis(20));
-    full_ui_step(&ctx, &mut studio, &mut frame);
-    assert!(studio.playhead_frame > 0);
+    let mut plays_on = |studio: &mut Studio, or: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.playhead_frame == 0 {
+            assert!(Instant::now() < deadline, "{or}");
+            std::thread::sleep(Duration::from_millis(10));
+            full_ui_step(&ctx, studio, &mut frame);
+        }
+    };
+    plays_on(&mut studio, "the song never started");
     let before_compiles = studio.graph_compiles;
     assert_eq!(studio.return_to_start_action(), Some("refresh"));
     studio.menu_action(Some("refresh"));
     assert!(studio.pending_queued_resume.is_none());
     assert_eq!(studio.playhead_frame, 0);
     assert!(studio.explicit_restart_destination.is_some());
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(10));
-        full_ui_step(&ctx, &mut studio, &mut frame);
-    }
-    assert!(
-        studio.playhead_frame > 0,
-        "advancing telemetry did not overwrite the deferred cursor"
+    plays_on(
+        &mut studio,
+        "advancing telemetry did not overwrite the deferred cursor",
     );
     assert!(studio.publication_rebuild_job.is_some());
     assert!(matches!(

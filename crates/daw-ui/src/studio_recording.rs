@@ -3306,14 +3306,6 @@ impl FanoutCaptureInput {
         };
         #[cfg(test)]
         if fake_fanout {
-            let mut sink = sink;
-            daw_engine::process::rehearse("a recording input", &[], &mut || {
-                let silence = [0; 4096];
-                let bytes =
-                    silence.len() / (4 * sink.physical_channels) * 4 * sink.physical_channels;
-                sink.write_at(&silence[..bytes], sink.clock.elapsed_ns());
-                0
-            });
             TEST_FANOUT_QUEUE.with(|queue| {
                 queue
                     .borrow_mut()

@@ -2,6 +2,8 @@
 //! In tests, whether the engine process could play what a renderer was just
 //! given (see `process::audit`).
 
+use std::time::{Duration, Instant};
+
 use super::RenderEngine;
 
 /// Kinds of hand-over: each queue, and the first graph.
@@ -10,55 +12,81 @@ const KINDS: usize = 9;
 const TIMES: u8 = 3;
 /// Callbacks to play on after the hand-over.
 const CALLBACKS: usize = 9;
+/// Longest that rehearsals hold up one renderer, all together. Many tests wait a
+/// few seconds for their callback, and on a slow computer one rehearsal can take
+/// a few tenths of one.
+const LONGEST: Duration = Duration::from_secs(1);
 
-/// How often each kind was rehearsed. `None` when the renderer's first graph
-/// is not shared, so that it only ever plays in the app.
-pub(super) type Rehearsed = Option<[u8; KINDS]>;
+/// How often each kind was rehearsed, and how long that took. `None` when the
+/// renderer's first graph is not shared, so that it only ever plays in the app.
+pub(super) type Rehearsed = Option<([u8; KINDS], Duration)>;
 
 impl RenderEngine {
     /// Call before a callback of the live renderer.
     pub(super) fn rehearse(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
-        let new = [
-            true,
-            !self.graphs.is_empty(),
-            !self.sequencers.is_empty(),
-            !self.sessions.is_empty(),
-            !self.scene_clocks.is_empty(),
-            !self.session_mix.is_empty(),
-            !self.captures.is_empty(),
-            !self.commands.is_empty(),
-            !self.live_midi.is_empty(),
-        ];
-        let Some(rehearsed) = &mut self.rehearsed else {
+        let new = self.waiting();
+        let Some((rehearsed, took)) = &mut self.rehearsed else {
             return;
         };
         let mut due = false;
         for (index, (times, new)) in rehearsed.iter_mut().zip(new).enumerate() {
             let most = if index == 0 { 1 } else { TIMES };
-            if new && *times < most {
+            if new > 0 && *times < most {
                 *times += 1;
                 due = true;
             }
         }
-        if !due || channels == 0 || self.graph.has_blocking_media() || !crate::process::rehearsing()
+        if !due
+            || *took > LONGEST
+            || channels == 0
+            || self.graph.has_blocking_media()
+            || !crate::process::rehearsing()
         {
             return;
         }
+        let (before, began) = (*took, Instant::now());
         let own = [&raw const *self as usize, data.as_ptr() as usize];
-        crate::process::rehearse("what this renderer was given", &own, &mut || {
-            // The copy has no other threads. The sound is the same without.
-            std::mem::forget(self.pool.take());
-            self.rehearsed = None;
-            let mut sound = 0xcbf2_9ce4_8422_2325_u64;
-            for callback in 0..CALLBACKS {
-                let frames = data.len() / channels * callback;
-                let later = frames as u64 * 1_000_000_000 / u64::from(self.graph.sample_rate());
-                self.process_interleaved_at(data, channels, now_ns + later);
-                for sample in data.iter() {
-                    sound = (sound ^ u64::from(sample.to_bits())).wrapping_mul(0x100_0000_01b3);
+        loop {
+            let waiting = self.waiting();
+            let whole = crate::process::rehearse("what this renderer was given", &own, &mut || {
+                // What was handed over meanwhile may lack its contents.
+                if self.waiting() != waiting {
+                    crate::process::torn();
                 }
+                // The copy has no other threads. The sound is the same without.
+                std::mem::forget(self.pool.take());
+                self.rehearsed = None;
+                let mut sound = 0xcbf2_9ce4_8422_2325_u64;
+                for callback in 0..CALLBACKS {
+                    let frames = data.len() / channels * callback;
+                    let later = frames as u64 * 1_000_000_000 / u64::from(self.graph.sample_rate());
+                    self.process_interleaved_at(data, channels, now_ns + later);
+                    for sample in data.iter() {
+                        sound = (sound ^ u64::from(sample.to_bits())).wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+                sound
+            });
+            let took = before + began.elapsed();
+            if whole || took > LONGEST {
+                self.rehearsed = self.rehearsed.map(|(times, _)| (times, took));
+                return;
             }
-            sound
-        });
+        }
+    }
+
+    /// How much waits in each queue. The first graph never does, but is new.
+    fn waiting(&self) -> [usize; KINDS] {
+        [
+            1,
+            self.graphs.slots(),
+            self.sequencers.slots(),
+            self.sessions.slots(),
+            self.scene_clocks.slots(),
+            self.session_mix.slots(),
+            self.captures.slots(),
+            self.commands.slots(),
+            self.live_midi.slots(),
+        ]
     }
 }
