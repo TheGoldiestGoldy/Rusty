@@ -1529,7 +1529,8 @@ impl RenderEngine {
                 // reschedule from one known point, loops included.
                 self.timeline_frame = self.project_frame;
                 self.arrangement_origin = (self.engine_frame, self.project_frame);
-                self.arrangement_seek_revision = revision;
+                // A seek made after this graph may have gone first.
+                self.arrangement_seek_revision = self.arrangement_seek_revision.max(revision);
                 self.telemetry
                     .live_swap_frame
                     .store(self.project_frame, Ordering::Relaxed);
