@@ -6,6 +6,7 @@
 - Restarting audio, changing the buffer size or losing a sound card no longer discards a preset that you loaded in a plug-in's window and had not saved.
 - On an ordinary Linux account, Rusty now plays your song on up to four processor cores. The threads that do so need real-time priority, and the system's limit on that priority can only end the audio engine, not Rusty.
 - On accounts that already played on several cores, songs with few tracks now take less processor time.
+- An edit right after Play, before the sound card had started, could leave the playhead standing still while the song played. It moves now.
 
 ## Unreleased · Browser studio
 

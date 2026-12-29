@@ -199,6 +199,25 @@ fn commands_queued_before_a_live_swap_still_apply() {
     );
 }
 
+/// Play and then an edit, before the sound card asks for the first block: the
+/// engine takes the new graph first and the older seek after it.
+#[test]
+fn an_older_seek_does_not_take_back_the_revision_of_a_live_swap() {
+    let (mut controller, mut engine) = create_engine(tone_graph(0.5));
+    controller.seek_arrangement(4_800, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    assert!(controller.replace_graph_live(tone_graph(0.25), 2).is_ok());
+    let mut block = [0.0_f32; 256];
+    engine.process_interleaved(&mut block, 2);
+    let telemetry = controller.telemetry();
+    // The app shows a standing playhead until this arrives.
+    let revision = telemetry.arrangement_seek_revision.load(Ordering::Acquire);
+    assert_eq!(revision, 2);
+    // And then goes on from here.
+    assert_eq!(telemetry.live_swap_frame.load(Ordering::Relaxed), 4_800);
+    assert_eq!(telemetry.project_frame.load(Ordering::Relaxed), 4_928);
+}
+
 #[test]
 fn native_lane_removed_by_live_graph_swap_falls_back_to_manual() {
     use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
