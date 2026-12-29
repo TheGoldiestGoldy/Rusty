@@ -4854,11 +4854,15 @@ impl Studio {
                         driver.info().sample_rate,
                         driver.info().device
                     ));
-                    let telem = driver.telemetry();
-                    ui.small(format!(
-                        "audio callbacks: {}",
-                        telem.callbacks.load(Ordering::Relaxed)
-                    ));
+                    // The engine stays open after Stop for a MIDI keyboard or an
+                    // armed input, and this would count on by itself.
+                    if self.playing {
+                        let telem = driver.telemetry();
+                        ui.small(format!(
+                            "audio callbacks: {}",
+                            telem.callbacks.load(Ordering::Relaxed)
+                        ));
+                    }
                 } else {
                     ui.weak("audio engine idle");
                 }

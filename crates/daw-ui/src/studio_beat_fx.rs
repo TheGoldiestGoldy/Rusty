@@ -841,7 +841,6 @@ mod modulation_face {
     use super::*;
     use daw_core::{AutoPanMode, EffectParam as P, LfoSync, ModShape};
     use egui::Align2;
-    use std::time::Duration;
 
     pub(in crate::studio) struct Page {
         pub name: &'static str,
@@ -987,8 +986,12 @@ mod modulation_face {
             state.last_input = now;
         }
         let age = (now - state.last_input).max(0.0);
-        let idle_active = effect.enabled && !reduced_motion && !interacted && age < 60.0;
-        let idle_phase = if idle_active {
+        let sways = effect.enabled
+            && !reduced_motion
+            && !interacted
+            && age < 60.0
+            && repaint::lively(ui.ctx());
+        let sway = if sways {
             (now * std::f64::consts::TAU / 3.0).sin() as f32
         } else {
             0.0
@@ -1000,12 +1003,9 @@ mod modulation_face {
             &values,
             page,
             effect.enabled,
-            idle_active,
-            idle_phase,
+            reduced_motion,
+            sway,
         );
-        if idle_active {
-            repaint::idle(ui.ctx(), Duration::from_millis(33));
-        }
         ui.data_mut(|data| data.insert_temp(state_id, state));
         changed
     }
@@ -1413,8 +1413,8 @@ mod modulation_face {
         values: &[f32],
         page: usize,
         enabled: bool,
-        idle_active: bool,
-        idle_phase: f32,
+        reduced_motion: bool,
+        sway: f32,
     ) {
         painter.rect_filled(rect, 0.0, EG_VOID);
         painter.rect_stroke(
@@ -1459,9 +1459,9 @@ mod modulation_face {
                 _ => {}
             }
         }
-        let glint = Pos2::new(rect.right() - 9.0, rect.top() + 9.0 + idle_phase * 2.0);
+        let glint = Pos2::new(rect.right() - 9.0, rect.top() + 9.0 + sway * 2.0);
         painter.circle_filled(glint, 1.5, if enabled { EG_ASH } else { EG_SMOKE });
-        if !idle_active {
+        if reduced_motion || !enabled {
             painter.text(
                 rect.right_bottom() + Vec2::new(-6.0, -5.0),
                 Align2::RIGHT_BOTTOM,

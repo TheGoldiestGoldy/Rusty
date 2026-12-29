@@ -13,6 +13,11 @@
 
 - Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
 
+## 28 December 2026 · Nothing moves while Rusty is idle
+
+- When the song is stopped and nothing sounds, the window stands still. The small picture in the toolbar, the blinking eyes on JUNE-6 and Rusty Tines 73, and the sway on FLANGER, PHASER and AUTO PAN used to go on for up to a minute. Now the picture moves only during playback, and the others while the song plays or a meter moves.
+- The cursor in a text field no longer blinks.
+
 ## 28 December 2026 · Less processor work during playback
 
 - Playback uses roughly a third less processor time in our test songs, and they come out sample for sample the same as before. Silent tracks and idle samplers cost almost nothing.

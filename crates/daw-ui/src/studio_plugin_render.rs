@@ -355,11 +355,11 @@ impl Studio {
                     .iter()
                     .filter(|runtime| runtime.bridge.is_finished())
                     .count();
-                let missed: u64 = runtimes
-                    .iter()
-                    .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed))
-                    .sum();
                 if stopped == 0 {
+                    let missed: u64 = runtimes
+                        .iter()
+                        .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed))
+                        .sum();
                     ui.small(format!("worker active · {missed} fallback blocks"))
                         .help(
                             "WORKER PID",
@@ -373,10 +373,9 @@ impl Studio {
                             ),
                         );
                 } else {
-                    ui.colored_label(
-                        SUNSET,
-                        format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"),
-                    );
+                    // Every block is a fallback block now, so a number would
+                    // only count on by itself.
+                    ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped"));
                 }
                 ui.weak(if instrument {
                     "fallback: silence"

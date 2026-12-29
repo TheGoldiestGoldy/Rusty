@@ -107,6 +107,33 @@ fn tines_copies_undo_and_export_with_the_project() {
 }
 
 #[test]
+fn tines_blinks_only_while_the_song_moves() {
+    let ctx = eg_test_context();
+    let draw = |time: f64, live: bool| {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            repaint::begin_frame(ctx, live, false, false);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = fx_stage(ui);
+                paint_tines(ui, rect, 0, PRESETS[0].values, false);
+            });
+        })
+        .shapes
+    };
+    for frame in 0..3 {
+        draw(1.0 + f64::from(frame) / 10.0, false);
+    }
+    let open = draw(2.0, false);
+    // The eye closes at the start of every four seconds.
+    assert!(draw(4.05, false) == open, "stopped");
+    assert!(draw(8.05, true) != open, "playing");
+    assert!(draw(8.3, true) == open, "open again");
+}
+
+#[test]
 fn tines_pages_render_without_labels_or_motion() {
     let ctx = eg_test_context();
     ctx.style_mut(|s| s.animation_time = 0.);
