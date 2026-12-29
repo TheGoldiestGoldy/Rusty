@@ -55,11 +55,14 @@ static STEPPED_DOWN: AtomicBool = AtomicBool::new(false);
 const WARNING: u64 = 1;
 const REFUSAL: u64 = 1 << 32;
 
-/// Two unused bits between the scheduler flags and TID in `Realtime::pack`.
+/// Between the scheduler flags and TID in `Realtime::pack`.
 /// Mark a worker in the same word as its priority, so a recycled slot can't
 /// let the wrong thread render.
 const PENDING: u64 = 1 << 17;
 const WORKER: u64 = 1 << 18;
+/// Count failed attempts in this slot, not across the whole engine. A
+/// successful grant replaces the word and starts a fresh budget.
+const ATTEMPT: u64 = 1 << 19;
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkerPriority {
@@ -166,7 +169,8 @@ impl Rest {
     }
 
     /// The rest is over. `all` says whether every thread got its priority.
-    /// `false` when the others will not: then call [`forget_ordinary`].
+    /// `false` when this retry window has ended. A new refusal posted
+    /// during the last pass will wake the watcher and start its own window.
     pub fn over(&mut self, now: Instant, all: bool) -> bool {
         self.up = Some(now);
         self.until = None;
@@ -319,19 +323,19 @@ pub(super) fn forget_threads() {
     STEPPED_DOWN.store(false, Ordering::SeqCst);
 }
 
-/// Leave the threads that were refused in the last [`step_up`] without
-/// real-time priority.
-pub(super) fn forget_ordinary() {
-    for slot in &THREADS {
-        let packed = slot.load(Ordering::Relaxed);
-        if Realtime::unpack(packed).is_some_and(|thread| {
-            // Look at the thread first: a warning says so before it demotes.
-            !crate::realtime::query_thread_scheduler(thread.tid).is_realtime()
-                && !STEPPED_DOWN.load(Ordering::SeqCst)
-        }) {
-            let _ = slot.compare_exchange(packed, 0, Ordering::Relaxed, Ordering::Relaxed);
-        }
+/// Retire only the grant that actually ran out of tries. During a slow
+/// request another worker can lose its priority and post a fresh refusal.
+fn refused_again(slot: &AtomicU64, packed: u64) {
+    if STEPPED_DOWN.load(Ordering::SeqCst) {
+        return;
     }
+    let attempts = (packed & 0xffff_ffff) / ATTEMPT + 1;
+    let next = if attempts >= u64::from(MOST_REFUSED) {
+        0
+    } else {
+        packed + ATTEMPT
+    };
+    let _ = slot.compare_exchange(packed, next, Ordering::Release, Ordering::Relaxed);
 }
 
 /// Ask again later for a thread that did not get real-time priority.
@@ -484,9 +488,7 @@ pub(super) fn after_warning() {
 /// one did not get it.
 pub(super) fn step_up() -> bool {
     STEPPED_DOWN.store(false, Ordering::SeqCst);
-    if set_limit().is_err() {
-        return false;
-    }
+    let limited = set_limit().is_ok();
     forget_ended();
     // A scarce grant goes to the callback before any render worker. Do not
     // ask again for threads that got priority in an earlier pass.
@@ -508,21 +510,21 @@ pub(super) fn step_up() -> bool {
             if !runs_here(thread.tid) {
                 continue;
             }
-            if !crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy) {
-                all = false;
-                continue;
-            }
             // RTKit can give a different policy, including reset-on-fork.
-            let Some(given) = scheduling(thread.tid) else {
+            if limited
+                && crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy)
+                && let Some(given) = scheduling(thread.tid)
+            {
+                let _ = slot.compare_exchange(
+                    packed,
+                    given.pack() | kind,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            } else {
+                refused_again(slot, packed);
                 all = false;
-                continue;
-            };
-            let _ = slot.compare_exchange(
-                packed,
-                given.pack() | kind,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+            }
         }
     }
     all
@@ -612,28 +614,36 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_a_warning_demoted_was_not_refused() {
-        let tid = crate::realtime::current_kernel_tid();
-        let remembered = || {
-            THREADS
-                .iter()
-                .filter_map(|slot| Realtime::unpack(slot.load(Ordering::Relaxed)))
-                .any(|thread| thread.tid == tid)
-        };
-        remember(
-            Realtime {
-                tid,
-                policy: libc::SCHED_RR,
-                priority: 10,
-            },
-            PENDING,
-        );
+    fn a_warning_or_a_new_revocation_cannot_spend_another_workers_last_try() {
+        let granted = Realtime {
+            tid: crate::realtime::current_kernel_tid(),
+            policy: libc::SCHED_RR,
+            priority: 10,
+        }
+        .pack()
+            | WORKER;
+        let old = AtomicU64::new(granted | PENDING);
+        let fresh = AtomicU64::new(granted);
+        let fail = |slot: &AtomicU64| refused_again(slot, slot.load(Ordering::Acquire));
+        for _ in 1..MOST_REFUSED {
+            fail(&old);
+        }
+        // An overload during an attempt is not a refusal.
         STEPPED_DOWN.store(true, Ordering::SeqCst);
-        forget_ordinary();
-        assert!(remembered());
+        fail(&old);
         STEPPED_DOWN.store(false, Ordering::SeqCst);
-        forget_ordinary();
-        assert!(!remembered());
+        let last = old.load(Ordering::Acquire);
+        assert_ne!(last, 0);
+        // The scan passed the granted worker before its external demotion.
+        fresh.fetch_or(PENDING, Ordering::Release);
+        refused_again(&old, last);
+        assert_eq!(old.load(Ordering::Acquire), 0);
+        for _ in 1..MOST_REFUSED {
+            fail(&fresh);
+            assert_ne!(fresh.load(Ordering::Acquire), 0, "gave up on a new refusal");
+        }
+        fail(&fresh);
+        assert_eq!(fresh.load(Ordering::Acquire), 0);
     }
 
     #[test]

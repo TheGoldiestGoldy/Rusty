@@ -23,6 +23,7 @@ fn an_empty_session_queue_does_not_consume_a_late_publication() {
         controller.immediate(EngineCommand::Play).unwrap();
         let publish = Box::new(move || {
             assert!(controller.replace_graph(tone_graph()).is_ok());
+            controller.immediate(EngineCommand::Play).unwrap();
             if mixer {
                 let silence = EngineCommand::SetGain { node: 1, gain: 0.0 };
                 controller.update_session_mixer(vec![silence]).unwrap();
@@ -40,7 +41,9 @@ fn an_empty_session_queue_does_not_consume_a_late_publication() {
         engine.process_interleaved(&mut block, 2);
         assert!(block.iter().any(|sample| sample.abs() > 0.01));
         if mixer {
+            assert_eq!(engine.session_mix.slots(), 1, "the old graph took the mute");
             assert_eq!(loudest(&mut engine), 0.0, "the new graph lost its mute");
+            assert!(engine.playing(), "a stopped graph proves nothing");
         } else {
             assert_eq!(engine.sessions.slots(), 1, "the old graph took the launch");
             engine.process_interleaved(&mut block, 2);

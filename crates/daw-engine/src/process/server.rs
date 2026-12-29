@@ -163,7 +163,6 @@ fn watch_priority(warnings: limits::Warnings) {
             Ok([false]) => {
                 let all = limits::step_up();
                 if !rest.over(Instant::now(), all) {
-                    limits::forget_ordinary();
                     eprintln!("Rusty audio engine: not every thread gets real-time priority");
                 }
             }
