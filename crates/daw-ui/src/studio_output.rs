@@ -193,7 +193,6 @@ impl Studio {
         let driver = self.judge_buffer_trial(config, opened)?;
         // A fresh, open stream supersedes a previous stall or panic report.
         self.audio_health.engine_failed = false;
-        self.audio_health.inputs_held = false;
         self.audio_health.stream_stalled = false;
         self.audio_health.logged_stall = false;
         self.audio_health.callback_watch = None;
@@ -218,6 +217,7 @@ impl Studio {
     /// Open a silent stream once at startup so the first Play reuses it.
     pub(super) fn warm_output_once(&mut self) {
         if self.output_warm_attempted
+            || self.engine_is_lost()
             || self.playing
             || self.publication_rebuild_job.is_some()
             || self.publication_rebuild_needed

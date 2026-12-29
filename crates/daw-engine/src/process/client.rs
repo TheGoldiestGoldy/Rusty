@@ -47,6 +47,8 @@ struct State {
     watched: bool,
     helper_gone: bool,
     engine: Option<Arc<EngineProcess>>,
+    /// The lost engine process that the user knows about and went on after.
+    excused: libc::pid_t,
     /// Answers to `kind::START`, by request.
     started: HashMap<u64, libc::pid_t>,
     /// The engine processes that ended last.
@@ -152,6 +154,23 @@ pub fn engine() -> Result<Option<Arc<EngineProcess>>, String> {
             Ok(Some(engine))
         }
         Err(reason) => Err(format!("could not start the audio engine: {reason}")),
+    }
+}
+
+/// The engine process that was lost last, until the next one starts or the user
+/// goes on (see [`go_on`]). Meanwhile nothing should start one by itself: what
+/// ended the last could end the next.
+pub fn lost() -> Option<i32> {
+    let state = lock(&HOST.get()?.state);
+    let engine = state.engine.as_ref()?;
+    (engine.is_lost() && engine.pid != state.excused).then_some(engine.pid)
+}
+
+/// The user did something that needs an engine process.
+pub fn go_on() {
+    if let Some(host) = HOST.get() {
+        let mut state = lock(&host.state);
+        state.excused = state.engine.as_ref().map_or(0, |engine| engine.pid);
     }
 }
 
@@ -558,6 +577,9 @@ impl Stream {
             .is_ok();
         if closed {
             heap::collect_returns();
+        } else {
+            // Also after a refusal: nobody could close the stream any more.
+            self.engine.stop();
         }
         closed
     }

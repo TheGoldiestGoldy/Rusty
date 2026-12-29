@@ -52,6 +52,14 @@ impl TrackCaptureStatus {
     }
 }
 
+/// A block that a lost engine process was writing is never finished. Without
+/// this the writer of the take, and the window that waits for it, would wait on.
+impl crate::graph::shared::AppWork for TrackCaptureStatus {
+    fn end(&self) {
+        self.state.store(STOPPED, Ordering::Release);
+    }
+}
+
 pub struct TrackCapture {
     node: u32,
     master: bool,
@@ -105,6 +113,11 @@ impl TrackCapture {
     /// take stays one monotonic stream; the writer splits it into passes.
     pub fn set_loop(&mut self, start: u64, end: u64) {
         self.wrap = (start < end).then_some((start, end));
+    }
+
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        let status: std::sync::Weak<TrackCaptureStatus> = Arc::downgrade(&self.status);
+        status
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -238,6 +251,21 @@ impl TrackCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_take_can_finish_when_its_engine_was_lost_in_the_middle_of_a_block() {
+        let (capture, _consumer, status) = TrackCapture::new(1, false, 64);
+        let work = crate::graph::shared::AppWorkList::default();
+        work.add(vec![capture.app_work()]);
+        status.state.store(WRITING, Ordering::Release);
+        // What the engine process had is never dropped.
+        std::mem::forget(capture);
+        status.stop();
+        assert!(!status.producer_stopped());
+        work.end();
+        assert!(status.producer_stopped());
+    }
+
     use crate::effects::EffectRack;
     use crate::{EngineCommand, GraphBuilder, NodeSpec, Source, create_engine};
     use daw_core::{BuiltinEffect, BuiltinEffectKind};

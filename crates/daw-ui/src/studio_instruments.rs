@@ -226,7 +226,8 @@ impl Studio {
     /// Start the audio callback in stopped-transport monitoring mode so the
     /// on-screen/computer keyboard and hardware MIDI can audition instruments.
     pub(super) fn start_monitor_driver(&mut self) {
-        if self.settings.calibration_job.is_some() {
+        // Many callers follow from an edit, not from a wish to hear something.
+        if self.engine_is_lost() || self.settings.calibration_job.is_some() {
             return;
         }
         if self.playing
@@ -292,6 +293,7 @@ impl Studio {
         velocity: u8,
     ) -> Option<(u32, u8)> {
         let node = self.midi_selected_node()?;
+        self.go_on_after_engine_loss();
         self.start_monitor_driver();
         self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity))
             .then_some((node, note))

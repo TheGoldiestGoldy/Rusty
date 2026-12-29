@@ -560,9 +560,10 @@ pub(super) struct AudioHealthState {
     pub(super) pinned_output: Option<cpal::DeviceId>,
     pub(super) jack_output_to_restore: Option<daw_engine::driver::JackRoute>,
     pub(super) missing_jack_capture: Option<daw_engine::driver::JackRoute>,
-    /// The audio engine was lost. Inputs stay closed until the user plays,
-    /// records, arms a track or listens to an input.
-    pub(super) inputs_held: bool,
+    /// The lost engine process that was reported.
+    pub(super) reported_engine: Option<i32>,
+    #[cfg(test)]
+    pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
@@ -1187,8 +1188,55 @@ impl Studio {
     }
 
     /// Read the stream's health counters once per frame.
+    /// The audio engine process was lost and the user has not gone on yet. Until
+    /// then nothing starts the next one by itself.
+    pub(super) fn engine_is_lost(&self) -> bool {
+        #[cfg(test)]
+        if self.audio_health.test_engine_lost {
+            return true;
+        }
+        daw_engine::process::lost().is_some()
+    }
+
+    /// The user asked for something that needs the audio engine. Play and Record
+    /// start it themselves.
+    pub(super) fn go_on_after_engine_loss(&mut self) {
+        #[cfg(test)]
+        {
+            self.audio_health.test_engine_lost = false;
+        }
+        daw_engine::process::go_on();
+    }
+
+    pub(super) fn stop_after_engine_loss(&mut self) {
+        self.audio_health.reported_engine = daw_engine::process::lost();
+        eprintln!("[{}] the audio engine process ended", unix_now());
+        let had_take = self.audio_take_present() || self.session_performance.is_some();
+        self.stop_after_stream_failure();
+        let outcome = if had_take {
+            self.interrupted_take_outcome().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.error = Some(
+            format!(
+                "the audio engine stopped. your project is safe; press play to go on. {outcome}"
+            )
+            .trim_end()
+            .to_owned(),
+        );
+        self.status = "audio engine stopped".into();
+    }
+
     pub(super) fn poll_audio_health(&mut self, ctx: &egui::Context) {
         self.poll_device_probe(ctx);
+        // Not from the output's telemetry: an input can be open without one.
+        if let Some(engine) = daw_engine::process::lost()
+            && self.audio_health.reported_engine != Some(engine)
+        {
+            self.stop_after_engine_loss();
+            return;
+        }
         let Some(driver) = self
             .driver
             .as_ref()
@@ -1273,27 +1321,7 @@ impl Studio {
             );
         }
         self.audio_health.logged_gaps = gaps;
-        if health.engine_lost.load(Ordering::Acquire) {
-            eprintln!("[{}] the audio engine process ended", unix_now());
-            let had_take = self.audio_take_present() || self.session_performance.is_some();
-            self.stop_after_stream_failure();
-            let outcome = if had_take {
-                self.interrupted_take_outcome().unwrap_or_default()
-            } else {
-                String::new()
-            };
-            // Do not reopen silently; Play starts the next process.
-            self.output_warm_attempted = true;
-            self.audio_health.inputs_held = true;
-            self.error = Some(
-                format!(
-                    "the audio engine stopped. your project is safe; press play to go on. {outcome}"
-                )
-                .trim_end()
-                .to_owned(),
-            );
-            self.status = "audio engine stopped".into();
-        } else if health.panicked.load(Ordering::Acquire) {
+        if health.panicked.load(Ordering::Acquire) {
             eprintln!("audio engine stopped: a panic was caught in the render callback");
             self.stop_after_stream_failure();
             self.audio_health.engine_failed = true;

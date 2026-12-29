@@ -134,7 +134,7 @@ impl Studio {
             self.status = "stop the take before changing its source monitoring".into();
             return;
         }
-        self.audio_health.inputs_held = false;
+        self.go_on_after_engine_loss();
         if on {
             self.input_monitors.0.remove(&track_id);
             self.status = format!("{name} • live input off");

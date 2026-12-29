@@ -676,12 +676,16 @@ fn a_lost_engine_keeps_inputs_closed_until_the_user_goes_on() {
             studio.poll_track_input(ctx)
         });
     };
-    studio.audio_health.inputs_held = true;
+    studio.audio_health.test_engine_lost = true;
     poll(&mut studio);
     poll(&mut studio);
     assert!(studio.input_probes.is_empty(), "an input opened by itself");
+    studio.output_warm_attempted = false;
+    studio.warm_output_once();
+    studio.start_monitor_driver();
+    assert!(!studio.output_warm_attempted && studio.driver.is_none());
     studio.toggle_arm(1);
-    assert!(!studio.audio_health.inputs_held);
+    assert!(!studio.engine_is_lost());
     poll(&mut studio);
     assert!(studio.input_probes.contains_key(&1));
     fs::remove_dir_all(dir).unwrap();

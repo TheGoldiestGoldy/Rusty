@@ -422,7 +422,8 @@ fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
         unsafe { direct(stage, &used, play) };
     }
     assert!(pid > 0, "could not start a rehearsal");
-    assert_eq!(wait(pid), 0, "the rehearsal itself failed");
+    // `direct` waits for players twice.
+    assert_eq!(wait(pid, 3 * LIMIT), 0, "the rehearsal itself failed");
     heap::private(|| drop((pages, used)));
     // SAFETY: the mapping made above, whose other users have ended.
     unsafe {
@@ -433,8 +434,8 @@ fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
 }
 
 /// Wait for a copy to end, and end it when it is stuck.
-fn wait(pid: libc::pid_t) -> i32 {
-    let end = Instant::now() + LIMIT;
+fn wait(pid: libc::pid_t, limit: Duration) -> i32 {
+    let end = Instant::now() + limit;
     let mut status = 0;
     // SAFETY: plain system calls about a child of this process.
     while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
@@ -494,11 +495,11 @@ unsafe fn direct(stage: *mut Stage, used: &[(usize, usize)], play: &mut dyn FnMu
         };
         // Side by side, because the audio callback waits for them.
         for pid in [0, 1].map(&mut perform) {
-            wait(pid);
+            wait(pid, LIMIT);
         }
         let [engine, app, _] = &(*stage).endings;
         if engine.ending() != app.ending() {
-            wait(perform(2));
+            wait(perform(2), LIMIT);
         }
         libc::_exit(0);
     }

@@ -332,6 +332,7 @@ impl Studio {
             )
             .clicked()
             {
+                self.go_on_after_engine_loss();
                 self.start_monitor_driver();
             }
             return;

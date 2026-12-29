@@ -1041,9 +1041,19 @@ fn overload(request: Request<'_>) -> Result<Opened, String> {
             std::hint::spin_loop();
         }
         let during = realtime::query_thread_scheduler(tid).is_realtime();
+        // The kernel put its next warning after the kill. The engine process
+        // has to take that back, for streams that open meanwhile.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads a limit into a valid struct.
+        unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit) };
+        let warns = limit.rlim_cur < limit.rlim_max;
         std::thread::sleep(Duration::from_millis(1_500));
         let after = realtime::query_thread_scheduler(tid).is_realtime();
-        format!("during {during}, after {after}")
+        format!("during {during}, warns {warns}, after {after}")
     });
     let reply = ran.join().map_err(|_| "the thread panicked")?;
     Ok(Opened {
@@ -1053,13 +1063,19 @@ fn overload(request: Request<'_>) -> Result<Opened, String> {
 }
 
 fn steps_down() {
-    assert_overload(Duration::from_millis(800), "during false, after true");
+    assert_overload(
+        Duration::from_millis(800),
+        "during false, warns true, after true",
+    );
 }
 
 /// The kernel's count goes on where it was when a thread never sleeps. Takes
 /// minutes, so it only runs by hand: `--one never_sleeps`.
 fn never_sleeps() {
-    assert_overload(Duration::from_secs(240), "during false, after false");
+    assert_overload(
+        Duration::from_secs(240),
+        "during false, warns true, after false",
+    );
 }
 
 fn assert_overload(busy: Duration, expected: &str) {

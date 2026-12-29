@@ -260,10 +260,7 @@ pub(crate) fn note_realtime(tid: i32) {
 
 /// Every real-time thread to ordinary priority. The kernel does not count the
 /// time of a thread that is not real-time.
-extern "C" fn step_down(_signal: libc::c_int) {
-    // SAFETY: `__errno_location` points at this thread's own error number,
-    // which has to look untouched to the code the signal interrupted.
-    let saved = unsafe { *libc::__errno_location() };
+fn demote() {
     let ordinary = libc::sched_param { sched_priority: 0 };
     for slot in &THREADS {
         // The ID of a thread that ended may belong to another program by now.
@@ -277,6 +274,14 @@ extern "C" fn step_down(_signal: libc::c_int) {
             unsafe { libc::sched_setscheduler(thread.tid, policy, &ordinary) };
         }
     }
+}
+
+/// The kernel's warning. Runs on whichever thread the kernel picked.
+extern "C" fn step_down(_signal: libc::c_int) {
+    // SAFETY: `__errno_location` points at this thread's own error number,
+    // which has to look untouched to the code the signal interrupted.
+    let saved = unsafe { *libc::__errno_location() };
+    demote();
     let one = 1_u64.to_ne_bytes();
     // SAFETY: adds one to the counter, never waiting, and puts the error
     // number back as above.
@@ -290,10 +295,20 @@ extern "C" fn step_down(_signal: libc::c_int) {
     }
 }
 
+/// Call after a warning, on a control thread. The kernel raises the warning
+/// level by a second each time, past the kill, so without this the next stream
+/// would be ended without a warning. And a warning that came during [`step_up`]
+/// was followed by more threads getting priority.
+pub(super) fn after_warning() {
+    demote();
+    if let Err(error) = set_limit() {
+        eprintln!("Rusty audio engine: {error}");
+    }
+}
+
 /// Give the threads that still run their real-time priority back. `false` when
 /// one did not get it.
 pub(super) fn step_up() -> bool {
-    // The kernel raised the warning level when it warned.
     if set_limit().is_err() {
         return false;
     }

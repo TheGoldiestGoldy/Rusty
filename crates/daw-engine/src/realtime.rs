@@ -119,7 +119,10 @@ fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
 
 fn request_rtkit(tid: i32, requested: i32) -> PriorityStatus {
     let result = zbus::block_on(async {
-        zbus::Connection::system()
+        // The engine process asks on the thread that answers the app.
+        zbus::connection::Builder::system()
+            .method_timeout(std::time::Duration::from_secs(1))
+            .build()
             .await?
             .call_method(
                 Some("org.freedesktop.RealtimeKit1"),

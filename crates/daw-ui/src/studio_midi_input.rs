@@ -4946,6 +4946,7 @@ impl Studio {
         if on {
             // Auditioning while stopped must open the monitoring stream before
             // the first note, or the first chord stays silent until Play.
+            self.go_on_after_engine_loss();
             self.start_monitor_driver();
         }
         let time_ns = live_clock_ns();

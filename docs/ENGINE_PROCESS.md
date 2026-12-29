@@ -52,7 +52,7 @@ Ordinary priority pauses the kernel's count. The count starts from zero again on
 
 After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed. The plug-in processes, disk readers and stretched clips that the app runs for that graph are ended (`AppWork` in `graph/shared.rs`).
 
-Nothing starts the next engine process but the user: Play, Record, arming a track or listening to an input. Open inputs count too, so a selected audio track does not open its input until then.
+After that, Rusty waits for the user (`process::lost`). Play and Record start the next engine process. So does what asks for sound or a running plug-in: arming a track, listening to an input, playing notes on the screen or the computer keyboard, opening a plug-in's window or loading its parameters. Nothing else does: a selected audio track does not open its input, and edits do not reopen the output. Otherwise whatever ended the last engine could end the next ones too, and use up the four starts.
 
 If the engine ends after it counted a recorded frame and before it handed the frame over, the take gets one silent frame in its place. All tracks of a take then have the same length.
 

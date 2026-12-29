@@ -91,7 +91,8 @@ impl Drop for ProcessOutput {
         } else {
             // The engine process ended in the middle of something. What it was
             // lent may be half changed, so it is never touched again. Plug-ins
-            // and stretched clips would otherwise run on for it.
+            // and stretched clips would otherwise run on for it, also those of
+            // a graph that was sent after the loss.
             self.app_work.end();
         }
     }
@@ -144,7 +145,10 @@ pub(super) fn open(
     let opened = serde_json::from_slice(&reply).map_err(internal)?;
     let telemetry = Arc::downgrade(controller.telemetry());
     if let Some(stream) = &output.stream {
+        let app_work = output.app_work.clone();
         stream.on_loss(move || {
+            // At once: the window may be waiting for a take to finish.
+            app_work.end();
             if let Some(telemetry) = telemetry.upgrade() {
                 telemetry.health.engine_lost.store(true, Ordering::Release);
             }

@@ -4304,7 +4304,7 @@ impl Studio {
         let recording_tracks = self.recording_lane_track_ids();
         // After the audio engine was lost, an input would start the next one.
         // That is up to the user.
-        let wanted = if self.audio_health.inputs_held {
+        let wanted = if self.engine_is_lost() {
             Vec::new()
         } else {
             self.wanted_input_tracks()
@@ -4454,7 +4454,7 @@ impl Studio {
             return;
         }
         toggle_track_arm(&mut self.project.tracks, track_id);
-        self.audio_health.inputs_held = false;
+        self.go_on_after_engine_loss();
         self.dirty = true;
         self.volume_changed(track_id);
         self.ensure_input_monitoring();
@@ -8198,6 +8198,11 @@ impl Studio {
     }
 
     fn stop_after_capture_failure(&mut self, message: &str) {
+        if self.engine_is_lost() {
+            // The device is fine.
+            self.stop_after_engine_loss();
+            return;
+        }
         eprintln!("Rusty capture interrupted: {message}");
         self.audio_health.missing_jack_capture = self
             .recorder

@@ -821,6 +821,7 @@ impl Controller {
     fn enqueue_track_capture(&mut self, pending: PendingTrackCapture) -> Result<(), QueueError> {
         while self.retired_captures.pop().is_ok() {}
         crate::process::publish();
+        self.app_work.add(vec![pending.capture.app_work()]);
         self.captures.push(pending).map_err(|_| QueueError::Full)
     }
 

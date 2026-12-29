@@ -170,6 +170,7 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
                 if let Some(warnings) = &warnings {
                     warnings.clear();
                 }
+                limits::after_warning();
                 if !rest.warned(Instant::now()) {
                     limits::forget_threads();
                     eprintln!("Rusty audio engine: too busy for real-time priority");
