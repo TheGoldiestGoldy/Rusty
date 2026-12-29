@@ -135,7 +135,7 @@ impl TrackCapture {
         self.status.stop();
     }
 
-    fn interrupt(&self) {
+    pub(super) fn interrupt(&self) {
         self.status.interrupted.store(true, Ordering::Release);
         self.status.stop();
     }

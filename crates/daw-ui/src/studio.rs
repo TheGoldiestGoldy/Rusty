@@ -1550,6 +1550,9 @@ fn compile_warp_map_in_tempo(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Streamed voices also compile here on the media worker, before graph
+    // construction enters shared scope. The map and both Arc slices survive.
+    let _shared = daw_engine::process::shared_scope();
     let result = daw_engine::WarpPlaybackMap::new(points)
         .and_then(|map| map.with_authored_anchors(&authored))
         .map_err(|error| error.to_string())?;

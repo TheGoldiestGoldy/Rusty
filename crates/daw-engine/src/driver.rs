@@ -219,11 +219,6 @@ enum Output {
 }
 
 impl Output {
-    /// The engine process only sees graphs in shared memory.
-    fn can_play(&self, graph: &AudioGraph) -> bool {
-        !matches!(self, Self::EngineProcess(_)) || graph.is_shared()
-    }
-
     /// The process that has the stream open.
     fn process(&self) -> u32 {
         match self {
@@ -435,12 +430,13 @@ impl AudioDriver {
             ));
         }
         let process = process::engine().map_err(DriverError::Cpal)?;
-        let (controller, engine, startup) = process::shared(|| {
+        let (mut controller, engine, startup) = process::shared(|| {
             let (controller, mut engine) = create_engine(graph);
             engine.soften_transport_cuts();
             (controller, engine, Arc::new(StartupTiming::new(opened_ns)))
         });
         let (output, opened) = if let Some(process) = &process {
+            controller.require_shared_graphs = true;
             let (output, opened) = in_process::open(
                 process,
                 &controller,
@@ -564,7 +560,6 @@ impl AudioDriver {
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
-            || !self.output.can_play(&graph)
             || self
                 .check_spatial_workload(graph.spatial_workload_frames())
                 .is_err()
@@ -591,7 +586,6 @@ impl AudioDriver {
     ) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
-            || !self.output.can_play(&graph)
             || self
                 .check_spatial_workload(graph.spatial_workload_frames())
                 .is_err()

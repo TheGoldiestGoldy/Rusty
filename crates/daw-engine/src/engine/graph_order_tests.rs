@@ -164,6 +164,44 @@ fn a_replaced_graph_cannot_record_into_an_older_take() {
 }
 
 #[test]
+fn a_hard_replacement_preserves_only_the_attached_takes_original_frames() {
+    for session in [false, true] {
+        let (mut controller, mut engine) = create_engine(graph_with(0.0));
+        // A Session take is admitted only during running playback.
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 256], 2);
+        let (capture, mut recorded, status) = TrackCapture::new(1, false, 4096);
+        if session {
+            controller
+                .begin_track_capture(capture, 37, 128, None)
+                .unwrap();
+        } else {
+            controller.start_track_capture(capture).unwrap();
+        }
+        engine.process_interleaved(&mut [0.0; 256], 2);
+        assert_eq!(status.frames(), 128);
+        assert!(!status.producer_stopped());
+        // Same node, latency and project position: continuity alone would
+        // accept a block of the replacement tone into the silent take.
+        assert!(controller.replace_graph(tone_graph()).is_ok());
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 256];
+        engine.process_interleaved(&mut output, 2);
+        assert!(output.iter().any(|sample| sample.abs() > 0.01));
+        assert!(status.producer_stopped() && status.interrupted());
+        assert_eq!((status.first_frame(), status.frames()), (Some(128), 128));
+        for _ in 0..128 {
+            assert_eq!(recorded.pop().unwrap(), StereoFrame::ZERO);
+        }
+        assert!(recorded.pop().is_err());
+        let (next, _frames, next_status) = TrackCapture::new(1, false, 4096);
+        controller.start_track_capture(next).unwrap();
+        engine.process_interleaved(&mut output, 2);
+        assert_eq!(next_status.frames(), 128);
+    }
+}
+
+#[test]
 fn a_recording_waits_for_the_graph_it_was_sent_after() {
     let silent = graph_with(0.0);
     let (mut controller, mut engine) = create_engine(silent);

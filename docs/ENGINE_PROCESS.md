@@ -34,6 +34,8 @@ flowchart LR
 
 **The project is out of reach.** Only what is built inside `process::shared` lies in shared memory. The project, and everything else in the app, stays in memory that the engine process does not have. So does the bookkeeping of the shared block.
 
+The app keeps its allocation ledger private. Each shared block carries a fresh number after its data, including after a resize. The engine returns the address, size, alignment and number together. The app checks all four before reclaiming a block, so a delayed duplicate cannot free a new allocation at the same address. This protects against damaged returns, not deliberate changes to arbitrary shared memory.
+
 **Real-time priority.** RealtimeKit requires a limit on how long a real-time thread can run without a pause. The kernel can kill the entire process when it reaches that limit. Only the engine accepts it, never the app with your unsaved work. The engine sets a warning at 100 ms and a hard limit at 200 ms, or less if the system already imposes a lower limit. On a warning the engine gives up real-time priority for a second.
 
 If RealtimeKit refuses a thread, at startup or after a warning, the engine asks again for about half a minute, with longer and longer pauses. A separate thread tries the audio callback first, then every waiting worker. A slow reply cannot hold up a request to stop or close a stream. Each live worker checks its own priority before taking a node, because RealtimeKit can revoke priority independently. The callback renders the song with the remaining workers, or alone if none qualify. A worker that regains priority can help again without reopening the device.

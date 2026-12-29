@@ -46,6 +46,10 @@ const TESTS: &[(&str, fn())] = &[
         "private_sources_are_rejected_before_start",
         private_sources_are_rejected_before_start,
     ),
+    (
+        "controller_checks_replacement_sources",
+        controller_checks_replacement_sources,
+    ),
     ("cpu_time_uses_the_host_clock", cpu_time_uses_the_host_clock),
     #[cfg(feature = "native-pipewire")]
     ("pipewire_checks_both_inputs", pipewire_checks_both_inputs),
@@ -94,6 +98,7 @@ const TESTS: &[(&str, fn())] = &[
 
 /// Run by other tests in a copy of the program.
 const HELPERS: &[(&str, fn())] = &[
+    ("replace_on_private_alsa", replace_on_private_alsa),
     ("hold_an_engine", hold_an_engine),
     ("never_sleeps", never_sleeps),
     ("measure_cores", measure_cores),
@@ -1402,6 +1407,66 @@ fn private_sources_are_rejected_before_start() {
     assert!(children(helper).is_empty());
 }
 
+const NULL_PCM: &str = "pcm.!default { type null }\n";
+
+fn controller_checks_replacement_sources() {
+    use std::io::Write;
+    let config = std::env::temp_dir().join(format!("rusty-null-{}.conf", std::process::id()));
+    std::fs::File::create_new(&config)
+        .unwrap()
+        .write_all(NULL_PCM.as_bytes())
+        .unwrap();
+    let result = this_program("replace_on_private_alsa")
+        .env("ALSA_CONFIG_PATH", &config)
+        .output();
+    std::fs::remove_file(config).unwrap();
+    let run = result.unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+fn replace_on_private_alsa() {
+    use daw_engine::driver::{AudioDriver, DriverConfig};
+    let config = std::env::var_os("ALSA_CONFIG_PATH").unwrap();
+    assert_eq!(std::fs::read_to_string(config).unwrap(), NULL_PCM);
+    let graph = |source| {
+        shared(|| {
+            let mut graph = GraphBuilder::new(RATE);
+            graph
+                .add_node(NodeSpec::audio(1, source))
+                .add_node(NodeSpec::master(2));
+            graph.route(1, 2, 1.0);
+            graph.build().unwrap()
+        })
+    };
+    let valid = || graph(shared(Source::midi_sine));
+    let private = || graph(Source::midi_sine());
+    let config = DriverConfig {
+        sample_rate: RATE,
+        buffer_frames: 1024,
+        promote_realtime: false,
+        ..DriverConfig::default()
+    };
+    let mut driver = AudioDriver::start(valid(), &config).unwrap();
+    assert!(driver.in_own_process());
+    assert!(driver.replace_graph(private()).is_err());
+    assert!(driver.replace_graph_live(private(), 1).is_err());
+    assert!(driver.controller().replace_graph(private()).is_err());
+    assert!(
+        driver
+            .controller()
+            .replace_graph_live(private(), 2)
+            .is_err()
+    );
+    assert!(driver.controller().replace_graph(valid()).is_ok());
+    assert!(driver.controller().replace_graph_live(valid(), 3).is_ok());
+    let (mut local, _engine) = create_engine(private());
+    assert!(local.replace_graph(private()).is_ok());
+    assert!(local.replace_graph_live(private(), 1).is_ok());
+}
 #[cfg(feature = "native-pipewire")]
 fn pipewire_checks_both_inputs() {
     use daw_engine::{driver_pipewire::PipeWireCapture, monitor::RecordingMonitor};
@@ -1453,7 +1518,18 @@ fn returns_multiple_batches() {
     }
     let engine = process::engine().unwrap().unwrap();
     let before = process::shared_bytes();
-    let mut loan = shared(|| Box::new((0..10_000).map(|_| vec![7_u8; 32]).collect::<Vec<_>>()));
+    let mut loan = shared(|| {
+        Box::new(
+            (0..10_000)
+                .map(|_| {
+                    // Return odd sizes, including blocks resized within their slot.
+                    let mut buffer = vec![7_u8; 31];
+                    buffer.reserve_exact(2);
+                    buffer
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
     // SAFETY: the vector and its buffers are shared; do not touch it until
     // the engine confirms it has finished dropping all the buffers.
     let opened = unsafe { engine.open(open, &[], (&raw mut *loan).cast(), Duration::from_secs(5)) };

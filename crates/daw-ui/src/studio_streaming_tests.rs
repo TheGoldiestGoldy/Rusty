@@ -289,6 +289,13 @@ fn streamed_warped_clip_exports_and_plays_like_resident() {
             audio.warp = Some(warp.clone());
             assert!(!warp_unavailable(&studio.media, audio), "{name}");
         }
+        if std::env::var_os("RUSTY_SHARED_AUDIT").is_some() {
+            let graph = streamed.compiled_graph().unwrap();
+            assert!(
+                graph.is_shared(),
+                "streamed {name} cannot reach the engine process"
+            );
+        }
         let mut exports = Vec::new();
         for (studio, kind) in [(&mut streamed, "disk"), (&mut resident, "ram")] {
             let compiled = studio.compiled_plugin_export_graph().unwrap();

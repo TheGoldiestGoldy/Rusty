@@ -115,21 +115,34 @@ fn only_exact_live_returns_can_recycle_a_block() {
     let original = layout(63, 8);
     let actual = layout(64, 8);
     let block = heap.allocate(original, LIMIT).unwrap();
+    let original_id = heap.last_id;
     heap.resize(block, actual);
-    heap.returned(block, actual);
+    let id = heap.last_id;
+    heap.release(block, actual, Some(id));
     assert_eq!(heap.live, 64, "not handed over yet");
     heap.take_unmapped(false);
-    heap.returned(0, actual);
-    heap.returned(block + 8, actual);
-    heap.returned(block, layout(64, 16));
-    heap.returned(block, original);
+    heap.release(0, actual, Some(id));
+    heap.release(block + 8, actual, Some(id));
+    heap.release(block, layout(64, 16), Some(id));
+    heap.release(block, original, Some(id));
+    heap.release(block, actual, Some(original_id));
     assert_eq!(heap.live, 64);
-    heap.returned(block, actual);
-    heap.returned(block, actual);
+    heap.release(block, actual, Some(id));
+    heap.release(block, actual, Some(id));
     assert_eq!(heap.live, 0);
     assert_eq!(heap.allocate(actual, LIMIT), Some(block));
-    heap.returned(block, actual);
-    assert_ne!(heap.allocate(actual, LIMIT), Some(block));
+    let new_id = heap.last_id;
+    heap.release(block, actual, Some(id));
+    let other = heap.allocate(actual, LIMIT).unwrap();
+    assert_ne!(other, block);
+    // An unrelated handover must not make a stale return valid again.
+    heap.take_unmapped(false);
+    heap.release(block, actual, Some(id));
+    heap.release(other, actual, Some(new_id));
+    assert_eq!(heap.live, 128);
+    heap.release(block, actual, Some(new_id));
+    assert_eq!(heap.live, 64);
+    assert_eq!(heap.allocate(actual, LIMIT), Some(block));
 }
 
 #[test]
@@ -140,19 +153,20 @@ fn a_damaged_return_queue_is_left_alone() {
         assert!(!place.is_null());
         Box::from_raw(place.cast::<Returns>())
     };
-    queue.give(4096, layout(64, 8));
+    queue.give(4096, layout(64, 8), 42);
     queue.given.store(usize::MAX / 2, Ordering::Relaxed);
-    queue.take(|_, _| panic!("freed what a damaged queue says"));
+    queue.take(|_, _, _| panic!("freed what a damaged queue says"));
     queue.busy.store(true, Ordering::Relaxed);
     queue.discard();
-    queue.take(|_, _| panic!("freed what a lost engine left"));
+    queue.take(|_, _, _| panic!("freed what a lost engine left"));
     assert!(!queue.busy.load(Ordering::Relaxed));
 }
 
 #[test]
 fn a_full_region_refuses() {
     let mut heap = Heap::new();
-    let limit = Returns::BYTES + (1 << 20);
+    // The allocation identifier after the aligned payload needs one page.
+    let limit = Returns::BYTES + (1 << 20) + PAGE;
     assert!(heap.allocate(layout(2 << 20, 4096), limit).is_none());
     assert!(heap.allocate(layout(1 << 20, 4096), limit).is_some());
     assert!(heap.allocate(layout(16, 16), limit).is_none());
@@ -202,7 +216,8 @@ fn the_region_holds_what_is_written_and_gives_pages_back() {
         start.write_bytes(7, block.size());
         assert_eq!(start.add(block.size() - 1).read(), 7);
     }
-    free(address, block);
+    // SAFETY: this is the live block from `allocate` above and its layout.
+    unsafe { free(address, block) };
     assert_eq!(resident(address, block.size()), 0, "memory is given back");
     assert!(!contains(0) && !contains(&raw const start as usize));
 }

@@ -602,6 +602,9 @@ pub struct Controller {
     retired_scene_clocks: Consumer<QueuedSceneClock>,
     session_mix: Producer<SessionMixerUpdate>,
     retired_session_mix: Consumer<SessionMixerUpdate>,
+    /// The output lives across a process boundary, even when callers use
+    /// the controller directly rather than going through the driver.
+    pub(super) require_shared_graphs: bool,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
@@ -888,13 +891,19 @@ impl Controller {
         self.app_work.clone()
     }
 
+    fn can_replace(&self, graph: &AudioGraph) -> bool {
+        !self.graphs.is_full()
+            && !graph.has_blocking_media()
+            && (!self.require_shared_graphs || graph.is_shared())
+    }
+
     /// Hand a freshly compiled graph to the running callback without reopening
     /// the device. The callback swaps it in at the next block boundary, stops the
     /// transport and clears pending events; send Seek/Play afterwards. Opening a
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
-        if graph.has_blocking_media() || self.graphs.is_full() {
+        if !self.can_replace(&graph) {
             return Err(Box::new(graph));
         }
         self.collect_retired();
@@ -920,10 +929,7 @@ impl Controller {
     ) -> Result<(), Box<AudioGraph>> {
         // A live fade combines stereo masters before the physical write.
         // Changing the destination needs the ordinary graph replacement.
-        if self.graphs.is_full()
-            || graph.has_blocking_media()
-            || graph.master_output_pair() != self.master_output_pair
-        {
+        if !self.can_replace(&graph) || graph.master_output_pair() != self.master_output_pair {
             return Err(Box::new(graph));
         }
         self.collect_retired();
@@ -1376,6 +1382,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let app_work = crate::graph::shared::AppWorkList::default();
     app_work.add(graph.app_work());
     let controller = Controller {
+        require_shared_graphs: false,
         app_work,
         last_nodes,
         master_output_pair: graph.master_output_pair(),
@@ -1543,6 +1550,13 @@ impl RenderEngine {
                 self.chase_pending = true;
                 self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            // A hard replacement changes the meaning of node IDs. Do not
+            // append audio from a different graph to an attached take.
+            if let Some(capture) = &self.capture
+                && !capture.stopped()
+            {
+                capture.interrupt();
             }
             // The queued Stop belongs to the old graph and is dropped below.
             self.mark_transport_cut();

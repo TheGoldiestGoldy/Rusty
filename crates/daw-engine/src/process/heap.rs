@@ -147,7 +147,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if contains(block as usize) {
-            free(block as usize, layout);
+            // SAFETY: the caller returned the live block and its exact layout.
+            unsafe { free(block as usize, layout) };
         } else {
             #[cfg(feature = "test-gates")]
             if super::audit::free_in_copy(block) {
@@ -196,6 +197,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
                 let mut heap = lock();
                 let offset = block as usize - heap.base;
                 heap.resize(offset, grown);
+                // SAFETY: the same reserved slot has room for the new size
+                // and tag. The caller has exclusive use during realloc.
+                unsafe { write_id(block as usize, grown, heap.last_id) };
             });
             return block;
         }
@@ -236,19 +240,36 @@ fn allocate(layout: Layout) -> *mut u8 {
         return std::ptr::null_mut();
     }
     private(|| {
-        let offset = lock().allocate(layout, LENGTH.load(Ordering::Relaxed));
-        offset.map_or(std::ptr::null_mut(), |offset| {
-            (BASE.load(Ordering::Relaxed) + offset) as *mut u8
-        })
+        let mut heap = lock();
+        let Some(offset) = heap.allocate(layout, LENGTH.load(Ordering::Relaxed)) else {
+            return std::ptr::null_mut();
+        };
+        let address = heap.base + offset;
+        // SAFETY: `reserved` includes the tag and the new block is private
+        // to this allocation until we return it.
+        unsafe { write_id(address, layout, heap.last_id) };
+        address as *mut u8
     })
 }
 
-fn free(address: usize, layout: Layout) {
+/// A tag after the payload preserves its alignment. Only the app writes it,
+/// when it has exclusive ownership of the entire reserved slot.
+unsafe fn write_id(address: usize, layout: Layout, id: usize) {
+    // SAFETY: the caller guarantees the slot includes one word beyond the
+    // requested bytes. The size need not be a multiple of the word size.
+    unsafe { ((address + layout.size()) as *mut usize).write_unaligned(id) };
+}
+
+/// The caller must own a live shared block with exactly this layout.
+unsafe fn free(address: usize, layout: Layout) {
     if BORROWED.load(Ordering::Relaxed) {
-        returns().give(address, layout);
+        // SAFETY: allocation and every in-place resize initialized this word
+        // outside the payload. Ownership lasts until we publish the return.
+        let id = unsafe { ((address + layout.size()) as *const usize).read_unaligned() };
+        returns().give(address, layout, id);
         return;
     }
-    private(|| lock().release(address, layout));
+    private(|| lock().release(address, layout, None));
 }
 
 /// Give the pages of a free range back to the system, for both processes.
@@ -270,7 +291,9 @@ enum Reserved {
 }
 
 fn reserved(layout: Layout) -> Reserved {
-    let size = layout.size().max(1);
+    // `Layout` limits the payload to isize::MAX. Reserve one more word for
+    // the allocation ID, including on an in-place resize.
+    let size = layout.size() + size_of::<usize>();
     if size <= LARGEST_CLASS && layout.align() <= PAGE {
         let mut class = class_at_least(size);
         // Blocks of a class lie end to end from the start of a page, so they
@@ -323,10 +346,11 @@ struct Heap {
     top: usize,
     /// Exact live allocations, including sub-page slots. This ledger stays
     /// private to the editor; queue entries alone cannot authorize a free.
-    allocations: BTreeMap<usize, (Layout, u64)>,
-    /// A block allocated or resized since the last handover cannot be a
-    /// return, even if an old queue entry matches its address and size.
-    handover: u64,
+    allocations: BTreeMap<usize, (Layout, usize)>,
+    /// Fresh for each allocation and resize. A stale queue entry must not
+    /// reclaim a new owner at the same address, even after publication.
+    last_id: usize,
+    published: usize,
     /// Bytes the callers asked for.
     live: usize,
 }
@@ -343,7 +367,8 @@ impl Heap {
             // Offset 0 holds `Returns`.
             top: Returns::BYTES,
             allocations: BTreeMap::new(),
-            handover: 0,
+            last_id: 0,
+            published: 0,
             live: 0,
         }
     }
@@ -358,19 +383,19 @@ impl Heap {
             }
             Reserved::Pages(length) => self.take_pages(length, layout.align(), limit)?,
         };
-        self.allocations.insert(offset, (layout, self.handover));
+        self.last_id += 1;
+        self.allocations.insert(offset, (layout, self.last_id));
         self.live += layout.size();
         Some(offset)
     }
 
-    fn release(&mut self, address: usize, layout: Layout) {
+    fn release(&mut self, address: usize, layout: Layout, returned: Option<usize>) {
         let offset = address.wrapping_sub(self.base);
         // Validate before MADV_REMOVE as well as before changing free lists.
-        if !self
-            .allocations
-            .get(&offset)
-            .is_some_and(|&(actual, _)| actual == layout)
-        {
+        let Some(&(actual, id)) = self.allocations.get(&offset) else {
+            return;
+        };
+        if actual != layout || returned.is_some_and(|tag| tag != id || id > self.published) {
             return;
         }
         if let Reserved::Pages(length) = reserved(layout)
@@ -379,17 +404,6 @@ impl Heap {
             release_pages(address, length);
         }
         self.free(offset, layout);
-    }
-
-    fn returned(&mut self, address: usize, layout: Layout) {
-        let offset = address.wrapping_sub(self.base);
-        if self
-            .allocations
-            .get(&offset)
-            .is_some_and(|&(_, epoch)| epoch < self.handover)
-        {
-            self.release(address, layout);
-        }
     }
 
     fn free(&mut self, offset: usize, layout: Layout) {
@@ -407,10 +421,11 @@ impl Heap {
 
     /// A block keeps its place and is now used up to another size.
     fn resize(&mut self, offset: usize, after: Layout) {
-        if let Some((before, epoch)) = self.allocations.get_mut(&offset) {
+        if let Some((before, id)) = self.allocations.get_mut(&offset) {
             self.live = self.live - before.size() + after.size();
             *before = after;
-            *epoch = self.handover;
+            self.last_id += 1;
+            *id = self.last_id;
         }
     }
 
@@ -472,7 +487,7 @@ impl Heap {
     /// Page ranges the engine process has not mapped yet, or all in use. They
     /// count as mapped from now on.
     fn take_unmapped(&mut self, everything: bool) -> Vec<(usize, usize)> {
-        self.handover += 1;
+        self.published = self.last_id;
         let new = std::mem::take(&mut self.unmapped);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut add = |start: usize, length: usize| match ranges.last_mut() {
@@ -587,7 +602,7 @@ pub(super) fn collect_returns() {
     // No address can be allocated again between two entries of this batch.
     private(|| {
         let mut heap = lock();
-        returns().take(|address, layout| heap.returned(address, layout));
+        returns().take(|address, layout, id| heap.release(address, layout, Some(id)));
     });
 }
 
@@ -675,14 +690,14 @@ struct Returns {
     taken: AtomicUsize,
     /// Held by the engine thread that is writing a slot.
     busy: AtomicBool,
-    slots: [[AtomicUsize; 3]; Self::SLOTS],
+    slots: [[AtomicUsize; 4]; Self::SLOTS],
 }
 
 impl Returns {
     const SLOTS: usize = 4096;
     const BYTES: usize = size_of::<Self>().next_multiple_of(PAGE);
 
-    fn give(&self, address: usize, layout: Layout) {
+    fn give(&self, address: usize, layout: Layout, id: usize) {
         // Control threads of the engine process only: the callback never
         // drops, so waiting for each other here is short and harmless.
         while self
@@ -703,6 +718,7 @@ impl Returns {
         slot[0].store(address, Ordering::Relaxed);
         slot[1].store(layout.size(), Ordering::Relaxed);
         slot[2].store(layout.align(), Ordering::Relaxed);
+        slot[3].store(id, Ordering::Relaxed);
         self.given.store(given.wrapping_add(1), Ordering::Release);
         self.busy.store(false, Ordering::Release);
     }
@@ -721,7 +737,7 @@ impl Returns {
         TAKING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take(&self, mut free: impl FnMut(usize, Layout)) {
+    fn take(&self, mut free: impl FnMut(usize, Layout, usize)) {
         let _taking = self.taking();
         let given = self.given.load(Ordering::Acquire);
         let mut taken = self.taken.load(Ordering::Relaxed);
@@ -736,13 +752,14 @@ impl Returns {
                 slot[1].load(Ordering::Relaxed),
                 slot[2].load(Ordering::Relaxed),
             );
+            let id = slot[3].load(Ordering::Relaxed);
             taken = taken.wrapping_add(1);
             self.taken.store(taken, Ordering::Release);
             // Written by the other process, so check before trusting it.
             if contains(address)
                 && let Ok(layout) = Layout::from_size_align(size, align)
             {
-                free(address, layout);
+                free(address, layout, id);
             }
         }
     }
