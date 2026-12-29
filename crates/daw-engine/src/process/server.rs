@@ -167,8 +167,14 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
         let warned = warnings.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         match wait([app.as_raw_fd(), warned], rest.left(Instant::now())) {
             Ok([_, true]) => {
-                if let Some(warnings) = &warnings {
-                    warnings.clear();
+                let Some(news) = warnings.as_ref().map(limits::Warnings::take) else {
+                    continue;
+                };
+                if news.refused {
+                    rest.refused(Instant::now());
+                }
+                if !news.warned {
+                    continue;
                 }
                 limits::after_warning();
                 if !rest.warned(Instant::now()) {
@@ -180,7 +186,10 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
             Ok([true, _]) => {}
             Ok(_) => {
                 let all = limits::step_up();
-                rest.over(Instant::now(), all);
+                if !rest.over(Instant::now(), all) {
+                    limits::forget_ordinary();
+                    eprintln!("Rusty audio engine: not every thread gets real-time priority");
+                }
                 continue;
             }
             Err(_) => exit(),

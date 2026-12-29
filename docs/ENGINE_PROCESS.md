@@ -12,7 +12,7 @@ The code is in `crates/daw-engine/src/process/`, `driver_process.rs` and `crates
 | **Engine** (`rusty-engine`) | The sound card: output and recording streams, the audio callback, the render workers and the state of every instrument and effect that is playing |
 | **Helper** (`rusty-helper`) | Nothing. It starts engine processes |
 
-Plug-ins have their own processes, as before. They are connected to the app, so a plug-in keeps its settings when the engine process ends.
+Plug-ins have their own processes, as before. They are connected to the app and outlive the engine process long enough for the app to store their state.
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
 
 **The project is out of reach.** Only what is built inside `process::shared` lies in shared memory. The project, and everything else in the app, stays in memory that the engine process does not have. So does the bookkeeping of the shared block.
 
-**Real-time priority.** RealtimeKit gives real-time priority only to a process that the kernel kills when a real-time thread runs for 200 ms without a pause. The app must never accept that, because the kill would take unsaved work with it. The engine process does accept it. That is what lets the callback and the render workers run in real time on an ordinary Linux account. The kernel warns at 100 ms. The engine process then puts all its threads back to ordinary priority for a second, so an overloaded song stutters and does not lose its engine. If RealtimeKit refuses a thread afterwards, the engine process asks again later, with longer and longer pauses.
+**Real-time priority.** RealtimeKit gives real-time priority only to a process that the kernel kills when a real-time thread runs for 200 ms without a pause. The app must never accept that, because the kill would take unsaved work with it. The engine process does accept it. That is what lets the callback and the render workers run in real time on an ordinary Linux account. The kernel warns at 100 ms. The engine process then puts all its threads back to ordinary priority for a second, so an overloaded song stutters and does not lose its engine. If RealtimeKit refuses a thread, then or when a stream opens, the engine process asks again for about half a minute, with longer and longer pauses. RealtimeKit answers 25 requests in 20 seconds, and opening a stream takes up to nine.
 
 Ordinary priority pauses the kernel's count. The count starts from zero again only when a real-time thread sleeps. A thread that never sleeps would come closer to the kill with every try, so after four warnings in a row right after priority came back, threads stay at ordinary priority until the stream is opened again.
 
@@ -48,11 +48,16 @@ Ordinary priority pauses the kernel's count. The count starts from zero again on
 | It ends four times within a minute | Rusty refuses to play until a minute has passed. It does not play in the app instead: what ends the engine would end the app too |
 | Isolation cannot be prepared at startup | Audio runs in the app, as it did before there was an engine process. The reason is printed |
 | The prepared helper cannot start a child | Rusty reports why audio could not start. It does not move playback into the app |
+| The helper ends | Its engine ends with it, and nothing can start another. Rusty asks the user to save the project and restart |
 | The app ends | The helper and the engine end with it |
 
-After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed. The plug-in processes, disk readers and stretched clips that the app runs for that graph are ended (`AppWork` in `graph/shared.rs`).
+After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed. What the app runs for that graph ends in two steps (`AppWork` in `graph/shared.rs`). Takes that are recorded from another track end at once, because the window may be waiting for them. Plug-in processes, disk readers and stretched clips end when the app closes the output.
 
-After that, Rusty waits for the user (`process::lost`). Play and Record start the next engine process. So does what asks for sound or a running plug-in: arming a track, listening to an input, playing notes on the screen or the computer keyboard, opening or reloading a plug-in, loading its parameters, measuring the input latency, and RESTART AUDIO. When a change of the buffer size ended the engine, Rusty tries the size before it once. Nothing else starts one: a selected audio track does not open its input, and edits do not reopen the output. Otherwise whatever ended the last engine could end the next ones too, and use up the four starts.
+Before that, the app stores the state of each plug-in (`keep_plugin_states`). A preset loaded in a plug-in's window is often known only to the plug-in. Those that said their state changed always get their turn. The others share one second. The message names every plug-in whose state could not be stored. The same happens whenever an output closes with its plug-ins, such as when a device is lost, the buffer size changes or audio is restarted.
+
+After that, Rusty waits for the user (`process::waits_for_user`). Play and Record start the next engine process. So does what asks for sound or a running plug-in: arming a track, listening to an input, playing notes on the screen or the computer keyboard, opening or reloading a plug-in, loading its parameters, measuring the input latency, and RESTART AUDIO. In two cases Rusty goes on by itself, once: when a change of the buffer size ended the engine, with the size before it, and when PulseAudio changed its sample rate during playback and the old stream did not close. Nothing else starts one: a selected audio track does not open its input, and edits do not reopen the output. Otherwise whatever ended the last engine could end the next ones too, and use up the four starts.
+
+When an engine cannot be started, the first one included, Rusty shows why and waits for the user in the same way. An armed track does not keep trying.
 
 If the engine ends after it counted a recorded frame and before it handed the frame over, the take gets one silent frame in its place. All tracks of a take then have the same length.
 
@@ -74,7 +79,12 @@ The copies start from one frozen state of the shared memory, and a mistake has t
 
 A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far, such as `the_engine_process_can_read_what_the_app_plays`.
 
-`crates/daw-engine/tests/engine_process.rs` plays songs in both processes and compares them, then kills, crashes, hangs and overloads the engine process.
+`crates/daw-engine/tests/engine_process.rs` plays songs in both processes and compares them, then kills, crashes, hangs and overloads the engine process. It kills 36 engines while they open a stream, in the middle of blocks and while new graphs go in. Two cases run only by hand, on an account without real-time permission of its own:
+
+```bash
+prlimit --rtprio=0:0 -- <test program> --one measure_cores   # block times with and without render workers, in a release build
+prlimit --rtprio=0:0 -- <test program> --one a_refused_thread_is_asked_for_again
+```
 
 ## Limits
 

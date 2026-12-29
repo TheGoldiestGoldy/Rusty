@@ -2,7 +2,8 @@
 
 ## Unreleased · Audio engine recovery
 
-- Playback and recording run in their own process. If it stops, Rusty and your open project stay. A take keeps what was recorded. Press Play to start the engine again.
+- Playback and recording run in their own process. If it stops, Rusty and your open project stay. A take keeps what was recorded, and plug-ins keep the sound you set in their windows. Press Play to start the engine again.
+- Restarting audio, changing the buffer size or losing a sound card no longer discards a preset that you loaded in a plug-in's window and had not saved.
 - On an ordinary Linux account, the threads that render your song can now get real-time priority. The system's limit on that priority can only end the audio engine, not Rusty.
 
 ## Unreleased · Browser studio

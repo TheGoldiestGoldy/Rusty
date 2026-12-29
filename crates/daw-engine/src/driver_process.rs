@@ -147,8 +147,8 @@ pub(super) fn open(
     if let Some(stream) = &output.stream {
         let app_work = output.app_work.clone();
         stream.on_loss(move || {
-            // At once: the window may be waiting for a take to finish.
-            app_work.end();
+            // The rest ends when the app closes this output.
+            app_work.end_awaited();
             if let Some(telemetry) = telemetry.upgrade() {
                 telemetry.health.engine_lost.store(true, Ordering::Release);
             }

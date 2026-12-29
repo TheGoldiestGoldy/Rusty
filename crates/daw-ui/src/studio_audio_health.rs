@@ -562,6 +562,8 @@ pub(super) struct AudioHealthState {
     pub(super) missing_jack_capture: Option<daw_engine::driver::JackRoute>,
     /// The lost engine process that was reported.
     pub(super) reported_engine: Option<i32>,
+    /// Plug-ins whose sound could not be kept when their stream closed.
+    pub(super) unkept_plugins: Vec<String>,
     #[cfg(test)]
     pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
@@ -1187,14 +1189,22 @@ impl Studio {
         }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack uses the server's period. native pipewire follows the server until you select a fixed size.")
     }
 
-    /// The audio engine process was lost and the user has not gone on yet. Until
-    /// then nothing starts the next one by itself.
+    /// The audio engine process was lost or could not be started, and the user
+    /// has not gone on yet. Until then nothing starts the next one by itself.
     pub(super) fn engine_is_lost(&self) -> bool {
         #[cfg(test)]
         if self.audio_health.test_engine_lost {
             return true;
         }
-        daw_engine::process::lost().is_some()
+        daw_engine::process::waits_for_user()
+    }
+
+    /// The open output is that of a lost engine process.
+    pub(super) fn output_is_lost(&self) -> bool {
+        self.current_audio_driver().is_some_and(|driver| {
+            let health = &driver.telemetry().health;
+            health.engine_lost.load(Ordering::Acquire)
+        })
     }
 
     /// The user asked for something that needs the audio engine. Play and Record
@@ -1204,9 +1214,7 @@ impl Studio {
         {
             self.audio_health.test_engine_lost = false;
         }
-        if let Some(engine) = self.audio_health.reported_engine {
-            daw_engine::process::go_on(engine);
-        }
+        daw_engine::process::go_on(self.audio_health.reported_engine);
     }
 
     /// As above, for what answers a loss itself. Call it after the old streams
@@ -1241,17 +1249,17 @@ impl Studio {
     /// Read the stream's health counters once per frame.
     pub(super) fn poll_audio_health(&mut self, ctx: &egui::Context) {
         self.poll_device_probe(ctx);
+        // Whatever closed the stream has set its own message since.
+        for unkept in std::mem::take(&mut self.audio_health.unkept_plugins) {
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{error} {unkept}"),
+                None => unkept,
+            });
+        }
         // An input can be open without an output. And an output can outlast its
         // engine when an input has started the next one.
-        let output_lost = self.current_audio_driver().is_some_and(|driver| {
-            driver
-                .telemetry()
-                .health
-                .engine_lost
-                .load(Ordering::Acquire)
-        });
         let lost = daw_engine::process::lost();
-        if output_lost || (lost.is_some() && lost != self.audio_health.reported_engine) {
+        if self.output_is_lost() || (lost.is_some() && lost != self.audio_health.reported_engine) {
             self.stop_after_engine_loss();
             return;
         }

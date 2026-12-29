@@ -93,6 +93,7 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     pub(super) fn drop_all_drivers(&mut self) {
+        self.keep_plugin_states();
         // A Session take keeps its own stop and trace order below.
         if self.session_performance.is_none()
             && !self.audio_health.stream_stalled

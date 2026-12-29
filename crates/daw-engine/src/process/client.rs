@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    io::ErrorKind,
     os::fd::AsRawFd,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -26,6 +27,8 @@ const START_LIMIT: Duration = Duration::from_secs(2);
 /// Longest wait for the engine process to map new pages. Only the wait is
 /// given up: the pages work without, at the cost of page faults.
 const MAP_LIMIT: Duration = Duration::from_millis(50);
+/// Only a program with one thread can fork the helper, so it is never replaced.
+const HELPER_GONE: &str = "Rusty's audio helper has ended, so audio cannot start again. Your project is safe. Save it, then restart Rusty.";
 
 static HOST: OnceLock<Host> = OnceLock::new();
 /// Why this program renders by itself.
@@ -49,10 +52,32 @@ struct State {
     engine: Option<Arc<EngineProcess>>,
     /// The lost engine process that the user knows about and went on after.
     excused: libc::pid_t,
+    /// The last start failed, and the user has not gone on since.
+    start_failed: bool,
     /// Answers to `kind::START`, by request.
     started: HashMap<u64, libc::pid_t>,
     /// The engine processes that ended last.
     ended: VecDeque<libc::pid_t>,
+}
+
+impl State {
+    fn note_start(&mut self, id: u64, pid: libc::pid_t) {
+        // The system may give a new process the number of one that ended.
+        self.ended.retain(|&ended| ended != pid);
+        self.started.insert(id, pid);
+    }
+
+    fn note_end(&mut self, pid: libc::pid_t) {
+        self.ended.push_back(pid);
+        if self.ended.len() > 2 * MAX_STARTS {
+            // The next start waits for the end of the engine held here, no
+            // matter how many starts have failed since.
+            let held = self.engine.as_ref().map(|engine| engine.pid);
+            if let Some(oldest) = self.ended.iter().position(|&ended| Some(ended) != held) {
+                self.ended.remove(oldest);
+            }
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,7 +155,8 @@ pub fn unavailable() -> Option<String> {
 ///
 /// `None` means isolation was not prepared (see [`unavailable`]). Once prepared,
 /// failing to start a new engine is an error, not permission to run the same
-/// workload in the editor.
+/// workload in the editor. Then a retry is up to the user (see
+/// [`waits_for_user`]).
 ///
 /// Control threads only: starting a process waits for it.
 pub fn engine() -> Result<Option<Arc<EngineProcess>>, String> {
@@ -143,33 +169,55 @@ pub fn engine() -> Result<Option<Arc<EngineProcess>>, String> {
     }
     let now = Instant::now();
     starts.retain(|start| now.duration_since(*start) < RESTART_WINDOW);
-    if starts.len() >= MAX_STARTS {
-        return Err("The audio engine stopped several times in a minute. Your project is safe. Wait a minute, then try again.".into());
-    }
-    starts.push_back(now);
-    match host.start() {
-        Ok(engine) => {
-            lock(&host.state).engine = Some(Arc::clone(&engine));
-            *lock(&UNAVAILABLE) = None;
-            Ok(Some(engine))
-        }
-        Err(reason) => Err(format!("could not start the audio engine: {reason}")),
-    }
+    let started = if lock(&host.state).helper_gone {
+        Err(HELPER_GONE.to_owned())
+    } else if starts.len() >= MAX_STARTS {
+        Err("The audio engine stopped several times in a minute. Your project is safe. Wait a minute, then try again.".to_owned())
+    } else {
+        starts.push_back(now);
+        host.start().map_err(|reason| {
+            if lock(&host.state).helper_gone {
+                HELPER_GONE.to_owned()
+            } else {
+                format!("could not start the audio engine: {reason}")
+            }
+        })
+    };
+    let mut state = lock(&host.state);
+    state.start_failed = started.is_err();
+    let engine = started?;
+    state.engine = Some(Arc::clone(&engine));
+    drop(state);
+    *lock(&UNAVAILABLE) = None;
+    Ok(Some(engine))
+}
+
+/// Whether starting an engine process is up to the user: the last one was lost,
+/// or could not be started, and the user has not gone on since (see [`go_on`]).
+/// What ended the last could end the next, and use up the starts.
+pub fn waits_for_user() -> bool {
+    HOST.get()
+        .is_some_and(|host| lock(&host.state).start_failed)
+        || lost().is_some()
 }
 
 /// The engine process that was lost last, until the next one starts or the user
-/// goes on (see [`go_on`]). Meanwhile nothing should start one by itself: what
-/// ended the last could end the next.
+/// goes on after it.
 pub fn lost() -> Option<i32> {
     let state = lock(&HOST.get()?.state);
     let engine = state.engine.as_ref()?;
     (engine.is_lost() && engine.pid != state.excused).then_some(engine.pid)
 }
 
-/// The user knows that `engine` was lost, and did something that needs the next.
-pub fn go_on(engine: i32) {
+/// The user did something that needs an engine process, and knows that the
+/// engine `reported` was lost.
+pub fn go_on(reported: Option<i32>) {
     if let Some(host) = HOST.get() {
-        lock(&host.state).excused = engine;
+        let mut state = lock(&host.state);
+        state.start_failed = false;
+        if let Some(engine) = reported {
+            state.excused = engine;
+        }
     }
 }
 
@@ -238,7 +286,11 @@ impl Host {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.helper
             .send(Head::new(kind::START, id), &[], Some(&theirs))
-            .map_err(|error| format!("reach the audio helper: {error}"))?;
+            .map_err(|error| {
+                // Its thread may not have read the end of the socket yet.
+                lock(&self.state).helper_gone |= error.kind() == ErrorKind::BrokenPipe;
+                format!("reach the audio helper: {error}")
+            })?;
         drop(theirs);
         let pid = self
             .wait(|state| state.started.remove(&id))
@@ -284,17 +336,14 @@ impl Host {
             let mut state = lock(&self.state);
             match head.kind {
                 kind::STARTED => {
-                    state.started.insert(head.id, head.value);
+                    state.note_start(head.id, head.value);
                 }
                 kind::ENDED => {
                     let pid = head.id as libc::pid_t;
                     if head.value != 0 {
                         eprintln!("Rusty's audio engine {} ({pid})", describe(head.value));
                     }
-                    state.ended.push_back(pid);
-                    if state.ended.len() > 2 * MAX_STARTS {
-                        state.ended.pop_front();
-                    }
+                    state.note_end(pid);
                 }
                 _ => {}
             }
@@ -586,5 +635,60 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.finish(CLOSE_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_starts_do_not_forget_that_the_lost_engine_ended() {
+        let (ours, _theirs) = Socket::pair().unwrap();
+        let mut state = State {
+            engine: Some(EngineProcess::connect(ours, 7).unwrap()),
+            ..State::default()
+        };
+        state.note_end(7);
+        for failed in 100..200 {
+            state.note_end(failed);
+        }
+        assert!(state.ended.contains(&7), "the next start would wait for it");
+        assert_eq!(state.ended.len(), 2 * MAX_STARTS);
+    }
+
+    #[test]
+    fn a_new_engine_with_a_reused_number_has_not_ended() {
+        let mut state = State::default();
+        state.note_end(7);
+        state.note_start(1, 7);
+        assert!(!state.ended.contains(&7));
+    }
+
+    /// Anything that is not an answer to a question counts as the end, never
+    /// as an answer.
+    #[test]
+    fn a_malformed_answer_is_a_loss() {
+        let short = |socket: &Socket| {
+            // SAFETY: sends three bytes of a valid array.
+            let sent = unsafe {
+                libc::send(
+                    socket.as_raw_fd(),
+                    [1_u8; 3].as_ptr().cast(),
+                    3,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            assert_eq!(sent, 3);
+        };
+        let unknown = |socket: &Socket| socket.send(Head::new(999, 1), b"?", None).unwrap();
+        for answer in [&short as &dyn Fn(&Socket), &unknown] {
+            let (ours, theirs) = Socket::pair().unwrap();
+            let engine = EngineProcess::connect(ours, 7).unwrap();
+            answer(&theirs);
+            let asked = engine.request(Head::new(kind::ASK, 1), &[], Duration::from_millis(200));
+            assert_eq!(asked.err(), Some(Failure::Lost));
+            assert!(engine.is_lost());
+        }
     }
 }

@@ -86,10 +86,18 @@ pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) -> bool {
     };
     // SAFETY: a plain system call with a valid struct, on a control thread.
     let given = unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0;
-    given || request(tid, priority, policy).is_realtime()
+    given || ask(tid, priority, policy).is_realtime()
 }
 
 fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
+    let status = ask(tid, priority, policy);
+    if matches!(status, PriorityStatus::NotGranted(_)) {
+        crate::process::limits::note_refused(tid, priority, policy);
+    }
+    status
+}
+
+fn ask(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     if tid <= 0 {
         return PriorityStatus::Unavailable;
     }

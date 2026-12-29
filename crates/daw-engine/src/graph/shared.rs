@@ -14,6 +14,11 @@ pub(crate) trait AppWork: Send + Sync {
     /// What dropping its part of the graph would do. The graph itself is not
     /// touched. Doing it twice changes nothing.
     fn end(&self);
+
+    /// Whether the app may be waiting for this to end.
+    fn awaited(&self) -> bool {
+        false
+    }
 }
 
 /// Ends the bridge of a plug-in, and with it the plug-in's process.
@@ -37,6 +42,17 @@ impl AppWorkList {
         // what was dropped is over.
         list.retain(|item| item.strong_count() != 0);
         list.extend(work);
+    }
+
+    /// The engine process is lost. End at once what the window may be waiting
+    /// for. Plug-ins go on until the app has taken what only they know.
+    pub fn end_awaited(&self) {
+        let list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for work in list.iter().filter_map(Weak::upgrade) {
+            if work.awaited() {
+                work.end();
+            }
+        }
     }
 
     pub fn end(&self) {

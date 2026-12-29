@@ -13,6 +13,10 @@
 //! Ordinary priority only pauses the kernel's count. It starts again from zero
 //! when a real-time thread wakes from a sleep. A thread that never sleeps gets
 //! a little closer to the kill each time, so [`Rest`] stops trying.
+//!
+//! RealtimeKit answers a limited number of requests. After a few restarts of
+//! the audio in a row it refuses threads that it would accept a little later,
+//! so [`Rest`] also asks again for those.
 
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -35,12 +39,18 @@ const SOON: Duration = Duration::from_micros(WARN_AFTER_US / 2);
 /// tick or two of the time between the warning and the kill, and a tick can
 /// take 10 ms.
 const MOST_SOON: u32 = 4;
+/// Refusals in a row before a thread keeps ordinary priority. Together these
+/// take 31 seconds. RealtimeKit counts requests for 20.
+const MOST_REFUSED: u32 = 6;
 
-/// Threads that have real-time priority, with the policy and priority they had
-/// (see [`Realtime`]). The signal handler reads this.
+/// Threads that have real-time priority, or should get it back, with their
+/// policy and priority (see [`Realtime`]). The signal handler reads this.
 static THREADS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-/// Written on a warning, to wake the thread that ends the rest.
+/// Written on a warning and on a refusal, to wake the thread that ends the rest.
 static WARNED: AtomicI32 = AtomicI32::new(-1);
+/// What a warning and a refusal add to its count.
+const WARNING: u64 = 1;
+const REFUSAL: u64 = 1 << 32;
 
 /// When threads get their real-time priority back.
 #[derive(Debug, Default)]
@@ -50,6 +60,7 @@ pub(super) struct Rest {
     /// When priority came back last.
     up: Option<Instant>,
     soon: u32,
+    refusals: u32,
 }
 
 impl Rest {
@@ -79,19 +90,40 @@ impl Rest {
         true
     }
 
+    /// A new thread was refused. Ask again later.
+    pub fn refused(&mut self, now: Instant) {
+        if self.until.is_none() {
+            self.length = REST;
+            self.until = Some(now + self.length);
+        }
+    }
+
     /// The rest is over. `all` says whether every thread got its priority.
-    pub fn over(&mut self, now: Instant, all: bool) {
+    /// `false` when the others will not: then call [`forget_ordinary`].
+    pub fn over(&mut self, now: Instant, all: bool) -> bool {
         self.up = Some(now);
         self.until = None;
+        self.refusals = if all { 0 } else { self.refusals + 1 };
+        if self.refusals >= MOST_REFUSED {
+            self.refusals = 0;
+            return false;
+        }
         if !all {
             self.length = (self.length * 2).min(LONGEST_REST);
             self.until = Some(now + self.length);
         }
+        true
     }
 }
 
-/// The kernel's warnings, as something to wait for.
+/// The kernel's warnings and RealtimeKit's refusals, as something to wait for.
 pub(super) struct Warnings(OwnedFd);
+
+/// What came since the last look.
+pub(super) struct News {
+    pub warned: bool,
+    pub refused: bool,
+}
 
 impl AsRawFd for Warnings {
     fn as_raw_fd(&self) -> i32 {
@@ -100,11 +132,15 @@ impl AsRawFd for Warnings {
 }
 
 impl Warnings {
-    /// Forget the warnings so far.
-    pub fn clear(&self) {
+    pub fn take(&self) -> News {
         let mut count = [0_u8; 8];
         // SAFETY: reads the counter into a buffer of its size, never waiting.
         unsafe { libc::read(self.0.as_raw_fd(), count.as_mut_ptr().cast(), count.len()) };
+        let count = u64::from_ne_bytes(count);
+        News {
+            warned: count % REFUSAL != 0,
+            refused: count >= REFUSAL,
+        }
     }
 }
 
@@ -215,6 +251,43 @@ pub(super) fn forget_threads() {
     }
 }
 
+/// Leave the threads that do not have real-time priority now without it.
+pub(super) fn forget_ordinary() {
+    for slot in &THREADS {
+        let packed = slot.load(Ordering::Relaxed);
+        if Realtime::unpack(packed).is_some_and(|thread| {
+            !crate::realtime::query_thread_scheduler(thread.tid).is_realtime()
+        }) {
+            let _ = slot.compare_exchange(packed, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Ask again later for a thread that did not get real-time priority.
+pub(crate) fn note_refused(tid: i32, priority: i32, policy: i32) {
+    if WARNED.load(Ordering::Relaxed) >= 0 {
+        remember(Realtime {
+            tid,
+            policy,
+            priority,
+        });
+        tell(REFUSAL);
+    }
+}
+
+/// Wake the thread that waits for [`Warnings`]. Safe in a signal handler.
+fn tell(news: u64) {
+    let news = news.to_ne_bytes();
+    // SAFETY: adds to the counter, never waiting.
+    unsafe {
+        libc::write(
+            WARNED.load(Ordering::Relaxed),
+            news.as_ptr().cast(),
+            news.len(),
+        );
+    }
+}
+
 /// Remember a thread that has real-time priority now, whoever gave it. JACK
 /// promotes its callback itself.
 pub(crate) fn note_realtime(tid: i32) {
@@ -235,11 +308,15 @@ pub(crate) fn note_realtime(tid: i32) {
     ) {
         return;
     }
-    let thread = Realtime {
+    remember(Realtime {
         tid,
         policy,
         priority: scheduling.sched_priority,
-    };
+    });
+}
+
+fn remember(thread: Realtime) {
+    let tid = thread.tid;
     forget_ended();
     let known = |slot: &&AtomicU64| {
         Realtime::unpack(slot.load(Ordering::Relaxed)).is_some_and(|known| known.tid == tid)
@@ -282,17 +359,9 @@ extern "C" fn step_down(_signal: libc::c_int) {
     // which has to look untouched to the code the signal interrupted.
     let saved = unsafe { *libc::__errno_location() };
     demote();
-    let one = 1_u64.to_ne_bytes();
-    // SAFETY: adds one to the counter, never waiting, and puts the error
-    // number back as above.
-    unsafe {
-        libc::write(
-            WARNED.load(Ordering::Relaxed),
-            one.as_ptr().cast(),
-            one.len(),
-        );
-        *libc::__errno_location() = saved;
-    }
+    tell(WARNING);
+    // SAFETY: puts the error number back, as above.
+    unsafe { *libc::__errno_location() = saved };
 }
 
 /// Call after a warning, on a control thread. The kernel raises the warning
@@ -367,11 +436,15 @@ mod tests {
         let mut now = start;
         assert!(rest.warned(now));
         let mut asked = Vec::new();
-        while asked.len() < 8 {
+        loop {
             now += rest.left(now).expect("still waits for the refused thread");
             asked.push(now);
-            rest.over(now, false);
+            if !rest.over(now, false) {
+                break;
+            }
         }
+        assert!(now - start > Duration::from_secs(25), "it gave up early");
+        assert_eq!(rest.left(now), None, "it asks forever");
         // Eight threads each time, and eight more when the stream opened.
         for &from in &asked {
             let times = asked
@@ -380,7 +453,19 @@ mod tests {
                 .count();
             assert!(times <= 4, "{times} times in 20 seconds");
         }
-        rest.over(now, true);
+        // A stream that opens later starts afresh.
+        rest.refused(now);
+        assert_eq!(rest.left(now), Some(REST));
+        now += REST;
+        assert!(rest.over(now, true));
         assert_eq!(rest.left(now), None);
+    }
+
+    #[test]
+    fn a_refusal_does_not_delay_threads_that_already_wait() {
+        let (mut rest, now) = (Rest::default(), Instant::now());
+        assert!(rest.warned(now));
+        rest.refused(now + REST / 2);
+        assert_eq!(rest.left(now), Some(REST));
     }
 }

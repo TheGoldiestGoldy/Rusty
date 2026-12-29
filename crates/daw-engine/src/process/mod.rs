@@ -37,6 +37,7 @@ mod socket;
 
 pub use client::{
     EngineProcess, Failure, Stream, engine, go_on, lost, prepare, publish, unavailable,
+    waits_for_user,
 };
 pub(crate) use client::{engine_pid, share_static};
 pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope};

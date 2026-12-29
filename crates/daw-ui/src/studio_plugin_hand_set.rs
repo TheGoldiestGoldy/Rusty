@@ -11,6 +11,10 @@ use super::*;
 use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
 
+/// Longest time spent on plug-ins that did not say their state changed, when
+/// their stream closes. Many never say so, but the window waits meanwhile.
+const UNANNOUNCED_LIMIT: Duration = Duration::from_secs(1);
+
 /// Values set by hand, here or in the plug-in's window, by parameter.
 /// Automation never writes them.
 pub(super) type ByHand = Vec<(u32, f64)>;
@@ -382,6 +386,52 @@ impl Studio {
         }
         if !warnings.is_empty() {
             self.error = Some(warnings.join("; "));
+        }
+    }
+
+    /// The stream closes, and its plug-ins with it. Store what only they know,
+    /// such as a preset loaded in a plug-in's window.
+    pub(super) fn keep_plugin_states(&mut self) {
+        if self.current_audio_driver().is_none() {
+            return;
+        }
+        self.poll_native_plugin_edits();
+        // A take that still runs would grow by the time spent here.
+        let hurry = !self.output_is_lost()
+            && (self.audio_capture_active() || self.session_performance.is_some());
+        let rate = self.sample_rate;
+        let deadline = Instant::now() + UNANNOUNCED_LIMIT;
+        for track in &mut self.project.tracks {
+            let unkept = capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    if !runtime.has_announced_state() {
+                        if hurry
+                            || runtime.bridge.is_finished()
+                            || runtime.control.has_session_automation()
+                        {
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err("the plug-ins before it took too long".into());
+                        }
+                    }
+                    // The state holds every value but these.
+                    let untaken = runtime.control.untaken_params();
+                    let before = insert.state.clone();
+                    let starts = &mut self.plugin_starts;
+                    // No callback: a lost engine hands over no more values.
+                    capture_insert_with(starts, insert, rate, runtime, None, true)?;
+                    self.dirty |= insert.state != before;
+                    if insert.state.is_some() && *runtime.continues.borrow() == insert.state {
+                        runtime.values_saved_except(&untaken);
+                    }
+                    Ok(())
+                },
+            );
+            self.audio_health.unkept_plugins.extend(unkept);
         }
     }
 

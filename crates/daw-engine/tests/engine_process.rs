@@ -47,10 +47,12 @@ const TESTS: &[(&str, fn())] = &[
     ("a_knob_reaches_the_engine_process", knobs_sound_the_same),
     ("a_take_is_the_same_recording", takes_are_the_same),
     ("every_lost_engine_is_reported", reports_each_loss),
+    ("a_lost_helper_is_explained", explains_a_lost_helper),
     (
         "a_killed_engine_leaves_the_app_and_the_song",
         survives_a_kill,
     ),
+    ("kills_at_any_moment_are_survived", survives_kills_anywhere),
     ("a_crash_in_the_callback_is_contained", survives_a_crash),
     ("an_engine_that_does_not_answer_is_stopped", stops_a_hang),
     (
@@ -76,6 +78,9 @@ const TESTS: &[(&str, fn())] = &[
 const HELPERS: &[(&str, fn())] = &[
     ("hold_an_engine", hold_an_engine),
     ("never_sleeps", never_sleeps),
+    ("measure_cores", measure_cores),
+    ("a_refused_thread_is_asked_for_again", asks_again),
+    ("kill_engines", kill_engines),
     ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
@@ -466,6 +471,11 @@ impl Player {
 
     fn engine_process(graph: AudioGraph, workers: usize) -> Self {
         let process = process::engine().unwrap().expect("an engine process");
+        Self::open(process, graph, workers).expect("the engine process opens it")
+    }
+
+    /// `None` when `process` ended meanwhile. The card then stays as it is.
+    fn open(process: Arc<EngineProcess>, graph: AudioGraph, workers: usize) -> Option<Self> {
         let (controller, card) = shared(|| {
             let (controller, engine) = create_engine(graph);
             let card = Box::new(Card {
@@ -483,23 +493,26 @@ impl Player {
         });
         // SAFETY: `play_card` takes a card in shared memory, and `drop` below
         // only frees it once the stream is closed.
-        let (stream, reply) = unsafe {
+        let opened = unsafe {
             process.open(
                 play_card,
                 b"",
                 card.as_ptr().cast(),
                 Duration::from_secs(10),
             )
-        }
-        .expect("the stream opens");
+        };
+        let (stream, reply) = match opened {
+            Err(Failure::Lost) => return None,
+            opened => opened.expect("the stream opens"),
+        };
         assert_eq!(reply, b"playing");
-        assert_eq!(stream.ask(), Some(BLOCK as u32));
+        assert_eq!(stream.ask()?, BLOCK as u32);
         let how = How::EngineProcess {
             process,
             stream: Some(stream),
             card,
         };
-        Self::new(controller, how)
+        Some(Self::new(controller, how))
     }
 
     fn new(controller: Controller, how: How) -> Self {
@@ -846,6 +859,95 @@ fn play_on_after(end: impl FnOnce(&mut Player)) {
     );
 }
 
+/// Kill engines while they open a stream, in the middle of blocks and while new
+/// graphs go in. An app gets four engines a minute, so this takes many copies.
+fn survives_kills_anywhere() {
+    let copies: Vec<(&str, u64)> = ["open", "block", "swap"]
+        .into_iter()
+        .flat_map(|moment| (0..4).map(move |seed| (moment, seed)))
+        .collect();
+    for copies in copies.chunks(3) {
+        let running = copies.iter().map(|&(moment, seed)| {
+            let mut copy = this_program("kill_engines");
+            copy.env("RUSTY_TEST_KILL", format!("{moment} {seed}"));
+            copy.stdout(Stdio::piped()).stderr(Stdio::piped());
+            (moment, copy.spawn().unwrap())
+        });
+        for (moment, copy) in running.collect::<Vec<_>>() {
+            let run = copy.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{moment}: {said}");
+            print!("{}", String::from_utf8_lossy(&run.stdout));
+        }
+    }
+}
+
+fn kill_engines() {
+    let wanted = std::env::var("RUSTY_TEST_KILL").expect("a moment and a number");
+    let (moment, seed) = wanted.split_once(' ').unwrap();
+    let seed: u64 = seed.parse().unwrap();
+    let assets = shared(scenes::Assets::new);
+    let song = |revision| {
+        let schedule = scenes::beat_schedule(16, 0);
+        shared(|| scenes::beat_graph(16, &assets, &schedule, revision))
+    };
+    let mut expected = Player::here(song(1));
+    expected.start();
+    expected.blocks(200);
+
+    for round in 0..3 {
+        let first = song(1);
+        let mut next: Vec<_> = (2..32).map(song).collect();
+        let process = process::engine().unwrap().unwrap();
+        let after = Duration::from_micros((seed * 3 + round) * 700 + 50);
+        let pid = process.pid();
+        let kill = move || {
+            std::thread::sleep(after);
+            // SAFETY: signals the engine process this test started.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            Instant::now()
+        };
+        let mut killer = (moment == "open").then(|| std::thread::spawn(kill));
+        let mut player = Player::open(Arc::clone(&process), first, 2);
+        if let Some(player) = &mut player {
+            let _ = player.controller.immediate(EngineCommand::Play);
+        }
+        let killer = killer.take().unwrap_or_else(|| std::thread::spawn(kill));
+        while let Some(player) = &mut player
+            && player.block()
+        {
+            if moment == "swap"
+                && let Some(graph) = next.pop()
+            {
+                let revision = 40 - next.len() as u64;
+                let _ = player.controller.replace_graph_live(graph, revision);
+            }
+        }
+        let killed = killer.join().unwrap();
+        while !process.is_lost() {
+            assert!(killed.elapsed() < Duration::from_secs(1), "not noticed");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let noticed = killed.elapsed();
+        drop(player);
+        let started = Instant::now();
+        let next = process::engine().unwrap().unwrap();
+        assert_ne!(next.pid(), pid);
+        assert!(!alive(pid), "two engines use the shared memory");
+        let again = started.elapsed();
+        assert!(again < Duration::from_secs(2), "{again:?}");
+        println!(
+            "killed during {moment} after {after:?}: noticed in {noticed:?}, next in {again:?}"
+        );
+        if round == 2 {
+            let mut last = Player::open(next, song(1), 2).expect("the stream opens");
+            last.start();
+            last.blocks(200);
+            assert!(last.output == expected.output, "the song sounds different");
+        }
+    }
+}
+
 fn survives_a_kill() {
     play_on_after(|player| {
         let How::EngineProcess { process, .. } = &player.how else {
@@ -873,14 +975,72 @@ fn reports_each_loss() {
     assert_eq!(process::lost(), None);
     end(&first);
     assert_eq!(process::lost(), Some(first.pid()));
-    process::go_on(first.pid());
+    assert!(process::waits_for_user());
+    process::go_on(Some(first.pid()));
     assert_eq!(process::lost(), None);
+    assert!(!process::waits_for_user());
     let next = process::engine().unwrap().unwrap();
-    process::go_on(first.pid());
+    process::go_on(Some(first.pid()));
     end(&next);
     assert_eq!(process::lost(), Some(next.pid()));
-    process::engine().unwrap().unwrap();
+    end(&process::engine().unwrap().unwrap());
+    let last = process::engine().unwrap().unwrap();
     assert_eq!(process::lost(), None);
+    end(&last);
+    process::go_on(Some(last.pid()));
+    assert!(process::engine().is_err(), "a fifth start within a minute");
+    assert!(
+        process::waits_for_user(),
+        "after a failed start nothing tries again by itself"
+    );
+    assert_eq!(process::lost(), None, "the loss is reported once");
+    process::go_on(None);
+    assert!(!process::waits_for_user());
+}
+
+/// Nothing can start another helper. That has to be said at once, and not with
+/// advice that never helps.
+fn explains_a_lost_helper() {
+    fn refused() {
+        for _ in 0..6 {
+            let started = Instant::now();
+            let refused = process::engine().err().expect("no engine without a helper");
+            assert!(refused.contains("restart Rusty"), "{refused}");
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(process::waits_for_user());
+        }
+    }
+    if std::env::var_os("RUSTY_TEST_NO_ENGINE_YET").is_none() {
+        let early = this_program("a_lost_helper_is_explained")
+            .env("RUSTY_TEST_NO_ENGINE_YET", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&early.stderr);
+        assert!(early.status.success(), "{said}");
+        let engine = process::engine().unwrap().unwrap();
+        let helper = parent_of(engine.pid());
+        // SAFETY: signals the helper of this test.
+        assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
+        let killed = Instant::now();
+        while !engine.is_lost() {
+            assert!(killed.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!alive(engine.pid()), "the engine outlived its helper");
+        return refused();
+    }
+    let this = std::process::id();
+    let children = std::fs::read_to_string(format!("/proc/self/task/{this}/children")).unwrap();
+    let helper: i32 = children.trim().parse().expect("one child, the helper");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
+    refused();
+}
+
+fn parent_of(pid: i32) -> i32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let parent = stat.rsplit(") ").next().unwrap().split(' ').nth(1);
+    parent.unwrap().parse().unwrap()
 }
 
 fn survives_a_crash() {
@@ -1026,13 +1186,7 @@ fn ends_with_the_app() {
         .read_line(&mut line)
         .unwrap();
     let engine: i32 = line.trim().parse().unwrap();
-    let stat = std::fs::read_to_string(format!("/proc/{engine}/stat")).unwrap();
-    let helper: i32 = stat
-        .rsplit(") ")
-        .next()
-        .and_then(|rest| rest.split(' ').nth(1))
-        .and_then(|parent| parent.parse().ok())
-        .unwrap();
+    let helper = parent_of(engine);
     assert!(helper != app.id() as i32 && alive(helper) && alive(engine));
     app.kill().unwrap();
     app.wait().unwrap();
@@ -1095,6 +1249,65 @@ fn steps_down() {
         Duration::from_millis(800),
         "during false, warns true, after true",
     );
+}
+
+/// Runs in the engine process: ask for more threads than RealtimeKit answers
+/// for, then wait until it gives the first refused one its priority after all.
+fn use_up_requests(_: Request<'_>) -> Result<Opened, String> {
+    struct Nothing;
+    impl Kept for Nothing {}
+    let ran = std::thread::spawn(|| {
+        for asked in 1..60 {
+            let thread = std::thread::spawn(move || {
+                let tid = realtime::current_kernel_tid();
+                let status = realtime::request_realtime_for_tid(tid, 5);
+                if status == realtime::PriorityStatus::GrantedDirect {
+                    return Some("not tested: priority needs no RealtimeKit here".to_owned());
+                }
+                if status.is_realtime() {
+                    return None;
+                }
+                let refused = Instant::now();
+                while !realtime::query_thread_scheduler(tid).is_realtime() {
+                    if refused.elapsed() > Duration::from_secs(40) {
+                        return Some(format!("never: {status:?}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let after = refused.elapsed();
+                Some(format!(
+                    "granted {after:?} after request {asked} was refused"
+                ))
+            });
+            if let Some(said) = thread.join().unwrap() {
+                return said;
+            }
+        }
+        "nothing was refused".to_owned()
+    });
+    Ok(Opened {
+        keep: Box::new(Nothing),
+        reply: ran.join().map_err(|_| "it panicked")?.into_bytes(),
+    })
+}
+
+/// Uses up what this account may ask of RealtimeKit for 20 seconds, so it only
+/// runs by hand: `prlimit --rtprio=0:0 -- <program> --one a_refused_thread_is_asked_for_again`.
+fn asks_again() {
+    let engine = process::engine().unwrap().unwrap();
+    // SAFETY: `use_up_requests` uses nothing.
+    let (_stream, reply) = unsafe {
+        engine.open(
+            use_up_requests,
+            b"",
+            std::ptr::null_mut(),
+            Duration::from_secs(60),
+        )
+    }
+    .unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    println!("{reply}");
+    assert!(reply.starts_with("granted"), "{reply}");
 }
 
 /// The kernel's count goes on where it was when a thread never sleeps. Takes
@@ -1166,4 +1379,215 @@ fn maps_pages_first() {
         }
     }
     assert!(worst <= 4, "{worst} page faults in one block");
+}
+
+/// What `measure_cores` lends for one run.
+struct Paced {
+    engine: RenderEngine,
+    workers: usize,
+    /// Per block: how long it took, and how long after its start time the
+    /// block was finished. Both in ns.
+    took: Vec<u32>,
+    done: Vec<u32>,
+}
+
+/// Runs in the engine process: render `took.capacity()` blocks at the pace of
+/// a sound card, with the priority and the workers a stream gets.
+fn play_paced(request: Request<'_>) -> Result<Opened, String> {
+    struct Nothing;
+    impl Kept for Nothing {}
+    struct Lent(NonNull<Paced>);
+    // SAFETY: the app leaves the engine alone until this call has answered,
+    // and only the thread below uses it meanwhile.
+    unsafe impl Send for Lent {}
+    impl Lent {
+        /// Takes all of `self`, so that a closure moves the whole.
+        fn paced(self) -> NonNull<Paced> {
+            self.0
+        }
+    }
+    let lent = Lent(NonNull::new(request.shared.cast::<Paced>()).ok_or("no engine")?);
+    let callback = std::thread::Builder::new().name("callback".into());
+    let ran = callback.spawn(move || {
+        // SAFETY: as above.
+        let paced = unsafe { &mut *lent.paced().as_ptr() };
+        let pool = RenderPool::start(paced.workers, true);
+        let workers = pool.as_ref().map_or(0, RenderPool::workers);
+        paced.engine.set_render_pool(pool);
+        let tid = realtime::current_kernel_tid();
+        let status = realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY);
+        let period = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / u64::from(RATE));
+        let mut out = [0.0_f32; BLOCK * 2];
+        let mut due = Instant::now() + period;
+        for block in 0..paced.took.capacity() {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let started = Instant::now();
+            let now_ns = block as u64 * period.as_nanos() as u64;
+            paced.engine.process_interleaved_at(&mut out, 2, now_ns);
+            paced.took.push(started.elapsed().as_nanos() as u32);
+            paced.done.push(due.elapsed().as_nanos() as u32);
+            due += period;
+        }
+        let threads = thread_times();
+        paced.engine.set_render_pool(None);
+        format!("{status:?}, {workers} workers; {threads}")
+    });
+    let reply = ran
+        .map_err(|error| error.to_string())?
+        .join()
+        .map_err(|_| "the callback panicked")?;
+    Ok(Opened {
+        keep: Box::new(Nothing),
+        reply: reply.into_bytes(),
+    })
+}
+
+/// Name, scheduling class, last processor and CPU time of the audio threads.
+fn thread_times() -> String {
+    let mut threads = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        let (name, rest) = stat.rsplit_once(") ").unwrap();
+        let name = name.split_once('(').unwrap().1;
+        let field: Vec<&str> = rest.split(' ').collect();
+        let ticks: u64 = field[11].parse::<u64>().unwrap() + field[12].parse::<u64>().unwrap();
+        if name == "callback" || name.starts_with("rusty-render") {
+            let (cpu, policy) = (field[36], field[38]);
+            threads.push(format!("{name} cpu{cpu} policy{policy} {}ms", ticks * 10));
+        }
+    }
+    threads.sort();
+    threads.join(", ")
+}
+
+/// Block times with the workers this account gets against none, at the pace of
+/// a sound card. Takes minutes, so it only runs by hand, in a release build:
+/// `prlimit --rtprio=0:0 -- <program> --one measure_cores`.
+fn measure_cores() {
+    let number = |name: &str, or: usize| {
+        std::env::var(name).map_or(or, |text| text.parse().expect("a number"))
+    };
+    let pairs = number("RUSTY_MEASURE_PAIRS", 5);
+    let blocks = number("RUSTY_MEASURE_SECONDS", 20) * RATE as usize / BLOCK;
+    let all = number(
+        "RUSTY_MEASURE_WORKERS",
+        daw_engine::parallel::default_workers(),
+    );
+    let period = BLOCK as f64 * 1e6 / f64::from(RATE);
+    println!("{blocks} blocks per run, period {period:.0} us, 0 against {all} workers");
+    let assets = shared(scenes::Assets::new);
+    for (scene, tracks, live) in [
+        ("48 tracks", 48, false),
+        ("48 tracks, live notes and edits", 48, true),
+        ("96 tracks, live notes and edits", 96, true),
+    ] {
+        let mut ratios = Vec::new();
+        for pair in 0..pairs {
+            let mut p99 = [0.0; 2];
+            for side in [pair % 2, 1 - pair % 2] {
+                let run = paced_run(&assets, tracks, live, side * all, blocks);
+                let at = |list: &[u32], part: f64| {
+                    f64::from(list[((list.len() - 1) as f64 * part) as usize]) / 1e3
+                };
+                let (took, done) = (&run.0, &run.1);
+                let late = done.iter().filter(|&&ns| f64::from(ns) / 1e3 > period);
+                println!(
+                    "{scene} | {} | p50 {:.0} p99 {:.0} p99.9 {:.0} max {:.0} us | done p99.9 {:.0} max {:.0} us | {} late | {}",
+                    side * all,
+                    at(took, 0.5),
+                    at(took, 0.99),
+                    at(took, 0.999),
+                    at(took, 1.0),
+                    at(done, 0.999),
+                    at(done, 1.0),
+                    late.count(),
+                    run.2,
+                );
+                p99[side] = at(took, 0.99);
+            }
+            ratios.push(100.0 * (p99[1] / p99[0] - 1.0));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "== {scene}: p99 with workers {:+.0}% (median of {pairs} pairs, {:+.0}% to {:+.0}%)",
+            ratios[pairs / 2],
+            ratios[0],
+            ratios[pairs - 1]
+        );
+    }
+}
+
+/// Sorted block times, sorted end times, and what the threads did.
+fn paced_run(
+    assets: &scenes::Assets,
+    tracks: u32,
+    live: bool,
+    workers: usize,
+    blocks: usize,
+) -> (Vec<u32>, Vec<u32>, String) {
+    let schedule = shared(|| scenes::beat_schedule(tracks, 4));
+    let graph = |revision| shared(|| scenes::beat_graph(tracks, assets, &schedule, revision));
+    let first = graph(1);
+    let (mut controller, lent) = shared(|| {
+        let (controller, engine) = create_engine(first);
+        let lent = Box::new(Paced {
+            engine,
+            workers,
+            took: Vec::with_capacity(blocks),
+            done: Vec::with_capacity(blocks),
+        });
+        (controller, Box::into_raw(lent))
+    });
+    for command in scenes::start_commands() {
+        controller.immediate(command).unwrap();
+    }
+    let process = process::engine().unwrap().expect("an engine process");
+    let ended = AtomicBool::new(false);
+    let targets = scenes::live_midi_targets(tracks);
+    let reply = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let sender = controller.live_midi_sender();
+            let mut step = 0_usize;
+            while live && !ended.load(Ordering::Acquire) {
+                step += 1;
+                let node = targets[step % targets.len()];
+                let pitch = 48 + (step % 24) as u8;
+                for message in [
+                    LiveMidiMessage::NoteOn(pitch, 90),
+                    LiveMidiMessage::NoteOff(pitch.wrapping_sub(3)),
+                ] {
+                    sender.send(TimedLiveMidi {
+                        time_ns: 0,
+                        node,
+                        channel: 0,
+                        message,
+                        generation: 0,
+                        delivery_id: 0,
+                    });
+                }
+                if step.is_multiple_of(50) {
+                    let revision = 1 + step as u64 / 50;
+                    let next = graph(revision);
+                    process::publish();
+                    let _ = controller.replace_graph_live(next, revision);
+                }
+                controller.collect_retired();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // SAFETY: `play_paced` takes a `Paced` in shared memory and is done
+        // with it when it answers.
+        let opened =
+            unsafe { process.open(play_paced, b"", lent.cast(), Duration::from_secs(600)) };
+        ended.store(true, Ordering::Release);
+        opened.expect("the engine process survives").1
+    });
+    // SAFETY: from `Box::into_raw`, and the engine process is done with it.
+    let run = unsafe { Box::from_raw(lent) };
+    let (mut took, mut done) = (run.took.clone(), run.done.clone());
+    took.sort_unstable();
+    done.sort_unstable();
+    (took, done, String::from_utf8(reply).unwrap())
 }

@@ -2193,3 +2193,104 @@ fn a_plugin_that_keeps_no_state_leaves_a_saved_song_saved_with_its_values() {
     });
     assert!(ran);
 }
+
+/// End the engine as a crash does: the stream is dead, its plug-ins still run.
+fn lose_engine(studio: &mut Studio) {
+    let driver = studio.current_audio_driver().expect("an open stream");
+    let health = &driver.telemetry().health;
+    health.engine_lost.store(true, Ordering::Release);
+    let ctx = egui::Context::default();
+    studio.poll_audio_health(&ctx);
+    assert!(studio.current_audio_driver().is_none());
+    studio.poll_audio_health(&ctx);
+    let error = studio.error.as_deref().unwrap_or_default();
+    assert!(error.contains("the audio engine stopped"), "{error}");
+}
+
+/// Play, move a knob to 0.3, then load a preset in the plug-in's window that
+/// sets it to 0.9. Only the running plug-in knows about the preset.
+fn load_a_preset(studio: &mut Studio, folder: &Folder, announced: bool) {
+    press_play(studio);
+    folder.release();
+    wait_for_plugin_starts(studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    let control = &studio.live_plugin_runtimes.values().next().unwrap().control;
+    control.set_param(7, 0.9);
+    wait_until("the plug-in never took the value", || {
+        (worker_level(control) - 0.9).abs() < 0.01
+    });
+    control.mark_param_touched(
+        7,
+        &[daw_engine::plugin_params::PluginParamValue {
+            id: 7,
+            value: 0.3,
+            text: String::new(),
+        }],
+    );
+    if announced {
+        control.mark_state_dirty();
+    }
+    assert_level(project_level(&studio.project), 0.2, "before");
+    fs::write(folder.hold(), "").unwrap();
+}
+
+#[test]
+fn a_lost_engine_keeps_a_preset_that_only_the_plugin_knows() {
+    for (place, announced, stopped) in [
+        (Place::Channel, true, false),
+        (Place::Channel, false, false),
+        (Place::Channel, true, true),
+        (Place::Rack, true, false),
+        (Place::Rack, false, true),
+    ] {
+        with_stopped(place, |studio, folder| {
+            load_a_preset(studio, folder, announced);
+            if stopped {
+                studio.stop_playback();
+            }
+            studio.dirty = false;
+            lose_engine(studio);
+            assert_level(project_level(&studio.project), 0.9, "after the loss");
+            assert!(studio.dirty, "the file does not have the preset");
+            // Editing, undo and saving go on without an engine.
+            note_history(studio);
+            studio.project.tracks[0].name = "Renamed".into();
+            note_history(studio);
+            studio.history_step(false);
+            assert_ne!(studio.project.tracks[0].name, "Renamed");
+            let file = saved_file(studio, folder);
+            assert_level(project_level(&file), 0.9, "the file");
+            assert_file_keeps(&file, 0.9);
+            plays_at(studio, folder, 0.9);
+        });
+    }
+}
+
+#[test]
+fn restarting_audio_keeps_a_preset_that_only_the_plugin_knows() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, true);
+        studio.restart_audio();
+        assert_level(project_level(&studio.project), 0.9, "after the restart");
+        folder.release();
+        wait_for_plugin_starts(studio);
+    });
+}
+
+#[test]
+fn a_lost_engine_names_a_plugin_whose_sound_could_not_be_kept() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, true);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(*folder.pids().last().unwrap() as i32, libc::SIGKILL) };
+        wait_until("the plug-in never ended", || {
+            let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+            runtime.bridge.is_finished()
+        });
+        lose_engine(studio);
+        assert_level(project_level(&studio.project), 0.2, "the state before");
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("kept previous plug-in state"), "{error}");
+        folder.release();
+    });
+}

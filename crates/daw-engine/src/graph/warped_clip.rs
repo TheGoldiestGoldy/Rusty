@@ -2082,6 +2082,8 @@ mod tests {
         work.add(graph.app_work());
         std::mem::forget(graph);
         assert!(!worker.stopped());
+        work.end_awaited();
+        assert!(!worker.stopped(), "its unsaved sound is lost");
         assert_eq!(lock(&LIVE).len(), MAX_WARPED_VOICES);
         work.end();
         assert!(worker.stopped(), "the plug-in runs on");

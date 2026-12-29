@@ -58,6 +58,10 @@ impl crate::graph::shared::AppWork for TrackCaptureStatus {
     fn end(&self) {
         self.state.store(STOPPED, Ordering::Release);
     }
+
+    fn awaited(&self) -> bool {
+        true
+    }
 }
 
 pub struct TrackCapture {
@@ -262,7 +266,7 @@ mod tests {
         std::mem::forget(capture);
         status.stop();
         assert!(!status.producer_stopped());
-        work.end();
+        work.end_awaited();
         assert!(status.producer_stopped());
     }
 
