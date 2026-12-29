@@ -158,22 +158,19 @@ fn new_pages_are_reported_once_unless_freed_before() {
 fn the_region_holds_what_is_written_and_gives_pages_back() {
     reserve().unwrap();
     let block = layout(3 << 20, 64);
-    let start = allocate(block);
-    assert!(!start.is_null());
-    assert!(contains(start as usize) && contains(start as usize + block.size() - 1));
-    // SAFETY: the block was just allocated with this size.
+    let start = std::ptr::NonNull::new(allocate(block)).expect("allocate the shared block");
+    let address = start.addr().get();
+    assert!(contains(address) && contains(address + block.size() - 1));
+    // SAFETY: the block is live and writable for its entire size. Its
+    // underlying region stays mapped even after the pages are returned.
     unsafe {
         start.write_bytes(7, block.size());
-        map_pages(start as usize, block.size());
+        map_pages(address, block.size());
         assert_eq!(start.add(block.size() - 1).read(), 7);
     }
-    assert!(resident(start as usize, block.size()) > 700);
-    free(start as usize, block);
-    assert_eq!(
-        resident(start as usize, block.size()),
-        0,
-        "memory is given back"
-    );
+    assert!(resident(address, block.size()) > 700);
+    free(address, block);
+    assert_eq!(resident(address, block.size()), 0, "memory is given back");
     assert!(!contains(0) && !contains(&raw const start as usize));
 }
 
