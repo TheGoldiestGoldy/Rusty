@@ -217,6 +217,7 @@ impl Slot {
 const PLAYED: usize = 1;
 const CRASHED: usize = 2;
 const PANICKED: usize = 3;
+const TORN: usize = 4;
 /// Where this copy says how it ended.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -265,11 +266,13 @@ pub(super) fn free_in_copy(block: *mut u8) -> bool {
 /// returns a fingerprint of the sound. `own` are things of the test itself
 /// that `play` may use although they are private.
 ///
+/// `false` when a copy was [`torn`], so that nothing is known.
+///
 /// # Panics
 /// When the engine process could not.
-pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) {
+pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) -> bool {
     if !on() {
-        return;
+        return true;
     }
     let mut found = None;
     // Clocks can change the sound from one try to the next, and another thread
@@ -277,18 +280,21 @@ pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64)
     // what is there every time comes from the memory.
     for _ in 0..3 {
         let [engine, app, again] = perform(own, play);
+        if app.0 == TORN {
+            return false;
+        }
         if app.0 != PLAYED {
             // When this is so every time, the test itself will fail too, and
             // say so better.
             continue;
         }
         if engine == app || (engine.0 == PLAYED && app != again) {
-            return;
+            return true;
         }
         found = Some(engine);
     }
     let Some((outcome, value, code)) = found else {
-        return;
+        return true;
     };
     report(match outcome {
         CRASHED => heap::private(|| describe(what, value, code)),
@@ -298,6 +304,18 @@ pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64)
         ),
         _ => format!("the engine process is stuck with {what}"),
     });
+    true
+}
+
+/// For `play`: another thread handed something over while the memory was copied,
+/// so this copy may have only half of it. Ends the copy.
+pub(super) fn torn() -> ! {
+    // SAFETY: only a copy plays, and `perform_in` stored its slot.
+    unsafe {
+        let slot = SLOT.load(Ordering::Relaxed) as *const Slot;
+        (*slot).outcome.store(TORN, Ordering::Relaxed);
+        libc::_exit(0);
+    }
 }
 
 fn describe(what: &str, address: usize, code: usize) -> String {
@@ -395,6 +413,7 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
 /// Let copies of this program play: as the engine process, as it is, and as it
 /// is once more when the two sound different.
 fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
+    let began = Instant::now();
     let (pages, used) = heap::private(|| (private_pages(own), heap::used_pages()));
     let bytes = size_of::<Stage>() + size_of_val(&*pages);
     // SAFETY: a new mapping that all copies see. It is page aligned, long
@@ -424,6 +443,15 @@ fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
     assert!(pid > 0, "could not start a rehearsal");
     // `direct` waits for players twice.
     assert_eq!(wait(pid, 3 * LIMIT), 0, "the rehearsal itself failed");
+    if let Some(file) = std::env::var_os("RUSTY_X_TIMES") {
+        use std::io::Write as _;
+        // SAFETY: filled above.
+        let outcomes: [usize; 3] = std::array::from_fn(|index| unsafe { (*stage).endings[index].ending().0 });
+        heap::private(|| {
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            let _ = log.write_all(format!("total_ms {:.1} outcomes {outcomes:?} renderer {}-{}\n", began.elapsed().as_secs_f64() * 1e3, unsafe { libc::getpid() }, own.first().copied().unwrap_or(0)).as_bytes());
+        });
+    }
     heap::private(|| drop((pages, used)));
     // SAFETY: the mapping made above, whose other users have ended.
     unsafe {

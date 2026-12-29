@@ -95,6 +95,7 @@ const HELPERS: &[(&str, fn())] = &[
         rehearse_while_the_app_records,
     ),
     ("rehearse_allocating", rehearse_allocating),
+    ("rehearse_half_a_hand_over", rehearse_half_a_hand_over),
     (
         "rehearse_dropping_a_private_clip",
         rehearse_dropping_a_private_clip,
@@ -174,6 +175,7 @@ fn rehearsals_find_mistakes() {
         ("rehearse_a_song", None),
         ("rehearse_while_the_app_records", None),
         ("rehearse_allocating", None),
+        ("rehearse_half_a_hand_over", None),
         (
             "rehearse_private_audio",
             Some("40 bytes into 4000 bytes of the app"),
@@ -192,8 +194,9 @@ fn rehearsals_find_mistakes() {
         let run = run.env("RUSTY_SHARED_AUDIT", "1").output().unwrap();
         let said = String::from_utf8_lossy(&run.stderr);
         assert_eq!(run.status.success(), finding.is_none(), "{helper}: {said}");
+        // A copy that crashes says so, also when the rehearsal goes on.
         assert!(
-            finding.is_none_or(|text| said.contains(text)),
+            finding.map_or(!said.contains("panicked"), |text| said.contains(text)),
             "{helper}: {said}"
         );
     }
@@ -284,6 +287,30 @@ fn rehearse_allocating() {
         list.iter().sum()
     });
     drop(kept);
+}
+
+/// A graph that arrives while the memory is copied can be in a copy by half.
+/// Such a copy must not play: it would crash, or compute for ever.
+fn rehearse_half_a_hand_over() {
+    assert!(!process::rehearse("a clip", &[], &mut || process::torn()));
+    let assets = shared(scenes::Assets::new);
+    // Copying this much takes a while.
+    let ballast = shared(|| vec![1_u8; 64 << 20]);
+    for wait in 0..20 {
+        let (mut controller, mut engine) = create_engine(shared(|| beat(&assets)));
+        let next = shared(|| beat(&assets));
+        for command in scenes::start_commands() {
+            controller.immediate(command).unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(2 * wait));
+                assert!(controller.replace_graph(next).is_ok());
+            });
+            engine.process_interleaved_at(&mut [0.0; BLOCK * 2], 2, 0);
+        });
+    }
+    drop(ballast);
 }
 
 /// Playing with rehearsals gives the same sound as playing without.

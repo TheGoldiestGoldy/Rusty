@@ -44,10 +44,16 @@ pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope}
 
 /// In tests, check that the engine process could do what `play` does, by trying
 /// it in a copy of the program. `own` are addresses of things that belong to
-/// the test. See [`audit`].
+/// the test. `false` when `play` said [`torn`]. See [`audit`].
 #[cfg(feature = "test-gates")]
-pub fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) {
-    audit::rehearse(what, own, play);
+pub fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) -> bool {
+    audit::rehearse(what, own, play)
+}
+
+/// For `play` in [`rehearse`]: this copy has only half of something.
+#[cfg(feature = "test-gates")]
+pub fn torn() -> ! {
+    audit::torn()
 }
 
 /// Whether [`rehearse`] does anything.
