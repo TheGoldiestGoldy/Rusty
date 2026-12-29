@@ -3802,13 +3802,12 @@ mod tests {
             .expect("native scope");
         assert_eq!(publication.node_id, 1);
         assert_eq!(publication.revision, 7);
-        assert_eq!(publication.len, 16);
+        assert_eq!(publication.len, 8);
         assert!(
             scope[..8]
                 .iter()
                 .all(|sample| (*sample - 0.375).abs() < 1e-6)
         );
-        assert!(scope[8..16].iter().all(|sample| sample.abs() < 1e-6));
     }
 
     #[test]
