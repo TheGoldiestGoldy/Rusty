@@ -1973,10 +1973,10 @@ impl RenderEngine {
     }
 
     fn apply_session_mixer_update(&mut self) {
-        if self.retired_session_mix.is_full() {
-            return;
-        }
-        if (self.session_mix.peek()).is_ok_and(|next| !self.has_graph(next.epoch)) {
+        let ready = (self.session_mix.peek()).is_ok_and(|next| self.has_graph(next.epoch));
+        #[cfg(test)]
+        graph_order_tests::after_peek();
+        if !ready || self.retired_session_mix.is_full() {
             return;
         }
         let Ok(update) = self.session_mix.pop() else {
@@ -3587,7 +3587,10 @@ impl RenderEngine {
         self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
-            if (self.sessions.peek()).is_ok_and(|next| !self.has_graph(next.0)) {
+            let ready = (self.sessions.peek()).is_ok_and(|next| self.has_graph(next.0));
+            #[cfg(test)]
+            graph_order_tests::after_peek();
+            if !ready {
                 break;
             }
             let Ok((_, launch)) = self.sessions.pop() else {

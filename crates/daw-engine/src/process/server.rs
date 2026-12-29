@@ -15,7 +15,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::{
@@ -141,6 +141,37 @@ fn report_ended(ended: &OwnedFd, app: &Socket, engines: &mut Vec<libc::pid_t>) {
 
 type Streams = Arc<Mutex<HashMap<u64, Box<dyn Kept>>>>;
 
+/// RTKit can take a second per request. Never make a stream query, close
+/// or memory handover wait for it on the app's socket.
+fn watch_priority(warnings: limits::Warnings) {
+    let mut rest = limits::Rest::default();
+    loop {
+        match wait([warnings.as_raw_fd()], rest.left(Instant::now())) {
+            Ok([true]) => {
+                let news = warnings.take();
+                if news.refused {
+                    rest.refused(Instant::now());
+                }
+                if news.warned {
+                    limits::after_warning();
+                    if !rest.warned(Instant::now()) {
+                        limits::forget_threads();
+                        eprintln!("Rusty audio engine: too busy for real-time priority");
+                    }
+                }
+            }
+            Ok([false]) => {
+                let all = limits::step_up();
+                if !rest.over(Instant::now(), all) {
+                    limits::forget_ordinary();
+                    eprintln!("Rusty audio engine: not every thread gets real-time priority");
+                }
+            }
+            Err(_) => exit(),
+        }
+    }
+}
+
 /// The engine process. `app` is its end of the socket to the app.
 fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
     heap::borrow_only();
@@ -152,49 +183,21 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
         libc::sigemptyset(&mut none);
         libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
     }
-    let warnings = match limits::accept_time_limit() {
-        Ok(warnings) => Some(warnings),
-        Err(error) => {
-            eprintln!("Rusty audio engine: {error}");
-            None
+    match limits::accept_time_limit() {
+        Ok(warnings) => {
+            if std::thread::Builder::new()
+                .name("rusty-priority".into())
+                .spawn(move || watch_priority(warnings))
+                .is_err()
+            {
+                exit();
+            }
         }
-    };
+        Err(error) => eprintln!("Rusty audio engine: {error}"),
+    }
     let app = Arc::new(app);
     let streams = Streams::default();
-    let mut rest = limits::Rest::default();
     loop {
-        // Negative descriptors are never ready.
-        let warned = warnings.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        match wait([app.as_raw_fd(), warned], rest.left(Instant::now())) {
-            Ok([_, true]) => {
-                let Some(news) = warnings.as_ref().map(limits::Warnings::take) else {
-                    continue;
-                };
-                if news.refused {
-                    rest.refused(Instant::now());
-                }
-                if !news.warned {
-                    continue;
-                }
-                limits::after_warning();
-                if !rest.warned(Instant::now()) {
-                    limits::forget_threads();
-                    eprintln!("Rusty audio engine: too busy for real-time priority");
-                }
-                continue;
-            }
-            // A steady stream of requests must not starve a due retry.
-            Ok([true, _]) if rest.left(Instant::now()) != Some(Duration::ZERO) => {}
-            Ok(_) => {
-                let all = limits::step_up();
-                if !rest.over(Instant::now(), all) {
-                    limits::forget_ordinary();
-                    eprintln!("Rusty audio engine: not every thread gets real-time priority");
-                }
-                continue;
-            }
-            Err(_) => exit(),
-        }
         let Ok(Some(message)) = app.receive() else {
             exit();
         };

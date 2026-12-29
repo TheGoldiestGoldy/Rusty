@@ -14,7 +14,7 @@
 mod scenes;
 
 use std::{
-    alloc::{GlobalAlloc, System},
+    alloc::System,
     process::{Command, ExitCode, Stdio},
     ptr::NonNull,
     sync::{
@@ -77,6 +77,7 @@ const TESTS: &[(&str, fn())] = &[
         "new_audio_costs_the_callback_no_page_faults",
         maps_pages_first,
     ),
+    #[cfg(feature = "test-gates")]
     (
         "a_rehearsal_finds_what_the_engine_process_cannot_use",
         rehearsals_find_mistakes,
@@ -91,6 +92,14 @@ const HELPERS: &[(&str, fn())] = &[
     ("a_refused_thread_is_asked_for_again", asks_again),
     ("restore_worker_priority", restore_worker_priority),
     ("kill_engines", kill_engines),
+    ("slow_priority_replies", slow_priority_replies),
+];
+
+#[cfg(not(feature = "test-gates"))]
+const REHEARSALS: &[(&str, fn())] = &[];
+
+#[cfg(feature = "test-gates")]
+const REHEARSALS: &[(&str, fn())] = &[
     ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
@@ -123,6 +132,7 @@ fn main() -> ExitCode {
         let (_, test) = TESTS
             .iter()
             .chain(HELPERS)
+            .chain(REHEARSALS)
             .find(|(known, _)| known == name)
             .expect("a known test");
         process::prepare().expect("the engine process can be prepared");
@@ -181,6 +191,7 @@ fn main() -> ExitCode {
 
 /// `RUSTY_SHARED_AUDIT` guards the whole app against data that only the app can
 /// read. It must find each kind, and nothing else.
+#[cfg(feature = "test-gates")]
 fn rehearsals_find_mistakes() {
     for (helper, finding) in [
         ("rehearse_shared_audio", None),
@@ -230,6 +241,7 @@ fn rehearsals_find_mistakes() {
 
 /// The copies must not change what is really playing: the queues, the graph and
 /// everything else that the app and the engine share.
+#[cfg(feature = "test-gates")]
 fn rehearse_changing_shared_data() {
     let mut song = shared(|| vec![0_u32; 100_000]);
     let place = shared(|| AtomicU32::new(0));
@@ -247,6 +259,7 @@ fn rehearse_changing_shared_data() {
 
 /// The copies start from one state, whatever other threads change meanwhile,
 /// such as a recording that comes in.
+#[cfg(feature = "test-gates")]
 fn rehearse_while_the_app_records() {
     let place = shared(|| Box::new(AtomicU64::new(0)));
     let ended = AtomicBool::new(false);
@@ -290,6 +303,7 @@ fn rehearse_while_the_app_records() {
 }
 
 /// The engine process cannot give back a block of the app.
+#[cfg(feature = "test-gates")]
 fn rehearse_dropping_a_private_clip() {
     let mut clip = Some(vec![1.0_f32; 1000]);
     process::rehearse("a clip", &[], &mut || {
@@ -299,6 +313,7 @@ fn rehearse_dropping_a_private_clip() {
 }
 
 /// Memory that the engine process allocates for itself is its own.
+#[cfg(feature = "test-gates")]
 fn rehearse_allocating() {
     // Give this thread free blocks between blocks that stay.
     let kept: Vec<Vec<Box<[u8; 48]>>> = (0..64)
@@ -317,6 +332,7 @@ fn rehearse_allocating() {
 
 /// A graph that arrives while the memory is copied can be in a copy by half.
 /// Such a copy must not play: it would crash, or compute for ever.
+#[cfg(feature = "test-gates")]
 fn rehearse_half_a_hand_over() {
     assert!(!process::rehearse("a clip", &[], &mut || process::torn()));
     let assets = shared(scenes::Assets::new);
@@ -340,6 +356,7 @@ fn rehearse_half_a_hand_over() {
 }
 
 /// Playing with rehearsals gives the same sound as playing without.
+#[cfg(feature = "test-gates")]
 fn rehearse_a_song() {
     let play = |rehearsed: bool| {
         let assets = if rehearsed {
@@ -358,10 +375,12 @@ fn rehearse_a_song() {
     assert!(play(true) == play(false), "rehearsals changed the sound");
 }
 
+#[cfg(feature = "test-gates")]
 fn audio() -> Vec<f32> {
     (0..1000).map(|index| index as f32).collect()
 }
 
+#[cfg(feature = "test-gates")]
 fn rehearse_reading(audio: Vec<f32>) {
     process::rehearse("a clip", &[], &mut || {
         audio[10..]
@@ -371,6 +390,7 @@ fn rehearse_reading(audio: Vec<f32>) {
     });
 }
 
+#[cfg(feature = "test-gates")]
 fn rehearse_a_private_meter() {
     let meter = Box::new(AtomicU32::new(0));
     process::rehearse("a meter", &[], &mut || {
@@ -381,7 +401,9 @@ fn rehearse_a_private_meter() {
 
 /// A buffer that the test hands over stays usable, also one that the check does
 /// not know as a block of the app.
+#[cfg(feature = "test-gates")]
 fn rehearse_into_a_buffer() {
+    use std::alloc::GlobalAlloc;
     let layout = std::alloc::Layout::array::<f32>(4_096).unwrap();
     // SAFETY: the size is not zero, and all bytes zero is a valid `f32`.
     // Another block of the app lies next to it.
@@ -402,6 +424,7 @@ fn rehearse_into_a_buffer() {
 }
 
 /// The app's memory is out of reach also where the app no longer uses it.
+#[cfg(feature = "test-gates")]
 fn rehearse_a_freed_clip() {
     // Below what the system would take back, and with free pages of its own.
     let clip = vec![1.0_f32; 16_000];
@@ -416,6 +439,7 @@ fn rehearse_a_freed_clip() {
 
 /// Rust's own report of a panic asks for the thread's name, which belongs to
 /// the app.
+#[cfg(feature = "test-gates")]
 fn rehearse_a_panic() {
     static READY: AtomicU32 = AtomicU32::new(0);
     READY.store(1, Ordering::Relaxed);
@@ -429,6 +453,7 @@ fn rehearse_a_panic() {
     assert!(test.unwrap().join().is_ok());
 }
 
+#[cfg(feature = "test-gates")]
 fn rehearse_a_late_static() {
     static TABLE: AtomicU64 = AtomicU64::new(0);
     TABLE.store(7, Ordering::Relaxed);
@@ -1420,21 +1445,115 @@ fn refused_workers() {
     );
 }
 
-type PrioritySong = (RenderEngine, [[f32; BLOCK * 2]; 4]);
+/// Exercise with `dbus-run-session` and the private session bus as system
+/// bus, after disabling direct grants for the test program. Hold each retry
+/// across a real stream request and check that a refusal doesn't starve
+/// another thread.
+fn slow_priority_replies() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+    assert_eq!(
+        std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap()
+    );
+
+    struct Delayed {
+        requests: SyncSender<(u64, SyncSender<()>)>,
+    }
+    #[zbus::interface(name = "org.freedesktop.RealtimeKit1")]
+    impl Delayed {
+        fn make_thread_realtime(&self, tid: u64, _priority: u32) -> zbus::fdo::Result<()> {
+            let (send, wait) = sync_channel(1);
+            self.requests.send((tid, send)).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Err(zbus::fdo::Error::AccessDenied("refused".into()))
+        }
+    }
+
+    struct Working(RenderPool);
+    impl Kept for Working {
+        fn ask(&mut self) -> u32 {
+            self.0.workers() as u32
+        }
+    }
+    fn open(_: Request<'_>) -> Result<Opened, String> {
+        Ok(Opened {
+            keep: Box::new(Working(RenderPool::start(2, true).ok_or("no workers")?)),
+            reply: Vec::new(),
+        })
+    }
+
+    let (requests, received) = sync_channel(8);
+    let next = || received.recv_timeout(Duration::from_secs(6)).unwrap();
+    let _service = zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at("/org/freedesktop/RealtimeKit1", Delayed { requests })
+            .name("org.freedesktop.RealtimeKit1")
+            .build(),
+    )
+    .unwrap();
+    let engine = process::engine().unwrap().unwrap();
+    let opening = std::thread::spawn(move || {
+        // SAFETY: `open` uses no app data.
+        unsafe { engine.open(open, b"", std::ptr::null_mut(), Duration::from_secs(10)) }
+    });
+    let mut started = [0; 2];
+    for tid in &mut started {
+        let (asked, answer) = next();
+        *tid = asked;
+        answer.send(()).unwrap();
+    }
+    let (stream, _) = opening.join().unwrap().unwrap();
+    let (first, answer) = next();
+    assert_eq!(stream.ask(), Some(0), "ASK waited for priority");
+    answer.send(()).unwrap();
+    let (second, answer) = next();
+    assert_ne!(first, second, "one refusal starved the other worker");
+    assert!(started.contains(&first) && started.contains(&second));
+    assert!(stream.close(), "CLOSE waited for priority");
+    answer.send(()).unwrap();
+}
+
+/// Revoke one grant without Rusty's overload handler, like the service's
+/// own watchdog. This affects only the test engine's own worker.
+fn revoke_worker() {
+    let task = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .find(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "rusty-render-0")
+        })
+        .unwrap();
+    let tid = task.file_name().to_str().unwrap().parse().unwrap();
+    let ordinary = libc::sched_param { sched_priority: 0 };
+    // SAFETY: the pool keeps the thread alive and the parameter is valid.
+    unsafe {
+        let reset = libc::sched_getscheduler(tid) & libc::SCHED_RESET_ON_FORK;
+        assert_eq!(
+            libc::sched_setscheduler(tid, libc::SCHED_OTHER | reset, &ordinary),
+            0
+        );
+    }
+    assert!(!realtime::query_thread_scheduler(tid).is_realtime());
+}
+
+const PRIORITY_BLOCKS: usize = 6;
+type PrioritySong = (RenderEngine, [[f32; BLOCK * 2]; PRIORITY_BLOCKS]);
 
 fn restore_worker_priority() {
     let process = process::engine().unwrap().unwrap();
     let assets = shared(scenes::Assets::new);
     let mut reference = Player::here(shared(|| beat(&assets)));
     reference.start();
-    reference.blocks(4);
+    reference.blocks(PRIORITY_BLOCKS);
     assert!(reference.output.iter().any(|sample| sample.abs() > 0.01));
 
     let (mut controller, engine) = create_engine(shared(|| beat(&assets)));
     for command in scenes::start_commands() {
         controller.immediate(command).unwrap();
     }
-    let mut song = shared(|| Box::new((engine, [[0.0_f32; BLOCK * 2]; 4])));
+    let mut song = shared(|| Box::new((engine, [[0.0_f32; BLOCK * 2]; PRIORITY_BLOCKS])));
     // SAFETY: only the handler uses the shared song until it answers. It
     // removes the pool before returning and keeps no reference to the song.
     let (_stream, _) = unsafe {
@@ -1485,20 +1604,29 @@ fn open_without_priority(request: Request<'_>) -> Result<Opened, String> {
     unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_RTPRIO, &permission), 0) };
     let can_restore = permission.rlim_cur >= realtime::DEFAULT_RT_PRIORITY as libc::rlim_t
         || std::env::var_os("RUSTY_REQUIRE_RT_TEST").is_some();
-    for index in [1, 3] {
-        if can_restore {
+    for (index, out) in blocks.iter_mut().enumerate().skip(1) {
+        if can_restore && index % 2 == 1 {
             let until = Instant::now() + Duration::from_secs(5);
             while engine.render_workers() != 2 {
                 assert!(Instant::now() < until, "workers never joined");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        play(engine, index, &mut blocks[index]);
-        if index == 1 {
+        if can_restore && index == 2 {
+            revoke_worker();
+        }
+        if index == 4 {
             // SAFETY: deliver the warning synchronously to this engine only.
             unsafe { assert_eq!(libc::raise(libc::SIGXCPU), 0) };
             assert_eq!(engine.render_workers(), 0, "demoted workers must sit out");
-            play(engine, 2, &mut blocks[2]);
+        }
+        play(engine, index, out);
+        if can_restore && index == 2 {
+            let until = Instant::now() + Duration::from_millis(800);
+            while engine.render_workers() != 1 {
+                assert!(Instant::now() < until, "revocation went unnoticed");
+                std::thread::yield_now();
+            }
         }
     }
     engine.set_render_pool(None);

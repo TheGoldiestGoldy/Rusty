@@ -6,6 +6,49 @@ use super::*;
 use crate::graph::{GraphBuilder, NodeSpec, Source};
 use crate::session::SessionLaunch;
 
+thread_local! {
+    static AFTER_PEEK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn after_peek() {
+    if let Some(send) = AFTER_PEEK.take() {
+        send();
+    }
+}
+
+#[test]
+fn an_empty_session_queue_does_not_consume_a_late_publication() {
+    for mixer in [true, false] {
+        let (mut controller, mut engine) = create_engine(tone_graph());
+        controller.immediate(EngineCommand::Play).unwrap();
+        let publish = Box::new(move || {
+            assert!(controller.replace_graph(tone_graph()).is_ok());
+            if mixer {
+                let silence = EngineCommand::SetGain { node: 1, gain: 0.0 };
+                controller.update_session_mixer(vec![silence]).unwrap();
+            } else {
+                controller.launch_session(SessionLaunch::new(0)).unwrap();
+            }
+        });
+        if mixer {
+            AFTER_PEEK.set(Some(publish));
+        } else {
+            // The callback looks at mixer changes before it looks at launches.
+            AFTER_PEEK.set(Some(Box::new(move || AFTER_PEEK.set(Some(publish)))));
+        }
+        let mut block = [0.0_f32; 256];
+        engine.process_interleaved(&mut block, 2);
+        assert!(block.iter().any(|sample| sample.abs() > 0.01));
+        if mixer {
+            assert_eq!(loudest(&mut engine), 0.0, "the new graph lost its mute");
+        } else {
+            assert_eq!(engine.sessions.slots(), 1, "the old graph took the launch");
+            engine.process_interleaved(&mut block, 2);
+            assert_eq!(engine.sessions.slots(), 0);
+        }
+    }
+}
+
 fn tone_graph() -> AudioGraph {
     graph_with(440.0)
 }

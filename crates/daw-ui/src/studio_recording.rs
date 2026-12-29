@@ -1719,10 +1719,16 @@ fn write_take_from(
     if passes.is_none()
         && let Some(clock) = &capture_clock
         && clock.failed.load(Ordering::Acquire)
-        && pass.frames != 0
-        && pass.frames + 1 == clock.expected_wav_frames()
     {
-        pass.push(StereoFrame::ZERO)?;
+        let expected = clock.expected_wav_frames();
+        if pass.frames == 0 && clock.committed_frames() == 1 {
+            // No frame reached this lane, so it lacks the timed lead-in too.
+            for _ in 0..expected {
+                pass.push(StereoFrame::ZERO)?;
+            }
+        } else if pass.frames + 1 == expected {
+            pass.push(StereoFrame::ZERO)?;
+        }
     }
     pass.finish()
 }
@@ -2227,9 +2233,14 @@ impl CaptureClock {
     /// stream teardown are ignored; a genuine pre-teardown failure latches
     /// the committed common prefix independently of UI polling order.
     pub(super) fn note_device_failure(&self) {
-        if self.teardown.load(Ordering::Acquire) {
-            return;
+        if !self.teardown.load(Ordering::Acquire) {
+            self.note_engine_loss();
         }
+    }
+
+    /// Unlike a backend disconnect on close, losing the process can interrupt
+    /// the delivery of a committed frame even after Stop froze the endpoint.
+    pub(super) fn note_engine_loss(&self) {
         // Latch the prefix first: any observer that sees `failed` (or the
         // device fault kind) must already see the authoritative fault state
         // even if Stop/finalization races this callback.

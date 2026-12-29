@@ -45,7 +45,9 @@ Seen in the running app on an ordinary account (`prlimit --rtprio=0:0`), with a 
 
 The table records the checks at `9f9d815` unless noted. Tests ran through `scripts/test-local.py` or the same isolation. Later changes fixed the playhead, the shared-memory check and worker recovery. After merging `main` at `1d378ff`, the app passed twice normally (2,242 tests) and twice under the memory check (2,176 tests). [Twenty more hosted runs](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/52519090118) passed before the worker recovery change. The pull request records checks on the final revision.
 
-`refused_render_workers_join_without_reopening_audio` disables direct priority in the test engine and points it at an absent bus. On a machine with direct permission it then restores that permission, sends the engine an overload warning and waits for both workers to return again. Across those changes the audio must match a single-core render bit for bit.
+`refused_render_workers_join_without_reopening_audio` disables direct priority in the test engine and points it at an absent bus. On a machine with direct permission it restores that permission, revokes one worker's priority without a warning, then sends the engine an overload warning. Both workers must return after each interruption. Across those changes the audio must match a single-core render bit for bit. `--one slow_priority_replies` uses a private bus to hold replies across a stream query and close. The engine's standalone tests also run without `test-gates`; only the memory rehearsal needs that feature.
+
+Review also found a race when a Session launch or mix change arrived just after an empty queue check, and a shared allocation that could be misaligned if it needed more than page alignment. If the engine died while Stop was closing an input, a track could lose its last committed frame. The writer now fills that gap with silence even on the first frame, preserving any timed lead-in and samples already delivered.
 
 | Check | Procedure | Observed result |
 | --- | --- | --- |

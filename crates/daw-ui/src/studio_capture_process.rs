@@ -15,7 +15,8 @@ use daw_engine::process::{self, EngineProcess, Failure, Kept, Opened, Request};
 use serde::{Deserialize, Serialize};
 
 use super::studio_recording::{
-    CaptureReady, CaptureSinkCore, PinnedCaptureStream, open_cpal_capture, open_pinned_capture,
+    CaptureClock, CaptureReady, CaptureSinkCore, PinnedCaptureStream, open_cpal_capture,
+    open_pinned_capture,
 };
 use super::*;
 
@@ -108,6 +109,7 @@ impl Start {
 pub(super) struct ProcessCapture {
     /// `None` only while dropping.
     stream: Option<process::Stream>,
+    clock: Arc<CaptureClock>,
     lent: NonNull<Lent>,
     pub(super) alsa: bool,
     pub(super) route: Option<JackRoute>,
@@ -123,6 +125,10 @@ impl Drop for ProcessCapture {
             // SAFETY: came from `Box::into_raw` in `open`, and the engine
             // process does not use it any more.
             drop(unsafe { Box::from_raw(self.lent.as_ptr()) });
+        } else {
+            // Closing unregisters on_loss. Publish the failed close before
+            // the finalizer lets the writers finish draining the lanes.
+            self.clock.note_engine_loss();
         }
         // A lost engine may have stopped in the middle of a change, so what it
         // was lent is never touched again.
@@ -168,9 +174,11 @@ pub(super) fn open(
         Failure::Lost => "the audio engine stopped while opening the input".into(),
     })?;
     // The take ends where the last frame arrived, as when a device is unplugged.
-    stream.on_loss(move || clock.note_device_failure());
+    let lost = Arc::clone(&clock);
+    stream.on_loss(move || lost.note_engine_loss());
     let mut capture = ProcessCapture {
         stream: Some(stream),
+        clock,
         lent,
         alsa: false,
         route: None,

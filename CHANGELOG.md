@@ -5,7 +5,8 @@
 - Playback and recording run in their own process. If it stops, Rusty and your open project stay. A take keeps what was recorded, and plug-ins keep the sound you set in their windows. Press Play to start the engine again.
 - Restarting audio, changing the buffer size or losing a sound card no longer discards a preset that you loaded in a plug-in's window and had not saved.
 - On an ordinary Linux account, Rusty now plays your song on up to four processor cores. The threads that do so need real-time priority, and the system's limit on that priority can only end the audio engine, not Rusty.
-- If RealtimeKit temporarily refuses a core after you restart audio, Rusty can use it again without reopening the sound card.
+- If RealtimeKit temporarily refuses or takes back real-time priority, Rusty can use the affected workers again without reopening the sound card.
+- If the engine stops while finishing a multitrack recording, Rusty keeps the tracks the same length, filling a missing last sample with silence.
 - On accounts that already played on several cores, songs with few tracks now take less processor time.
 - Play could now and then do nothing while Rusty showed a playing song. The audio engine could take Play a moment before the song it was meant for. Session launches, mixer changes and the start of a recording had the same gap.
 - An edit right after Play, or a jump right after two quick edits, could leave the playhead standing still while the song played. It moves now.

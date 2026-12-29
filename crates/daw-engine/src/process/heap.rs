@@ -302,6 +302,8 @@ fn class_at_least(size: usize) -> usize {
 
 /// Who owns which part of the region. Offsets are from its start.
 struct Heap {
+    /// `mmap` guarantees page alignment, but a layout can require more.
+    base: usize,
     /// Free blocks of each class.
     classes: [Vec<usize>; CLASSES],
     /// Free page ranges by start, never touching each other.
@@ -321,6 +323,7 @@ struct Heap {
 impl Heap {
     const fn new() -> Self {
         Self {
+            base: 0,
             classes: [const { Vec::new() }; CLASSES],
             spans: BTreeMap::new(),
             by_length: BTreeSet::new(),
@@ -388,7 +391,7 @@ impl Heap {
                 (wanted, from)
             }
         };
-        let start = from.next_multiple_of(align.max(PAGE));
+        let start = (self.base + from).next_multiple_of(align.max(PAGE)) - self.base;
         if start > from {
             self.give_pages(from, start - from);
         }
@@ -447,6 +450,7 @@ pub(super) fn reserve() -> Result<(), String> {
     for length in REGION_BYTES {
         match map_region(length) {
             Ok(base) => {
+                lock().base = base;
                 BASE.store(base, Ordering::Relaxed);
                 LENGTH.store(length, Ordering::Release);
                 return Ok(());

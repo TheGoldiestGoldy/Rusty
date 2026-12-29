@@ -6082,6 +6082,58 @@ fn an_engine_lost_between_two_tracks_leaves_takes_of_equal_length() {
 }
 
 #[test]
+fn losing_the_engine_during_stop_preserves_even_the_first_committed_frame() {
+    let folder = std::env::temp_dir().join(format!("rusty-stop-loss-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for (prefix, padding) in [(0, 0), (0, 3), (2, 0)] {
+        let paths = [1, 2].map(|lane| folder.join(format!("{prefix}-{padding}-{lane}.wav")));
+        let targets = [(1, InputChannelMap::Mono(0)), (2, InputChannelMap::Mono(1))];
+        let mut capture = ManualCapture::new(&paths, &targets, 2, 48_000, 256);
+        let clock = Arc::clone(&capture.clock);
+        clock.timed_first_offset.store(padding, Ordering::Release);
+        let hook = capture_hook(move |point| {
+            if point == (CaptureHookPoint::LaneDelivered { frame: prefix }) {
+                clock.request_stop();
+                clock.begin_teardown();
+                // The engine dies here. No more of this callback will run.
+                std::panic::panic_any(point);
+            }
+        });
+        let loss = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture.feed_blocks(&constant_stereo_bytes(prefix + 1, 0.5, -0.5), &[8], 0);
+        }))
+        .unwrap_err();
+        drop(hook);
+        assert_eq!(
+            loss.downcast_ref::<CaptureHookPoint>(),
+            Some(&CaptureHookPoint::LaneDelivered { frame: prefix })
+        );
+        capture.clock.note_engine_loss();
+        capture.stop.store(true, Ordering::Release);
+        for worker in capture.workers.drain(..) {
+            worker.join().unwrap().unwrap();
+        }
+        for (index, path) in paths.iter().enumerate() {
+            let samples: Vec<f32> = hound::WavReader::open(partial_path(path))
+                .unwrap()
+                .into_samples()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(samples.len(), padding as usize + prefix + 1);
+            assert!(samples[..padding as usize].iter().all(|&v| v == 0.0));
+            let delivered = if index == 0 { 0.5 } else { -0.5 };
+            assert!(
+                samples[padding as usize..][..prefix]
+                    .iter()
+                    .all(|&v| v == delivered)
+            );
+            assert_eq!(*samples.last().unwrap(), if index == 0 { 0.5 } else { 0.0 });
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn stop_between_fanout_lane_deliveries_keeps_both_lanes_equal() {
     let (producer_one, mut consumer_one) = rtrb::RingBuffer::<StereoFrame>::new(8);
     let (producer_two, mut consumer_two) = rtrb::RingBuffer::<StereoFrame>::new(8);

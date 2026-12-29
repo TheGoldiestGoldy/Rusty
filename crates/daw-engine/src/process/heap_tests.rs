@@ -77,6 +77,18 @@ fn blocks_are_aligned_and_never_overlap() {
 }
 
 #[test]
+fn over_aligned_blocks_use_the_mapping_address_even_on_reuse() {
+    let mut heap = Heap::new();
+    heap.base = PAGE;
+    let block = layout(128, 16 * PAGE);
+    let offset = heap.allocate(block, LIMIT).unwrap();
+    assert_eq!((heap.base + offset) % block.align(), 0);
+    heap.free(offset, block);
+    let again = heap.allocate(block, heap.top).unwrap();
+    assert_eq!((heap.base + again) % block.align(), 0);
+}
+
+#[test]
 fn freed_pages_join_and_are_used_again() {
     let mut heap = Heap::new();
     let megabyte = layout(1 << 20, 4096);
@@ -102,6 +114,7 @@ fn a_damaged_return_queue_is_left_alone() {
     // SAFETY: zero is a valid empty queue, and `Box` frees it with this layout.
     let queue = unsafe {
         let place = std::alloc::alloc_zeroed(Layout::new::<Returns>());
+        assert!(!place.is_null());
         Box::from_raw(place.cast::<Returns>())
     };
     queue.give(4096, layout(64, 8));

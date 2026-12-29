@@ -108,7 +108,7 @@ impl Shared {
         loop {
             let (generation, len, next) = unpack(current);
             // Also covers workers still spinning when the kernel warned.
-            if next >= len || !priority.active() {
+            if next >= len || !priority.may_claim() {
                 return None;
             }
             match self.claim.compare_exchange_weak(
@@ -222,7 +222,7 @@ impl RenderPool {
                                 realtime::DEFAULT_RT_PRIORITY,
                             );
                         }
-                        WorkerPriority::FIXED
+                        WorkerPriority::Unrestricted
                     };
                     if answer.send(priority).is_ok()
                         && let Ok(place) = placed.recv()
@@ -298,7 +298,7 @@ impl RenderPool {
         for worker in self.active().take(helpers(level.len())) {
             worker.handle.thread().unpark();
         }
-        while let Some(slot) = self.shared.claim(WorkerPriority::FIXED) {
+        while let Some(slot) = self.shared.claim(WorkerPriority::Unrestricted) {
             // SAFETY: claimed just now for the task published above.
             unsafe { self.shared.run(slot) };
         }
@@ -341,6 +341,9 @@ fn worker_loop(shared: &Shared, place: usize, priority: WorkerPriority) {
         {
             std::hint::spin_loop();
         } else {
+            // Even if another worker took the last node before this one
+            // woke, notice a revoked grant before going to sleep again.
+            priority.may_claim();
             // A level that needs us and is published after this check unparks
             // us; one published before it is seen by the claim above on the
             // next turn.

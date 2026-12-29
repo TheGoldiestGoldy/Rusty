@@ -62,19 +62,59 @@ const PENDING: u64 = 1 << 17;
 const WORKER: u64 = 1 << 18;
 
 #[derive(Clone, Copy)]
-pub(crate) struct WorkerPriority(Option<(&'static AtomicU64, i32)>);
+pub(crate) enum WorkerPriority {
+    Unrestricted,
+    Live,
+    Tracked(&'static AtomicU64, i32),
+}
 
 impl WorkerPriority {
-    /// Offline workers and workers outside the engine have no retry service.
-    pub(crate) const FIXED: Self = Self(None);
-
+    /// Dispatch only consults the cached grant. Never query the kernel on
+    /// the audio callback on behalf of another thread.
     pub(crate) fn active(self) -> bool {
-        self.0.is_none_or(|(slot, tid)| {
+        let Self::Tracked(slot, tid) = self else {
+            return true;
+        };
+        let packed = slot.load(Ordering::Acquire);
+        (packed >> 32) as i32 == tid
+            && packed & (WORKER | PENDING) == WORKER
+            && !STEPPED_DOWN.load(Ordering::Acquire)
+    }
+
+    /// RTKit's watchdog can revoke a grant without sending us SIGXCPU.
+    /// Only a live worker runs this check, before a claim or parking.
+    pub(crate) fn may_claim(self) -> bool {
+        if matches!(self, Self::Unrestricted) {
+            return true;
+        }
+        if !self.active() {
+            return false;
+        }
+        // SAFETY: scheduler query for the calling thread, no pointers.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        if matches!(
+            policy & !libc::SCHED_RESET_ON_FORK,
+            libc::SCHED_FIFO | libc::SCHED_RR
+        ) {
+            return true;
+        }
+        if let Self::Tracked(slot, tid) = self {
             let packed = slot.load(Ordering::Acquire);
-            (packed >> 32) as i32 == tid
+            if (packed >> 32) as i32 == tid
                 && packed & (WORKER | PENDING) == WORKER
-                && !STEPPED_DOWN.load(Ordering::Acquire)
-        })
+                && slot
+                    .compare_exchange(
+                        packed,
+                        packed | PENDING,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                tell(REFUSAL);
+            }
+        }
+        false
     }
 }
 
@@ -338,7 +378,7 @@ pub(crate) fn note_realtime(tid: i32) {
 pub(crate) fn worker_priority(tid: i32, priority: i32) -> Option<WorkerPriority> {
     let current = scheduling(tid);
     if WARNED.load(Ordering::Relaxed) < 0 {
-        return current.map(|_| WorkerPriority::FIXED);
+        return current.map(|_| WorkerPriority::Live);
     }
     let slot = if let Some(thread) = current {
         remember(thread, WORKER)?
@@ -352,7 +392,7 @@ pub(crate) fn worker_priority(tid: i32, priority: i32) -> Option<WorkerPriority>
         tell(REFUSAL);
         slot
     };
-    Some(WorkerPriority(Some((slot, tid))))
+    Some(WorkerPriority::Tracked(slot, tid))
 }
 
 fn scheduling(tid: i32) -> Option<Realtime> {
@@ -450,6 +490,7 @@ pub(super) fn step_up() -> bool {
     forget_ended();
     // A scarce grant goes to the callback before any render worker. Do not
     // ask again for threads that got priority in an earlier pass.
+    let mut all = true;
     for kind in [0, WORKER] {
         for slot in &THREADS {
             let packed = slot.load(Ordering::Acquire);
@@ -459,15 +500,22 @@ pub(super) fn step_up() -> bool {
             let Some(thread) = Realtime::unpack(packed) else {
                 continue;
             };
-            // The app waits for this thread, and RealtimeKit may be slow.
-            if STEPPED_DOWN.load(Ordering::SeqCst)
-                || !crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy)
-            {
+            if STEPPED_DOWN.load(Ordering::SeqCst) {
                 return false;
+            }
+            // One slow or refused request must not cost later threads their
+            // turn. A stream may have closed while the previous call ran.
+            if !runs_here(thread.tid) {
+                continue;
+            }
+            if !crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy) {
+                all = false;
+                continue;
             }
             // RTKit can give a different policy, including reset-on-fork.
             let Some(given) = scheduling(thread.tid) else {
-                return false;
+                all = false;
+                continue;
             };
             let _ = slot.compare_exchange(
                 packed,
@@ -477,7 +525,7 @@ pub(super) fn step_up() -> bool {
             );
         }
     }
-    true
+    all
 }
 
 #[cfg(test)]

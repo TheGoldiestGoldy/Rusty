@@ -36,7 +36,7 @@ flowchart LR
 
 **Real-time priority.** RealtimeKit requires a limit on how long a real-time thread can run without a pause. The kernel can kill the entire process when it reaches that limit. Only the engine accepts it, never the app with your unsaved work. The engine sets a warning at 100 ms and a hard limit at 200 ms, or less if the system already imposes a lower limit. On a warning the engine gives up real-time priority for a second.
 
-If RealtimeKit refuses a thread, at startup or after a warning, the engine asks again for about half a minute, with longer and longer pauses. It tries the audio callback first. A worker without priority takes no new work. The callback renders the song with the workers that have priority, or alone if none do. As soon as a worker gets priority it can help again, without reopening the device.
+If RealtimeKit refuses a thread, at startup or after a warning, the engine asks again for about half a minute, with longer and longer pauses. A separate thread tries the audio callback first, then every waiting worker. A slow reply cannot hold up a request to stop or close a stream. Each live worker checks its own priority before taking a node, because RealtimeKit can revoke priority independently. The callback renders the song with the remaining workers, or alone if none qualify. A worker that regains priority can help again without reopening the device.
 
 RealtimeKit answers 25 requests in 20 seconds for all programs of an account together. So playback starts at most three render workers when the account has no real-time permission of its own, and opening a stream takes about five requests. Three workers also cost much less processor time than seven and shorten the slowest blocks almost as much.
 
