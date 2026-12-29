@@ -686,7 +686,7 @@ where
     let channels = usize::from(info.channels);
     // Multi-core rendering only with real-time workers (see `parallel`).
     processor.set_render_pool(crate::parallel::RenderPool::start(
-        crate::parallel::default_workers(),
+        crate::parallel::playback_workers(),
         true,
     ));
     let render_workers = processor.render_workers();

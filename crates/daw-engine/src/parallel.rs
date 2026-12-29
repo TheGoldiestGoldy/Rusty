@@ -9,9 +9,12 @@
 //!
 //! The audio thread never allocates, locks or blocks here. Publishing a level
 //! is a few atomic stores plus `Thread::unpark` (an atomic swap, and a futex
-//! wake only for a worker that is parked). Workers spin briefly after a level
-//! so the next level of the same callback finds them awake, but park as soon
-//! as the callback is done.
+//! wake only for a worker that is parked). A level wakes as many workers as it
+//! has nodes for. Workers that a later level of the same callback can use spin
+//! briefly so that it finds them awake. The others park at once: most levels
+//! after the first have few nodes, and spinning costs as much as rendering.
+//! This follows from the graph alone, never from how long blocks took, so a
+//! block that is suddenly heavy gets the same help as any other.
 //!
 //! A worker that stalls mid-node stalls the audio thread, so workers run with
 //! real-time priority. [`RenderPool::start`] keeps only the workers that get
@@ -44,6 +47,11 @@ const SPIN: Duration = Duration::from_micros(60);
 pub const MIN_PARALLEL_NODES: usize = 2;
 /// Most worker threads a pool starts.
 pub const MAX_WORKERS: usize = 7;
+/// Most of them for playback when each has to ask RealtimeKit. It answers 25
+/// requests in 20 seconds, for all programs of the account together, and every
+/// restart of the audio asks again. More workers would also cost an ordinary
+/// song clearly more processor time and save little.
+const MAX_ASKING_WORKERS: usize = 3;
 
 /// `claim` packs generation (32 bits), level length (16) and next index (16).
 fn pack(generation: u64, len: usize, next: usize) -> u64 {
@@ -73,8 +81,11 @@ struct Shared {
     claim: AtomicU64,
     /// Nodes of the current generation finished.
     done: AtomicUsize,
-    /// No more levels are coming in this callback.
-    resting: AtomicBool,
+    /// How many workers the rest of this callback can use after the current
+    /// level. The others need not wait for it.
+    stay: AtomicUsize,
+    /// How long those wait before they park as well.
+    spin: Duration,
     /// A node of the current level panicked. Published by `done`.
     panicked: AtomicBool,
     quit: AtomicBool,
@@ -153,16 +164,21 @@ impl RenderPool {
     /// scheduling, unless `require_realtime` is false (tests and benchmarks).
     /// Control thread only: spawns threads and may call RTKit.
     pub fn start(workers: usize, require_realtime: bool) -> Option<Self> {
-        Self::spawn(workers, true, require_realtime)
+        Self::spawn(workers, true, require_realtime, SPIN)
     }
 
     /// Start `workers` threads at normal priority, for offline rendering
     /// (export) that must never compete with the live audio thread.
     pub fn start_offline(workers: usize) -> Option<Self> {
-        Self::spawn(workers, false, false)
+        Self::spawn(workers, false, false, SPIN)
     }
 
-    fn spawn(workers: usize, realtime: bool, require_realtime: bool) -> Option<Self> {
+    fn spawn(
+        workers: usize,
+        realtime: bool,
+        require_realtime: bool,
+        spin: Duration,
+    ) -> Option<Self> {
         let workers = workers.min(MAX_WORKERS);
         if workers == 0 {
             return None;
@@ -170,7 +186,8 @@ impl RenderPool {
         let shared = Arc::new(Shared {
             claim: AtomicU64::new(0),
             done: AtomicUsize::new(0),
-            resting: AtomicBool::new(true),
+            stay: AtomicUsize::new(0),
+            spin,
             panicked: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             task: UnsafeCell::new(Task {
@@ -182,6 +199,7 @@ impl RenderPool {
         for index in 0..workers {
             let shared = Arc::clone(&shared);
             let (answer, kept) = mpsc::sync_channel(1);
+            let (place, placed) = mpsc::sync_channel(1);
             let handle = thread::Builder::new()
                 .name(format!("rusty-render-{index}"))
                 .spawn(move || {
@@ -195,17 +213,23 @@ impl RenderPool {
                     };
                     let keep = !require_realtime || status.is_realtime();
                     let _ = answer.send(keep);
-                    if keep {
-                        worker_loop(&shared);
+                    if keep && let Ok(place) = placed.recv() {
+                        worker_loop(&shared, place);
                     }
                 });
             // Out of threads: render on the ones that started.
             let Ok(handle) = handle else { break };
-            started.push((handle, kept));
+            started.push((handle, kept, place));
         }
         let handles: Vec<_> = started
             .into_iter()
-            .filter_map(|(handle, kept)| kept.recv().unwrap_or(false).then_some(handle))
+            .filter(|(_, kept, _)| kept.recv().unwrap_or(false))
+            .enumerate()
+            .map(|(index, (handle, _, place))| {
+                // Its index in `threads`.
+                let _ = place.send(index);
+                handle
+            })
             .collect();
         if handles.is_empty() {
             return None;
@@ -223,7 +247,8 @@ impl RenderPool {
     }
 
     /// Render every node of `level` for `job`, on this thread and the workers,
-    /// and return once all are done. Realtime-safe.
+    /// and return once all are done. `later` is the size of the largest level
+    /// that still follows in this callback. Realtime-safe.
     ///
     /// # Panics
     /// If a node panicked on any thread, once the whole level is done.
@@ -233,7 +258,7 @@ impl RenderPool {
     /// nodes must be distinct, and every node they read must already have
     /// rendered this block. The graph must not be used otherwise until this
     /// returns.
-    pub(crate) unsafe fn run_level(&mut self, job: &BlockJob, level: &[usize]) {
+    pub(crate) unsafe fn run_level(&mut self, job: &BlockJob, level: &[usize], later: usize) {
         // Every claim of the previous generation is done (we waited for it),
         // so no thread can read the task while we replace it.
         // SAFETY: see above; `job` is copied, and `level` outlives the wait.
@@ -245,12 +270,12 @@ impl RenderPool {
         }
         self.generation = self.generation.wrapping_add(1) & 0xFFFF_FFFF;
         self.shared.done.store(0, Ordering::Relaxed);
-        self.shared.resting.store(false, Ordering::Relaxed);
+        self.shared.stay.store(helpers(later), Ordering::Relaxed);
         // Release: publishes the task and the reset count with the claim.
         self.shared
             .claim
             .store(pack(self.generation, level.len(), 0), Ordering::Release);
-        for thread in self.threads.iter() {
+        for thread in self.threads.iter().take(helpers(level.len())) {
             thread.unpark();
         }
         while let Some(slot) = self.shared.claim() {
@@ -266,13 +291,19 @@ impl RenderPool {
         }
     }
 
-    /// Let idle workers park without waiting for the end of their spin.
+    /// The callback is done: let workers that still wait for a level park.
     pub(crate) fn rest(&self) {
-        self.shared.resting.store(true, Ordering::Relaxed);
+        self.shared.stay.store(0, Ordering::Relaxed);
     }
 }
 
-fn worker_loop(shared: &Shared) {
+/// Workers that a level of `nodes` can use. The audio thread renders too.
+fn helpers(nodes: usize) -> usize {
+    nodes.saturating_sub(1)
+}
+
+/// `place` is the worker's index in [`RenderPool::threads`].
+fn worker_loop(shared: &Shared, place: usize) {
     let mut idle_since = Instant::now();
     loop {
         if shared.quit.load(Ordering::Acquire) {
@@ -284,7 +315,7 @@ fn worker_loop(shared: &Shared) {
             idle_since = Instant::now();
             continue;
         }
-        if !shared.resting.load(Ordering::Relaxed) && idle_since.elapsed() < SPIN {
+        if place < shared.stay.load(Ordering::Relaxed) && idle_since.elapsed() < shared.spin {
             std::hint::spin_loop();
         } else {
             // A level published after this check unparks us; one published
@@ -311,15 +342,87 @@ impl Drop for RenderPool {
 /// [`MAX_WORKERS`], none on a dual-core. `RUSTIE_RENDER_THREADS` overrides
 /// (0 turns multi-core rendering off).
 pub fn default_workers() -> usize {
+    workers(|| MAX_WORKERS)
+}
+
+/// Like [`default_workers`], for playback, whose workers need real-time
+/// priority. Control thread only.
+pub fn playback_workers() -> usize {
+    workers(|| {
+        if realtime::has_own_permission() {
+            MAX_WORKERS
+        } else {
+            MAX_ASKING_WORKERS
+        }
+    })
+}
+
+fn workers(most: impl FnOnce() -> usize) -> usize {
     if let Some(value) = std::env::var_os("RUSTIE_RENDER_THREADS")
         && let Some(n) = value.to_str().and_then(|s| s.parse::<usize>().ok())
     {
         return n.min(MAX_WORKERS);
     }
     let cores = thread::available_parallelism().map_or(1, |n| n.get());
-    if cores <= 2 {
-        0
-    } else {
-        (cores - 1).min(MAX_WORKERS)
+    if cores <= 2 { 0 } else { (cores - 1).min(most()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec};
+
+    /// Processor time that a worker has used.
+    fn used(worker: &JoinHandle<()>) -> Duration {
+        use std::os::unix::thread::JoinHandleExt;
+        let mut clock = 0;
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the thread runs until it is joined, and both results go into
+        // valid places.
+        unsafe {
+            assert_eq!(
+                libc::pthread_getcpuclockid(worker.as_pthread_t(), &mut clock),
+                0
+            );
+            assert_eq!(libc::clock_gettime(clock, &mut time), 0);
+        }
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[test]
+    fn only_workers_that_a_later_level_can_use_wait_for_it() {
+        let mut graph = GraphBuilder::new(48_000);
+        for id in 1..=4 {
+            graph.add_node(NodeSpec::midi(id));
+            graph.route(id, 5, 1.0);
+        }
+        graph.add_node(NodeSpec::master(5));
+        let mut graph = graph.build().unwrap();
+        let mut pool = RenderPool::spawn(3, false, false, Duration::from_secs(600)).unwrap();
+        let waits = |pool: &RenderPool, place: usize| {
+            let before = used(&pool.handles[place]);
+            thread::sleep(Duration::from_millis(20));
+            used(&pool.handles[place]) > before
+        };
+        let until = |reached: &dyn Fn() -> bool, or: &str| {
+            let started = Instant::now();
+            while !reached() {
+                assert!(started.elapsed() < Duration::from_secs(20), "{or}");
+            }
+        };
+        let (job, levels) = graph.block_job_at(0, 0, 32, true, 0);
+        // The largest level that follows has two nodes: one for this thread.
+        // SAFETY: the first level reads no other, and nothing else uses the
+        // graph.
+        unsafe { pool.run_level(&job, &levels[0], 2) };
+        for place in [1, 2] {
+            until(&|| !waits(&pool, place), "a worker waits for nothing");
+        }
+        until(&|| waits(&pool, 0), "the useful worker sleeps");
+        pool.rest();
+        until(&|| !waits(&pool, 0), "a worker waits after the callback");
     }
 }

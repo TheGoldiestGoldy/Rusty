@@ -1385,13 +1385,17 @@ fn maps_pages_first() {
 struct Paced {
     engine: RenderEngine,
     workers: usize,
+    /// Frames per callback.
+    frames: usize,
     /// Per block: how long it took, and how long after its start time the
     /// block was finished. Both in ns.
     took: Vec<u32>,
     done: Vec<u32>,
+    /// Processor time of all audio threads together, in ms.
+    cpu: u64,
 }
 
-/// Runs in the engine process: render `took.capacity()` blocks at the pace of
+/// Runs in the engine process: render `took.capacity()` callbacks at the pace of
 /// a sound card, with the priority and the workers a stream gets.
 fn play_paced(request: Request<'_>) -> Result<Opened, String> {
     struct Nothing;
@@ -1416,8 +1420,8 @@ fn play_paced(request: Request<'_>) -> Result<Opened, String> {
         paced.engine.set_render_pool(pool);
         let tid = realtime::current_kernel_tid();
         let status = realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY);
-        let period = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / u64::from(RATE));
-        let mut out = [0.0_f32; BLOCK * 2];
+        let period = Duration::from_nanos(paced.frames as u64 * 1_000_000_000 / u64::from(RATE));
+        let mut out = vec![0.0_f32; paced.frames * 2];
         let mut due = Instant::now() + period;
         for block in 0..paced.took.capacity() {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -1428,7 +1432,8 @@ fn play_paced(request: Request<'_>) -> Result<Opened, String> {
             paced.done.push(due.elapsed().as_nanos() as u32);
             due += period;
         }
-        let threads = thread_times();
+        let threads;
+        (paced.cpu, threads) = thread_times();
         paced.engine.set_render_pool(None);
         format!("{status:?}, {workers} workers; {threads}")
     });
@@ -1442,9 +1447,10 @@ fn play_paced(request: Request<'_>) -> Result<Opened, String> {
     })
 }
 
-/// Name, scheduling class, last processor and CPU time of the audio threads.
-fn thread_times() -> String {
-    let mut threads = Vec::new();
+/// The CPU time of the audio threads in ms, then each one's name, scheduling
+/// class, last processor and CPU time.
+fn thread_times() -> (u64, String) {
+    let (mut total, mut threads) = (0, Vec::new());
     for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
         let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
             continue;
@@ -1455,11 +1461,12 @@ fn thread_times() -> String {
         let ticks: u64 = field[11].parse::<u64>().unwrap() + field[12].parse::<u64>().unwrap();
         if name == "callback" || name.starts_with("rusty-render") {
             let (cpu, policy) = (field[36], field[38]);
+            total += ticks * 10;
             threads.push(format!("{name} cpu{cpu} policy{policy} {}ms", ticks * 10));
         }
     }
     threads.sort();
-    threads.join(", ")
+    (total, threads.join(", "))
 }
 
 /// Block times with the workers this account gets against none, at the pace of
@@ -1470,31 +1477,40 @@ fn measure_cores() {
         std::env::var(name).map_or(or, |text| text.parse().expect("a number"))
     };
     let pairs = number("RUSTY_MEASURE_PAIRS", 5);
-    let blocks = number("RUSTY_MEASURE_SECONDS", 20) * RATE as usize / BLOCK;
+    let frames = number("RUSTY_MEASURE_FRAMES", BLOCK);
+    let blocks = number("RUSTY_MEASURE_SECONDS", 20) * RATE as usize / frames;
     let all = number(
         "RUSTY_MEASURE_WORKERS",
-        daw_engine::parallel::default_workers(),
+        daw_engine::parallel::playback_workers(),
     );
-    let period = BLOCK as f64 * 1e6 / f64::from(RATE);
-    println!("{blocks} blocks per run, period {period:.0} us, 0 against {all} workers");
+    let only = number("RUSTY_MEASURE_TRACKS", 0) as u32;
+    let period = frames as f64 * 1e6 / f64::from(RATE);
+    println!("{blocks} callbacks of {frames} frames per run, period {period:.0} us, 0 against {all} workers");
     let assets = shared(scenes::Assets::new);
     for (scene, tracks, live) in [
+        ("16 tracks, live notes and edits", 16, true),
         ("48 tracks", 48, false),
         ("48 tracks, live notes and edits", 48, true),
         ("96 tracks, live notes and edits", 96, true),
     ] {
+        if only != 0 && only != tracks {
+            continue;
+        }
         let mut ratios = Vec::new();
+        // Without and with workers: p99, p99.9 and the share of one processor.
+        let mut medians: [[Vec<f64>; 3]; 2] = Default::default();
         for pair in 0..pairs {
             let mut p99 = [0.0; 2];
             for side in [pair % 2, 1 - pair % 2] {
-                let run = paced_run(&assets, tracks, live, side * all, blocks);
+                let (run, threads) = paced_run(&assets, (tracks, live), side * all, (frames, blocks));
                 let at = |list: &[u32], part: f64| {
                     f64::from(list[((list.len() - 1) as f64 * part) as usize]) / 1e3
                 };
-                let (took, done) = (&run.0, &run.1);
+                let (took, done) = (&run.took, &run.done);
                 let late = done.iter().filter(|&&ns| f64::from(ns) / 1e3 > period);
+                let cpu = 100.0 * run.cpu as f64 * 1e3 / (blocks as f64 * period);
                 println!(
-                    "{scene} | {} | p50 {:.0} p99 {:.0} p99.9 {:.0} max {:.0} us | done p99.9 {:.0} max {:.0} us | {} late | {}",
+                    "{scene} | {} | p50 {:.0} p99 {:.0} p99.9 {:.0} max {:.0} us | done p99.9 {:.0} max {:.0} us | {} late | cpu {cpu:.1}% | {threads}",
                     side * all,
                     at(took, 0.5),
                     at(took, 0.99),
@@ -1503,30 +1519,47 @@ fn measure_cores() {
                     at(done, 0.999),
                     at(done, 1.0),
                     late.count(),
-                    run.2,
                 );
                 p99[side] = at(took, 0.99);
+                for (list, value) in
+                    medians[side]
+                        .iter_mut()
+                        .zip([p99[side], at(took, 0.999), cpu])
+                {
+                    list.push(value);
+                }
             }
             ratios.push(100.0 * (p99[1] / p99[0] - 1.0));
         }
         ratios.sort_by(f64::total_cmp);
+        let [without, with] = medians.map(|side| {
+            side.map(|mut list| {
+                list.sort_by(f64::total_cmp);
+                list[pairs / 2]
+            })
+        });
         println!(
-            "== {scene}: p99 with workers {:+.0}% (median of {pairs} pairs, {:+.0}% to {:+.0}%)",
+            "== {scene}: p99 {:.0} -> {:.0} us ({:+.0}%, {:+.0}% to {:+.0}% in {pairs} pairs), p99.9 {:.0} -> {:.0} us, audio threads {:.1}% -> {:.1}% of one processor",
+            without[0],
+            with[0],
             ratios[pairs / 2],
             ratios[0],
-            ratios[pairs - 1]
+            ratios[pairs - 1],
+            without[1],
+            with[1],
+            without[2],
+            with[2],
         );
     }
 }
 
-/// Sorted block times, sorted end times, and what the threads did.
+/// The run with its times sorted, and what the threads did.
 fn paced_run(
     assets: &scenes::Assets,
-    tracks: u32,
-    live: bool,
+    (tracks, live): (u32, bool),
     workers: usize,
-    blocks: usize,
-) -> (Vec<u32>, Vec<u32>, String) {
+    (frames, blocks): (usize, usize),
+) -> (Box<Paced>, String) {
     let schedule = shared(|| scenes::beat_schedule(tracks, 4));
     let graph = |revision| shared(|| scenes::beat_graph(tracks, assets, &schedule, revision));
     let first = graph(1);
@@ -1535,8 +1568,10 @@ fn paced_run(
         let lent = Box::new(Paced {
             engine,
             workers,
+            frames,
             took: Vec::with_capacity(blocks),
             done: Vec::with_capacity(blocks),
+            cpu: 0,
         });
         (controller, Box::into_raw(lent))
     });
@@ -1585,9 +1620,8 @@ fn paced_run(
         opened.expect("the engine process survives").1
     });
     // SAFETY: from `Box::into_raw`, and the engine process is done with it.
-    let run = unsafe { Box::from_raw(lent) };
-    let (mut took, mut done) = (run.took.clone(), run.done.clone());
-    took.sort_unstable();
-    done.sort_unstable();
-    (took, done, String::from_utf8(reply).unwrap())
+    let mut run = unsafe { Box::from_raw(lent) };
+    run.took.sort_unstable();
+    run.done.sort_unstable();
+    (run, String::from_utf8(reply).unwrap())
 }

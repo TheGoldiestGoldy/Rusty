@@ -81,12 +81,26 @@ pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> Priority
 /// Give a thread back the policy and priority it had. `false` when it was
 /// refused.
 pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) -> bool {
+    give(tid, priority, policy) || ask(tid, priority, policy).is_realtime()
+}
+
+/// Whether this account may give its threads real-time priority itself. If not,
+/// each thread has to ask RealtimeKit. Control thread only.
+pub(crate) fn has_own_permission() -> bool {
+    // A short-lived thread can simply try.
+    let probe = std::thread::Builder::new()
+        .name("rusty-priority".into())
+        .spawn(|| give(current_kernel_tid(), DEFAULT_RT_PRIORITY, libc::SCHED_FIFO));
+    probe.is_ok_and(|probe| probe.join().unwrap_or(false))
+}
+
+/// Ask the kernel itself. `false` when this account may not.
+fn give(tid: i32, priority: i32, policy: i32) -> bool {
     let scheduling = libc::sched_param {
         sched_priority: priority,
     };
     // SAFETY: a plain system call with a valid struct, on a control thread.
-    let given = unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0;
-    given || ask(tid, priority, policy).is_realtime()
+    unsafe { libc::sched_setscheduler(tid, policy, &scheduling) == 0 }
 }
 
 fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
@@ -108,12 +122,7 @@ fn ask(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
         return query_thread_scheduler(tid);
     }
     let requested = priority.clamp(1, 20);
-    let scheduling = libc::sched_param {
-        sched_priority: requested,
-    };
-    // SAFETY: scheduling points to a valid struct, tid is a live Linux thread ID.
-    // Crucially this call occurs on the control thread, NOT the RT audio callback.
-    let status = if unsafe { libc::sched_setscheduler(tid, policy, &scheduling) } == 0 {
+    let status = if give(tid, requested, policy) {
         PriorityStatus::GrantedDirect
     } else {
         // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.

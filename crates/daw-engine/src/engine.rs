@@ -2941,8 +2941,9 @@ impl RenderEngine {
         self.pool.as_ref().map_or(0, |pool| pool.workers())
     }
 
-    /// Render one block of the current graph into `self.block[..len]`.
-    fn render_graph_block(&mut self, len: usize, with_audio: bool) {
+    /// Render one block of the current graph into `self.block[..len]`. With
+    /// `more`, workers stay awake for the next block.
+    fn render_graph_block(&mut self, len: usize, with_audio: bool, more: bool) {
         let start = self.project_frame;
         self.graph.prepare_plugin_transport(
             start,
@@ -2977,11 +2978,12 @@ impl RenderEngine {
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
         // SAFETY: both come from this graph, which nothing touches meanwhile.
-        unsafe { Self::run_graph_job(levels, Some(pool), &job) };
+        unsafe { Self::run_graph_job(levels, Some(pool), &job, more) };
         self.graph.master_block(&mut self.block[..len]);
     }
 
-    /// Run every node of `job`, level by level.
+    /// Run every node of `job`, level by level. With `more`, workers stay awake
+    /// for the job that follows.
     ///
     /// # Safety
     /// `job` and `levels` must come from the same graph, and nothing else may
@@ -2991,15 +2993,21 @@ impl RenderEngine {
         levels: &[Vec<usize>],
         mut pool: Option<&mut crate::parallel::RenderPool>,
         job: &crate::graph::BlockJob,
+        more: bool,
     ) {
-        for level in levels {
+        for (at, level) in levels.iter().enumerate() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES
                 && let Some(pool) = pool.as_deref_mut()
             {
+                let later = if more {
+                    usize::MAX
+                } else {
+                    levels[at + 1..].iter().map(Vec::len).max().unwrap_or(0)
+                };
                 // SAFETY: `job` is this graph's; level nodes are distinct and
                 // only read earlier levels, all finished; the graph is not
                 // touched otherwise until `run_level` returns.
-                unsafe { pool.run_level(job, level) };
+                unsafe { pool.run_level(job, level, later) };
             } else {
                 for &index in level {
                     // SAFETY: as above, on this thread alone.
@@ -3009,18 +3017,18 @@ impl RenderEngine {
         }
     }
 
-    fn render_fading_block(&mut self, len: usize, apply_monitor: bool) {
+    fn render_fading_block(&mut self, len: usize, apply_monitor: bool, more: bool) {
         let start = self.project_frame;
         let old = self.fading.as_mut().expect("a fading graph");
         let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
         // SAFETY: both come from the new graph, which nothing touches meanwhile.
-        unsafe { Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job) };
+        unsafe { Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job, true) };
         self.graph.master_block(&mut self.block[..len]);
 
         let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
         // SAFETY: both come from the old graph. The new one, which lends to
         // it, finished above and is only read until this returns.
-        unsafe { Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job) };
+        unsafe { Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job, more) };
         let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         old.master_block(&mut old_wet[..len]);
         self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());
@@ -3282,18 +3290,21 @@ impl RenderEngine {
             return (1, false);
         }
         self.fill_ramp_curves(len);
+        // An export keeps its workers awake for the next block. In playback that
+        // costs more processor time than waking them again, and saves none.
+        let more = len < limit && !apply_monitor;
         let fading = self.fading.is_some();
         if fading {
-            self.render_fading_block(len, apply_monitor);
+            self.render_fading_block(len, apply_monitor, more);
             self.advance_project_frames(len as u64);
         } else if self.playing {
-            self.render_graph_block(len, true);
+            self.render_graph_block(len, true, more);
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
             self.advance_project_frames(len as u64);
         } else if self.monitoring {
-            self.render_graph_block(len, false);
+            self.render_graph_block(len, false, more);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }

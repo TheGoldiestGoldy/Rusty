@@ -20,7 +20,7 @@
 
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -48,6 +48,9 @@ const MOST_REFUSED: u32 = 6;
 static THREADS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// Written on a warning and on a refusal, to wake the thread that ends the rest.
 static WARNED: AtomicI32 = AtomicI32::new(-1);
+/// The kernel warned since [`step_up`] began, so a thread without real-time
+/// priority was not refused.
+static STEPPED_DOWN: AtomicBool = AtomicBool::new(false);
 /// What a warning and a refusal add to its count.
 const WARNING: u64 = 1;
 const REFUSAL: u64 = 1 << 32;
@@ -92,6 +95,7 @@ impl Rest {
 
     /// A new thread was refused. Ask again later.
     pub fn refused(&mut self, now: Instant) {
+        self.refusals = 0;
         if self.until.is_none() {
             self.length = REST;
             self.until = Some(now + self.length);
@@ -154,7 +158,6 @@ pub(super) fn accept_time_limit() -> Result<Warnings, String> {
         }
         Warnings(OwnedFd::from_raw_fd(fd))
     };
-    WARNED.store(warnings.as_raw_fd(), Ordering::Relaxed);
     set_limit()?;
     // SAFETY: installs a handler that only uses atomics and system calls
     // allowed in a signal handler. The struct is fully initialised.
@@ -166,6 +169,7 @@ pub(super) fn accept_time_limit() -> Result<Warnings, String> {
         libc::sigaction(libc::SIGXCPU, &action, std::ptr::null_mut()) == 0
     };
     if installed {
+        WARNED.store(warnings.as_raw_fd(), Ordering::Relaxed);
         Ok(warnings)
     } else {
         Err(last_error("watch the real-time limit"))
@@ -251,12 +255,15 @@ pub(super) fn forget_threads() {
     }
 }
 
-/// Leave the threads that do not have real-time priority now without it.
+/// Leave the threads that were refused in the last [`step_up`] without
+/// real-time priority.
 pub(super) fn forget_ordinary() {
     for slot in &THREADS {
         let packed = slot.load(Ordering::Relaxed);
         if Realtime::unpack(packed).is_some_and(|thread| {
+            // Look at the thread first: a warning says so before it demotes.
             !crate::realtime::query_thread_scheduler(thread.tid).is_realtime()
+                && !STEPPED_DOWN.load(Ordering::SeqCst)
         }) {
             let _ = slot.compare_exchange(packed, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
@@ -358,6 +365,7 @@ extern "C" fn step_down(_signal: libc::c_int) {
     // SAFETY: `__errno_location` points at this thread's own error number,
     // which has to look untouched to the code the signal interrupted.
     let saved = unsafe { *libc::__errno_location() };
+    STEPPED_DOWN.store(true, Ordering::SeqCst);
     demote();
     tell(WARNING);
     // SAFETY: puts the error number back, as above.
@@ -378,6 +386,7 @@ pub(super) fn after_warning() {
 /// Give the threads that still run their real-time priority back. `false` when
 /// one did not get it.
 pub(super) fn step_up() -> bool {
+    STEPPED_DOWN.store(false, Ordering::SeqCst);
     if set_limit().is_err() {
         return false;
     }
@@ -445,7 +454,7 @@ mod tests {
         }
         assert!(now - start > Duration::from_secs(25), "it gave up early");
         assert_eq!(rest.left(now), None, "it asks forever");
-        // Eight threads each time, and eight more when the stream opened.
+        // Five threads each time, and five more when the stream opened.
         for &from in &asked {
             let times = asked
                 .iter()
@@ -459,6 +468,45 @@ mod tests {
         now += REST;
         assert!(rest.over(now, true));
         assert_eq!(rest.left(now), None);
+    }
+
+    #[test]
+    fn a_new_refusal_gets_every_try() {
+        let (mut rest, mut now) = (Rest::default(), Instant::now());
+        rest.refused(now);
+        for _ in 1..MOST_REFUSED {
+            now += rest.left(now).unwrap();
+            assert!(rest.over(now, false));
+        }
+        rest.refused(now);
+        for _ in 1..MOST_REFUSED {
+            now += rest.left(now).unwrap();
+            assert!(rest.over(now, false), "the count began before the refusal");
+        }
+        now += rest.left(now).unwrap();
+        assert!(!rest.over(now, false));
+    }
+
+    #[test]
+    fn a_thread_that_a_warning_demoted_was_not_refused() {
+        let tid = crate::realtime::current_kernel_tid();
+        let remembered = || {
+            THREADS
+                .iter()
+                .filter_map(|slot| Realtime::unpack(slot.load(Ordering::Relaxed)))
+                .any(|thread| thread.tid == tid)
+        };
+        remember(Realtime {
+            tid,
+            policy: libc::SCHED_RR,
+            priority: 10,
+        });
+        STEPPED_DOWN.store(true, Ordering::SeqCst);
+        forget_ordinary();
+        assert!(remembered());
+        STEPPED_DOWN.store(false, Ordering::SeqCst);
+        forget_ordinary();
+        assert!(!remembered());
     }
 
     #[test]
