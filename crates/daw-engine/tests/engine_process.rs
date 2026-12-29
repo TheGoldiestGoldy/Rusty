@@ -46,6 +46,7 @@ const TESTS: &[(&str, fn())] = &[
     ("render_workers_sound_the_same", workers_sound_the_same),
     ("a_knob_reaches_the_engine_process", knobs_sound_the_same),
     ("a_take_is_the_same_recording", takes_are_the_same),
+    ("every_lost_engine_is_reported", reports_each_loss),
     (
         "a_killed_engine_leaves_the_app_and_the_song",
         survives_a_kill,
@@ -853,6 +854,33 @@ fn survives_a_kill() {
         // SAFETY: signals the engine process this test started.
         assert_eq!(unsafe { libc::kill(process.pid(), libc::SIGKILL) }, 0);
     });
+}
+
+/// The app reports a loss once and then waits for the user. Going on after one
+/// loss must not hide the next.
+fn reports_each_loss() {
+    let end = |engine: &EngineProcess| {
+        // SAFETY: signals the engine process this test started.
+        assert_eq!(unsafe { libc::kill(engine.pid(), libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine.is_lost() {
+            assert!(Instant::now() < deadline, "the loss was not noticed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(process::lost(), None);
+    let first = process::engine().unwrap().unwrap();
+    assert_eq!(process::lost(), None);
+    end(&first);
+    assert_eq!(process::lost(), Some(first.pid()));
+    process::go_on(first.pid());
+    assert_eq!(process::lost(), None);
+    let next = process::engine().unwrap().unwrap();
+    process::go_on(first.pid());
+    end(&next);
+    assert_eq!(process::lost(), Some(next.pid()));
+    process::engine().unwrap().unwrap();
+    assert_eq!(process::lost(), None);
 }
 
 fn survives_a_crash() {

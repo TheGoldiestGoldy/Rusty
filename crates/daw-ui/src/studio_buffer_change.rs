@@ -200,6 +200,8 @@ impl Studio {
         self.settings.calibration_status =
             Some("buffer change failed; confirm or measure this route's offset.".into());
         self.drop_all_drivers();
+        // The size before this one worked, so it gets one try.
+        self.restart_after_engine_loss();
         self.error = None;
         if resume && !self.playing {
             let visible = self.view;

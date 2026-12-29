@@ -166,11 +166,10 @@ pub fn lost() -> Option<i32> {
     (engine.is_lost() && engine.pid != state.excused).then_some(engine.pid)
 }
 
-/// The user did something that needs an engine process.
-pub fn go_on() {
+/// The user knows that `engine` was lost, and did something that needs the next.
+pub fn go_on(engine: i32) {
     if let Some(host) = HOST.get() {
-        let mut state = lock(&host.state);
-        state.excused = state.engine.as_ref().map_or(0, |engine| engine.pid);
+        lock(&host.state).excused = engine;
     }
 }
 
@@ -233,7 +232,6 @@ impl Host {
             self.kill(pid);
             self.wait(|state| state.ended.contains(&pid).then_some(()))
                 .ok_or("the previous audio engine did not end")?;
-            lock(&self.state).engine = None;
         }
         heap::reset_returns();
         let (ours, theirs) = Socket::pair().map_err(|error| error.to_string())?;

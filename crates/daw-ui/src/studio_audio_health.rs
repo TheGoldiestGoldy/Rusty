@@ -1187,7 +1187,6 @@ impl Studio {
         }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack uses the server's period. native pipewire follows the server until you select a fixed size.")
     }
 
-    /// Read the stream's health counters once per frame.
     /// The audio engine process was lost and the user has not gone on yet. Until
     /// then nothing starts the next one by itself.
     pub(super) fn engine_is_lost(&self) -> bool {
@@ -1199,17 +1198,28 @@ impl Studio {
     }
 
     /// The user asked for something that needs the audio engine. Play and Record
-    /// start it themselves.
+    /// start it themselves. A loss that was not reported yet still will be.
     pub(super) fn go_on_after_engine_loss(&mut self) {
         #[cfg(test)]
         {
             self.audio_health.test_engine_lost = false;
         }
-        daw_engine::process::go_on();
+        if let Some(engine) = self.audio_health.reported_engine {
+            daw_engine::process::go_on(engine);
+        }
+    }
+
+    /// As above, for what answers a loss itself. Call it after the old streams
+    /// are closed: that is when a hanging engine counts as lost.
+    pub(super) fn restart_after_engine_loss(&mut self) {
+        self.audio_health.reported_engine =
+            daw_engine::process::lost().or(self.audio_health.reported_engine);
+        self.go_on_after_engine_loss();
     }
 
     pub(super) fn stop_after_engine_loss(&mut self) {
-        self.audio_health.reported_engine = daw_engine::process::lost();
+        self.audio_health.reported_engine =
+            daw_engine::process::lost().or(self.audio_health.reported_engine);
         eprintln!("[{}] the audio engine process ended", unix_now());
         let had_take = self.audio_take_present() || self.session_performance.is_some();
         self.stop_after_stream_failure();
@@ -1228,12 +1238,20 @@ impl Studio {
         self.status = "audio engine stopped".into();
     }
 
+    /// Read the stream's health counters once per frame.
     pub(super) fn poll_audio_health(&mut self, ctx: &egui::Context) {
         self.poll_device_probe(ctx);
-        // Not from the output's telemetry: an input can be open without one.
-        if let Some(engine) = daw_engine::process::lost()
-            && self.audio_health.reported_engine != Some(engine)
-        {
+        // An input can be open without an output. And an output can outlast its
+        // engine when an input has started the next one.
+        let output_lost = self.current_audio_driver().is_some_and(|driver| {
+            driver
+                .telemetry()
+                .health
+                .engine_lost
+                .load(Ordering::Acquire)
+        });
+        let lost = daw_engine::process::lost();
+        if output_lost || (lost.is_some() && lost != self.audio_health.reported_engine) {
             self.stop_after_engine_loss();
             return;
         }
@@ -1462,6 +1480,7 @@ impl Studio {
         self.error = None;
         self.clear_publication_failure();
         self.drop_all_drivers();
+        self.restart_after_engine_loss();
         self.output_warm_attempted =
             self.playing || self.any_audio_input_wanted() || !self.midi_connections.is_empty();
         self.restart_for_edit();

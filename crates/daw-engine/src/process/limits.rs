@@ -316,7 +316,11 @@ pub(super) fn step_up() -> bool {
     let mut all = true;
     for slot in &THREADS {
         if let Some(thread) = Realtime::unpack(slot.load(Ordering::Relaxed)) {
-            all &= crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy);
+            all = crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy);
+            if !all {
+                // The app waits for this thread, and RealtimeKit may be slow.
+                break;
+            }
         }
     }
     all
