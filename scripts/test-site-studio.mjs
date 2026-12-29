@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { BarClock, LoopTake, makeClip, linkBars, unlinkBar, detachBar, timing, swingTick } from "../site/studio-model.js";
+import { SCALE_MODES, chordPlacement, chordVoicing, noteGrid, noteInScale, scaleChords } from "../site/studio-note-model.js";
 
 const clip = makeClip(() => ({ notes: [] }));
 const sourceBar = clip.bars[2];
@@ -75,4 +77,69 @@ for (const map of [common, compound]) {
   assert.ok(Math.abs((take.clip.bars[3].notes[0].start + take.clip.bars[3].notes[0].duration) - map.ticks) < 1e-10);
   assert.notStrictEqual(take.clip.bars[0], take.clip.bars[1]);
 }
-console.log("PASS bar-local links, safe launch boundaries, linear playback and unsnapped four-bar capture");
+const rust = readFileSync(new URL("../crates/daw-core/src/scales.rs", import.meta.url), "utf8");
+const rustModes = Array.from(rust.matchAll(/Self::(\w+) => &\[([\d, ]+)\]/g),
+  ([, mode, offsets]) => [mode, offsets.split(", ").map(Number)]);
+assert.equal(rustModes.length, 12);
+assert.deepEqual(Object.keys(SCALE_MODES), rustModes.map(([mode]) => mode));
+for (let root = 0; root < 12; root++) {
+  for (const [mode, offsets] of rustModes) {
+    assert.deepEqual(SCALE_MODES[mode].offsets, offsets);
+    for (let note = 0; note < 128; note++) {
+      assert.equal(noteInScale(note, root, mode), offsets.includes((note + 12 - root) % 12));
+    }
+    assert.equal(noteInScale(-1, root, mode), false);
+    assert.equal(noteInScale(128, root, mode), false);
+    const triads = scaleChords(root, mode, false);
+    const sevenths = scaleChords(root, mode, true);
+    assert.ok(triads.length >= 2);
+    if (offsets.length === 7) {
+      assert.equal(triads.length, 7);
+      assert.equal(sevenths.length, 7);
+    }
+    for (const chord of [...triads, ...sevenths]) {
+      assert.equal(chord.intervals[0], 0);
+      assert.equal(new Set(chord.intervals).size, chord.intervals.length);
+      assert.ok(chord.intervals.every((interval) => noteInScale(chord.root + interval, root, mode)));
+      for (const first of [12, 60, 108]) {
+        const voiced = chordVoicing(chord, first);
+        assert.ok(voiced.every((pitch) => pitch >= first && pitch <= first + 12 && pitch <= 127));
+        assert.deepEqual(new Set(voiced.map((pitch) => pitch % 12)),
+          new Set(chord.intervals.map((interval) => (chord.root + interval) % 12)));
+      }
+    }
+    assert.ok(sevenths.every(({ intervals }) => intervals.length === 4 && intervals.at(-1) >= 9));
+  }
+}
+assert.deepEqual(scaleChords(0, "Major", false).map(({ label }) => label),
+  ["C", "Dm", "Em", "F", "G", "Am", "Bdim"]);
+assert.deepEqual(scaleChords(0, "HarmonicMinor", true).map(({ label }) => label),
+  ["Cm(maj7)", "Dm7♭5", "E♭aug(maj7)", "Fm7", "G7", "A♭maj7", "Bdim7"]);
+assert.ok(scaleChords(0, "MajorPentatonic", false).some(({ label }) => label === "Dsus2"));
+assert.deepEqual(scaleChords(0, "MajorPentatonic", true).map(({ label }) => label), ["D7sus4", "Am7"]);
+assert.ok(scaleChords(0, "Blues", true).some(({ label }) => label === "Cm7"));
+assert.equal(noteInScale(60, 0, "off"), false);
+
+for (const map of [common, compound, timing(79, "7/8", 75)]) {
+  const defaultGrid = noteGrid(map, "sixteenth");
+  assert.equal(defaultGrid.length - 1, map.ticks / 2);
+  assert.equal(defaultGrid[1], swingTick(2, { ...map, tick: 1 }));
+  for (const division of [1, 2, 4, 8, 16]) {
+    const grid = noteGrid(map, division);
+    assert.equal(grid.length - 1, division);
+    assert.equal(grid[0], 0);
+    assert.equal(grid.at(-1), map.ticks);
+    assert.ok(grid.slice(1).every((boundary, index) => boundary > grid[index]));
+  }
+}
+const harmony = makeClip(() => ({ notes: [] }));
+harmony.bars[0].notes.push({ pitch: 60, start: common.ticks - 1, duration: 2, velocity: 80 });
+harmony.bars[1].notes.push({ pitch: 64, start: 5.1, duration: 2, velocity: 80 });
+assert.deepEqual(chordPlacement(harmony, 1, common, 0, common.ticks, [60, 64, 67, -1, 128, 67]),
+  [{ pitch: 67, start: 0, duration: common.ticks, velocity: 100 }]);
+assert.deepEqual(chordPlacement(harmony, 1, common, 4, 5, [60, 64]).map(({ pitch }) => pitch), [60, 64]);
+assert.deepEqual(chordPlacement(harmony, 1, common, common.ticks, common.ticks + 1, [60]), []);
+harmony.bars[3] = harmony.bars[1];
+harmony.bars[2].notes.push({ pitch: 67, start: common.ticks - 1, duration: 2, velocity: 80 });
+assert.deepEqual(chordPlacement(harmony, 1, common, 0, common.ticks, [60, 64, 67, 72]).map(({ pitch }) => pitch), [72]);
+console.log("PASS bar-local links, transport, unsnapped capture, 144 scales, in-key chords, swung note grids and safe chord placement");

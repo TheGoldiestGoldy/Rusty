@@ -18,7 +18,7 @@
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
 <link rel="stylesheet" href="style.css?v=studio-2">
-<link rel="stylesheet" href="studio.css?v=studio-2">
+<link rel="stylesheet" href="studio.css?v=studio-3">
 <link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
@@ -150,8 +150,35 @@
           <button type="button" class="key" id="studioRetry" hidden>reload instruments</button>
         </div>
         <div class="studio-notes" id="studioNotes">
+          <div class="studio-note-tools">
+            <label>root <select id="studioScaleRoot" title="Choose the tonic for the scale guide"></select></label>
+            <label>scale <select id="studioScaleMode" title="Highlight pitches in the chosen mode"></select></label>
+            <label class="studio-grid-tool">grid <select id="studioNoteGrid" title="Set the note grid without moving existing notes">
+              <option value="sixteenth" selected>1/16 note</option>
+              <option value="1">1 / bar</option><option value="2">2 / bar</option>
+              <option value="4">4 / bar</option><option value="8">8 / bar</option>
+              <option value="16">16 / bar</option>
+            </select></label>
+          </div>
+          <div class="studio-chord-tools" id="studioHarmony">
+            <div class="studio-chord-heading">
+              <span>chords</span>
+              <button type="button" class="key small" id="studioSevenths" aria-pressed="false"
+                aria-controls="studioChordBank" title="Show available seventh chords">sevenths</button>
+            </div>
+            <div class="studio-chord-bank" id="studioChordBank" role="group" aria-label="In-key chords"
+              aria-describedby="studioChordHelp"></div>
+            <p class="studio-chord-help" id="studioChordHelp">drag to a step, or choose and tap. use arrows to move, enter to place and esc to cancel.</p>
+            <output class="studio-chord-help" id="studioChordStatus" aria-live="polite"></output>
+          </div>
+          <p class="studio-scale-key" id="studioScaleLegend">◆ root <span>• in scale</span></p>
           <div class="studio-roll-scroll" id="studioRollScroll" role="region" aria-label="Note timeline">
             <div class="studio-roll" id="studioRoll" role="group" aria-label="Piano roll"></div>
+          </div>
+          <div class="studio-note-octaves">
+            <button type="button" class="key" id="studioNoteOctaveDown" aria-description="Lower note editor octave">oct −</button>
+            <output id="studioNoteOctave">octave 4</output>
+            <button type="button" class="key" id="studioNoteOctaveUp" aria-description="Raise note editor octave">oct +</button>
           </div>
           <div class="studio-note-fields" id="studioNoteFields" hidden>
             <label>pitch <input type="number" id="studioNotePitch" min="0" max="127"></label>
@@ -160,7 +187,7 @@
             <label>velocity <input type="number" id="studioNoteVelocity" min="1" max="127"></label>
             <button type="button" class="key" id="studioNoteDelete">delete note</button>
           </div>
-          <button type="button" class="key" id="studioSnap">snap bar to swing</button>
+          <button type="button" class="key" id="studioSnap" title="Move note starts in this bar to the selected swung grid">snap bar to grid</button>
         </div>
         <div class="studio-performance" id="studioPerformance">
           <div class="studio-performance-controls">
@@ -328,7 +355,7 @@
     </div>
   </article>
   <h3>seven instruments in the browser</h3>
-  <p class="section-lede">Choose a sound in the studio, play the keys and record a loop. The browser has 62 presets across seven instruments.</p>
+  <p class="section-lede">Press play to hear the first eight bars of <em>Afterburn</em> on each instrument. Open the studio to try all 62 presets and record a loop.</p>
   <div class="cards">
     <article class="card" data-src="media/instruments/pno-1.mp3">
       <img src="media/app/pno-1.webp" width="2160" height="520" loading="lazy" alt="The PNO-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
@@ -354,21 +381,21 @@
       <p>Two-operator FM for bells, keys and basses. 32 presets.</p>
       <a class="key small card-studio" href="#studio" data-open-instrument="fm" aria-label="Open in studio: FM-1">open in studio</a>
     </article>
-    <article class="card">
+    <article class="card" data-src="media/instruments/june-6.mp3">
       <img src="media/app/june-6.webp" width="910" height="344" loading="lazy" alt="The JUNE-6 synth rack with its waveform controls">
-      <header><span class="code">JUNE-6</span><h3>analogue poly synth</h3></header>
+      <header><button class="key small play">▶</button><span class="code">JUNE-6</span><h3>analogue poly synth</h3></header>
       <p>Round pads, brass and eight factory sounds.</p>
       <a class="key small card-studio" href="#studio" data-open-instrument="june" aria-label="Open in studio: JUNE-6">open in studio</a>
     </article>
-    <article class="card">
+    <article class="card" data-src="media/instruments/ldr-3.mp3">
       <img src="media/app/ldr-3.webp" width="1200" height="416" loading="lazy" alt="The LDR-3 synth with the walnut bass preset">
-      <header><span class="code">LDR-3</span><h3>ladder synth</h3></header>
+      <header><button class="key small play">▶</button><span class="code">LDR-3</span><h3>ladder synth</h3></header>
       <p>Three oscillators and a resonant ladder filter, with all 38 factory sounds.</p>
       <a class="key small card-studio" href="#studio" data-open-instrument="ladder" aria-label="Open in studio: LDR-3">open in studio</a>
     </article>
-    <article class="card">
+    <article class="card" data-src="media/instruments/tines-73.mp3">
       <img src="media/app/tines-73.webp" width="855" height="342" loading="lazy" alt="The Tines 73 electric piano panel and its strike display">
-      <header><span class="code">Tines 73</span><h3>stage piano</h3></header>
+      <header><button class="key small play">▶</button><span class="code">Tines 73</span><h3>stage piano</h3></header>
       <p>Recorded tines with four presets, from 1977 Original to Funk Bark.</p>
       <a class="key small card-studio" href="#studio" data-open-instrument="tines" aria-label="Open in studio: Tines 73">open in studio</a>
     </article>
@@ -490,7 +517,7 @@
 <script src="drum-grooves.js?v=grooves-1"></script>
 <script src="drums.js?v=studio-2"></script>
 <script src="fx.js?v=studio-1"></script>
-<script src="site.js?v=faces-1"></script>
-<script type="module" src="studio.js?v=studio-2"></script>
+<script src="site.js?v=afterburn-1"></script>
+<script type="module" src="studio.js?v=studio-3"></script>
 </body>
 </html>

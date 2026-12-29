@@ -2,6 +2,9 @@
 
 ## Unreleased · Browser studio
 
+- In Notes, choose a root and scale to highlight matching rows. Drag a chord onto the grid or select it and place it by touch or keyboard. Set one division per bar for a sustained chord.
+- Hear the same eight bars of Afterburn on all seven instrument cards, including JUNE-6, LDR-3 and Tines 73, without opening the studio.
+
 - The [press kit](README.md#press-kit) links straight to the playable studio.
 
 - Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.
