@@ -1,8 +1,8 @@
 # Rusty Agent Report: 2026-12-28 / Audio engine process
 
-> **Status:** Implemented and independently reviewed. Not tested on physical devices, and nobody has listened to it.
+> **Status:** Implemented. See [#433](https://github.com/TheGoldiestGoldy/Rusty/pull/433) for the review and checks on the latest revision. No physical device or listening acceptance.
 > **Workspace:** `engine-process` checkout, branch `claude/engine-process`.
-> **Agent and date:** Claude, 2026-12-28 to 2026-12-29 UTC.
+> **Agent and date:** Claude and Codex, 2026-12-28 to 2026-12-29 UTC.
 
 ## 1. What I implemented
 
@@ -24,6 +24,7 @@ That check and the reviews found these mistakes, all fixed:
 - After a loss, a failed start could make Rusty try again by itself until its starts were used up.
 - A preset loaded in a plug-in's window was lost with the engine. `main` loses it too, when audio restarts or a device disappears.
 - After about three restarts of the audio in 20 seconds, RealtimeKit refused the callback, and nothing asked again.
+- Refused render workers used to exit at startup. They now sleep in the engine until granted priority. After an overload they stop taking work until their priority comes back. Retrying the callback comes first.
 - Render workers waited in a loop for work that never came. That is so on `main` too.
 - **Play could do nothing while Rusty showed a playing song.** A restart sends the engine a new graph and then Play, in two queues. When both arrived between its look at one and at the other, the old graph used up the Play, and the new graph stood still. Session launches, mixer changes and the start of a recording had the same gap. What is sent for a graph now waits for it. That is so on `main` too. The plug-in tests showed it on GitHub's computers and here: with the check on and without real-time priority, 14 of 520 rounds failed before, 0 of 540 after.
 - The playhead could stand still while the song played: after an edit right after Play, before the first callback, and after a seek while a second edit still waited for the crossfade of the first. Of a seek and a new graph, the engine can take the older one last, and that took the revision back that the app waits for. That is so on `main` too. GitHub's slower computers showed the first case, the reviewer found the second.
@@ -42,7 +43,9 @@ Seen in the running app on an ordinary account (`prlimit --rtprio=0:0`), with a 
 
 ## 3. Verification
 
-The code was checked at `9f9d815`. After that, only documents and one comment changed. Tests ran through `scripts/test-local.py` or the same isolation, unless noted.
+The table records the checks at `9f9d815` unless noted. Tests ran through `scripts/test-local.py` or the same isolation. Later changes fixed the playhead, the shared-memory check and worker recovery. After merging `main` at `1d378ff`, the app passed twice normally (2,242 tests) and twice under the memory check (2,176 tests). [Twenty more hosted runs](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/52519090118) passed before the worker recovery change. The pull request records checks on the final revision.
+
+`refused_render_workers_join_without_reopening_audio` disables direct priority in the test engine and points it at an absent bus. On a machine with direct permission it then restores that permission, sends the engine an overload warning and waits for both workers to return again. Across those changes the audio must match a single-core render bit for bit.
 
 | Check | Procedure | Observed result |
 | --- | --- | --- |
@@ -122,7 +125,8 @@ The separate process itself costs almost nothing. The same program with audio in
 - Exports, the browser's preview player, plug-in bridge threads and native PipeWire (off by default) still run in the app.
 - A take that is interrupted because the engine ended uses the existing message about a lost input device.
 - Two kinds of plug-in keep the state that was stored before, without a message: [see the rules](../ENGINE_PROCESS.md#when-something-goes-wrong). A plug-in that reported a change and is automated by a Session clip can hold up the window for seconds, as it does when saving.
-- A render worker that RealtimeKit refuses when a stream opens is missing until the stream opens again. When repeated overload costs the threads their priority, only the terminal says so.
+- When repeated overload or continued refusal costs the workers their priority, only the terminal says so. Playback can continue on one core. Changing priority cannot undo work already claimed.
+- The memory check twice mistook a test's own output buffer for private data read by the engine. The tests now identify the exact output range. Why the earlier list missed it is unknown.
 - A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far. CI runs the app tests a second time for this, in a job of its own. On its slow computers fewer hand-overs are rehearsed than here, because one renderer is held up for a second at most.
 - What is sent right after a live edit, for a channel that only the new graph has, can still reach the old graph and do nothing. A new graph brings its own values, so nothing audible is expected. `main` does the same.
 - Some plug-in start tests measure how fast a plug-in answers and fail now and then on an overloaded computer. `main` does the same. The shared-memory check makes that worse: when it holds up the callback by 80 ms, they fail every time. CI leaves them and two other tests that measure time to the ordinary app job. They were the only ones to notice when the list of values set by hand was not shared. `stop_gives_a_plugin_its_own_value_back` now does that, in a real engine process.
@@ -135,11 +139,10 @@ The separate process itself costs almost nothing. The same program with audio in
 2. P1: listen to a finished song in both modes. `RUSTY_ENGINE_PROCESS=0` keeps audio in the app.
 3. P1: fix the PulseAudio recording loss described above. Accept when 12 takes under the same load have no break.
 4. P2: move native PipeWire into the engine process before it becomes the default.
-5. P3: give a refused render worker its place back without opening the stream again.
 
 ## 6. Git state and deliverables
 
-- Branch `claude/engine-process`, based on `main` at `746bb33`. The pull request names the exact commit, the review and the merge.
+- Branch `claude/engine-process`, including `main` at `1d378ff`. The pull request names the exact commit, review and checks.
 - Not installed.
 - [Design and rules](../ENGINE_PROCESS.md). Tests: `crates/daw-engine/tests/engine_process.rs`, `heap_tests.rs`, `studio_graph_build_tests.rs`, `studio_plugin_start_tests.rs`, and unit tests in `process/`, `parallel.rs` and `realtime.rs`.
 - Tests ran in throwaway homes with private displays and sound servers. The owner's profile and projects were not touched. No private paths, recordings or core dumps are included.

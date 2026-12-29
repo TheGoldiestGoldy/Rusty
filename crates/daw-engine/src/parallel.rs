@@ -17,8 +17,8 @@
 //! block that is suddenly heavy gets the same help as any other.
 //!
 //! A worker that stalls mid-node stalls the audio thread, so workers run with
-//! real-time priority. [`RenderPool::start`] keeps only the workers that get
-//! it. If none do, the engine renders on the audio thread alone.
+//! real-time priority. A refused worker sleeps until the engine gets it
+//! priority. With no grants the audio thread renders alone.
 //!
 //! A node that panics still counts as done, on a worker or on the audio
 //! thread. Only when the whole level is done does the panic continue on the
@@ -34,12 +34,13 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle, Thread},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use crate::graph::BlockJob;
-use crate::realtime::{self, PriorityStatus};
+use crate::process::limits::WorkerPriority;
+use crate::realtime;
 
 /// How long an idle worker spins before parking.
 const SPIN: Duration = Duration::from_micros(60);
@@ -102,11 +103,12 @@ unsafe impl Send for Shared {}
 
 impl Shared {
     /// Claim the next node of the current level, if any is left.
-    fn claim(&self) -> Option<usize> {
+    fn claim(&self, priority: WorkerPriority) -> Option<usize> {
         let mut current = self.claim.load(Ordering::Acquire);
         loop {
             let (generation, len, next) = unpack(current);
-            if next >= len {
+            // Also covers workers still spinning when the kernel warned.
+            if next >= len || !priority.active() {
                 return None;
             }
             match self.claim.compare_exchange_weak(
@@ -150,18 +152,23 @@ impl Shared {
     }
 }
 
+struct Worker {
+    handle: JoinHandle<()>,
+    priority: WorkerPriority,
+}
+
 /// Worker threads for [`crate::engine::RenderEngine`].
 pub struct RenderPool {
     shared: Arc<Shared>,
-    threads: Box<[Thread]>,
-    handles: Vec<JoinHandle<()>>,
+    workers: Vec<Worker>,
     generation: u64,
 }
 
 impl RenderPool {
     /// Start `workers` threads (at most [`MAX_WORKERS`]) with real-time
-    /// priority. Returns `None` when `workers` is 0 or no worker got real-time
-    /// scheduling, unless `require_realtime` is false (tests and benchmarks).
+    /// priority. Returns `None` when no worker can run or retry. In the engine
+    /// process a pool may start with zero active workers while priority is
+    /// pending. Tests and benchmarks can set `require_realtime` to false.
     /// Control thread only: spawns threads and may call RTKit.
     pub fn start(workers: usize, require_realtime: bool) -> Option<Self> {
         Self::spawn(workers, true, require_realtime, SPIN)
@@ -203,47 +210,60 @@ impl RenderPool {
             let handle = thread::Builder::new()
                 .name(format!("rusty-render-{index}"))
                 .spawn(move || {
-                    let status = if realtime {
-                        realtime::request_realtime_for_tid(
-                            realtime::current_kernel_tid(),
-                            realtime::DEFAULT_RT_PRIORITY,
-                        )
+                    let priority = if require_realtime {
+                        let Some(priority) = realtime::request_render_worker() else {
+                            return;
+                        };
+                        priority
                     } else {
-                        PriorityStatus::Unavailable
+                        if realtime {
+                            realtime::request_realtime_for_tid(
+                                realtime::current_kernel_tid(),
+                                realtime::DEFAULT_RT_PRIORITY,
+                            );
+                        }
+                        WorkerPriority::FIXED
                     };
-                    let keep = !require_realtime || status.is_realtime();
-                    let _ = answer.send(keep);
-                    if keep && let Ok(place) = placed.recv() {
-                        worker_loop(&shared, place);
+                    if answer.send(priority).is_ok()
+                        && let Ok(place) = placed.recv()
+                    {
+                        worker_loop(&shared, place, priority);
                     }
                 });
             // Out of threads: render on the ones that started.
             let Ok(handle) = handle else { break };
             started.push((handle, kept, place));
         }
-        let handles: Vec<_> = started
-            .into_iter()
-            .filter(|(_, kept, _)| kept.recv().unwrap_or(false))
-            .enumerate()
-            .map(|(index, (handle, _, place))| {
-                // Its index in `threads`.
-                let _ = place.send(index);
-                handle
-            })
-            .collect();
-        if handles.is_empty() {
+        let mut workers = Vec::with_capacity(started.len());
+        for (handle, kept, place) in started {
+            if let Ok(priority) = kept.recv() {
+                let _ = place.send(workers.len());
+                workers.push(Worker { handle, priority });
+            }
+        }
+        if workers.is_empty() {
             return None;
         }
         Some(Self {
             shared,
-            threads: handles.iter().map(|h| h.thread().clone()).collect(),
-            handles,
+            workers,
             generation: 0,
         })
     }
 
+    fn active(&self) -> impl Iterator<Item = &Worker> {
+        self.workers
+            .iter()
+            .filter(|worker| worker.priority.active())
+    }
+
+    pub(crate) fn has_workers(&self) -> bool {
+        self.active().next().is_some()
+    }
+
+    /// Workers that may render right now, excluding pending grants.
     pub fn workers(&self) -> usize {
-        self.threads.len()
+        self.active().count()
     }
 
     /// Render every node of `level` for `job`, on this thread and the workers,
@@ -275,10 +295,10 @@ impl RenderPool {
         self.shared
             .claim
             .store(pack(self.generation, level.len(), 0), Ordering::Release);
-        for thread in self.threads.iter().take(helpers(level.len())) {
-            thread.unpark();
+        for worker in self.active().take(helpers(level.len())) {
+            worker.handle.thread().unpark();
         }
-        while let Some(slot) = self.shared.claim() {
+        while let Some(slot) = self.shared.claim(WorkerPriority::FIXED) {
             // SAFETY: claimed just now for the task published above.
             unsafe { self.shared.run(slot) };
         }
@@ -302,20 +322,23 @@ fn helpers(nodes: usize) -> usize {
     nodes.saturating_sub(1)
 }
 
-/// `place` is the worker's index in [`RenderPool::threads`].
-fn worker_loop(shared: &Shared, place: usize) {
+/// `place` is the worker's index in the pool.
+fn worker_loop(shared: &Shared, place: usize, priority: WorkerPriority) {
     let mut idle_since = Instant::now();
     loop {
         if shared.quit.load(Ordering::Acquire) {
             return;
         }
-        if let Some(slot) = shared.claim() {
+        if let Some(slot) = shared.claim(priority) {
             // SAFETY: claimed for the current generation's task.
             unsafe { shared.run(slot) };
             idle_since = Instant::now();
             continue;
         }
-        if place < shared.stay.load(Ordering::Relaxed) && idle_since.elapsed() < shared.spin {
+        if place < shared.stay.load(Ordering::Relaxed)
+            && idle_since.elapsed() < shared.spin
+            && priority.active()
+        {
             std::hint::spin_loop();
         } else {
             // A level that needs us and is published after this check unparks
@@ -330,11 +353,11 @@ fn worker_loop(shared: &Shared, place: usize) {
 impl Drop for RenderPool {
     fn drop(&mut self) {
         self.shared.quit.store(true, Ordering::Release);
-        for thread in self.threads.iter() {
-            thread.unpark();
+        for worker in &self.workers {
+            worker.handle.thread().unpark();
         }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        for worker in self.workers.drain(..) {
+            let _ = worker.handle.join();
         }
     }
 }
@@ -408,9 +431,9 @@ mod tests {
         let mut graph = graph.build().unwrap();
         let mut pool = RenderPool::spawn(3, false, false, Duration::from_secs(600)).unwrap();
         let waits = |pool: &RenderPool, place: usize| {
-            let before = used(&pool.handles[place]);
+            let before = used(&pool.workers[place].handle);
             thread::sleep(Duration::from_millis(20));
-            used(&pool.handles[place]) > before
+            used(&pool.workers[place].handle) > before
         };
         let until = |reached: &dyn Fn() -> bool, or: &str| {
             let started = Instant::now();

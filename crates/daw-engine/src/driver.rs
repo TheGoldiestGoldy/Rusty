@@ -140,7 +140,7 @@ pub struct DriverInfo {
     pub jack_buffer_frames_at_open: Option<u32>,
     pub jack_route: Option<JackRoute>,
     pub rt_scheduling: PriorityStatus,
-    /// Real-time worker threads rendering alongside the callback (0 = one core).
+    /// Real-time workers at stream open (0 = one core). Grants can change later.
     pub render_workers: usize,
 }
 

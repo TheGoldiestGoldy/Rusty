@@ -2982,7 +2982,13 @@ impl RenderEngine {
             self.loop_range,
         );
         let midi_start = if with_audio { start } else { self.engine_frame };
-        let Some(pool) = self.pool.as_mut() else {
+        // Node taps need the serial span observer. Use the same fast serial
+        // path while every live worker is waiting for priority.
+        let pool = self
+            .pool
+            .as_mut()
+            .filter(|pool| pool.has_workers() && !self.graph.has_node_tap());
+        let Some(pool) = pool else {
             let out = &mut self.block[..len];
             if with_audio {
                 self.graph.render_block(start, out);
@@ -2991,18 +2997,6 @@ impl RenderEngine {
             }
             return;
         };
-        // Node-tap exports need the graph's serial span observer. The pooled
-        // path runs node jobs directly and would otherwise leave the tap
-        // empty even though the audible block is rendered correctly.
-        if self.graph.has_node_tap() {
-            let out = &mut self.block[..len];
-            if with_audio {
-                self.graph.render_block(start, out);
-            } else {
-                self.graph.render_midi_block_at(start, midi_start, out);
-            }
-            return;
-        }
         let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
@@ -3049,15 +3043,16 @@ impl RenderEngine {
     fn render_fading_block(&mut self, len: usize, apply_monitor: bool, more: bool) {
         let start = self.project_frame;
         let old = self.fading.as_mut().expect("a fading graph");
+        let mut pool = self.pool.as_mut().filter(|pool| pool.has_workers());
         let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
         // SAFETY: both come from the new graph, which nothing touches meanwhile.
-        unsafe { Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job, true) };
+        unsafe { Self::run_graph_job(next_levels, pool.as_deref_mut(), &next_job, true) };
         self.graph.master_block(&mut self.block[..len]);
 
         let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
         // SAFETY: both come from the old graph. The new one, which lends to
         // it, finished above and is only read until this returns.
-        unsafe { Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job, more) };
+        unsafe { Self::run_graph_job(old_levels, pool, &old_job, more) };
         let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         old.master_block(&mut old_wet[..len]);
         self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());

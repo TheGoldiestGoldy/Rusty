@@ -15,7 +15,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -183,7 +183,8 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
                 }
                 continue;
             }
-            Ok([true, _]) => {}
+            // A steady stream of requests must not starve a due retry.
+            Ok([true, _]) if rest.left(Instant::now()) != Some(Duration::ZERO) => {}
             Ok(_) => {
                 let all = limits::step_up();
                 if !rest.over(Instant::now(), all) {

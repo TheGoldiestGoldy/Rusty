@@ -78,6 +78,14 @@ pub fn request_realtime_without_inheritance(tid: i32, priority: i32) -> Priority
     request(tid, priority, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK)
 }
 
+/// Only the engine process can give a refused render worker another chance.
+/// Register it once, with its actual scheduling policy, before it can render.
+pub(crate) fn request_render_worker() -> Option<crate::process::limits::WorkerPriority> {
+    let tid = current_kernel_tid();
+    ask(tid, DEFAULT_RT_PRIORITY, libc::SCHED_FIFO);
+    crate::process::limits::worker_priority(tid, DEFAULT_RT_PRIORITY)
+}
+
 /// Give a thread back the policy and priority it had. `false` when it was
 /// refused.
 pub(crate) fn restore_realtime(tid: i32, priority: i32, policy: i32) -> bool {
@@ -105,7 +113,9 @@ fn give(tid: i32, priority: i32, policy: i32) -> bool {
 
 fn request(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     let status = ask(tid, priority, policy);
-    if matches!(status, PriorityStatus::NotGranted(_)) {
+    if status.is_realtime() {
+        crate::process::limits::note_realtime(tid);
+    } else if matches!(status, PriorityStatus::NotGranted(_)) {
         crate::process::limits::note_refused(tid, priority, policy);
     }
     status
@@ -115,23 +125,17 @@ fn ask(tid: i32, priority: i32, policy: i32) -> PriorityStatus {
     if tid <= 0 {
         return PriorityStatus::Unavailable;
     }
-    if matches!(
-        query_thread_scheduler(tid),
-        PriorityStatus::AlreadyRealtime { .. }
-    ) {
-        return query_thread_scheduler(tid);
+    let current = query_thread_scheduler(tid);
+    if current.is_realtime() {
+        return current;
     }
     let requested = priority.clamp(1, 20);
-    let status = if give(tid, requested, policy) {
+    if give(tid, requested, policy) {
         PriorityStatus::GrantedDirect
     } else {
         // RTKit is only a fallback, and D-Bus operations (possibly blocking) are allowed here.
         request_rtkit(tid, requested)
-    };
-    if status.is_realtime() {
-        crate::process::limits::note_realtime(tid);
     }
-    status
 }
 
 fn request_rtkit(tid: i32, requested: i32) -> PriorityStatus {

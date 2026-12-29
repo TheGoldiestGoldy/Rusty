@@ -55,6 +55,29 @@ static STEPPED_DOWN: AtomicBool = AtomicBool::new(false);
 const WARNING: u64 = 1;
 const REFUSAL: u64 = 1 << 32;
 
+/// Two unused bits between the scheduler flags and TID in `Realtime::pack`.
+/// Mark a worker in the same word as its priority, so a recycled slot can't
+/// let the wrong thread render.
+const PENDING: u64 = 1 << 17;
+const WORKER: u64 = 1 << 18;
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerPriority(Option<(&'static AtomicU64, i32)>);
+
+impl WorkerPriority {
+    /// Offline workers and workers outside the engine have no retry service.
+    pub(crate) const FIXED: Self = Self(None);
+
+    pub(crate) fn active(self) -> bool {
+        self.0.is_none_or(|(slot, tid)| {
+            let packed = slot.load(Ordering::Acquire);
+            (packed >> 32) as i32 == tid
+                && packed & (WORKER | PENDING) == WORKER
+                && !STEPPED_DOWN.load(Ordering::Acquire)
+        })
+    }
+}
+
 /// When threads get their real-time priority back.
 #[derive(Debug, Default)]
 pub(super) struct Rest {
@@ -251,8 +274,9 @@ fn forget_ended() {
 /// that open later get real-time priority as usual.
 pub(super) fn forget_threads() {
     for slot in &THREADS {
-        slot.store(0, Ordering::Relaxed);
+        slot.store(0, Ordering::Release);
     }
+    STEPPED_DOWN.store(false, Ordering::SeqCst);
 }
 
 /// Leave the threads that were refused in the last [`step_up`] without
@@ -273,11 +297,14 @@ pub(super) fn forget_ordinary() {
 /// Ask again later for a thread that did not get real-time priority.
 pub(crate) fn note_refused(tid: i32, priority: i32, policy: i32) {
     if WARNED.load(Ordering::Relaxed) >= 0 {
-        remember(Realtime {
-            tid,
-            policy,
-            priority,
-        });
+        remember(
+            Realtime {
+                tid,
+                policy,
+                priority,
+            },
+            PENDING,
+        );
         tell(REFUSAL);
     }
 }
@@ -301,45 +328,68 @@ pub(crate) fn note_realtime(tid: i32) {
     if tid <= 0 || WARNED.load(Ordering::Relaxed) < 0 {
         return;
     }
+    if let Some(thread) = scheduling(tid) {
+        remember(thread, 0);
+    }
+}
+
+/// A refused worker can wait for the engine's next retry, but only if it
+/// has a slot. Outside the engine, keep only an immediate grant.
+pub(crate) fn worker_priority(tid: i32, priority: i32) -> Option<WorkerPriority> {
+    let current = scheduling(tid);
+    if WARNED.load(Ordering::Relaxed) < 0 {
+        return current.map(|_| WorkerPriority::FIXED);
+    }
+    let slot = if let Some(thread) = current {
+        remember(thread, WORKER)?
+    } else {
+        let thread = Realtime {
+            tid,
+            policy: libc::SCHED_FIFO,
+            priority,
+        };
+        let slot = remember(thread, WORKER | PENDING)?;
+        tell(REFUSAL);
+        slot
+    };
+    Some(WorkerPriority(Some((slot, tid))))
+}
+
+fn scheduling(tid: i32) -> Option<Realtime> {
     let mut scheduling = libc::sched_param { sched_priority: 0 };
     // SAFETY: plain system calls about a thread, with a valid struct.
     let policy = unsafe {
         if libc::sched_getparam(tid, &mut scheduling) != 0 {
-            return;
+            return None;
         }
         libc::sched_getscheduler(tid)
     };
-    if !matches!(
+    matches!(
         policy & !libc::SCHED_RESET_ON_FORK,
         libc::SCHED_FIFO | libc::SCHED_RR
-    ) {
-        return;
-    }
-    remember(Realtime {
+    )
+    .then_some(Realtime {
         tid,
         policy,
         priority: scheduling.sched_priority,
-    });
+    })
 }
 
-fn remember(thread: Realtime) {
+fn remember(thread: Realtime, flags: u64) -> Option<&'static AtomicU64> {
+    let packed = thread.pack() | flags;
     let tid = thread.tid;
     forget_ended();
     let known = |slot: &&AtomicU64| {
         Realtime::unpack(slot.load(Ordering::Relaxed)).is_some_and(|known| known.tid == tid)
     };
     if let Some(slot) = THREADS.iter().find(known) {
-        slot.store(thread.pack(), Ordering::Relaxed);
-        return;
+        slot.store(packed, Ordering::Release);
+        return Some(slot);
     }
-    for slot in &THREADS {
-        if slot
-            .compare_exchange(0, thread.pack(), Ordering::Relaxed, Ordering::Relaxed)
+    THREADS.iter().find(|slot| {
+        slot.compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed)
             .is_ok()
-        {
-            return;
-        }
-    }
+    })
 }
 
 /// Every real-time thread to ordinary priority. The kernel does not count the
@@ -348,9 +398,16 @@ fn demote() {
     let ordinary = libc::sched_param { sched_priority: 0 };
     for slot in &THREADS {
         // The ID of a thread that ended may belong to another program by now.
-        if let Some(thread) =
-            Realtime::unpack(slot.load(Ordering::Relaxed)).filter(|thread| runs_here(thread.tid))
-        {
+        let packed = slot.load(Ordering::Relaxed);
+        if let Some(thread) = Realtime::unpack(packed).filter(|thread| runs_here(thread.tid)) {
+            // Close admission before changing the scheduler. `after_warning`
+            // repeats this pass for registrations racing the signal.
+            let _ = slot.compare_exchange(
+                packed,
+                packed | PENDING,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
             // SAFETY: a plain system call with a valid struct. If the thread
             // ends just now, it fails, which changes nothing.
             // Without CAP_SYS_NICE, a demotion must keep RTKit's reset flag.
@@ -391,17 +448,36 @@ pub(super) fn step_up() -> bool {
         return false;
     }
     forget_ended();
-    let mut all = true;
-    for slot in &THREADS {
-        if let Some(thread) = Realtime::unpack(slot.load(Ordering::Relaxed)) {
-            all = crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy);
-            if !all {
-                // The app waits for this thread, and RealtimeKit may be slow.
-                break;
+    // A scarce grant goes to the callback before any render worker. Do not
+    // ask again for threads that got priority in an earlier pass.
+    for kind in [0, WORKER] {
+        for slot in &THREADS {
+            let packed = slot.load(Ordering::Acquire);
+            if packed & (PENDING | WORKER) != PENDING | kind {
+                continue;
             }
+            let Some(thread) = Realtime::unpack(packed) else {
+                continue;
+            };
+            // The app waits for this thread, and RealtimeKit may be slow.
+            if STEPPED_DOWN.load(Ordering::SeqCst)
+                || !crate::realtime::restore_realtime(thread.tid, thread.priority, thread.policy)
+            {
+                return false;
+            }
+            // RTKit can give a different policy, including reset-on-fork.
+            let Some(given) = scheduling(thread.tid) else {
+                return false;
+            };
+            let _ = slot.compare_exchange(
+                packed,
+                given.pack() | kind,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
         }
     }
-    all
+    true
 }
 
 #[cfg(test)]
@@ -496,11 +572,14 @@ mod tests {
                 .filter_map(|slot| Realtime::unpack(slot.load(Ordering::Relaxed)))
                 .any(|thread| thread.tid == tid)
         };
-        remember(Realtime {
-            tid,
-            policy: libc::SCHED_RR,
-            priority: 10,
-        });
+        remember(
+            Realtime {
+                tid,
+                policy: libc::SCHED_RR,
+                priority: 10,
+            },
+            PENDING,
+        );
         STEPPED_DOWN.store(true, Ordering::SeqCst);
         forget_ordinary();
         assert!(remembered());

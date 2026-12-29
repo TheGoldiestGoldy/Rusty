@@ -70,6 +70,10 @@ const TESTS: &[(&str, fn())] = &[
     ("nothing_outlives_the_app", ends_with_the_app),
     ("overload_costs_priority_and_not_the_engine", steps_down),
     (
+        "refused_render_workers_join_without_reopening_audio",
+        refused_workers,
+    ),
+    (
         "new_audio_costs_the_callback_no_page_faults",
         maps_pages_first,
     ),
@@ -85,6 +89,7 @@ const HELPERS: &[(&str, fn())] = &[
     ("never_sleeps", never_sleeps),
     ("measure_cores", measure_cores),
     ("a_refused_thread_is_asked_for_again", asks_again),
+    ("restore_worker_priority", restore_worker_priority),
     ("kill_engines", kill_engines),
     ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
     ("rehearse_private_audio", || rehearse_reading(audio())),
@@ -1399,6 +1404,108 @@ fn steps_down() {
         Duration::from_millis(800),
         "during false, warns true, after true",
     );
+}
+
+/// Don't spend the account's RTKit allowance. Instead, refuse both ways of
+/// getting priority, then return the test engine's own permission.
+fn refused_workers() {
+    let output = this_program("restore_worker_priority")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null/absent-bus")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+type PrioritySong = (RenderEngine, [[f32; BLOCK * 2]; 4]);
+
+fn restore_worker_priority() {
+    let process = process::engine().unwrap().unwrap();
+    let assets = shared(scenes::Assets::new);
+    let mut reference = Player::here(shared(|| beat(&assets)));
+    reference.start();
+    reference.blocks(4);
+    assert!(reference.output.iter().any(|sample| sample.abs() > 0.01));
+
+    let (mut controller, engine) = create_engine(shared(|| beat(&assets)));
+    for command in scenes::start_commands() {
+        controller.immediate(command).unwrap();
+    }
+    let mut song = shared(|| Box::new((engine, [[0.0_f32; BLOCK * 2]; 4])));
+    // SAFETY: only the handler uses the shared song until it answers. It
+    // removes the pool before returning and keeps no reference to the song.
+    let (_stream, _) = unsafe {
+        process.open(
+            open_without_priority,
+            b"",
+            std::ptr::from_mut(&mut *song).cast(),
+            Duration::from_secs(15),
+        )
+    }
+    .expect("workers recover in the same stream");
+    assert!(
+        song.1
+            .iter()
+            .flatten()
+            .zip(&reference.output)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "priority changes must not change the sound"
+    );
+}
+
+fn open_without_priority(request: Request<'_>) -> Result<Opened, String> {
+    struct Nothing;
+    impl Kept for Nothing {}
+    let mut permission = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid output struct, in this test's engine process only.
+    unsafe { assert_eq!(libc::getrlimit(libc::RLIMIT_RTPRIO, &mut permission), 0) };
+    let ordinary = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: permission.rlim_max,
+    };
+    // SAFETY: only lower the child's soft limit, not the hard limit.
+    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_RTPRIO, &ordinary), 0) };
+    let pool = RenderPool::start(2, true).ok_or("both refused workers exited")?;
+    // SAFETY: the app lends this song exclusively for the duration of open.
+    let (engine, blocks) = unsafe { &mut *request.shared.cast::<PrioritySong>() };
+    engine.set_render_pool(Some(pool));
+    let play = |engine: &mut RenderEngine, index: usize, out: &mut [f32]| {
+        let now = (index * BLOCK) as u64 * 1_000_000_000 / u64::from(RATE);
+        engine.process_interleaved_at(out, 2, now);
+    };
+    assert_eq!(engine.render_workers(), 0, "ordinary workers must sit out");
+    play(engine, 0, &mut blocks[0]);
+    // SAFETY: restore the same child's previous soft limit.
+    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_RTPRIO, &permission), 0) };
+    let can_restore = permission.rlim_cur >= realtime::DEFAULT_RT_PRIORITY as libc::rlim_t
+        || std::env::var_os("RUSTY_REQUIRE_RT_TEST").is_some();
+    for index in [1, 3] {
+        if can_restore {
+            let until = Instant::now() + Duration::from_secs(5);
+            while engine.render_workers() != 2 {
+                assert!(Instant::now() < until, "workers never joined");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        play(engine, index, &mut blocks[index]);
+        if index == 1 {
+            // SAFETY: deliver the warning synchronously to this engine only.
+            unsafe { assert_eq!(libc::raise(libc::SIGXCPU), 0) };
+            assert_eq!(engine.render_workers(), 0, "demoted workers must sit out");
+            play(engine, 2, &mut blocks[2]);
+        }
+    }
+    engine.set_render_pool(None);
+    Ok(Opened {
+        keep: Box::new(Nothing),
+        reply: Vec::new(),
+    })
 }
 
 /// Runs in the engine process: ask for more threads than RealtimeKit answers
