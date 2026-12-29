@@ -220,6 +220,8 @@ const PANICKED: usize = 3;
 const TORN: usize = 4;
 /// Where this copy says how it ended.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The [`Stage`], in the copy that plays as the engine process.
+static STAGE: AtomicUsize = AtomicUsize::new(0);
 
 /// How one copy ended: `PLAYED` and so on, a value and the code's address.
 type Ending = (usize, usize, usize);
@@ -371,8 +373,9 @@ fn report(report: String) {
     std::process::abort();
 }
 
-/// Pages that hold blocks of the app alone, joined where they touch. Pages with
-/// something in `own` stay usable.
+/// The app's own heap: every mapping with a block of the app in it, freed
+/// blocks and all. Pages with something in `own`, and this thread's stack, stay
+/// usable.
 fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
     const PAGE: usize = 4096;
     let private = blocks();
@@ -384,12 +387,27 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
                 .then(|| (block / PAGE * PAGE, (block + size).next_multiple_of(PAGE)))
         })
         .collect();
+    kept.push(stack());
     kept.sort_unstable();
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("the list of mappings");
     let mut pages: Vec<(usize, usize)> = Vec::new();
-    for (&block, &(size, _)) in private.iter().filter(|(_, (size, _))| *size != 0) {
-        let (mut start, end) = (block / PAGE * PAGE, (block + size).next_multiple_of(PAGE));
-        if let Some(&(_, last)) = pages.last() {
-            start = start.max(last);
+    for line in maps.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(range), Some("rw-p")) = (words.next(), words.next()) else {
+            continue;
+        };
+        // Names of files, and the first thread's stack.
+        if words.nth(3).is_some_and(|name| name != "[heap]") {
+            continue;
+        }
+        let mut ends = range
+            .split('-')
+            .filter_map(|end| usize::from_str_radix(end, 16).ok());
+        let (Some(mut start), Some(end)) = (ends.next(), ends.next()) else {
+            continue;
+        };
+        if private.range(start..end).next().is_none() {
+            continue;
         }
         for &(from, to) in &kept {
             if from < end && to > start {
@@ -399,15 +417,28 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
                 start = to;
             }
         }
-        if start >= end {
-            continue;
-        }
-        match pages.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => pages.push((start, end)),
+        if start < end {
+            pages.push((start, end));
         }
     }
     pages
+}
+
+/// Where this thread's stack and its thread-local variables are.
+fn stack() -> (usize, usize) {
+    let (mut start, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: asks for the running thread's own attributes, and takes them
+    // back afterwards.
+    unsafe {
+        let mut about = std::mem::zeroed();
+        assert_eq!(
+            libc::pthread_getattr_np(libc::pthread_self(), &mut about),
+            0
+        );
+        libc::pthread_attr_getstack(&about, &mut start, &mut size);
+        libc::pthread_attr_destroy(&mut about);
+    }
+    (start as usize, start as usize + size)
 }
 
 /// Let copies of this program play: as the engine process, as it is, and as it
@@ -545,6 +576,12 @@ unsafe fn perform_in(stage: *mut Stage, index: usize, play: &mut dyn FnMut() -> 
         let slot = &raw const (*stage).endings[index];
         if index == 0 {
             become_engine(stage);
+            STAGE.store(stage as usize, Ordering::Relaxed);
+            // Rust's own report asks for the thread's name, which is the app's.
+            std::panic::set_hook(Box::new(|panic| {
+                let text = format!("in the engine process: {panic}\n");
+                libc::write(2, text.as_ptr().cast(), text.len());
+            }));
         }
         SLOT.store(slot as usize, Ordering::Relaxed);
         match std::panic::catch_unwind(AssertUnwindSafe(play)) {
@@ -573,17 +610,28 @@ unsafe fn become_engine(stage: *mut Stage) {
         for (start, bytes) in STATICS.get().map_or(&[][..], |statics| statics) {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), *start as *mut u8, bytes.len());
         }
-        let ranges = stage.add(1).cast::<(usize, usize)>();
-        for index in 0..(*stage).ranges {
-            let (start, end) = *ranges.add(index);
-            libc::mprotect(start as *mut libc::c_void, end - start, libc::PROT_NONE);
-        }
+        protect(stage, libc::PROT_NONE);
     }
     for (end, value) in [&NEXT, &ARENA_START, &ARENA_END].into_iter().zip(arena) {
         end.store(value, Ordering::Relaxed);
     }
     STATE.store(OFF, Ordering::Relaxed);
     heap::borrow_only();
+}
+
+/// Allow or forbid the use of the app's own memory.
+///
+/// # Safety
+/// As `perform_in`, with a filled `Stage`.
+unsafe fn protect(stage: *const Stage, access: i32) {
+    // SAFETY: the pairs follow `stage`, and nobody else runs in this process.
+    unsafe {
+        let ranges = stage.add(1).cast::<(usize, usize)>();
+        for index in 0..(*stage).ranges {
+            let (start, end) = *ranges.add(index);
+            libc::mprotect(start as *mut libc::c_void, end - start, access);
+        }
+    }
 }
 
 extern "C" fn crashed(_: i32, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
@@ -603,6 +651,16 @@ extern "C" fn crashed(_: i32, info: *mut libc::siginfo_t, _context: *mut libc::c
                 .store((*info).si_addr() as usize, Ordering::Relaxed);
             slot.code.store(code, Ordering::Relaxed);
             slot.outcome.store(CRASHED, Ordering::Relaxed);
+            // How it got there. The outcome is safe already, and `wait` ends a
+            // copy that gets stuck here.
+            let stage = STAGE.load(Ordering::Relaxed) as *const Stage;
+            if !stage.is_null() {
+                protect(stage, libc::PROT_READ | libc::PROT_WRITE);
+                let calls = std::backtrace::Backtrace::force_capture();
+                let address = (*info).si_addr() as usize;
+                let text = format!("in the engine process, this used {address:#x}:\n{calls}\n");
+                libc::write(2, text.as_ptr().cast(), text.len());
+            }
         }
         libc::_exit(1);
     }

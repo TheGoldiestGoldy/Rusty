@@ -25,6 +25,7 @@ That check and the reviews found these mistakes, all fixed:
 - A preset loaded in a plug-in's window was lost with the engine. `main` loses it too, when audio restarts or a device disappears.
 - After about three restarts of the audio in 20 seconds, RealtimeKit refused the callback, and nothing asked again.
 - Render workers waited in a loop for work that never came. That is so on `main` too.
+- An edit right after Play, before the first callback, could leave the playhead standing still while the song played. The engine takes a new graph before an older seek, and the seek took the graph's revision back. That is so on `main` too. GitHub's slower computers showed it.
 
 ## 2. Current state and real screenshots
 
@@ -121,7 +122,8 @@ The separate process itself costs almost nothing. The same program with audio in
 - A take that is interrupted because the engine ended uses the existing message about a lost input device.
 - Two kinds of plug-in keep the state that was stored before, without a message: [see the rules](../ENGINE_PROCESS.md#when-something-goes-wrong). A plug-in that reported a change and is automated by a Session clip can hold up the window for seconds, as it does when saving.
 - A render worker that RealtimeKit refuses when a stream opens is missing until the stream opens again. When repeated overload costs the threads their priority, only the terminal says so.
-- A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far. CI runs the app tests a second time for this, so that job takes longer. Its limit is 25 minutes.
+- A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far. CI runs the app tests a second time for this, in a job of its own. On its slow computers fewer hand-overs are rehearsed than here, because one renderer is held up for a second at most.
+- **One finding of the check is not explained.** Once, on a GitHub computer, it said that the engine could not use what `arrangement_reopens_with_the_performed_slot_material_and_exact_samples` had handed over. The memory was not a block the app had in use. The address of the code was near `RenderEngine::process_interleaved_impl`, but not exact enough to name a line. The test plays on one thread. Since then the check covers the app's whole heap, freed blocks included, which must show such a read more often, not less. In 68 complete runs on GitHub's computers it found nothing. If it happens again, the message now shows the calls that led there.
 - Some plug-in start tests time the audio callback and fail now and then on an overloaded computer. `main` does the same: 2 of 5 rounds with 12 busy loops on 16 threads, against 0 of 5 on this branch without the check. With the check, a stall of 50 ms is enough. A plain sleep of 50 ms instead of the check makes the same tests fail.
 
 **Not tested:** physical sound cards and interfaces, round-trip latency, a real JACK server (only PipeWire's JACK library with a null sink), listening, other distributions, 96 kHz, runs longer than a few minutes.

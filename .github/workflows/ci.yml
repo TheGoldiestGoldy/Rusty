@@ -175,7 +175,7 @@ jobs:
       - name: App tests with the engine process's view of memory
         # The check holds up the callback for a moment and slows every
         # allocation. The plug-in start tests time the callback's replies, so
-        # they run on their own, where that moment is short. The search test
+        # they run one at a time, where that moment is short. The search test
         # counts processor time, so it only runs in the job above.
         env:
           RUSTY_SHARED_AUDIT: "1"
@@ -184,7 +184,7 @@ jobs:
         run: |
           sudo prlimit --pid "$$" --rtprio=20:20
           xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip search_over_twenty_thousand_sounds_is_fast
-          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --test-threads=2 plugin_start_tests
+          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --test-threads=1 plugin_start_tests
 
   test-engine:
     name: Engine tests

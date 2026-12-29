@@ -1487,20 +1487,26 @@ fn feed_fake_sink_with_backpressure(sink: &mut CaptureFanoutSink, bytes: &[u8], 
 }
 
 fn take_fake_fanout_sink() -> CaptureFanoutSink {
-    let mut sink = TEST_FANOUT_QUEUE
+    TEST_FANOUT_QUEUE
         .with(|queue| queue.borrow_mut().as_mut().and_then(Vec::pop))
-        .expect("fake fanout sink was not opened");
+        .expect("fake fanout sink was not opened")
+}
+
+/// The engine process can go on with this recording. For a sink that has just
+/// recorded, where no time is measured.
+fn rehearse_recording(sink: &mut CaptureFanoutSink, callback_ns: u64) {
     // The first use of this registers with the C library, which a copy cannot do.
     TEST_CAPTURE_HOOK.with(|_| ());
-    // Not where the input opens: tests limit how long that holds up the window.
-    // And here it records already.
+    let recorded = sink.clock.committed_frames();
+    assert!(recorded > 0, "the input does not record");
     daw_engine::process::rehearse("a recording input", &[], &mut || {
         let silence = [0; 4096];
         let bytes = silence.len() / (4 * sink.physical_channels) * 4 * sink.physical_channels;
-        sink.write_at(&silence[..bytes], sink.clock.elapsed_ns());
-        0
+        sink.write_at(&silence[..bytes], callback_ns);
+        let more = sink.clock.committed_frames() - recorded;
+        assert!(more > 0, "the copy does not record");
+        more
     });
-    sink
 }
 
 fn fake_capture_source(id: &str, label: &str, channels: usize) -> CaptureSource {
@@ -2632,6 +2638,8 @@ fn queued_record_during_finalization_cancels_on_escape_and_stop_then_resumes() {
     let mut sink = take_fake_fanout_sink();
     let (_left, _right, bytes) = fixture_bytes(rate, 1, frames);
     pulseaudio::RecordSink::write(&mut sink, &bytes);
+    let now = sink.clock.elapsed_ns();
+    rehearse_recording(&mut sink, now);
     drop(sink);
     studio.toggle_recording();
     assert!(studio.recorder_is_finalizing());
@@ -15102,26 +15110,37 @@ fn queued_recording_uses_one_saved_map_plan_for_engine_gate_and_clip_placement()
     );
     let mut sink = take_fake_fanout_sink();
     let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
-    let snapshot = telemetry.live_clock().expect("live clock");
-    let start = telemetry.recording_start.load(Ordering::Acquire) - 1;
-    let delay_ns = (telemetry
-        .predicted_playback_delay_us
-        .load(Ordering::Relaxed) as f64
-        * 1000.0)
-        .round() as i128;
-    let delta = (i128::from(start) - i128::from(snapshot.clock.ref_frame)) * 1_000_000_000
-        / i128::from(rate);
-    let desired_stamp = (snapshot.clock.ref_ns.round() as i128 + delta + delay_ns).max(0) as u64;
-    let callback_ns = desired_stamp.saturating_sub(clock.live_origin_ns);
     let marker_left = 0.25_f32;
     let marker_right = -0.5_f32;
     let marker_bytes = constant_stereo_bytes(4_096, marker_left, marker_right);
-    CaptureSinkCore::write_at(&mut sink, &marker_bytes, callback_ns);
-    drop(sink);
+    // The input reads the live clock again. When a late callback has moved it by
+    // more than the marker, the marker came before the start and left no trace.
+    let mut callback_ns = 0;
+    for _ in 0..20 {
+        let snapshot = telemetry.live_clock().expect("live clock");
+        let start = telemetry.recording_start.load(Ordering::Acquire) - 1;
+        let delay_ns = (telemetry
+            .predicted_playback_delay_us
+            .load(Ordering::Relaxed) as f64
+            * 1000.0)
+            .round() as i128;
+        let delta = (i128::from(start) - i128::from(snapshot.clock.ref_frame)) * 1_000_000_000
+            / i128::from(rate);
+        let desired_stamp =
+            (snapshot.clock.ref_ns.round() as i128 + delta + delay_ns).max(0) as u64;
+        callback_ns = desired_stamp.saturating_sub(clock.live_origin_ns);
+        CaptureSinkCore::write_at(&mut sink, &marker_bytes, callback_ns);
+        if clock.committed_frames() > 0 {
+            break;
+        }
+    }
     assert!(
         clock.committed_frames() > 0,
         "timed marker was not accepted"
     );
+    let marker_ns = 4_096 * 1_000_000_000 / u64::from(rate);
+    rehearse_recording(&mut sink, callback_ns + marker_ns);
+    drop(sink);
     let padding = clock.timed_first_offset.load(Ordering::Acquire) as usize;
     studio.toggle_recording();
     assert!(studio.recorder_is_finalizing());
