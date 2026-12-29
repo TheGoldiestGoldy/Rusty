@@ -77,9 +77,11 @@ If the engine ends after it counted a recorded frame and before it handed the fr
 6. **What the app runs for a graph until the graph is dropped** needs an `AppWork`, because the graph of a lost engine never is.
 7. **Streams are opened with `EngineProcess::open`.** The handler is a plain function. It gets its arguments as bytes and one pointer to data in shared memory.
 
-Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer that was just given something plays its next blocks first in copies of the test program. In one copy, the app's own memory cannot be read and statics are as they were at the start, as in an engine process. The test fails when that copy crashes or sounds different, and the message names the code and the block of memory. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a block of that size was allocated. CI runs the app's tests a second time this way.
+Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer that was just given something plays its next blocks first in copies of the test program. In one copy, the app's own memory cannot be read and statics are as they were at the start, as in an engine process. The test fails when that copy crashes or sounds different, and the message names the code and the block of memory. `RUSTY_SHARED_AUDIT_SIZE=<bytes>` also prints where a block of that size was allocated. CI runs the app's tests a second time this way, in a job of their own.
 
-The copies start from one frozen state of the shared memory, and a mistake has to show three times in a row, so what other threads do meanwhile does not count. A rehearsal holds up the callback for some milliseconds, and longer in a big test run. A test that times the callback can fail for that reason alone. CI runs those by themselves.
+The copies start from one frozen state of the shared memory, and a mistake has to show three times in a row, so what other threads do meanwhile does not count. When something is handed over while the memory is copied, the copy may hold only half of it. It does not play then, and the rehearsal starts over.
+
+A rehearsal holds up the callback: some 40 ms on a fast computer, 100 ms and sometimes 700 in CI. All rehearsals of one renderer stop after a second together, so a slow computer rehearses fewer hand-overs. A test should wait until the song plays instead of for a fixed time, and must not rehearse where it measures how long the window is held up. The tests that time the callback itself run on their own.
 
 A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far, such as `the_engine_process_can_read_what_the_app_plays`.
 
