@@ -25,7 +25,7 @@ That check and the reviews found these mistakes, all fixed:
 - A preset loaded in a plug-in's window was lost with the engine. `main` loses it too, when audio restarts or a device disappears.
 - After about three restarts of the audio in 20 seconds, RealtimeKit refused the callback, and nothing asked again.
 - Render workers waited in a loop for work that never came. That is so on `main` too.
-- An edit right after Play, before the first callback, could leave the playhead standing still while the song played. The engine takes a new graph before an older seek, and the seek took the graph's revision back. That is so on `main` too. GitHub's slower computers showed it.
+- The playhead could stand still while the song played: after an edit right after Play, before the first callback, and after a seek while a second edit still waited for the crossfade of the first. Of a seek and a new graph, the engine can take the older one last, and that took the revision back that the app waits for. That is so on `main` too. GitHub's slower computers showed the first case, the reviewer found the second.
 
 ## 2. Current state and real screenshots
 
