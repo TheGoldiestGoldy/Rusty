@@ -11,6 +11,8 @@
 
 ## Unreleased · Browser studio
 
+- The [press kit](README.md#press-kit) links straight to the playable studio.
+
 - Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.
 - Play 62 factory presets across JUNE-6, LDR-3, Tines 73, PNO-1, EPN-1, SYN-1 and FM-1 in the browser.
 - Play the piano keys, record a four-bar take and export editable notes to an arrangement cell.
