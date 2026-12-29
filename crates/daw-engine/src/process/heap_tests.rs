@@ -146,6 +146,7 @@ fn the_region_holds_what_is_written_and_gives_pages_back() {
     reserve().unwrap();
     let block = layout(3 << 20, 64);
     let start = allocate(block);
+    assert!(!start.is_null());
     assert!(contains(start as usize) && contains(start as usize + block.size() - 1));
     // SAFETY: the block was just allocated with this size.
     unsafe {

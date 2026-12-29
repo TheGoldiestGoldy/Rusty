@@ -45,7 +45,7 @@ impl RenderEngine {
             return;
         }
         let (before, began) = (*took, Instant::now());
-        let own = [&raw const *self as usize, data.as_ptr() as usize];
+        let own = [crate::process::place(self), crate::process::place(data)];
         loop {
             let waiting = self.waiting();
             let whole = crate::process::rehearse("what this renderer was given", &own, &mut || {

@@ -21,6 +21,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
     hash::{BuildHasherDefault, Hasher},
+    ops::Range,
     panic::AssertUnwindSafe,
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -265,14 +266,14 @@ pub(super) fn free_in_copy(block: *mut u8) -> bool {
 /// Whether the engine process could do what `play` does.
 ///
 /// `play` runs only in copies of this program. It must not allocate, and
-/// returns a fingerprint of the sound. `own` are things of the test itself
-/// that `play` may use although they are private.
+/// returns a fingerprint of the sound. `own` are the [`place`]s of things of the
+/// test itself that `play` may use although they are private.
 ///
 /// `false` when a copy was [`torn`], so that nothing is known.
 ///
 /// # Panics
 /// When the engine process could not.
-pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) -> bool {
+pub(super) fn rehearse(what: &str, own: &[Range<usize>], play: &mut dyn FnMut() -> u64) -> bool {
     if !on() {
         return true;
     }
@@ -307,6 +308,12 @@ pub(super) fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64)
         _ => format!("the engine process is stuck with {what}"),
     });
     true
+}
+
+/// The addresses that `data` takes up.
+pub(super) fn place<T: ?Sized>(data: &T) -> Range<usize> {
+    let start = std::ptr::from_ref(data).cast::<()>() as usize;
+    start..start + size_of_val(data)
 }
 
 /// For `play`: another thread handed something over while the memory was copied,
@@ -376,16 +383,12 @@ fn report(report: String) {
 /// The app's own heap: every mapping with a block of the app in it, freed
 /// blocks and all. Pages with something in `own`, and this thread's stack, stay
 /// usable.
-fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
+fn private_pages(own: &[Range<usize>]) -> Vec<(usize, usize)> {
     const PAGE: usize = 4096;
     let private = blocks();
     let mut kept: Vec<(usize, usize)> = own
         .iter()
-        .filter_map(|&address| {
-            let (&block, &(size, _)) = private.range(..=address).next_back()?;
-            (address < block + size)
-                .then(|| (block / PAGE * PAGE, (block + size).next_multiple_of(PAGE)))
-        })
+        .map(|own| (own.start / PAGE * PAGE, own.end.next_multiple_of(PAGE)))
         .collect();
     kept.push(stack());
     kept.sort_unstable();
@@ -443,7 +446,7 @@ fn stack() -> (usize, usize) {
 
 /// Let copies of this program play: as the engine process, as it is, and as it
 /// is once more when the two sound different.
-fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
+fn perform(own: &[Range<usize>], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
     let (pages, used) = heap::private(|| (private_pages(own), heap::used_pages()));
     let bytes = size_of::<Stage>() + size_of_val(&*pages);
     // SAFETY: a new mapping that all copies see. It is page aligned, long

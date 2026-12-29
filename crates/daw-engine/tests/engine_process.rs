@@ -14,7 +14,7 @@
 mod scenes;
 
 use std::{
-    alloc::System,
+    alloc::{GlobalAlloc, System},
     process::{Command, ExitCode, Stdio},
     ptr::NonNull,
     sync::{
@@ -25,10 +25,11 @@ use std::{
 };
 
 use daw_engine::{
-    ArrangementSequencer, AudioGraph, Controller, EngineCommand, GraphBuilder, NativeKind,
-    NativeParamHandle, NativeParamStore, NodeSpec, RenderEngine, Source, StereoFrame,
-    TimedLiveMidi, build_native_instrument, create_engine,
-    live_plugin::LiveMidiMessage,
+    ArrangementSchedule, ArrangementSequencer, AudioGraph, AutomationCurve, AutomationParam,
+    Controller, EngineCommand, GraphBuilder, NativeKind, NativeParamHandle, NativeParamStore,
+    NodeSpec, RenderEngine, Source, StereoFrame, TimedLiveMidi, build_native_instrument,
+    create_engine,
+    live_plugin::{LiveMidiMessage, live_plugin_pair},
     parallel::RenderPool,
     process::{self, EngineProcess, Failure, Kept, Opened, Request, SharedAllocator, shared},
     realtime,
@@ -45,6 +46,10 @@ const TESTS: &[(&str, fn())] = &[
     ("session_launches_sound_the_same", launches_sound_the_same),
     ("render_workers_sound_the_same", workers_sound_the_same),
     ("a_knob_reaches_the_engine_process", knobs_sound_the_same),
+    (
+        "stop_gives_a_plugin_its_own_value_back",
+        stop_restores_a_value,
+    ),
     ("a_take_is_the_same_recording", takes_are_the_same),
     ("every_lost_engine_is_reported", reports_each_loss),
     ("a_lost_helper_is_explained", explains_a_lost_helper),
@@ -85,6 +90,7 @@ const HELPERS: &[(&str, fn())] = &[
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
     ("rehearse_a_freed_clip", rehearse_a_freed_clip),
+    ("rehearse_into_a_buffer", rehearse_into_a_buffer),
     ("rehearse_a_late_static", rehearse_a_late_static),
     ("rehearse_a_panic", rehearse_a_panic),
     (
@@ -178,6 +184,7 @@ fn rehearsals_find_mistakes() {
         ("rehearse_while_the_app_records", None),
         ("rehearse_allocating", None),
         ("rehearse_half_a_hand_over", None),
+        ("rehearse_into_a_buffer", None),
         (
             "rehearse_private_audio",
             Some("40 bytes into 4000 bytes of the app"),
@@ -365,6 +372,28 @@ fn rehearse_a_private_meter() {
         meter.store(1, Ordering::Relaxed);
         0
     });
+}
+
+/// A buffer that the test hands over stays usable, also one that the check does
+/// not know as a block of the app.
+fn rehearse_into_a_buffer() {
+    let layout = std::alloc::Layout::array::<f32>(4_096).unwrap();
+    // SAFETY: the size is not zero, and all bytes zero is a valid `f32`.
+    // Another block of the app lies next to it.
+    let buffer = unsafe {
+        let start = GlobalAlloc::alloc_zeroed(&System, layout).cast::<f32>();
+        assert!(!start.is_null());
+        std::slice::from_raw_parts_mut(start, 4_096)
+    };
+    let neighbour = vec![1.0_f32; 64];
+    let own = process::place(&*buffer);
+    process::rehearse("a buffer", &[own], &mut || {
+        buffer.fill(1.0);
+        0
+    });
+    drop(neighbour);
+    // SAFETY: allocated above with this layout, and not used after this.
+    unsafe { GlobalAlloc::dealloc(&System, buffer.as_mut_ptr().cast(), layout) };
 }
 
 /// The app's memory is out of reach also where the app no longer uses it.
@@ -845,6 +874,58 @@ fn knobs_sound_the_same() {
         );
         assert!(output.iter().all(|sample| sample.is_finite()), "{kind:?}");
     }
+}
+
+/// Automation moves a knob that the user has set too. On Stop the callback looks
+/// up the user's value in a list that the app keeps.
+fn stop_restores_a_value() {
+    const KNOB: u32 = 5;
+    let (graph, mut worker) = shared(|| {
+        let (mut effect, worker) = live_plugin_pair();
+        effect.set_key(42);
+        let mut node = NodeSpec::audio(1, Source::Silence);
+        node.effects.add_live(effect);
+        let mut graph = GraphBuilder::new(RATE);
+        graph.add_node(node).add_node(NodeSpec::master(2));
+        graph.route(1, 2, 1.0);
+        let mut graph = graph.build().unwrap();
+        let curve = AutomationCurve {
+            node: 1,
+            param: AutomationParam::Plugin {
+                insert: 42,
+                param: KNOB,
+            },
+            points: vec![(0, 0.0), (1 << 20, 0.1)],
+            segments: vec![daw_core::AutomationSegment::Linear],
+        };
+        let schedule = ArrangementSchedule::new(Vec::new(), vec![curve]);
+        graph.set_sequencer(ArrangementSequencer::new(&schedule).with_revision(1));
+        (graph, worker)
+    });
+    let control = worker.control();
+    let mut player = Player::engine_process(graph, 0);
+    // The last value that the plug-in got.
+    let mut knob = || {
+        let blocks = std::iter::from_fn(|| worker.recv());
+        let events = blocks.flat_map(|block| block.param_events().to_vec());
+        events.last().map(|event| (event.id, event.value))
+    };
+    player.controller.immediate(EngineCommand::Play).unwrap();
+    player.blocks(16);
+    assert!(knob().is_some_and(|(id, value)| id == KNOB && value < 0.1));
+    assert!(control.set_param(KNOB, 0.8));
+    player.blocks(16);
+    let automated = knob();
+    assert!(
+        automated.is_some_and(|(_, value)| value < 0.1),
+        "{automated:?}"
+    );
+    // While a track is monitored, plug-ins go on.
+    for command in [EngineCommand::Stop, EngineCommand::SetMonitoring(true)] {
+        player.controller.immediate(command).unwrap();
+    }
+    player.blocks(16);
+    assert_eq!(knob(), Some((KNOB, 0.8)));
 }
 
 fn takes_are_the_same() {

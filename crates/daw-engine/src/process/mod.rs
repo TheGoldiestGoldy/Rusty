@@ -43,11 +43,17 @@ pub(crate) use client::{engine_pid, share_static};
 pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope};
 
 /// In tests, check that the engine process could do what `play` does, by trying
-/// it in a copy of the program. `own` are addresses of things that belong to
+/// it in a copy of the program. `own` are the [`place`]s of things that belong to
 /// the test. `false` when `play` said [`torn`]. See [`audit`].
 #[cfg(feature = "test-gates")]
-pub fn rehearse(what: &str, own: &[usize], play: &mut dyn FnMut() -> u64) -> bool {
+pub fn rehearse(what: &str, own: &[std::ops::Range<usize>], play: &mut dyn FnMut() -> u64) -> bool {
     audit::rehearse(what, own, play)
+}
+
+/// The addresses that `data` takes up.
+#[cfg(feature = "test-gates")]
+pub fn place<T: ?Sized>(data: &T) -> std::ops::Range<usize> {
+    audit::place(data)
 }
 
 /// For `play` in [`rehearse`]: this copy has only half of something.
