@@ -25,6 +25,7 @@ That check and the reviews found these mistakes, all fixed:
 - A preset loaded in a plug-in's window was lost with the engine. `main` loses it too, when audio restarts or a device disappears.
 - After about three restarts of the audio in 20 seconds, RealtimeKit refused the callback, and nothing asked again.
 - Render workers waited in a loop for work that never came. That is so on `main` too.
+- **Play could do nothing while Rusty showed a playing song.** A restart sends the engine a new graph and then Play, in two queues. When both arrived between its look at one and at the other, the old graph used up the Play, and the new graph stood still. Session launches, mixer changes and the start of a recording had the same gap. What is sent for a graph now waits for it. That is so on `main` too. The plug-in tests showed it on GitHub's computers and here: with the check on and without real-time priority, 14 of 520 rounds failed before, 0 of 540 after.
 - The playhead could stand still while the song played: after an edit right after Play, before the first callback, and after a seek while a second edit still waited for the crossfade of the first. Of a seek and a new graph, the engine can take the older one last, and that took the revision back that the app waits for. That is so on `main` too. GitHub's slower computers showed the first case, the reviewer found the second.
 
 ## 2. Current state and real screenshots

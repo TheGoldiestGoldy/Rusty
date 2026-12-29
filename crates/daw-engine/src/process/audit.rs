@@ -511,6 +511,10 @@ unsafe fn direct(stage: *mut Stage, used: &[(usize, usize)], play: &mut dyn FnMu
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &none);
+        // Not the audio callback's priority: the copies work for a while, and
+        // plug-in workers have to answer meanwhile.
+        let usual: libc::sched_param = std::mem::zeroed();
+        libc::sched_setscheduler(0, libc::SCHED_OTHER, &usual);
         STATE.store(OFF, Ordering::Relaxed);
         let arena = libc::mmap(
             std::ptr::null_mut(),

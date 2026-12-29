@@ -111,15 +111,7 @@ impl LivePluginRuntime {
         let Some(callback) = callback else {
             return false;
         };
-        let moment = Duration::from_millis(40).max(callback * 2);
-        // A rehearsal holds up the callback, and with it the plug-in's answer.
-        #[cfg(test)]
-        let moment = if daw_engine::process::rehearsing() {
-            Duration::from_secs(5)
-        } else {
-            moment
-        };
-        let deadline = Instant::now() + moment;
+        let deadline = Instant::now() + Duration::from_millis(40).max(callback * 2);
         loop {
             self.control.resend_params();
             if self.control.params_delivered() {

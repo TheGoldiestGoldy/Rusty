@@ -56,9 +56,9 @@ pub fn torn() -> ! {
     audit::torn()
 }
 
-/// Whether [`rehearse`] does anything, which holds up the audio callback.
+/// Whether [`rehearse`] does anything.
 #[cfg(feature = "test-gates")]
-pub fn rehearsing() -> bool {
+pub(crate) fn rehearsing() -> bool {
     audit::on()
 }
 
