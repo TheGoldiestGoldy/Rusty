@@ -155,6 +155,16 @@ fn new_pages_are_reported_once_unless_freed_before() {
 }
 
 #[test]
+fn page_preparation_stays_in_range_and_includes_a_partial_last_page() {
+    assert_eq!(
+        page_samples(PAGE - 1, 2).collect::<Vec<_>>(),
+        [PAGE - 1, PAGE]
+    );
+    assert_eq!(page_samples(7, PAGE - 7).collect::<Vec<_>>(), [7]);
+    assert_eq!(page_samples(7, 0).next(), None);
+}
+
+#[test]
 fn the_region_holds_what_is_written_and_gives_pages_back() {
     reserve().unwrap();
     let block = layout(3 << 20, 64);

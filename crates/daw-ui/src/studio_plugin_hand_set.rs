@@ -11,9 +11,68 @@ use super::*;
 use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
 
-/// Longest time spent on plug-ins that did not say their state changed, when
-/// their stream closes. Many never say so, but the window waits meanwhile.
-const UNANNOUNCED_LIMIT: Duration = Duration::from_secs(1);
+/// All the bridges receive their request before the graph is retired. The
+/// replies share one deadline, independent of how many tracks are closing.
+struct ClosingRequest {
+    request: daw_engine::live_plugin::PluginStateRequest,
+    control: LivePluginControl,
+    insert: ClapLiveInsert,
+    class_id: String,
+    instrument: bool,
+    untaken: BTreeSet<u32>,
+}
+
+struct ClosingReply {
+    before: Option<daw_core::plugin_state::PluginStateBlob>,
+    untaken: BTreeSet<u32>,
+    result: Result<ClapLiveInsert, String>,
+}
+
+pub(super) struct ClosingPlugins {
+    project: u64,
+    replies: std::sync::mpsc::Receiver<HashMap<usize, ClosingReply>>,
+}
+
+impl ClosingPlugins {
+    fn start(project: u64, rate: u32, requests: Vec<ClosingRequest>) -> Result<Self, String> {
+        let (sender, replies) = std::sync::mpsc::sync_channel(1);
+        let deadline = Instant::now() + STATE_TIMEOUT;
+        std::thread::Builder::new()
+            .name("rusty-closing-presets".into())
+            .spawn(move || {
+                let mut answers = HashMap::with_capacity(requests.len());
+                for request in requests {
+                    let mut insert = request.insert;
+                    let before = insert.state.clone();
+                    let result = request
+                        .request
+                        .wait(deadline.saturating_duration_since(Instant::now()))
+                        .and_then(|bytes| {
+                            store_plugin_snapshot(
+                                &mut insert,
+                                rate,
+                                &request.control,
+                                &request.class_id,
+                                request.instrument,
+                                bytes,
+                            )?;
+                            Ok(insert)
+                        });
+                    answers.insert(
+                        request.control.worker_id(),
+                        ClosingReply {
+                            before,
+                            untaken: request.untaken,
+                            result,
+                        },
+                    );
+                }
+                let _ = sender.send(answers);
+            })
+            .map_err(|error| format!("could not keep plug-in settings: {error}"))?;
+        Ok(Self { project, replies })
+    }
+}
 
 /// Values set by hand, here or in the plug-in's window, by parameter.
 /// Automation never writes them.
@@ -46,7 +105,7 @@ impl HandSet {
 }
 
 impl LivePluginRuntime {
-    pub(super) fn unsaved_values(&self) -> ByHand {
+    fn note_unsaved_values(&self) {
         let now = self.control.manual_parameter_values().unwrap_or_default();
         let mut hand_set = self.hand_set.borrow_mut();
         let hand_set = &mut *hand_set;
@@ -60,6 +119,11 @@ impl LivePluginRuntime {
             }
             hand_set.seen = now;
         }
+    }
+
+    pub(super) fn unsaved_values(&self) -> ByHand {
+        self.note_unsaved_values();
+        let hand_set = self.hand_set.borrow();
         let unsaved = &hand_set.unsaved;
         let values = hand_set.seen.iter();
         values
@@ -396,43 +460,103 @@ impl Studio {
             return;
         }
         self.poll_native_plugin_edits();
-        // A take that still runs would grow by the time spent here.
-        let hurry = !self.output_is_lost()
-            && (self.audio_capture_active() || self.session_performance.is_some());
-        let rate = self.sample_rate;
-        let deadline = Instant::now() + UNANNOUNCED_LIMIT;
+        let mut requests = Vec::new();
         for track in &mut self.project.tracks {
             let unkept = capture_track(
                 track,
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
                 |insert, runtime| {
-                    if !runtime.has_announced_state() {
-                        if hurry
-                            || runtime.bridge.is_finished()
-                            || runtime.control.has_session_automation()
-                        {
-                            return Ok(());
-                        }
-                        if Instant::now() >= deadline {
-                            return Err("the plug-ins before it took too long".into());
-                        }
+                    if *runtime.continues.borrow() != insert.state {
+                        return Ok(());
                     }
-                    // The state holds every value but these.
-                    let untaken = runtime.control.untaken_params();
-                    let before = insert.state.clone();
-                    let starts = &mut self.plugin_starts;
-                    // No callback: a lost engine hands over no more values.
-                    capture_insert_with(starts, insert, rate, runtime, None, true)?;
-                    self.dirty |= insert.state != before;
-                    if insert.state.is_some() && *runtime.continues.borrow() == insert.state {
-                        runtime.values_saved_except(&untaken);
+                    if !runtime.has_announced_state()
+                        && (runtime.bridge.is_finished()
+                            || runtime.control.has_session_automation())
+                    {
+                        return Ok(());
+                    }
+                    if runtime.bridge.is_finished() {
+                        return Err("worker stopped".into());
+                    }
+                    runtime.note_unsaved_values();
+                    let control = &runtime.control;
+                    let untaken = control.untaken_params();
+                    let request = control.request_state()?;
+                    control.take_params_dirty();
+                    requests.push(ClosingRequest {
+                        request,
+                        control: control.clone(),
+                        insert: insert.clone(),
+                        class_id: runtime.class_id.clone(),
+                        instrument: runtime.instrument,
+                        untaken,
+                    });
+                    Ok(())
+                },
+            );
+            self.audio_health.unkept_plugins.extend(unkept);
+        }
+        if !requests.is_empty() {
+            match ClosingPlugins::start(self.project_generation, self.sample_rate, requests) {
+                Ok(closing) => self.plugin_starts.begin_closing(closing),
+                Err(error) => self.audio_health.unkept_plugins.push(error),
+            }
+        }
+    }
+
+    /// Apply a reply only to the project, worker and saved state it came
+    /// from. Undo, a newer preset or a newly opened song wins the race.
+    pub(super) fn poll_closing_plugins(&mut self, ctx: &egui::Context) -> bool {
+        let Some(closing) = &self.plugin_starts.closing else {
+            return true;
+        };
+        if closing.project != self.project_generation {
+            self.plugin_starts.closing = None;
+            return true;
+        }
+        let mut replies = match closing.replies.try_recv() {
+            Ok(replies) => replies,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                repaint::after(ctx, repaint::MOTION);
+                return false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.plugin_starts.closing = None;
+                self.audio_health.unkept_plugins.push(
+                    "could not read the closing plug-ins. kept their previous settings.".into(),
+                );
+                return true;
+            }
+        };
+        self.plugin_starts.closing = None;
+        for track in &mut self.project.tracks {
+            let unkept = capture_track(
+                track,
+                &self.live_plugin_runtimes,
+                &self.live_plugin_controls,
+                |insert, runtime| {
+                    let Some(reply) = replies.remove(&runtime.control.worker_id()) else {
+                        return Ok(());
+                    };
+                    if insert.state != reply.before || *runtime.continues.borrow() != reply.before {
+                        return Ok(());
+                    }
+                    let snapshot = reply.result?;
+                    self.dirty |= insert.state != snapshot.state;
+                    insert.class_id = snapshot.class_id;
+                    insert.state = snapshot.state;
+                    runtime.continues.replace(insert.state.clone());
+                    runtime.state_stored();
+                    if insert.state.is_some() {
+                        runtime.values_saved_except(&reply.untaken);
                     }
                     Ok(())
                 },
             );
             self.audio_health.unkept_plugins.extend(unkept);
         }
+        true
     }
 
     /// The length of one audio callback while a stream runs.

@@ -28,7 +28,7 @@ flowchart LR
 
 ## How it works
 
-**Same program, same addresses.** `prepare` is the first thing `main` does. It maps one large block of shared memory and forks the helper, before the app has a second thread. An engine process is a fork of the helper. All three have the same code at the same addresses, and the shared block at the same address. PostgreSQL shares memory between its processes in the same way.
+**Same program, same addresses.** `main` calls `prepare` before starting any other threads. It maps one large block of shared memory and forks the helper. An engine process is a fork of the helper. All three have the same code at the same addresses, and the shared block at the same address. PostgreSQL shares memory between its processes in the same way.
 
 **The engine code did not change.** The app builds a graph and hands it over by pointer through the same lock-free queues as before. The callback renders the same objects with the same code, so the output is the same, bit for bit. Knobs and meters are the same atomics.
 
@@ -38,7 +38,7 @@ flowchart LR
 
 If RealtimeKit refuses a thread, at startup or after a warning, the engine asks again for about half a minute, with longer and longer pauses. A separate thread tries the audio callback first, then every waiting worker. A slow reply cannot hold up a request to stop or close a stream. Each live worker checks its own priority before taking a node, because RealtimeKit can revoke priority independently. The callback renders the song with the remaining workers, or alone if none qualify. A worker that regains priority can help again without reopening the device.
 
-RealtimeKit answers 25 requests in 20 seconds for all programs of an account together. So playback starts at most three render workers when the account has no real-time permission of its own, and opening a stream takes about five requests. Three workers also cost much less processor time than seven and shorten the slowest blocks almost as much.
+On the system tested, RealtimeKit answers 25 requests in 20 seconds for all programs of an account together. Playback therefore defaults to at most three render workers when the account has no real-time permission of its own. Opening a stream then takes about five requests. `RUSTIE_RENDER_THREADS` can request 0–7 workers instead. Three workers cost much less processor time than seven and shorten the slowest blocks almost as much.
 
 Ordinary priority pauses the kernel's count. The count starts from zero again only when a real-time thread sleeps. A thread that never sleeps would come closer to the kill with every try, so after four warnings in a row right after priority came back, threads stay at ordinary priority until the stream is opened again.
 
@@ -57,9 +57,9 @@ Ordinary priority pauses the kernel's count. The count starts from zero again on
 
 After a crash, the app leaves the memory that the engine was using alone for good. It may have stopped in the middle of a change. That costs the size of the playing graph until Rusty is closed. What the app runs for that graph ends in two steps (`AppWork` in `graph/shared.rs`). Takes that are recorded from another track end at once, because the window may be waiting for them. Plug-in processes, disk readers and stretched clips end when the app closes the output.
 
-Before that, the app stores the state of each plug-in (`keep_plugin_states`). A preset loaded in a plug-in's window is often known only to the plug-in. Those that said their state changed always get their turn. The others share one second. The message names every plug-in whose state could not be stored. The same happens whenever an output closes with its plug-ins, such as when a device is lost, the buffer size changes or audio is restarted.
+Before closing an output the app asks the running plug-ins for their state (`keep_plugin_states`). Only the plug-in may know about a preset loaded in its window. The bridges finish the requests in the background, with a common 1.2 s deadline for replies. A recording can end without waiting for them. The next playback waits for the settings; Save and Close ask you to try again if a reply is pending. A new project or a newer preset takes precedence over a late reply.
 
-Two kinds of plug-in that did not say their state changed keep the state that was stored before, without a message. One is any such plug-in while a take still records, when a device is lost for example: the take would grow while the window waits. The other is one that a Session clip automates, because its state would hold the automation.
+If a request fails, Rusty names the plug-in and keeps the previous state. If a plug-in did not report a change and is already gone or under Session automation, Rusty keeps the previous settings without asking. This avoids saving a temporary automation value as a preset. For reported changes under Session automation a separate worker restores manual values in the background.
 
 After that, Rusty waits for the user (`process::waits_for_user`). Play and Record start the next engine process. So does what asks for sound or a running plug-in: arming a track, listening to an input, playing notes on the screen or the computer keyboard, opening or reloading a plug-in, loading its parameters, measuring the input latency, and RESTART AUDIO. In two cases Rusty goes on by itself, once: when a change of the buffer size ended the engine, with the size before it, and when PulseAudio changed its sample rate during playback and the old stream did not close. Nothing else starts one: a selected audio track does not open its input, and edits do not reopen the output. Otherwise whatever ended the last engine could end the next ones too, and use up the four starts.
 

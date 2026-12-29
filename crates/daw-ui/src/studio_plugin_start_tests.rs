@@ -2127,6 +2127,43 @@ fn a_slow_native_save_does_not_consume_the_next_capture() {
         let level = (f64::from_le_bytes(result[..8].try_into().unwrap()) + 1.0) / 2.0;
         assert_level(Some(level), 0.6, "follow-up capture");
         assert_eq!(fs::metadata(log).unwrap().len(), before + 2);
+
+        // The same worker now holds its reply while a Session take ends.
+        // The window must be able to finish the take before we release it.
+        let telemetry = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry,
+            graph_swaps: 0,
+            awaiting_fresh_graph: false,
+            interrupted_end: None,
+            tracks: Vec::new(),
+            mix: None,
+            ending: false,
+            return_to_arrangement: false,
+            failure: None,
+        });
+        fs::remove_file(gate.join("entered")).unwrap();
+        fs::write(gate.join("hold"), "").unwrap();
+        studio.drop_all_drivers();
+        let ctx = egui::Context::default();
+        assert!(studio.session_performance.is_none());
+        wait_until("the closing request never reached the plug-in", || {
+            gate.join("entered").is_file()
+        });
+        assert!(
+            !studio.poll_closing_plugins(&ctx),
+            "teardown must not wait for the state deadline"
+        );
+        fs::remove_file(gate.join("hold")).unwrap();
+        wait_until("the preset never reached the project", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert_level(
+            project_level(&studio.project),
+            0.6,
+            "unannounced preset on closing during a take",
+        );
         studio.stop_playback();
     });
     assert!(ran);
@@ -2202,7 +2239,10 @@ fn lose_engine(studio: &mut Studio) {
     let ctx = egui::Context::default();
     studio.poll_audio_health(&ctx);
     assert!(studio.current_audio_driver().is_none());
-    studio.poll_audio_health(&ctx);
+    wait_until("the closing preset was not returned", || {
+        studio.poll_audio_health(&ctx);
+        studio.plugin_starts.closing.is_none()
+    });
     let error = studio.error.as_deref().unwrap_or_default();
     assert!(error.contains("the audio engine stopped"), "{error}");
 }
@@ -2271,9 +2311,29 @@ fn restarting_audio_keeps_a_preset_that_only_the_plugin_knows() {
     with_stopped(Place::Channel, |studio, folder| {
         load_a_preset(studio, folder, true);
         studio.restart_audio();
+        let ctx = egui::Context::default();
+        wait_until("restart did not keep the preset", || {
+            studio.poll_closing_plugins(&ctx)
+        });
         assert_level(project_level(&studio.project), 0.9, "after the restart");
         folder.release();
         wait_for_plugin_starts(studio);
+    });
+}
+
+#[test]
+fn closing_presets_do_not_overwrite_a_newer_edit() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, false);
+        studio.drop_all_drivers();
+        assert!(studio.plugin_starts.closing.is_some());
+        studio.project.tracks[0].live_inserts[0].state = None;
+        let ctx = egui::Context::default();
+        wait_until("the retired bridge did not finish", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert!(studio.project.tracks[0].live_inserts[0].state.is_none());
+        folder.release();
     });
 }
 

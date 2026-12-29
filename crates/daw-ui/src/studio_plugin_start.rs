@@ -248,6 +248,7 @@ pub(super) fn capture_track(
 /// its worker from the bridge thread, never from the interface thread.
 #[derive(Default)]
 pub(super) struct PluginStarts {
+    pub(super) closing: Option<ClosingPlugins>,
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
     /// Inserts whose plug-in said its state changed; true until captured. This
@@ -374,6 +375,13 @@ impl PluginStarts {
         }
     }
 
+    pub(super) fn begin_closing(&mut self, closing: ClosingPlugins) {
+        // Prestarted workers would replay the state before this capture.
+        self.clear_slots();
+        self.resumed = None;
+        self.closing = Some(closing);
+    }
+
     fn clear_slots(&mut self) {
         self.decode = PlayDecode::default();
         self.announced.clear();
@@ -460,7 +468,7 @@ impl Studio {
     /// Call before a realtime compile. True: go on now. False: the missing
     /// plug-ins are starting, and `request` runs again when they have answered.
     pub(super) fn plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.in_place > 0 {
+        if self.plugin_starts.in_place > 0 && self.plugin_starts.closing.is_none() {
             return true;
         }
         // The sample rate may have moved since the request was found ready.
@@ -478,7 +486,7 @@ impl Studio {
             self.plugin_starts.refresh_owed = true;
             return false;
         }
-        if pending != Some(request) {
+        if pending != Some(request) && self.plugin_starts.closing.is_none() {
             self.plugin_starts.refresh_owed |= pending.is_some_and(StartRequest::is_refresh);
             // As in the compile: keep moved parameters before a worker is
             // replaced. Nothing is replaced when no worker is missing.
@@ -550,6 +558,9 @@ impl Studio {
     }
 
     fn missing_plugins_started(&mut self, view: View, adopt: bool) -> bool {
+        if self.plugin_starts.closing.is_some() {
+            return false;
+        }
         self.project.ensure_insert_uids();
         // The jobs borrow the project: nothing is copied for a worker that
         // is already starting.
@@ -634,6 +645,10 @@ impl Studio {
     /// An external clock cannot be kept waiting. Its start replaces a waiting
     /// request and uses the workers started for it.
     pub(super) fn start_playback_for_clock(&mut self) {
+        if self.plugin_starts.closing.is_some() {
+            self.error = Some("playback not started: rusty is still keeping your plug-in settings. restart the external clock in a moment.".into());
+            return;
+        }
         let take = self
             .plugin_starts
             .pending()
@@ -697,6 +712,9 @@ impl Studio {
 
     /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
+        if !self.poll_closing_plugins(ctx) {
+            return;
+        }
         if self.plugin_starts.waiting.is_none() {
             self.capture_handed_over_values();
         }

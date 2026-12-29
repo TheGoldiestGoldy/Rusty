@@ -325,7 +325,9 @@ fn manual_producer_full_pass_matches_reference_bit_for_bit() {
     let asset = streamed_asset(&fixture.cache(), &source);
     let transport = MediaTransport::new(RATE);
     let (control, mut voice, producer) = transport.create_idle_voice(&asset, 0, Direction::Forward);
-    voice.prepare_position(0, Direction::Forward).unwrap();
+    voice
+        .prepare_position(&asset, 0, Direction::Forward)
+        .unwrap();
     voice.seek(0, Direction::Forward);
     let expected = asset_pcm(&asset);
     let mut paced = PacedProducer::new(&expected, producer, 0, false, transport.fill_frames());
@@ -725,6 +727,32 @@ fn seam_reader_covers_lookback_and_post_wrap_without_disturbing_cursors() {
 }
 
 #[test]
+fn a_prepared_voice_plays_without_retaining_the_file_backed_asset() {
+    let fixture = Fixture::new();
+    let pcm = source_of(40_000, signal);
+    let asset = streamed_asset(&fixture.cache(), &pcm);
+    let other = streamed_asset(&fixture.cache(), &pcm[..39_000]);
+    let owner = std::sync::Arc::downgrade(&asset);
+    let transport = MediaTransport::new(RATE);
+    let (_control, mut voice, _producer) =
+        transport.create_idle_voice(&asset, 0, Direction::Forward);
+    assert!(
+        voice
+            .prepare_position(&other, 0, Direction::Forward)
+            .is_err()
+    );
+    voice
+        .prepare_position(&asset, 0, Direction::Forward)
+        .unwrap();
+    let expected = asset.head()[..64].to_vec();
+    drop(asset);
+    assert!(owner.upgrade().is_none());
+    let mut block = [StereoFrame::ZERO; 64];
+    assert_eq!(voice.fill(&mut block).valid, 64);
+    assert_eq!(block.as_slice(), expected);
+}
+
+#[test]
 fn two_voices_over_one_asset_keep_independent_cursors() {
     let fixture = Fixture::new();
     let source = source_of(4_000, signal);
@@ -1013,7 +1041,7 @@ fn prepared_window_to_ring_parity_with_mixed_interpolation_brackets() {
         let (_control, mut voice, mut producer) =
             transport.create_idle_voice(&asset, 0, Direction::Forward);
         let offset = if reverse { start } else { 0 };
-        voice.prepare_position(offset, direction).unwrap();
+        voice.prepare_position(&asset, offset, direction).unwrap();
         voice.seek(start, direction);
         let generation = voice.generation();
         let boundary = if reverse {
@@ -1070,7 +1098,9 @@ fn repeated_direction_seeks_with_full_ring_and_late_reads_use_prepared_pcm() {
     assert!(producer.push_segment(first_generation, 0, &wrong));
     assert!(producer.push_segment(first_generation, 8_192, &wrong));
     assert!(!producer.push_segment(first_generation, 16_384, &wrong));
-    voice.prepare_position(30_000, Direction::Reverse).unwrap();
+    voice
+        .prepare_position(&asset, 30_000, Direction::Reverse)
+        .unwrap();
     voice.seek(20_000, Direction::Forward);
     let superseded = voice.generation();
     voice.seek(30_000, Direction::Reverse);

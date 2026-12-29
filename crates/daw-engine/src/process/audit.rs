@@ -24,7 +24,7 @@ use std::{
     ops::Range,
     panic::AssertUnwindSafe,
     sync::{
-        Mutex, OnceLock, PoisonError,
+        Mutex, Once, OnceLock, PoisonError,
         atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -106,22 +106,27 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub(super) fn on() -> bool {
-    match STATE.load(Ordering::Relaxed) {
+    static INIT: Once = Once::new();
+    match STATE.load(Ordering::Acquire) {
         ON => true,
         OFF => false,
         _ => {
-            // Reading the environment allocates, so settle on "off" meanwhile.
-            STATE.store(OFF, Ordering::Relaxed);
-            let on = std::env::var_os("RUSTY_SHARED_AUDIT").is_some() && heap::reserve().is_ok();
-            if on {
-                let size = std::env::var("RUSTY_SHARED_AUDIT_SIZE").ok();
-                let _ = TRACED.set(size.and_then(|size| size.parse().ok()));
-                // As `prepare` does before it forks.
-                let _ = crate::live_midi::live_clock_ns();
-                let _ = STATICS.set(writable_statics());
-                STATE.store(ON, Ordering::Relaxed);
-            }
-            on
+            // Environment and maps allocate. Only this thread bypasses the
+            // hooks while the other callers wait for a complete snapshot.
+            quietly(|| {
+                INIT.call_once(|| {
+                    let on =
+                        std::env::var_os("RUSTY_SHARED_AUDIT").is_some() && heap::reserve().is_ok();
+                    if on {
+                        let size = std::env::var("RUSTY_SHARED_AUDIT_SIZE").ok();
+                        let _ = TRACED.set(size.and_then(|size| size.parse().ok()));
+                        let _ = crate::live_midi::live_clock_ns();
+                        let _ = STATICS.set(writable_statics());
+                    }
+                    STATE.store(if on { ON } else { OFF }, Ordering::Release);
+                });
+            });
+            STATE.load(Ordering::Acquire) == ON
         }
     }
 }
@@ -363,7 +368,6 @@ fn report(report: String) {
             let test = std::thread::current().name().unwrap_or("?").to_owned();
             let _ = log.write_all(format!("[{test}] {report}\n").as_bytes());
         }
-        return;
     }
     // The tests give their threads names like `tests::name`. A panic of any
     // other thread could be ignored, and then the test would pass.

@@ -7863,6 +7863,29 @@ fn install_private_alsa_driver(studio: &mut Studio) {
 }
 
 #[test]
+fn the_first_audition_note_after_a_loss_replaces_the_stale_stream_before_polling() {
+    let mut studio = Studio::with_project(48_000, Studio::empty_project());
+    studio
+        .project
+        .tracks
+        .push(Track::new(1, "Keys", TrackKind::Midi));
+    studio.selected_track = Some(1);
+    install_private_alsa_driver(&mut studio);
+    let old = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+    old.health.engine_lost.store(true, Ordering::Release);
+    studio.audio_health.test_engine_lost = true;
+    let held = studio
+        .start_audition_note(60)
+        .expect("first note reached the replacement driver");
+    studio.poll_audio_health(&egui::Context::default());
+    let current = studio
+        .current_audio_driver()
+        .expect("not stopped by a repeated loss");
+    assert!(!Arc::ptr_eq(&old, current.telemetry()));
+    studio.stop_audition_note(held);
+}
+
+#[test]
 fn device_failure_before_stop_reports_interruption_and_ignores_teardown_errors() {
     let teardown_clock = CaptureClock::default();
     assert!(teardown_clock.commit_frame());

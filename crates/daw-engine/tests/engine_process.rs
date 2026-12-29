@@ -42,6 +42,8 @@ use scenes::{BLOCK, RATE};
 static ALLOCATOR: SharedAllocator = SharedAllocator(System);
 
 const TESTS: &[(&str, fn())] = &[
+    #[cfg(feature = "native-pipewire")]
+    ("pipewire_checks_both_inputs", pipewire_checks_both_inputs),
     ("edits_during_playback_sound_the_same", edits_sound_the_same),
     ("session_launches_sound_the_same", launches_sound_the_same),
     ("render_workers_sound_the_same", workers_sound_the_same),
@@ -67,6 +69,7 @@ const TESTS: &[(&str, fn())] = &[
     ("an_engine_that_keeps_crashing_is_given_up", gives_up),
     ("a_refused_stream_gives_its_engine_back", survives_a_refusal),
     ("closing_streams_returns_all_memory", returns_all_memory),
+    ("closing_returns_multiple_batches", returns_multiple_batches),
     ("nothing_outlives_the_app", ends_with_the_app),
     ("overload_costs_priority_and_not_the_engine", steps_down),
     (
@@ -1333,6 +1336,67 @@ fn survives_a_refusal() {
     assert_eq!(process::engine().unwrap().unwrap().pid(), engine.pid());
 }
 
+#[cfg(feature = "native-pipewire")]
+fn pipewire_checks_both_inputs() {
+    use daw_engine::{driver_pipewire::PipeWireCapture, monitor::RecordingMonitor};
+    for (private_capture, private_fallback) in [(true, false), (false, true), (false, false)] {
+        let capture = || Arc::new(PipeWireCapture::default());
+        let capture = if private_capture {
+            capture()
+        } else {
+            shared(capture)
+        };
+        let fallback = if private_fallback {
+            Arc::new(RecordingMonitor::new())
+        } else {
+            RecordingMonitor::shared()
+        };
+        let graph = shared(|| {
+            let input = Source::PipeWireInput {
+                capture,
+                channels: None,
+                cursor: 0,
+                fallback_cursor: fallback.clocked_cursor(128),
+                fallback,
+            };
+            let mut graph = GraphBuilder::new(RATE);
+            graph
+                .add_node(NodeSpec::audio(1, input))
+                .add_node(NodeSpec::master(2));
+            graph.route(1, 2, 1.0);
+            graph.build().unwrap()
+        });
+        assert_eq!(graph.is_shared(), !private_capture && !private_fallback);
+    }
+}
+
+fn returns_multiple_batches() {
+    struct Blocks {
+        _buffers: Vec<Vec<u8>>,
+    }
+    impl Kept for Blocks {}
+    fn open(request: Request<'_>) -> Result<Opened, String> {
+        // SAFETY: this stream alone borrows the shared vector until CLOSE.
+        let buffers = unsafe { &mut *request.shared.cast::<Vec<Vec<u8>>>() };
+        Ok(Opened {
+            keep: Box::new(Blocks {
+                _buffers: std::mem::take(buffers),
+            }),
+            reply: Vec::new(),
+        })
+    }
+    let engine = process::engine().unwrap().unwrap();
+    let before = process::shared_bytes();
+    let mut loan = shared(|| Box::new((0..10_000).map(|_| vec![7_u8; 32]).collect::<Vec<_>>()));
+    // SAFETY: the vector and its buffers are shared; do not touch it until
+    // the engine confirms it has finished dropping all the buffers.
+    let opened = unsafe { engine.open(open, &[], (&raw mut *loan).cast(), Duration::from_secs(5)) };
+    assert!(opened.unwrap().0.close());
+    assert!(loan.is_empty());
+    drop(loan);
+    assert_eq!(process::shared_bytes(), before);
+}
+
 fn returns_all_memory() {
     let assets = shared(scenes::Assets::new);
     let round = || {
@@ -1859,17 +1923,41 @@ fn thread_times() -> (u64, String) {
 /// a release build:
 /// `prlimit --rtprio=0:0 -- <program> --one measure_cores`.
 fn measure_cores() {
-    let number = |name: &str, or: usize| {
-        std::env::var(name).map_or(or, |text| text.parse().expect("a number"))
+    fn invalid(name: &str) -> ! {
+        eprintln!("invalid {name}: use a whole number in range and allow at least one callback");
+        std::process::exit(2);
+    }
+    let number = |name: &str, or: usize| match std::env::var(name) {
+        Ok(text) => text.parse().unwrap_or_else(|_| invalid(name)),
+        Err(std::env::VarError::NotPresent) => or,
+        Err(_) => invalid(name),
     };
-    let pairs = number("RUSTY_MEASURE_PAIRS", 5);
-    let frames = number("RUSTY_MEASURE_FRAMES", BLOCK);
-    let blocks = number("RUSTY_MEASURE_SECONDS", 20) * RATE as usize / frames;
+    let positive = |name: &str, or| match number(name, or) {
+        0 => invalid(name),
+        value => value,
+    };
+    let pairs = positive("RUSTY_MEASURE_PAIRS", 5);
+    let frames = positive("RUSTY_MEASURE_FRAMES", BLOCK);
+    let seconds = positive("RUSTY_MEASURE_SECONDS", 20);
+    // Leave room for setup and teardown in the ten-minute OPEN deadline.
+    if seconds >= 600 {
+        invalid("RUSTY_MEASURE_SECONDS");
+    }
+    let blocks = seconds * RATE as usize / frames;
+    if blocks == 0 {
+        invalid("RUSTY_MEASURE_FRAMES");
+    }
     let all = number(
         "RUSTY_MEASURE_WORKERS",
         daw_engine::parallel::playback_workers(),
     );
-    let only = number("RUSTY_MEASURE_TRACKS", 0) as u32;
+    if all > daw_engine::parallel::MAX_WORKERS {
+        invalid("RUSTY_MEASURE_WORKERS");
+    }
+    let only = match number("RUSTY_MEASURE_TRACKS", 0) {
+        tracks @ (0 | 16 | 48 | 96) => tracks as u32,
+        _ => invalid("RUSTY_MEASURE_TRACKS"),
+    };
     let period = frames as f64 * 1e6 / f64::from(RATE);
     println!(
         "{blocks} callbacks of {frames} frames per run, period {period:.0} us, 0 against {all} workers"

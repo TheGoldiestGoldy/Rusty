@@ -40,6 +40,7 @@ pub use client::{
     waits_for_user,
 };
 pub(crate) use client::{engine_pid, share_static};
+pub(crate) use heap::app_only;
 pub use heap::{SharedAllocator, SharedScope, shared, shared_bytes, shared_scope};
 
 /// In tests, check that the engine process could do what `play` does, by trying
@@ -116,4 +117,5 @@ mod kind {
     // Engine to app.
     pub const DONE: u32 = 20;
     pub const REFUSED: u32 = 21;
+    pub const COLLECT: u32 = 22;
 }

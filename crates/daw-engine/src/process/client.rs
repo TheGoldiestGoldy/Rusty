@@ -500,9 +500,10 @@ impl EngineProcess {
             }
             calls.waiting.insert(head.id, answer);
         }
-        let sent = self.link.socket.send(head, args, None);
-        let reply = match sent {
-            Ok(()) => answered.recv_timeout(limit),
+        let deadline = Instant::now() + limit;
+        let reply = match self.link.socket.send_until(head, args, None, deadline) {
+            Ok(()) => answered.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(error) if error.kind() == ErrorKind::TimedOut => Err(RecvTimeoutError::Timeout),
             Err(_) => Err(RecvTimeoutError::Disconnected),
         };
         lock(&self.link.calls).waiting.remove(&head.id);
@@ -533,6 +534,12 @@ impl Drop for EngineProcess {
 impl Link {
     fn read(&self) {
         while let Ok(Some(message)) = self.socket.receive() {
+            if message.head.kind == kind::COLLECT && message.head.id == 0 {
+                if !lock(&self.calls).lost {
+                    heap::collect_returns();
+                }
+                continue;
+            }
             let waiting = lock(&self.calls).waiting.remove(&message.head.id);
             // A caller that gave up is not listening any more.
             if let Some(waiting) = waiting {

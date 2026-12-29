@@ -118,18 +118,21 @@ impl StreamedAsset {
         pcm: CheckedPcm,
         peaks: PeakFile,
         publication: Option<CacheVersions>,
-    ) -> io::Result<Self> {
-        let _shared = crate::process::shared_scope();
-        let pcm = Arc::new(pcm);
-        let prepared = PreparedWindows::for_asset(id)?;
-        let head = prepared.window(&pcm, frames, 0, id.sample_rate)?;
-        Ok(Self {
-            id,
-            frames,
-            pcm,
-            publication,
-            head,
-            peaks,
+    ) -> io::Result<Arc<Self>> {
+        // File descriptors belong to the app, even during a graph build.
+        // Only prepared sample windows and the voice ring cross the fork.
+        crate::process::app_only(|| {
+            let pcm = Arc::new(pcm);
+            let prepared = PreparedWindows::for_asset(id)?;
+            let head = prepared.window(&pcm, frames, 0, id.sample_rate)?;
+            Ok(Arc::new(Self {
+                id,
+                frames,
+                pcm,
+                publication,
+                head,
+                peaks,
+            }))
         })
     }
 
@@ -405,7 +408,7 @@ impl MediaLoader {
         if self.streaming && take.rate() == sample_rate && frames >= threshold && frames > 0 {
             let (id, pcm, peaks) = take.readers(path)?;
             let asset = StreamedAsset::new(id, frames, pcm, peaks, None)?;
-            return Ok(Arc::new(AudioAsset::Streamed(Arc::new(asset))));
+            return Ok(Arc::new(AudioAsset::Streamed(asset)));
         }
         take.verify_path(path)?;
         let asset = self.load(path, sample_rate)?;
@@ -471,7 +474,7 @@ impl MediaLoader {
                         source.id, frames,
                     )));
                 }
-                return Ok(AudioAsset::Streamed(Arc::new(streamed)));
+                return Ok(AudioAsset::Streamed(streamed));
             }
             Ok(None) => {}
             Err(error)
@@ -518,9 +521,9 @@ impl MediaLoader {
                 crate::process::shared(|| candidate.into()),
             )));
         };
-        Ok(AudioAsset::Streamed(Arc::new(
+        Ok(AudioAsset::Streamed(
             pending.finish(frames, source, path, &files)?,
-        )))
+        ))
     }
 }
 
@@ -657,7 +660,7 @@ impl CachePaths {
         Ok(file)
     }
 
-    fn open(&self, id: AssetId, threshold: u64) -> io::Result<Option<StreamedAsset>> {
+    fn open(&self, id: AssetId, threshold: u64) -> io::Result<Option<Arc<StreamedAsset>>> {
         let publication = self.versions()?;
         let mut manifest = File::open(&self.manifest)?;
         let mut bytes = [0; MANIFEST_BYTES];
@@ -751,7 +754,7 @@ impl CacheWriter {
         source: &SourceFile,
         path: &Path,
         files: &CachePaths,
-    ) -> io::Result<StreamedAsset> {
+    ) -> io::Result<Arc<StreamedAsset>> {
         if self.pcm.file.metadata()?.len() != pcm_bytes(frames)? {
             return Err(invalid_cache("decoder frame count differs from PCM length"));
         }

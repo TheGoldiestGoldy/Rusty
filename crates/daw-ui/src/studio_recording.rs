@@ -2022,6 +2022,9 @@ pub(super) struct CaptureClock {
     pub(super) xruns: AtomicU64,
     pub(super) failed: AtomicBool,
     pub(super) last_buffer_ns: AtomicU64,
+    /// Before the first buffer, measure a stall from readiness, not from
+    /// the beginning of a potentially slow sound-server handoff.
+    pub(super) ready_at: std::sync::OnceLock<Instant>,
     pub(super) meter_peak: AtomicU32,
     /// Single atomic linearization word: low 63 bits are frames committed to
     /// every lane, high bit freezes the take at Stop or a capture fault.
@@ -2059,6 +2062,7 @@ impl Default for CaptureClock {
             xruns: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             last_buffer_ns: AtomicU64::new(u64::MAX),
+            ready_at: std::sync::OnceLock::new(),
             meter_peak: AtomicU32::new(0),
             accepted_frames: AtomicU64::new(0),
             sample_rate: 48_000,
@@ -2844,7 +2848,13 @@ where
             }
         })
         .map_err(|e| format!("start recording clock: {e}"))?;
-    Ok((handle, ready_rx))
+    Ok((
+        handle,
+        CaptureReady {
+            channel: ready_rx,
+            deadline: Instant::now() + CAPTURE_OPEN_TIMEOUT,
+        },
+    ))
 }
 
 /// Give a direct ALSA input the priority the output has. Its hardware buffer
@@ -3016,7 +3026,10 @@ where
     })
 }
 
-pub(super) type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
+pub(super) struct CaptureReady {
+    pub(super) channel: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub(super) deadline: Instant,
+}
 
 /// Open an input where the sound card is: in the audio engine process if there
 /// is one. `sink` and all it holds must have been built in shared memory.
@@ -3158,18 +3171,42 @@ fn abort_capture_session(parts: CaptureSession, path: &Path) {
     let _ = fs::remove_file(partial_path(path));
 }
 
+#[cfg(test)]
+#[test]
+fn a_slow_engine_handoff_is_not_a_stall_before_the_first_input_buffer() {
+    for wait in [true, false] {
+        let clock = CaptureClock {
+            origin: Instant::now() - CAPTURE_OPEN_TIMEOUT - Duration::from_secs(1),
+            ..Default::default()
+        };
+        let (sender, channel) = std::sync::mpsc::sync_channel(1);
+        let mut ready = Some(CaptureReady {
+            channel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        assert!(!poll_capture_ready(&mut ready, &clock).unwrap());
+        sender.send(Ok(())).unwrap();
+        if wait {
+            wait_capture_ready(&mut ready, &clock).unwrap();
+        }
+        assert!(poll_capture_ready(&mut ready, &clock).unwrap());
+        assert!(ready.is_none());
+    }
+}
+
 fn poll_capture_ready(
     ready: &mut Option<CaptureReady>,
     clock: &CaptureClock,
 ) -> Result<bool, String> {
-    if let Some(channel) = ready {
-        match channel.try_recv() {
+    if let Some(waiting) = ready {
+        match waiting.channel.try_recv() {
             Ok(result) => {
                 result?;
+                clock.ready_at.get_or_init(Instant::now);
                 *ready = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty)
-                if clock.origin.elapsed() < CAPTURE_OPEN_TIMEOUT =>
+                if Instant::now() < waiting.deadline && !clock.failed.load(Ordering::Acquire) =>
             {
                 return Ok(false);
             }
@@ -3181,7 +3218,12 @@ fn poll_capture_ready(
     }
     let last_buffer_ns = clock.last_buffer_ns.load(Ordering::Acquire);
     let elapsed = if last_buffer_ns == u64::MAX {
-        clock.elapsed_ns()
+        clock
+            .ready_at
+            .get()
+            .unwrap_or(&clock.origin)
+            .elapsed()
+            .as_nanos() as u64
     } else {
         clock.elapsed_ns().saturating_sub(last_buffer_ns)
     };
@@ -3195,10 +3237,12 @@ fn wait_capture_ready(
     ready: &mut Option<CaptureReady>,
     clock: &CaptureClock,
 ) -> Result<(), String> {
-    if let Some(channel) = ready.take() {
-        channel
-            .recv_timeout(CAPTURE_OPEN_TIMEOUT)
+    if let Some(waiting) = ready.take() {
+        waiting
+            .channel
+            .recv_timeout(waiting.deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| format!("wait for recording input: {error}"))??;
+        clock.ready_at.get_or_init(Instant::now);
     }
     poll_capture_ready(ready, clock).map(|_| ())
 }

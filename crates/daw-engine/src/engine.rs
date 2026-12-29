@@ -893,20 +893,12 @@ impl Controller {
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
-        if graph.has_blocking_media() {
+        if graph.has_blocking_media() || self.graphs.is_full() {
             return Err(Box::new(graph));
         }
         self.collect_retired();
-        let keys = graph.node_keys();
         let master_output_pair = graph.master_output_pair();
-        let app_work = graph.app_work();
-        let graph = crate::process::shared(|| Box::new(graph));
-        crate::process::publish();
-        self.graphs.push(graph).map_err(|error| match error {
-            rtrb::PushError::Full(graph) => graph,
-        })?;
-        self.app_work.add(app_work);
-        self.last_nodes = keys;
+        self.publish_graph(crate::process::shared(|| Box::new(graph)))?;
         self.master_output_pair = master_output_pair;
         self.epoch += 1;
         Ok(())
@@ -927,7 +919,10 @@ impl Controller {
     ) -> Result<(), Box<AudioGraph>> {
         // A live fade combines stereo masters before the physical write.
         // Changing the destination needs the ordinary graph replacement.
-        if graph.has_blocking_media() || graph.master_output_pair() != self.master_output_pair {
+        if self.graphs.is_full()
+            || graph.has_blocking_media()
+            || graph.master_output_pair() != self.master_output_pair
+        {
             return Err(Box::new(graph));
         }
         self.collect_retired();
@@ -936,16 +931,21 @@ impl Controller {
             graph.set_previous(&self.last_nodes);
             Box::new(graph)
         });
+        self.publish_graph(graph)
+    }
+
+    fn publish_graph(&mut self, graph: Box<AudioGraph>) -> Result<(), Box<AudioGraph>> {
         let keys = graph.node_keys();
-        let app_work = graph.app_work();
+        // Only this producer can occupy the slot checked by the caller.
+        // Register recovery before the renderer can take ownership.
+        self.app_work.add(graph.app_work());
         crate::process::publish();
-        self.graphs.push(graph).map_err(|error| match error {
-            rtrb::PushError::Full(mut graph) => {
+        self.graphs
+            .push(graph)
+            .map_err(|rtrb::PushError::Full(mut graph)| {
                 graph.live_swap = None;
                 graph
-            }
-        })?;
-        self.app_work.add(app_work);
+            })?;
         self.last_nodes = keys;
         Ok(())
     }

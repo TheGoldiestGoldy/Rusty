@@ -607,6 +607,37 @@ struct StateCapture {
 }
 
 type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
+
+/// A state request claimed before a bridge retires. Only the waiting thread
+/// blocks. Dropping the request also cancels it if that thread cannot start.
+pub struct PluginStateRequest {
+    slot: StateExchange,
+    requested: Arc<AtomicBool>,
+}
+
+impl PluginStateRequest {
+    pub fn wait(self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let (slot, ready) = &*self.slot;
+        let capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
+        let (mut capture, _) = ready
+            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
+            .map_err(|_| "Plugin state channel poisoned")?;
+        capture
+            .answer
+            .take()
+            .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
+    }
+}
+
+impl Drop for PluginStateRequest {
+    fn drop(&mut self) {
+        if let Ok(mut capture) = self.slot.0.lock() {
+            capture.active = None;
+            capture.answer = None;
+            self.requested.store(false, Ordering::Release);
+        }
+    }
+}
 type ManualParamSnapshot = Box<[(u32, f64)]>;
 
 /// Three immutable snapshots. A serialized writer owns one slot, the audio
@@ -735,23 +766,33 @@ impl LivePluginControl {
     /// Ask the worker for a native state snapshot and wait (bounded) for it.
     /// Intended for project save on the UI thread, never for the audio callback.
     pub fn capture_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
-        let (slot, ready) = &*self.state_slot;
-        let mut capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
+        self.request_state()?.wait(timeout)
+    }
+
+    pub fn request_state(&self) -> Result<PluginStateRequest, String> {
+        let mut capture = self
+            .state_slot
+            .0
+            .lock()
+            .map_err(|_| "Plugin state channel poisoned")?;
         if capture.active.is_some() {
             return Err("A plug-in state capture is already in progress".into());
         }
         capture.next_id = capture.next_id.wrapping_add(1);
         capture.active = Some(capture.next_id);
         self.state_request.store(true, Ordering::Release);
-        let (mut capture, _) = ready
-            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
-            .map_err(|_| "Plugin state channel poisoned")?;
-        capture.active = None;
-        self.state_request.store(false, Ordering::Release);
-        capture
-            .answer
-            .take()
-            .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
+        Ok(PluginStateRequest {
+            slot: Arc::clone(&self.state_slot),
+            requested: Arc::clone(&self.state_request),
+        })
+    }
+
+    /// Only consulted by the bridge after the renderer has stopped.
+    pub fn finishing_state(&self) -> bool {
+        self.state_slot
+            .0
+            .lock()
+            .is_ok_and(|capture| capture.active.is_some() && capture.answer.is_none())
     }
 
     /// Whether a state request waits for the bridge.

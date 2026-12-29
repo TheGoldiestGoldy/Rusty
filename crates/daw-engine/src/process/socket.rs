@@ -4,7 +4,7 @@
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Longest payload of one message.
@@ -76,6 +76,21 @@ impl Socket {
     }
 
     pub fn send(&self, head: Head, payload: &[u8], socket: Option<&Self>) -> io::Result<()> {
+        self.send_until(
+            head,
+            payload,
+            socket,
+            Instant::now() + Duration::from_secs(2),
+        )
+    }
+
+    pub fn send_until(
+        &self,
+        head: Head,
+        payload: &[u8],
+        socket: Option<&Self>,
+        deadline: Instant,
+    ) -> io::Result<()> {
         if payload.len() > PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -111,14 +126,30 @@ impl Socket {
                     .cast::<RawFd>()
                     .write_unaligned(socket.as_raw_fd());
             }
-            retry(|| {
-                libc::sendmsg(
+            loop {
+                // SEQPACKET enqueues the entire packet (and descriptor) or none.
+                if libc::sendmsg(
                     self.as_raw_fd(),
                     &message,
                     libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
-                )
-            })
-            .map(|_| ())
+                ) >= 0
+                {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => {}
+                    io::ErrorKind::WouldBlock => {
+                        if !poll([self.as_raw_fd()], libc::POLLOUT, Some(deadline))?[0] {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                    _ => return Err(error),
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
         }
     }
 
@@ -177,17 +208,62 @@ pub(super) fn wait<const N: usize>(
     descriptors: [RawFd; N],
     limit: Option<Duration>,
 ) -> io::Result<[bool; N]> {
+    poll(descriptors, libc::POLLIN, limit.map(|d| Instant::now() + d))
+}
+
+fn poll<const N: usize>(
+    descriptors: [RawFd; N],
+    events: libc::c_short,
+    deadline: Option<Instant>,
+) -> io::Result<[bool; N]> {
     let mut polled = descriptors.map(|fd| libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     });
-    let limit = limit.map_or(-1, |limit| {
-        limit.as_millis().min(i32::MAX as u128) as libc::c_int
+    loop {
+        let millis = deadline.map_or(-1, |end| {
+            let left = end.saturating_duration_since(Instant::now());
+            left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+        });
+        // SAFETY: `polled` is a valid array of the given length.
+        if unsafe { libc::poll(polled.as_mut_ptr(), N as libc::nfds_t, millis) } >= 0 {
+            return Ok(polled.map(|entry| entry.revents != 0));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok([false; N]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_socket_times_out_or_delivers_one_whole_packet_when_drained() {
+    let (writer, reader) = Socket::pair().unwrap();
+    let packet = vec![3; PAYLOAD];
+    let mut sent = 0;
+    loop {
+        match writer.send_until(Head::new(1, sent), &packet, None, Instant::now()) {
+            Ok(()) => sent += 1,
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                break;
+            }
+        }
+    }
+    let drain = std::thread::spawn(move || {
+        for id in 0..=sent {
+            let message = reader.receive().unwrap().unwrap();
+            assert_eq!(message.head.id, id);
+            assert_eq!(message.payload, vec![3; PAYLOAD]);
+        }
     });
-    // SAFETY: `polled` is a valid array of the given length.
-    retry(|| unsafe { libc::poll(polled.as_mut_ptr(), N as libc::nfds_t, limit) as isize })?;
-    Ok(polled.map(|entry| entry.revents != 0))
+    writer.send(Head::new(1, sent), &packet, None).unwrap();
+    drain.join().unwrap();
 }
 
 fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {

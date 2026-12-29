@@ -287,7 +287,7 @@ fn ring_bytes(consumer: &mut Consumer<u8>, offset: usize, out: &mut [u8]) -> boo
 pub struct VoiceReader {
     consumer: Consumer<u8>,
     shared: Arc<VoiceShared>,
-    asset: Arc<StreamedAsset>,
+    asset_id: super::AssetId,
     windows: Vec<(i64, Arc<SampleWindow>)>,
     frames: u64,
     ring_bytes: usize,
@@ -402,7 +402,15 @@ impl VoiceReader {
     /// handing the voice to the callback. Its full PCM is available to seeks
     /// in either direction, with the requested direction determining which
     /// side of the starting position the window covers.
-    pub fn prepare_position(&mut self, position: u64, direction: Direction) -> io::Result<()> {
+    pub fn prepare_position(
+        &mut self,
+        asset: &StreamedAsset,
+        position: u64,
+        direction: Direction,
+    ) -> io::Result<()> {
+        if asset.id != self.asset_id {
+            return Err(io::Error::other("window belongs to another audio asset"));
+        }
         if position >= self.frames {
             return Ok(());
         }
@@ -411,7 +419,7 @@ impl VoiceReader {
         let high = (position + BRACKET_AHEAD as u64).min(self.frames - 1);
         let base = match direction {
             Direction::Forward => low,
-            Direction::Reverse => (high + 1).saturating_sub(self.asset.head().len() as u64),
+            Direction::Reverse => (high + 1).saturating_sub(asset.head().len() as u64),
         };
         let index = self
             .windows
@@ -423,7 +431,7 @@ impl VoiceReader {
         {
             return Ok(());
         }
-        if let Some(window) = self.asset.prepare_window(base)? {
+        if let Some(window) = asset.prepare_window(base)? {
             self.windows.insert(index, (base as i64, window));
         }
         Ok(())
@@ -961,7 +969,7 @@ impl MediaTransport {
             Direction::Reverse => start.saturating_add(BRACKET_AHEAD as u64) >= head_frames,
         };
         if needs_offset {
-            voice.prepare_position(start, direction)?;
+            voice.prepare_position(asset, start, direction)?;
         }
         let frames = voice.frames;
         let shared = Arc::clone(&voice.shared);
@@ -1009,7 +1017,7 @@ impl MediaTransport {
         let voice = VoiceReader {
             consumer,
             shared: Arc::clone(&shared),
-            asset: Arc::clone(asset),
+            asset_id: asset.id,
             windows: Vec::new(),
             frames,
             ring_bytes: self.inner.ring_bytes,

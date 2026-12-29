@@ -14,8 +14,8 @@ use std::{
     collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError},
-    time::Instant,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -171,6 +171,27 @@ fn watch_priority(warnings: limits::Warnings) {
     }
 }
 
+static APP: OnceLock<Arc<Socket>> = OnceLock::new();
+
+/// Backpressure on control-thread drops, never on a render thread. A broken
+/// link ends this engine instead of losing ownership of the remaining blocks.
+pub(super) fn request_collection(full: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let Some(app) = APP.get() else { exit() };
+    if app
+        .send_until(Head::new(kind::COLLECT, 0), &[], None, deadline)
+        .is_err()
+    {
+        exit();
+    }
+    while full() {
+        if Instant::now() >= deadline {
+            exit();
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
 /// The engine process. `app` is its end of the socket to the app.
 fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
     heap::borrow_only();
@@ -194,7 +215,7 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
         }
         Err(error) => eprintln!("Rusty audio engine: {error}"),
     }
-    let app = Arc::new(app);
+    let app = APP.get_or_init(|| Arc::new(app));
     let streams = Streams::default();
     loop {
         let Ok(Some(message)) = app.receive() else {
@@ -208,13 +229,13 @@ fn run_engine(app: Socket, helper: libc::pid_t) -> ! {
             continue;
         }
         // Opening a device can take seconds, and must not hold up the others.
-        let (reply_to, kept) = (Arc::clone(&app), Arc::clone(&streams));
+        let (reply_to, kept) = (Arc::clone(app), Arc::clone(&streams));
         let id = message.head.id;
         let started = std::thread::Builder::new()
             .name("rusty-engine-call".into())
             .spawn(move || answer(&reply_to, &kept, message));
         if let Err(error) = started {
-            refuse(&app, id, &error.to_string());
+            refuse(app, id, &error.to_string());
         }
     }
 }

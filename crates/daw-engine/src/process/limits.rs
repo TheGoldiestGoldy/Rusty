@@ -446,12 +446,17 @@ fn demote() {
         if let Some(thread) = Realtime::unpack(packed).filter(|thread| runs_here(thread.tid)) {
             // Close admission before changing the scheduler. `after_warning`
             // repeats this pass for registrations racing the signal.
-            let _ = slot.compare_exchange(
-                packed,
-                packed | PENDING,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+            if slot
+                .compare_exchange(
+                    packed,
+                    packed | PENDING,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                continue;
+            }
             // SAFETY: a plain system call with a valid struct. If the thread
             // ends just now, it fails, which changes nothing.
             // Without CAP_SYS_NICE, a demotion must keep RTKit's reset flag.

@@ -295,6 +295,9 @@ impl RenderPool {
         self.shared
             .claim
             .store(pack(self.generation, level.len(), 0), Ordering::Release);
+        // Admission is per level. A grant after this scan can help on the
+        // next level; it never owns a slot here. Waking every refused thread
+        // would charge the callback for helpers that cannot claim any work.
         for worker in self.active().take(helpers(level.len())) {
             worker.handle.thread().unpark();
         }

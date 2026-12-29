@@ -60,11 +60,6 @@ pub(super) struct ProcessOutput {
 unsafe impl Send for ProcessOutput {}
 
 impl ProcessOutput {
-    /// The period of the open stream, if the backend reports one.
-    pub fn buffer_frames(&self) -> Option<u32> {
-        self.stream.as_ref()?.ask().filter(|&frames| frames > 0)
-    }
-
     pub fn process(&self) -> u32 {
         self.process
     }
@@ -273,14 +268,7 @@ struct Served {
     returned: Arc<Returned>,
 }
 
-impl Kept for Served {
-    fn ask(&mut self) -> u32 {
-        self.output
-            .as_ref()
-            .and_then(super::LocalOutput::buffer_frames)
-            .unwrap_or(0)
-    }
-}
+impl Kept for Served {}
 
 impl Drop for Served {
     fn drop(&mut self) {

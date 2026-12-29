@@ -568,28 +568,39 @@ pub(super) fn capture_running_insert(
     if runtime.bridge.is_finished() {
         return Err("worker stopped".into());
     }
+    let control = &runtime.control;
+    control.take_params_dirty();
+    let bytes = control.capture_state(STATE_TIMEOUT)?;
+    // Asked last: the audio thread can start the automation at any time.
+    if !second_worker && control.has_session_automation() {
+        return Err("a session clip moves the plug-in".into());
+    }
+    store_plugin_snapshot(
+        insert,
+        rate,
+        control,
+        &runtime.class_id,
+        runtime.instrument,
+        bytes,
+    )
+}
+
+pub(super) fn store_plugin_snapshot(
+    insert: &mut ClapLiveInsert,
+    rate: u32,
+    control: &LivePluginControl,
+    class_id: &str,
+    instrument: bool,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
     let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
         Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
         Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
         _ => daw_core::plugin_state::FORMAT_CLAP,
     };
-    let control = &runtime.control;
-    control.take_params_dirty();
-    let bytes = if second_worker {
-        capture_project_insert_state(
-            insert,
-            rate,
-            control,
-            format,
-            &runtime.class_id,
-            runtime.instrument,
-        )?
+    let bytes = if control.has_session_automation() {
+        capture_project_insert_state(insert, rate, control, format, class_id, instrument, bytes)?
     } else {
-        let bytes = control.capture_state(STATE_TIMEOUT)?;
-        // Asked last: the audio thread can start the automation at any time.
-        if control.has_session_automation() {
-            return Err("a session clip moves the plug-in".into());
-        }
         bytes
     };
     let state = if bytes.is_empty() {
@@ -597,12 +608,12 @@ pub(super) fn capture_running_insert(
     } else {
         Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
             format,
-            runtime.class_id.clone(),
+            class_id.to_owned(),
             rate,
             &bytes,
         )?)
     };
-    insert.class_id.clone_from(&runtime.class_id);
+    class_id.clone_into(&mut insert.class_id);
     // The same state again keeps sharing the text undo and saves hold.
     if insert.state != state {
         insert.state = state;
@@ -610,7 +621,7 @@ pub(super) fn capture_running_insert(
     Ok(())
 }
 
-const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
+pub(super) const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
@@ -623,12 +634,9 @@ fn capture_project_insert_state(
     format: &str,
     class_id: &str,
     instrument: bool,
+    opaque: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let timeout = STATE_TIMEOUT;
-    let opaque = live.capture_state(timeout)?;
-    if !live.has_session_automation() {
-        return Ok(opaque);
-    }
 
     let values = live.manual_parameter_values()?;
     if values.is_empty() {
@@ -1040,7 +1048,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                 }
             }
             if let Some(mut shm) = shm {
-                while !worker.stopped() {
+                while !worker.stopped() || control.finishing_state() {
                     // Editor commands must reach the worker even with a full audio queue.
                     let block = if control.editor_command_pending() { None } else { worker.recv() };
                     let Some(block) = block else {
@@ -1142,7 +1150,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                     }
                 }
             } else {
-                while !worker.stopped() {
+                while !worker.stopped() || control.finishing_state() {
                 let Some(block) = worker.recv() else {
                     if last_child_check.elapsed() >= Duration::from_millis(20) {
                         if !matches!(child.try_wait(), Ok(None)) {

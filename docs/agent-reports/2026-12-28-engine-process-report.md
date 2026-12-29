@@ -37,7 +37,7 @@ The window looks as before. When the engine ends, the message says so, and nothi
 
 Seen in the running app on an ordinary account (`prlimit --rtprio=0:0`), with a private display and sound server:
 
-- The callback and three render workers run with real-time priority. The engine process has the time limit of 100,000/200,000 µs. The app has no limit and no real-time thread.
+- The callback and three render workers ran with real-time priority in the engine process, with a time limit of 100,000/200,000 µs. The editor had no such limit and no audio callback or render worker. Live plug-in bridge threads run in the editor and can have real-time priority when permitted.
 - After `kill -9` on the engine, the app stays, the sound stops, and no engine starts by itself. Play starts the next one, and the song is as loud as before (-31.7 dB).
 - Nothing outlives the app.
 
@@ -126,7 +126,7 @@ The separate process itself costs almost nothing. The same program with audio in
 - A hung engine is noticed after 2 seconds. A sound server that hangs while a stream opens can hold up the window for up to 20 seconds.
 - Exports, the browser's preview player, plug-in bridge threads and native PipeWire (off by default) still run in the app.
 - A take that is interrupted because the engine ended uses the existing message about a lost input device.
-- Two kinds of plug-in keep the state that was stored before, without a message: [see the rules](../ENGINE_PROCESS.md#when-something-goes-wrong). A plug-in that reported a change and is automated by a Session clip can hold up the window for seconds, as it does when saving.
+- Closing a stream requests plug-in settings in the background, including during recording. Unannounced changes in a plug-in that is already gone or under Session automation keep the previous state: [see the rules](../ENGINE_PROCESS.md#when-something-goes-wrong). Save and Close ask the user to try again while replies are pending.
 - When repeated overload or continued refusal costs the workers their priority, only the terminal says so. Playback can continue on one core. Changing priority cannot undo work already claimed.
 - The memory check twice mistook a test's own output buffer for private data read by the engine. The tests now identify the exact output range. Why the earlier list missed it is unknown.
 - A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far. CI runs the app tests a second time for this, in a job of its own. On its slow computers fewer hand-overs are rehearsed than here, because one renderer is held up for a second at most.

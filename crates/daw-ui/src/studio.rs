@@ -4111,6 +4111,12 @@ impl Studio {
     /// when saving the current file again. A take or another save may have
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.plugin_starts.closing.is_some() {
+            self.error = Some(
+                "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
+            );
+            return;
+        }
         if self.recorder.is_some() {
             self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
             return;

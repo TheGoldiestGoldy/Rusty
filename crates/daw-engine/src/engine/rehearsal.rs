@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::RenderEngine;
 
 /// Kinds of hand-over: each queue, and the first graph.
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 /// Rehearsals of one kind for one renderer.
 const TIMES: u8 = 3;
 /// Callbacks to play on after the hand-over.
@@ -86,6 +86,7 @@ impl RenderEngine {
             self.session_mix.slots(),
             self.captures.slots(),
             self.commands.slots(),
+            self.recovery.slots(),
             self.live_midi.slots(),
         ]
     }

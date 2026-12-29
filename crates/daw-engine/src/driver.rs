@@ -232,10 +232,10 @@ impl Output {
         }
     }
 
-    fn buffer_frames(&self) -> Option<u32> {
+    fn buffer_frames(&self, info: &DriverInfo) -> Option<u32> {
         match self {
             Self::Here(output) => output.buffer_frames(),
-            Self::EngineProcess(output) => output.buffer_frames(),
+            Self::EngineProcess(_) => info.negotiated_buffer_frames,
             #[cfg(feature = "native-pipewire")]
             Self::PipeWire(_) => None,
         }
@@ -537,8 +537,10 @@ impl AudioDriver {
     }
 
     pub fn spatial_buffer_frames(&self) -> u32 {
-        self.info
-            .spatial_buffer_frames(self.output.buffer_frames(), self.observed_buffer_frames())
+        self.info.spatial_buffer_frames(
+            self.output.buffer_frames(&self.info),
+            self.observed_buffer_frames(),
+        )
     }
 
     pub fn check_spatial_workload(&self, workload: u64) -> Result<(), DriverError> {

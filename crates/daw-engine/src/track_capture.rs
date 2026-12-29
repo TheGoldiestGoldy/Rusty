@@ -56,7 +56,10 @@ impl TrackCaptureStatus {
 /// this the writer of the take, and the window that waits for it, would wait on.
 impl crate::graph::shared::AppWork for TrackCaptureStatus {
     fn end(&self) {
-        self.state.store(STOPPED, Ordering::Release);
+        if !self.producer_stopped() {
+            self.interrupted.store(true, Ordering::Release);
+            self.state.store(STOPPED, Ordering::Release);
+        }
     }
 
     fn awaited(&self) -> bool {
@@ -329,6 +332,20 @@ mod tests {
         assert!(peak_pre > 0.1 && peak_post > 0.1);
     }
 
+    #[test]
+    fn engine_loss_marks_the_unfinished_take_before_releasing_the_writer() {
+        use crate::graph::shared::AppWork;
+        let status = TrackCaptureStatus::default();
+        status.state.store(WRITING, Ordering::Release);
+        status.stop();
+        assert!(!status.producer_stopped());
+        status.end();
+        assert!(status.producer_stopped() && status.interrupted());
+        let finished = TrackCaptureStatus::default();
+        finished.stop();
+        finished.end();
+        assert!(!finished.interrupted());
+    }
     #[test]
     fn tap_preserves_contiguous_samples_and_reports_latency_change() {
         let (mut capture, mut queue, status) = TrackCapture::new(1, false, 16);

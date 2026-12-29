@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -58,14 +58,18 @@ pub fn shared<T>(build: impl FnOnce() -> T) -> T {
     build()
 }
 
-/// Run `work`, which is bookkeeping, with every allocation of this thread in
-/// the app's own memory.
-pub(super) fn private<T>(work: impl FnOnce() -> T) -> T {
+/// Keep app resources out of a shared graph build, but visible to the audit.
+pub(crate) fn app_only<T>(work: impl FnOnce() -> T) -> T {
     let _scope = Scope::set(0);
-    #[cfg(feature = "test-gates")]
-    return super::audit::quietly(work);
-    #[cfg(not(feature = "test-gates"))]
     work()
+}
+
+/// Bookkeeping must not audit its own allocations recursively.
+pub(super) fn private<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "test-gates")]
+    return super::audit::quietly(|| app_only(work));
+    #[cfg(not(feature = "test-gates"))]
+    app_only(work)
 }
 
 /// [`shared`] for the rest of a block: every allocation of this thread goes to
@@ -593,10 +597,18 @@ pub(super) unsafe fn map_pages(address: usize, length: usize) {
         return;
     }
     // Before Linux 5.14: read one byte of each page instead.
-    for page in (address..address + length).step_by(PAGE) {
-        // SAFETY: the caller says the range is readable. The value is not used.
-        unsafe { (page as *const u8).read_volatile() };
+    for byte in page_samples(address, length) {
+        // SAFETY: every byte sampled lies inside the supplied readable range.
+        unsafe { (byte as *const u8).read_volatile() };
     }
+}
+
+fn page_samples(address: usize, length: usize) -> impl Iterator<Item = usize> {
+    let first = address - address % PAGE;
+    (first..address + length)
+        .step_by(PAGE)
+        .map(move |page| page.max(address))
+        .take_while(move |&byte| byte < address + length)
 }
 
 /// Bytes in use in the region.
@@ -614,8 +626,6 @@ struct Returns {
     taken: AtomicUsize,
     /// Held by the engine thread that is writing a slot.
     busy: AtomicBool,
-    /// Blocks that found no room and stay allocated.
-    lost: AtomicU32,
     slots: [[AtomicUsize; 3]; Self::SLOTS],
 }
 
@@ -634,15 +644,17 @@ impl Returns {
             std::thread::yield_now();
         }
         let given = self.given.load(Ordering::Relaxed);
-        if given.wrapping_sub(self.taken.load(Ordering::Acquire)) < Self::SLOTS {
-            let slot = &self.slots[given % Self::SLOTS];
-            slot[0].store(address, Ordering::Relaxed);
-            slot[1].store(layout.size(), Ordering::Relaxed);
-            slot[2].store(layout.align(), Ordering::Relaxed);
-            self.given.store(given.wrapping_add(1), Ordering::Release);
-        } else {
-            self.lost.fetch_add(1, Ordering::Relaxed);
+        let full = || given.wrapping_sub(self.taken.load(Ordering::Acquire)) >= Self::SLOTS;
+        if full() {
+            // The app may be waiting for CLOSE on another thread. Its socket
+            // reader drains the queue independently, before the reply.
+            super::server::request_collection(full);
         }
+        let slot = &self.slots[given % Self::SLOTS];
+        slot[0].store(address, Ordering::Relaxed);
+        slot[1].store(layout.size(), Ordering::Relaxed);
+        slot[2].store(layout.align(), Ordering::Relaxed);
+        self.given.store(given.wrapping_add(1), Ordering::Release);
         self.busy.store(false, Ordering::Release);
     }
 

@@ -145,6 +145,7 @@ pub(super) fn open(
     sink: impl CaptureSinkCore,
 ) -> Result<(ProcessCapture, Option<CaptureReady>), String> {
     let clock = Arc::clone(sink.clock());
+    let deadline = Instant::now() + OPEN_LIMIT;
     let (lent, start) = process::shared(|| {
         let start = Arc::new(Start::new());
         let lent = Box::new(Lent {
@@ -186,17 +187,19 @@ pub(super) fn open(
     let reply: Reply = serde_json::from_slice(&reply).map_err(|error| error.to_string())?;
     capture.alsa = reply.alsa;
     capture.route = reply.route;
-    let ready = reply.starting.then(|| forward(start)).transpose()?;
+    let ready = reply
+        .starting
+        .then(|| forward(start, deadline))
+        .transpose()?;
     Ok((capture, ready))
 }
 
 /// Pass on what the engine process writes to `start`.
-fn forward(start: Arc<Start>) -> Result<CaptureReady, String> {
+fn forward(start: Arc<Start>, deadline: Instant) -> Result<CaptureReady, String> {
     let (sender, ready) = sync_channel(1);
     std::thread::Builder::new()
         .name("rusty-input-ready".into())
         .spawn(move || {
-            let deadline = Instant::now() + OPEN_LIMIT;
             while Instant::now() < deadline {
                 if let Some(result) = start.read() {
                     let _ = sender.send(result);
@@ -206,7 +209,10 @@ fn forward(start: Arc<Start>) -> Result<CaptureReady, String> {
             }
         })
         .map_err(|error| format!("wait for the recording input: {error}"))?;
-    Ok(ready)
+    Ok(CaptureReady {
+        channel: ready,
+        deadline,
+    })
 }
 
 /// Opens the input. Runs in the engine process.
@@ -238,6 +244,7 @@ fn serve(request: Request<'_>) -> Result<Opened, String> {
                 .name("rusty-input-start".into())
                 .spawn(move || {
                     let result = ready
+                        .channel
                         .recv()
                         .unwrap_or_else(|_| Err("the recording input closed".into()));
                     start.write(result);

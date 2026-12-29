@@ -178,6 +178,8 @@ jobs:
         # answers, or a search. They run in the job above.
         env:
           RUSTY_SHARED_AUDIT: "1"
+          RUSTY_REQUIRE_LV2_TEST: "1"
+          RUSTY_REQUIRE_RT_TEST: "1"
           RUSTY_REQUIRE_X11_TEST: "1"
           RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
         run: |

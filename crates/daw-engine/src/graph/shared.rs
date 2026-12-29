@@ -105,6 +105,13 @@ impl AudioGraph {
                     _ => true,
                 }),
                 Source::LiveInput { monitor, .. } => process::is_shared(Arc::as_ptr(monitor)),
+                #[cfg(feature = "native-pipewire")]
+                Source::PipeWireInput {
+                    capture, fallback, ..
+                } => {
+                    process::is_shared(Arc::as_ptr(capture))
+                        && process::is_shared(Arc::as_ptr(fallback))
+                }
                 Source::SoundFont { instrument } => process::is_shared(&raw const **instrument),
                 _ => true,
             })
