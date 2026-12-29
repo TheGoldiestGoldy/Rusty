@@ -69,3 +69,72 @@ fn a_slow_open_cannot_block_a_frame_or_steal_a_new_input() {
         studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone()])));
     }
 }
+
+#[test]
+fn poll_track_input_keeps_a_pending_open_for_another_wanted_track() {
+    let source = CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Alsa, "hw:fixture"),
+        label: "direct input".into(),
+        channels: 2,
+    };
+    let other = CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.fixture"),
+        label: "same input through PulseAudio".into(),
+        channels: 2,
+    };
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_project(48_000, Studio::empty_project());
+    studio.backend = Backend::Alsa;
+    studio.add_audio_track();
+    let first = studio.selected_track.unwrap();
+    studio.add_audio_track();
+    let second = studio.selected_track.unwrap();
+    studio.selected_track = Some(first);
+    studio.project.track_mut(first).unwrap().record_input_id = Some(source.saved_id().into_owned());
+    studio.project.track_mut(second).unwrap().record_input_id = Some(other.saved_id().into_owned());
+    studio.project.track_mut(second).unwrap().armed = true;
+    studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone(), other.clone()])));
+    let (_, channels) = studio.track_capture_settings(Some(first)).unwrap();
+    let (release, gate) = sync_channel(1);
+    studio
+        .spawn_input_open(first, &source, channels, move |_| {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err("device refused this open".into())
+        })
+        .unwrap();
+    studio.poll_input_open(&ctx, &[first], &[]);
+    assert_eq!(
+        studio.audio_health.input_opening.as_ref().unwrap().source,
+        source.id
+    );
+
+    studio.poll_track_input(&ctx);
+
+    assert_eq!(
+        studio.audio_health.input_opening.as_ref().unwrap().source,
+        source.id
+    );
+    assert!(!studio.opening_input_for(second));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while studio.audio_health.input_opening.is_some() {
+        studio.poll_input_open(&ctx, &[first], &[]);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn pending_input_alias_policy_covers_backend_pairs() {
+    let alsa = cpal::DeviceId::new(cpal::HostId::Alsa, "hw:fixture");
+    let alsa_default = cpal::DeviceId::new(cpal::HostId::Alsa, "default");
+    let alsa_other = cpal::DeviceId::new(cpal::HostId::Alsa, "hw:other");
+    let pulse = cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.fixture");
+    let pulse_other = cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.other");
+
+    assert!(input_sources_may_alias(&alsa, &pulse));
+    assert!(input_sources_may_alias(&pulse, &alsa));
+    assert!(input_sources_may_alias(&alsa, &alsa_default));
+    assert!(input_sources_may_alias(&alsa, &alsa_other));
+    assert!(!input_sources_may_alias(&pulse, &pulse_other));
+}
