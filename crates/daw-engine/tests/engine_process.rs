@@ -1469,8 +1469,9 @@ fn thread_times() -> (u64, String) {
     (total, threads.join(", "))
 }
 
-/// Block times with the workers this account gets against none, at the pace of
-/// a sound card. Takes minutes, so it only runs by hand, in a release build:
+/// Block times and processor time with the workers this account gets against
+/// none, at the pace of a sound card. Takes minutes, so it only runs by hand, in
+/// a release build:
 /// `prlimit --rtprio=0:0 -- <program> --one measure_cores`.
 fn measure_cores() {
     let number = |name: &str, or: usize| {
@@ -1485,7 +1486,9 @@ fn measure_cores() {
     );
     let only = number("RUSTY_MEASURE_TRACKS", 0) as u32;
     let period = frames as f64 * 1e6 / f64::from(RATE);
-    println!("{blocks} callbacks of {frames} frames per run, period {period:.0} us, 0 against {all} workers");
+    println!(
+        "{blocks} callbacks of {frames} frames per run, period {period:.0} us, 0 against {all} workers"
+    );
     let assets = shared(scenes::Assets::new);
     for (scene, tracks, live) in [
         ("16 tracks, live notes and edits", 16, true),
@@ -1502,7 +1505,8 @@ fn measure_cores() {
         for pair in 0..pairs {
             let mut p99 = [0.0; 2];
             for side in [pair % 2, 1 - pair % 2] {
-                let (run, threads) = paced_run(&assets, (tracks, live), side * all, (frames, blocks));
+                let (run, threads) =
+                    paced_run(&assets, (tracks, live), side * all, (frames, blocks));
                 let at = |list: &[u32], part: f64| {
                     f64::from(list[((list.len() - 1) as f64 * part) as usize]) / 1e3
                 };
@@ -1521,10 +1525,9 @@ fn measure_cores() {
                     late.count(),
                 );
                 p99[side] = at(took, 0.99);
-                for (list, value) in
-                    medians[side]
-                        .iter_mut()
-                        .zip([p99[side], at(took, 0.999), cpu])
+                for (list, value) in medians[side]
+                    .iter_mut()
+                    .zip([p99[side], at(took, 0.999), cpu])
                 {
                     list.push(value);
                 }

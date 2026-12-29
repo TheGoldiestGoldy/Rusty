@@ -86,7 +86,7 @@ A rehearsal covers nine blocks after each kind of hand-over. Data that is first 
 `crates/daw-engine/tests/engine_process.rs` plays songs in both processes and compares them, then kills, crashes, hangs and overloads the engine process. It kills 36 engines while they open a stream, in the middle of blocks and while new graphs go in. Two cases run only by hand, on an account without real-time permission of its own:
 
 ```bash
-prlimit --rtprio=0:0 -- <test program> --one measure_cores   # block times with and without render workers, in a release build
+prlimit --rtprio=0:0 -- <test program> --one measure_cores   # block and processor times with and without render workers, in a release build
 prlimit --rtprio=0:0 -- <test program> --one a_refused_thread_is_asked_for_again
 ```
 

@@ -318,8 +318,9 @@ fn worker_loop(shared: &Shared, place: usize) {
         if place < shared.stay.load(Ordering::Relaxed) && idle_since.elapsed() < shared.spin {
             std::hint::spin_loop();
         } else {
-            // A level published after this check unparks us; one published
-            // before it is seen by the claim above on the next turn.
+            // A level that needs us and is published after this check unparks
+            // us; one published before it is seen by the claim above on the
+            // next turn.
             thread::park();
             idle_since = Instant::now();
         }
@@ -364,7 +365,11 @@ fn workers(most: impl FnOnce() -> usize) -> usize {
         return n.min(MAX_WORKERS);
     }
     let cores = thread::available_parallelism().map_or(1, |n| n.get());
-    if cores <= 2 { 0 } else { (cores - 1).min(most()) }
+    if cores <= 2 {
+        0
+    } else {
+        (cores - 1).min(most())
+    }
 }
 
 #[cfg(test)]
