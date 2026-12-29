@@ -7,6 +7,8 @@
 
 use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
+#[cfg(test)]
+mod graph_order_tests;
 #[cfg(feature = "test-gates")]
 mod rehearsal;
 
@@ -594,7 +596,7 @@ pub struct Controller {
     /// Each command carries the graph epoch it was written for.
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
-    sessions: Producer<crate::session::SessionLaunch>,
+    sessions: Producer<(u64, crate::session::SessionLaunch)>,
     scene_clocks: Producer<QueuedSceneClock>,
     retired_scene_clocks: Consumer<QueuedSceneClock>,
     session_mix: Producer<SessionMixerUpdate>,
@@ -646,6 +648,7 @@ const RECOVERY_BARRIER: u8 = 0;
 const RECOVERY_SILENCE: u8 = 1;
 
 struct PendingTrackCapture {
+    epoch: u64,
     capture: TrackCapture,
     begin: Option<(u32, u64, Option<CountIn>)>,
 }
@@ -798,6 +801,7 @@ impl Controller {
 
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
+            epoch: self.epoch,
             capture,
             begin: None,
         })
@@ -813,6 +817,7 @@ impl Controller {
         count_in: Option<CountIn>,
     ) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
+            epoch: self.epoch,
             capture,
             begin: Some((ticket, start_frame, count_in)),
         })
@@ -831,7 +836,7 @@ impl Controller {
         launch: crate::session::SessionLaunch,
     ) -> Result<(), QueueError> {
         crate::process::publish();
-        self.sessions.push(launch).map_err(|_| {
+        self.sessions.push((self.epoch, launch)).map_err(|_| {
             self.telemetry
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
@@ -1244,7 +1249,7 @@ pub struct RenderEngine {
     callback_granularity: usize,
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
-    sessions: Consumer<crate::session::SessionLaunch>,
+    sessions: Consumer<(u64, crate::session::SessionLaunch)>,
     scene_clocks: Consumer<QueuedSceneClock>,
     retired_scene_clocks: Producer<QueuedSceneClock>,
     pending_scene_clock: Option<QueuedSceneClock>,
@@ -1808,6 +1813,13 @@ impl RenderEngine {
         self.chase_pending = true;
     }
 
+    /// Whether the graph that something was sent for is here. It may have come
+    /// just after this callback looked, or wait for room. The old graph would
+    /// use up a Play, and the new one would then stand still.
+    fn has_graph(&self, epoch: u64) -> bool {
+        epoch <= self.epoch
+    }
+
     fn drain_inbox(&mut self, frames: u64) {
         // A new graph or clock must find the transport where the user put it.
         if !self.graphs.is_empty() || !self.scene_clocks.is_empty() {
@@ -1817,7 +1829,12 @@ impl RenderEngine {
         self.adopt_replacement_sequencer();
         self.drain_recovery();
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
-        while let Ok((epoch, queued)) = self.commands.pop() {
+        while self
+            .commands
+            .peek()
+            .is_ok_and(|next| self.has_graph(next.0))
+            && let Ok((epoch, queued)) = self.commands.pop()
+        {
             if epoch < self.epoch {
                 // Written for a graph that has since been replaced.
                 continue;
@@ -1957,6 +1974,9 @@ impl RenderEngine {
 
     fn apply_session_mixer_update(&mut self) {
         if self.retired_session_mix.is_full() {
+            return;
+        }
+        if (self.session_mix.peek()).is_ok_and(|next| !self.has_graph(next.epoch)) {
             return;
         }
         let Ok(update) = self.session_mix.pop() else {
@@ -3350,6 +3370,7 @@ impl RenderEngine {
             self.capture = Some(capture);
         }
         if self.capture.is_none()
+            && (self.captures.peek()).is_ok_and(|next| self.has_graph(next.epoch))
             && let Ok(pending) = self.captures.pop()
         {
             // Takes and launches bypass the command queue a seek waits in.
@@ -3571,7 +3592,10 @@ impl RenderEngine {
         self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
-            let Ok(launch) = self.sessions.pop() else {
+            if (self.sessions.peek()).is_ok_and(|next| !self.has_graph(next.0)) {
+                break;
+            }
+            let Ok((_, launch)) = self.sessions.pop() else {
                 break;
             };
             self.finish_held_seek();
