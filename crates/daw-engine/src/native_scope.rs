@@ -14,6 +14,7 @@ pub struct NativeScopeRing {
     publication: AtomicU64,
     published_node: AtomicU32,
     published_revision: AtomicU64,
+    published_len: AtomicU32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +47,14 @@ impl NativeScopeRing {
         }
         self.published_node.store(node_id, Ordering::Relaxed);
         self.published_revision.store(revision, Ordering::Relaxed);
+        self.published_len.store(len as u32, Ordering::Relaxed);
         self.publication.fetch_add(1, Ordering::Release);
     }
 
     /// Read one coherent bounded publication. A concurrent callback publication
     /// causes one retry at most; callers can simply retry on `None`.
     pub fn read_latest(&self, out: &mut [f32]) -> Option<NativeScopePublication> {
-        let len = out.len().min(Self::CAPACITY);
+        let capacity = out.len().min(Self::CAPACITY);
         for _ in 0..2 {
             let generation = self.publication.load(Ordering::Acquire);
             if generation == 0 {
@@ -61,6 +63,7 @@ impl NativeScopeRing {
             }
             let node_id = self.published_node.load(Ordering::Relaxed);
             let revision = self.published_revision.load(Ordering::Relaxed);
+            let len = (self.published_len.load(Ordering::Relaxed) as usize).min(capacity);
             for (index, slot) in out[..len].iter_mut().enumerate() {
                 *slot = f32::from_bits(self.samples[index].load(Ordering::Relaxed));
             }
@@ -88,6 +91,7 @@ impl Default for NativeScopeRing {
             publication: AtomicU64::new(0),
             published_node: AtomicU32::new(Self::NONE),
             published_revision: AtomicU64::new(0),
+            published_len: AtomicU32::new(0),
         }
     }
 }
