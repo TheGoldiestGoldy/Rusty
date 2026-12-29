@@ -39,6 +39,22 @@ impl OpeningInput {
     }
 }
 
+fn input_sources_may_alias(first: &cpal::DeviceId, second: &cpal::DeviceId) -> bool {
+    if first == second {
+        return true;
+    }
+    // ALSA direct IDs and PulseAudio source IDs can name the same physical
+    // card, but discovery does not expose a stable cross-backend card key.
+    // Reject the overlap conservatively while either exclusive ALSA open is
+    // still being established.
+    matches!(
+        (first.host(), second.host()),
+        (cpal::HostId::Alsa, cpal::HostId::Alsa)
+            | (cpal::HostId::Alsa, cpal::HostId::PulseAudio)
+            | (cpal::HostId::PulseAudio, cpal::HostId::Alsa)
+    )
+}
+
 impl Studio {
     pub(super) fn opening_input_for(&self, id: u64) -> bool {
         self.audio_health
@@ -67,12 +83,9 @@ impl Studio {
     /// Never race an exclusive open, or start a take late on a different
     /// route. A cancelled worker still owns its device until it has exited.
     pub(super) fn input_open_conflicts(&mut self, source: &CaptureSource, targets: &[u64]) -> bool {
-        if self
-            .audio_health
-            .input_opening
-            .as_ref()
-            .is_some_and(|job| job.source == source.id || targets.contains(&job.track))
-        {
+        if self.audio_health.input_opening.as_ref().is_some_and(|job| {
+            input_sources_may_alias(&job.source, &source.id) || targets.contains(&job.track)
+        }) {
             self.error =
                 Some("the input is still opening. press record again when it is ready.".into());
             self.status = "recording not started".into();

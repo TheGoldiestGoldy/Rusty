@@ -24,7 +24,16 @@ fn a_slow_open_cannot_block_a_frame_or_steal_a_new_input() {
             .unwrap();
         studio.poll_input_open(&ctx, &[track], &[]);
         assert!(studio.opening_input_for(track));
-        assert!(studio.input_open_conflicts(&source, &[track + 1]));
+        let competing = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_input.fixture"),
+            label: "same physical input through PulseAudio".into(),
+            channels: 2,
+        };
+        assert!(studio.input_open_conflicts(&competing, &[track + 1]));
+        assert_eq!(
+            studio.audio_health.input_opening.as_ref().unwrap().source,
+            source.id
+        );
         assert!(studio.input_probes.is_empty());
         let mut wanted = vec![track];
         let mut recording = Vec::new();
