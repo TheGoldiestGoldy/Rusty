@@ -46,6 +46,7 @@ pub(super) struct MeterState {
     scope_buffer: Vec<f32>,
     /// `scope_buffer` resampled to the scope's width (reused).
     scope_samples: Vec<f32>,
+    pub(super) native_scope: NativeScopeState,
 }
 
 impl Default for MeterState {
@@ -61,6 +62,7 @@ impl Default for MeterState {
             needs_repaint: false,
             scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
             scope_samples: Vec::with_capacity(512),
+            native_scope: NativeScopeState::default(),
         }
     }
 }

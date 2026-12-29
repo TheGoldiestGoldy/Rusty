@@ -860,17 +860,17 @@ impl Studio {
         let reset = PRESETS[idx].values;
         let before = p.clone();
         let screen = ctx.content_rect();
-        let scale = ((screen.width() - 36.0) / 1432.0)
-            .min((screen.height() - 92.0) / 568.0)
-            .clamp(0.52, 1.0);
-        let size = Vec2::new(1432.0 * scale, 568.0 * scale + 48.0);
+        let geometry =
+            NativeWindowGeometry::new(Vec2::new(1432.0, 568.0), Vec2::new(0.0, 48.0), 0.52);
+        let scale = geometry.fit_scale(screen.size() - Vec2::new(36.0, 92.0));
+        let size = geometry.preferred_outer(scale);
         let mut close = false;
         let mut preset = None;
         let mut action = None;
         let editing = !self.audio_take_active();
         eg_window("june-6")
             .title_bar(false)
-            .resizable(false)
+            .resizable(true)
             .default_pos(screen.center() - size * 0.5)
             .default_size(size)
             .frame(
@@ -880,7 +880,10 @@ impl Studio {
                     .inner_margin(8),
             )
             .show(ctx, |ui| {
-                ui.set_width(size.x);
+                let scale = geometry.fit_scale(Vec2::new(
+                    ui.available_width(),
+                    (screen.height() - 92.0).max(0.0),
+                ));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
@@ -978,6 +981,13 @@ impl Studio {
                 let held = e.sounding.len();
                 body.logo(false, held);
                 body.sunset(ui, &p, false, held);
+                self.draw_native_scope(
+                    ui,
+                    body.rect(1200.0, 40.0, 192.0, 88.0),
+                    track,
+                    BuiltinKind::June,
+                    "OUTPUT",
+                );
             });
         if let Some(a) = action {
             self.apply_preset_action(a);

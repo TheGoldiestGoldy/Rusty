@@ -2071,6 +2071,43 @@ fn pasted_band_survives_recopy_cut_undo_and_redo() {
 }
 
 #[test]
+fn ordinary_pointer_selection_pastes_earliest_onset_at_line() {
+    let (mut studio, clip_id, ctx) = phrase_studio();
+    let output = editor_frame(&mut studio, &ctx, vec![]);
+    let mut rects = note_rects(&output);
+    rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    assert!(rects.len() >= 2);
+
+    click_at(&mut studio, &ctx, rects[0].center());
+    click_at_with(
+        &mut studio,
+        &ctx,
+        rects[1].center(),
+        egui::Modifiers::COMMAND,
+    );
+    assert_eq!(studio.piano_selection.len(), 2);
+    assert_eq!(
+        studio.piano_span, None,
+        "ordinary clicks do not arm a range"
+    );
+
+    let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
+    assert!(!studio.piano_phrase.as_ref().unwrap().range);
+    studio.piano_insertion = Some(7680);
+    let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Paste("notes".into())]);
+
+    assert_eq!(
+        starts(&studio, clip_id),
+        [240, 960, 2880, 4800, 7680, 8400],
+        "the earliest selected onset anchors to the insertion line"
+    );
+    assert_eq!(
+        studio.piano_span, None,
+        "ordinary paste does not retain a range"
+    );
+}
+
+#[test]
 fn ruler_uses_active_clip_boundary_and_shared_grid() {
     let mut studio = studio_with_open_clips();
     studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(480);

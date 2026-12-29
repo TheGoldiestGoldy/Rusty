@@ -48,7 +48,6 @@ pub fn test_wait_warp_voices_ahead(frames: u64, timeout: std::time::Duration) ->
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };
-
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
 /// Maximum direct stereo pairs exposed by the supported desktop drivers.
@@ -1861,6 +1860,8 @@ pub struct AudioGraph {
     /// Per node: delay on its own source when a slower key arrives later
     /// than its audio inputs, so key and signal meet aligned.
     source_delays: Vec<DelayLine>,
+    /// Optional callback-owned raw source telemetry mailbox.
+    native_scope: Option<usize>,
     /// Per-node key accumulators, cleared by the node that consumes them.
     keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
@@ -1956,6 +1957,11 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Attach the callback-owned native scope mailbox. This only stores a
+    /// pointer; publication remains bounded and lock-free in the node job.
+    pub(crate) fn set_native_scope(&mut self, scope: &crate::engine::NativeScopeRing) {
+        self.native_scope = Some(scope as *const _ as usize);
+    }
     /// Prepare transport metadata for the worker blocks starting in this
     /// render span. Insert boundaries can differ after worker adoption.
     pub(crate) fn prepare_plugin_transport(
@@ -4692,6 +4698,7 @@ impl GraphBuilder {
             key_delays,
             source_delays,
             keys,
+            native_scope: None,
             topological_order: order,
             master,
             master_output_pair: self.master_output_pair,

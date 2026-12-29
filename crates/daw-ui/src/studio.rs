@@ -438,6 +438,12 @@ mod studio_june;
 #[path = "studio_native_devices.rs"]
 mod studio_native_devices;
 use studio_native_devices::*;
+#[path = "studio_native_window.rs"]
+mod studio_native_window;
+use studio_native_window::*;
+#[path = "studio_native_scope.rs"]
+mod studio_native_scope;
+use studio_native_scope::*;
 
 #[path = "studio_tines.rs"]
 mod studio_tines;

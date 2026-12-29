@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## Unreleased · Native instrument editing
+
+- Ordinary piano-roll copy and paste anchors the earliest selected note at the insertion line without retaining a marquee range.
+- JUNE-6 and LDR-3 native editors use a shared logical-point sizing policy and show a live raw-source waveform scope when their matching built-in instrument is active.
+
 ## Unreleased · Browser studio
 
 - The [press kit](README.md#press-kit) links straight to the playable studio.

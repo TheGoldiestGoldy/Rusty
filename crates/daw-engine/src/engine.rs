@@ -22,6 +22,10 @@ use crate::live_midi::{
 use crate::sequencer::ArrangementSequencer;
 use crate::track_capture::TrackCapture;
 
+#[path = "native_scope.rs"]
+mod native_scope;
+pub use native_scope::{NativeScopePublication, NativeScopeRing};
+
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_GAIN_RAMPS: usize = 64;
@@ -407,6 +411,9 @@ pub struct EngineTelemetry {
     pub output_peak_right_bits: AtomicU32,
     /// Recent master output (mono sum, decimated) for the UI scope.
     pub scope: ScopeRing,
+    /// Raw pre-effects source scope for the selected native node. This is a
+    /// separate mailbox from the master scope and never affects rendering.
+    pub native_scope: NativeScopeRing,
     #[cfg(feature = "test-gates")]
     #[doc(hidden)]
     pub test_output_capture: std::sync::Mutex<Option<Arc<crate::media::test_gates::OutputState>>>,
@@ -499,6 +506,15 @@ pub struct MasterLoudness {
 }
 
 impl EngineTelemetry {
+    /// Select a graph node by its stable graph id and caller-owned revision.
+    pub fn request_native_scope(&self, node_id: u32, revision: u64) {
+        self.native_scope.request(node_id, revision);
+    }
+
+    /// Read the latest bounded raw-source publication.
+    pub fn read_native_scope(&self, out: &mut [f32]) -> Option<NativeScopePublication> {
+        self.native_scope.read_latest(out)
+    }
     /// Latest live master loudness and true peak. Values are absent until
     /// the meter has a gated reading (silence, or less than a full window).
     pub fn master_loudness(&self) -> MasterLoudness {
@@ -2902,6 +2918,7 @@ impl RenderEngine {
 
     /// Render one block of the current graph into `self.block[..len]`.
     fn render_graph_block(&mut self, len: usize, with_audio: bool) {
+        self.graph.set_native_scope(&self.telemetry.native_scope);
         let start = self.project_frame;
         self.graph.prepare_plugin_transport(
             start,
@@ -3769,6 +3786,29 @@ mod tests {
             .add_node(NodeSpec::master(10))
             .route(1, 10, 1.0);
         create_engine(builder.build().unwrap())
+    }
+
+    #[test]
+    fn native_scope_publishes_requested_node_raw_source_with_revision() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        ui.telemetry().request_native_scope(1, 7);
+        let mut output = [0.0_f32; 16];
+        engine.process_interleaved(&mut output, 2);
+        let mut scope = [0.0_f32; 16];
+        let publication = ui
+            .telemetry()
+            .read_native_scope(&mut scope)
+            .expect("native scope");
+        assert_eq!(publication.node_id, 1);
+        assert_eq!(publication.revision, 7);
+        assert_eq!(publication.len, 16);
+        assert!(
+            scope[..8]
+                .iter()
+                .all(|sample| (*sample - 0.375).abs() < 1e-6)
+        );
+        assert!(scope[8..16].iter().all(|sample| sample.abs() < 1e-6));
     }
 
     #[test]

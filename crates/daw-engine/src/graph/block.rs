@@ -37,6 +37,7 @@ pub(crate) struct BlockJob {
     key_delays: *mut Vec<DelayLine>,
     source_delays: *mut DelayLine,
     keys: *const KeyInputs,
+    native_scope: Option<usize>,
     key_out_index: *const usize,
     node_out: *mut StereoFrame,
     loans: BlockLoans,
@@ -216,6 +217,7 @@ impl AudioGraph {
             key_delays: self.key_delays.as_mut_ptr(),
             source_delays: self.source_delays.as_mut_ptr(),
             keys: self.keys.as_ptr(),
+            native_scope: self.native_scope,
             key_out_index: self.key_out_index.as_ptr(),
             node_out: self.node_out.as_mut_ptr(),
             loans: BlockLoans::None,
@@ -380,6 +382,14 @@ impl BlockJob {
         let audio = &mut out[span];
         // SAFETY: the caller's contract, unchanged.
         let gated = unsafe { self.render_source(node, index, first, source, gates) };
+        if let Some(scope) = self.native_scope {
+            // SAFETY: the mailbox outlives this callback job and is shared only
+            // through atomics; publication copies a bounded source span.
+            unsafe {
+                (&*(scope as *const crate::engine::NativeScopeRing))
+                    .publish_if_requested(node.id, source);
+            }
+        }
         // SAFETY: only this node uses its source delay.
         let delay = unsafe { &mut *self.source_delays.add(index) };
         if delay.buffer.is_empty() {
