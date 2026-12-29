@@ -3291,7 +3291,7 @@ impl RenderEngine {
         }
         self.fill_ramp_curves(len);
         // An export keeps its workers awake for the next block. In playback that
-        // costs more processor time than waking them again, and saves none.
+        // costs clearly more processor time and is hardly faster.
         let more = len < limit && !apply_monitor;
         let fading = self.fading.is_some();
         if fading {

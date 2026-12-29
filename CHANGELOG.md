@@ -5,7 +5,7 @@
 - Playback and recording run in their own process. If it stops, Rusty and your open project stay. A take keeps what was recorded, and plug-ins keep the sound you set in their windows. Press Play to start the engine again.
 - Restarting audio, changing the buffer size or losing a sound card no longer discards a preset that you loaded in a plug-in's window and had not saved.
 - On an ordinary Linux account, Rusty now plays your song on up to four processor cores. The threads that do so need real-time priority, and the system's limit on that priority can only end the audio engine, not Rusty.
-- Playing on several cores takes clearly less processor time, most of all in songs with few tracks. The sound is the same.
+- On accounts that already played on several cores, songs with few tracks now take less processor time.
 
 ## Unreleased · Browser studio
 
