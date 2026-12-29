@@ -81,7 +81,7 @@ Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer
 
 The copies start from one frozen state of the shared memory, and a mistake has to show three times in a row, so what other threads do meanwhile does not count. When something is handed over while the memory is copied, the copy may hold only half of it. It does not play then, and the rehearsal starts over.
 
-A rehearsal holds up the callback: some 40 ms on a fast computer, 100 ms and sometimes 700 in CI. All rehearsals of one renderer stop after a second together, so a slow computer rehearses fewer hand-overs. A test should wait until the song plays instead of for a fixed time, and must not rehearse where it measures how long the window is held up. The tests that time the callback itself run on their own.
+A rehearsal holds up the callback: some 40 ms on a fast computer, 100 ms and sometimes 700 in CI. All rehearsals of one renderer stop after a second together, so a slow computer rehearses fewer hand-overs. A test should wait until the song plays instead of for a fixed time, and must not rehearse where it measures how long the window is held up. Tests that measure time themselves cannot run this way. CI leaves them to the ordinary job, so what they are the only ones to reach needs a test of its own, as in `tests/engine_process.rs`.
 
 A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far, such as `the_engine_process_can_read_what_the_app_plays`.
 

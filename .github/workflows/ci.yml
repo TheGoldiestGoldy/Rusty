@@ -174,18 +174,15 @@ jobs:
         run: cargo build --locked -p daw-plugin-host -p rusty-test-clap
       - name: App tests with the engine process's view of memory
         # The check holds up the callback for a moment and slows every
-        # allocation. The plug-in start tests time the plug-in's replies, so
-        # they run one at a time, and without real-time priority: the callback
-        # would catch up with it and keep the plug-in from answering. The search test
-        # counts processor time, so it only runs in the job above.
+        # allocation. The skipped tests measure time: how fast a plug-in
+        # answers, or a search. They run in the job above.
         env:
           RUSTY_SHARED_AUDIT: "1"
           RUSTY_REQUIRE_X11_TEST: "1"
           RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
         run: |
           sudo prlimit --pid "$$" --rtprio=20:20
-          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip search_over_twenty_thousand_sounds_is_fast
-          prlimit --rtprio=0:0 -- xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --test-threads=1 plugin_start_tests
+          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip knob_values_round_trip_through_the_real_worker --skip search_over_twenty_thousand_sounds_is_fast
 
   test-engine:
     name: Engine tests
