@@ -95,6 +95,8 @@ pub(super) struct PianoPhraseNote {
 pub(super) struct PianoPhrase {
     /// Span length in ticks, including rests inside the selection.
     pub(super) span: i64,
+    /// True only when the snapshot came from an explicitly armed range drag.
+    pub(super) range: bool,
     pub(super) notes: Vec<PianoPhraseNote>,
 }
 

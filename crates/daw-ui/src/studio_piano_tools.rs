@@ -130,7 +130,7 @@ impl PianoEdit {
 pub(super) enum PianoEdit {
     Insert(u64, Vec<MidiNote>),
     /// Paste: new notes per owning clip in one undo step.
-    Paste(BTreeMap<u64, Vec<MidiNote>>, PianoSpan),
+    Paste(BTreeMap<u64, Vec<MidiNote>>, Option<PianoSpan>),
     Delete(BTreeSet<PianoNoteId>),
     Replace(PianoNoteId, Vec<MidiNote>),
     Positions(Vec<(PianoNoteId, i64, u8)>),
@@ -363,7 +363,7 @@ impl Studio {
                 true
             }
             PianoEdit::Paste(groups, span) => {
-                pasted_span = Some(span);
+                pasted_span = span;
                 for (clip_id, notes) in groups {
                     if !roll.clips.iter().any(|clip| clip.id == clip_id) {
                         return false;
@@ -1090,9 +1090,10 @@ impl Studio {
             return false;
         }
         let count = notes.len();
+        let range = self.piano_span.is_some();
         let span = span.end.saturating_sub(span.start);
         self.piano_note_owned = true;
-        self.piano_phrase = Some(PianoPhrase { span, notes });
+        self.piano_phrase = Some(PianoPhrase { span, range, notes });
         self.editor_clipboard_text = Some(format!("rusty notes · {count} · {span} ticks"));
         self.status = format!(
             "copied {count} notes over {span} ticks. click the ruler for a paste line, then ctrl+v."
@@ -1172,9 +1173,13 @@ impl Studio {
             return false;
         }
         let length = phrase.span;
-        let span = PianoSpan {
-            start: line,
-            end: line.saturating_add(length),
+        let span = if phrase.range {
+            Some(PianoSpan {
+                start: line,
+                end: line.saturating_add(length),
+            })
+        } else {
+            None
         };
         if self.apply_piano_edit(&roll, PianoEdit::Paste(groups, span)) {
             self.status = format!("pasted {count} notes over {length} ticks at tick {line}.");
