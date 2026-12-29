@@ -447,6 +447,7 @@ fn stack() -> (usize, usize) {
 /// Let copies of this program play: as the engine process, as it is, and as it
 /// is once more when the two sound different.
 fn perform(own: &[Range<usize>], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
+    let began = Instant::now();
     let (pages, used) = heap::private(|| (private_pages(own), heap::used_pages()));
     let bytes = size_of::<Stage>() + size_of_val(&*pages);
     // SAFETY: a new mapping that all copies see. It is page aligned, long
@@ -476,6 +477,15 @@ fn perform(own: &[Range<usize>], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
     assert!(pid > 0, "could not start a rehearsal");
     // `direct` waits for players twice.
     assert_eq!(wait(pid, 3 * LIMIT), 0, "the rehearsal itself failed");
+    if let Some(file) = std::env::var_os("RUSTY_X_TIMES") {
+        use std::io::Write as _;
+        // SAFETY: filled above.
+        let outcomes: [usize; 3] = std::array::from_fn(|index| unsafe { (*stage).endings[index].ending().0 });
+        heap::private(|| {
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            let _ = log.write_all(format!("total_ms {:.1} outcomes {outcomes:?} renderer {}-{}\n", began.elapsed().as_secs_f64() * 1e3, unsafe { libc::getpid() }, own.first().copied().unwrap_or(0)).as_bytes());
+        });
+    }
     heap::private(|| drop((pages, used)));
     // SAFETY: the mapping made above, whose other users have ended.
     unsafe {
