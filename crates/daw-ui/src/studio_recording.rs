@@ -3104,6 +3104,7 @@ impl CaptureInput {
             clock: Arc::clone(&clock),
         };
         let (stream, ready) = open_capture(source, rate, buffer_frames, sink, callback_done)?;
+        clock.input_opened(ready.is_none());
         Ok(Self {
             stream,
             ready,
@@ -3171,14 +3172,28 @@ fn abort_capture_session(parts: CaptureSession, path: &Path) {
     let _ = fs::remove_file(partial_path(path));
 }
 
+impl CaptureClock {
+    fn input_opened(&self, synchronous: bool) {
+        if synchronous {
+            self.ready_at.get_or_init(Instant::now);
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn a_slow_engine_handoff_is_not_a_stall_before_the_first_input_buffer() {
+    let slow = || CaptureClock {
+        origin: Instant::now() - CAPTURE_OPEN_TIMEOUT - Duration::from_secs(1),
+        ..Default::default()
+    };
+    let clock = slow();
+    let mut synchronous = None;
+    clock.input_opened(synchronous.is_none());
+    assert!(poll_capture_ready(&mut synchronous, &clock).unwrap());
+    wait_capture_ready(&mut synchronous, &clock).unwrap();
     for wait in [true, false] {
-        let clock = CaptureClock {
-            origin: Instant::now() - CAPTURE_OPEN_TIMEOUT - Duration::from_secs(1),
-            ..Default::default()
-        };
+        let clock = slow();
         let (sender, channel) = std::sync::mpsc::sync_channel(1);
         let mut ready = Some(CaptureReady {
             channel,
@@ -3383,6 +3398,7 @@ impl FanoutCaptureInput {
             });
         }
         let (stream, ready) = open_capture(source, rate, buffer_frames, sink, callback_done)?;
+        clock.input_opened(ready.is_none());
         Ok(Self {
             stream: Some(stream),
             ready,

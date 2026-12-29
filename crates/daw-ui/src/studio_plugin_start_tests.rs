@@ -2087,24 +2087,29 @@ fn saving_after_stop_captures_a_parked_plugins_latest_state() {
     assert!(ran);
 }
 
+fn state_gated_bundle(folder: &Folder, clap: &Path) -> (PathBuf, PathBuf) {
+    use_fake_worker();
+    let gate = folder.0.join("state-gate");
+    fs::create_dir(&gate).unwrap();
+    let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+    let bundle = folder.bundle(
+        "slow-state",
+        &format!(
+            "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' RUSTY_TEST_CLAP_STATE_ATTEMPTS='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+            gate.display(),
+            gate.join("attempts").display(),
+            clap.display()
+        ),
+    );
+    (bundle, gate)
+}
+
 #[test]
 fn a_slow_native_save_does_not_consume_the_next_capture() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
-        use_fake_worker();
         let folder = Folder::new();
-        let gate = folder.0.join("state-gate");
-        fs::create_dir(&gate).unwrap();
+        let (bundle, gate) = state_gated_bundle(&folder, &clap);
         let log = gate.join("attempts");
-        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
-        let bundle = folder.bundle(
-            "slow-state",
-            &format!(
-                "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' RUSTY_TEST_CLAP_STATE_ATTEMPTS='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
-                gate.display(),
-                log.display(),
-                clap.display()
-            ),
-        );
         let mut studio = studio_with(vec![insert(bundle)]);
         studio.backend = Backend::Alsa;
         press_play(&mut studio);
@@ -2321,6 +2326,164 @@ fn restarting_audio_keeps_a_preset_that_only_the_plugin_knows() {
     });
 }
 
+#[test]
+fn bypass_while_closing_keeps_the_new_preset_without_reenabling_the_insert() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, false);
+        studio.drop_all_drivers();
+        studio.project.tracks[0].live_inserts[0].enabled = false;
+        let ctx = egui::Context::default();
+        wait_until("the closing preset never arrived", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert!(!studio.project.tracks[0].live_inserts[0].enabled);
+        let file = saved_file(studio, folder);
+        assert_level(
+            project_level(&file),
+            0.9,
+            "bypassed preset in the saved file",
+        );
+        folder.release();
+    });
+}
+
+#[test]
+fn session_replay_checks_permission_after_the_closing_reply() {
+    super::super::plugin_param_tests::with_required_fixture(|clap| {
+        for revoke in [true, false] {
+            let folder = Folder::new();
+            let (bundle, gate) = state_gated_bundle(&folder, &clap);
+            let mut studio = studio_with(Vec::new());
+            studio.backend = Backend::Alsa;
+            studio.start_monitor_driver();
+            assert!(studio.driver.is_some(), "{:?}", studio.error);
+            studio.plugin_manager.folders = Some(Vec::new());
+            let key = PluginManager::key(&bundle);
+            studio.plugin_manager.allowed.insert(key.clone());
+            assert!(studio.plugin_manager.blocked_reason(&bundle).is_none());
+            let mut plugin = insert(bundle);
+            plugin.uid = 42;
+            let (effect, control, mut runtime) = prepare_live_clap(&plugin, 48_000).unwrap();
+            effect.mark_session_automation();
+            runtime.track = 1;
+            runtime.state_announced();
+            studio.live_plugin_controls.insert((1, 42), 42);
+            studio.live_plugin_runtimes.insert(42, runtime);
+            studio.project.tracks[0].live_inserts.push(plugin);
+            assert!(control.set_param(7, 0.7));
+            fs::write(gate.join("hold"), "").unwrap();
+            studio.drop_all_drivers();
+            drop(effect);
+            wait_until("state not requested", || gate.join("entered").is_file());
+            if revoke {
+                studio.plugin_manager.allowed.remove(&key);
+            }
+            fs::remove_file(gate.join("hold")).unwrap();
+            let ctx = egui::Context::default();
+            wait_until("Session capture never finished", || {
+                studio.poll_closing_plugins(&ctx)
+            });
+            if revoke {
+                assert_eq!(folder.pids().len(), 1, "no new process after revocation");
+                let reason = studio.plugin_manager.blocked_reason(&key).unwrap();
+                assert!(
+                    studio
+                        .audio_health
+                        .unkept_plugins
+                        .iter()
+                        .any(|message| message.contains(reason)),
+                    "{:?}",
+                    studio.audio_health.unkept_plugins
+                );
+                assert!(project_level(&studio.project).is_none());
+            } else {
+                assert_eq!(
+                    folder.pids().len(),
+                    2,
+                    "{:?}",
+                    studio.audio_health.unkept_plugins
+                );
+                assert_level(
+                    project_level(&studio.project),
+                    0.7,
+                    "permitted Session replay",
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn the_first_held_chord_after_engine_loss_follows_the_pending_monitor() {
+    super::super::plugin_param_tests::with_required_fixture(|clap| {
+        for change_track in [false, true] {
+            let folder = Folder::new();
+            let (bundle, gate) = state_gated_bundle(&folder, &clap);
+            let mut studio = studio_with(vec![insert(bundle)]);
+            studio.backend = Backend::Alsa;
+            studio.computer_keyboard = true;
+            for id in [2, 3] {
+                studio
+                    .project
+                    .tracks
+                    .push(Track::new(id, "Keys", TrackKind::Midi));
+            }
+            studio.next_id = 4;
+            studio.selected_track = Some(2);
+            press_play(&mut studio);
+            wait_for_plugin_starts(&mut studio);
+            let old = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+            fs::write(gate.join("hold"), "").unwrap();
+            old.health.engine_lost.store(true, Ordering::Release);
+            let ctx = eg_test_context();
+            let keys = [studio.computer_key_map[0], studio.computer_key_map[2]];
+            let event = |key, pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let frame = |studio: &mut Studio, events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+                studio.computer_keyboard_input(&ctx);
+            };
+            frame(&mut studio, keys.map(|key| event(key, true)).into());
+            wait_until("the lost stream never requested its preset", || {
+                gate.join("entered").is_file()
+            });
+            assert!(studio.computer_keyboard_held.is_empty());
+            if change_track {
+                studio.selected_track = Some(3);
+            }
+            frame(&mut studio, vec![event(keys[1], false)]);
+            fs::remove_file(gate.join("hold")).unwrap();
+            wait_until("monitor did not start", || {
+                studio.poll_plugin_starts(&ctx);
+                studio.driver.is_some()
+            });
+            assert!(!Arc::ptr_eq(
+                &old,
+                studio.driver.as_ref().unwrap().telemetry()
+            ));
+            assert_eq!(
+                studio.computer_keyboard_held.contains_key(&keys[0]),
+                !change_track
+            );
+            assert!(!studio.computer_keyboard_held.contains_key(&keys[1]));
+            assert_eq!(studio.midi_held.len(), usize::from(!change_track));
+            frame(&mut studio, vec![event(keys[0], false)]);
+            assert!(studio.midi_held.is_empty());
+        }
+    });
+}
 #[test]
 fn closing_presets_do_not_overwrite_a_newer_edit() {
     with_stopped(Place::Channel, |studio, folder| {

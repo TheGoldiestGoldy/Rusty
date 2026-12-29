@@ -558,12 +558,12 @@ pub(super) fn prepare_offline_plugin(
 }
 
 /// With Session automation the state needs a second worker, which can take
-/// seconds to start. Without `second_worker` that is an error instead.
+/// seconds to start. Without a current policy that is an error instead.
 pub(super) fn capture_running_insert(
     insert: &mut ClapLiveInsert,
     rate: u32,
     runtime: &LivePluginRuntime,
-    second_worker: bool,
+    replay: Option<&PluginManager>,
 ) -> Result<(), String> {
     if runtime.bridge.is_finished() {
         return Err("worker stopped".into());
@@ -571,10 +571,6 @@ pub(super) fn capture_running_insert(
     let control = &runtime.control;
     control.take_params_dirty();
     let bytes = control.capture_state(STATE_TIMEOUT)?;
-    // Asked last: the audio thread can start the automation at any time.
-    if !second_worker && control.has_session_automation() {
-        return Err("a session clip moves the plug-in".into());
-    }
     store_plugin_snapshot(
         insert,
         rate,
@@ -582,6 +578,11 @@ pub(super) fn capture_running_insert(
         &runtime.class_id,
         runtime.instrument,
         bytes,
+        |bundle| {
+            replay
+                .ok_or("a session clip moves the plug-in")?
+                .check_replay(bundle)
+        },
     )
 }
 
@@ -592,13 +593,17 @@ pub(super) fn store_plugin_snapshot(
     class_id: &str,
     instrument: bool,
     bytes: Vec<u8>,
+    check: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
         Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
         Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
         _ => daw_core::plugin_state::FORMAT_CLAP,
     };
+    // Only the Session path can start another worker. Check after the
+    // opaque state arrived: permission may have changed during the wait.
     let bytes = if control.has_session_automation() {
+        check(&insert.bundle)?;
         capture_project_insert_state(insert, rate, control, format, class_id, instrument, bytes)?
     } else {
         bytes

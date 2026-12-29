@@ -389,7 +389,7 @@ use studio_plugin_hand_set::*;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_insert_with, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -4040,7 +4040,14 @@ impl Studio {
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
                 |insert, runtime| {
-                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                    capture_insert(
+                        &mut self.plugin_starts,
+                        insert,
+                        rate,
+                        runtime,
+                        callback,
+                        Some(&self.plugin_manager),
+                    )
                 },
             ));
         }

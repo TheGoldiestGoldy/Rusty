@@ -659,8 +659,14 @@ impl Studio {
         if parked && !runtime.has_announced_state() {
             return;
         }
-        if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
-            && let Some(name) = name
+        if let Err(error) = capture_insert(
+            &mut self.plugin_starts,
+            insert,
+            rate,
+            runtime,
+            callback,
+            Some(&self.plugin_manager),
+        ) && let Some(name) = name
         {
             self.error = Some(format!("{name}: kept previous plug-in state ({error})"));
         }

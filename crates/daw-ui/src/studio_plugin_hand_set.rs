@@ -28,18 +28,29 @@ struct ClosingReply {
     result: Result<ClapLiveInsert, String>,
 }
 
+struct ReplayCheck {
+    bundle: PathBuf,
+    reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+}
+
 pub(super) struct ClosingPlugins {
     project: u64,
+    checks: std::sync::mpsc::Receiver<ReplayCheck>,
     replies: std::sync::mpsc::Receiver<HashMap<usize, ClosingReply>>,
 }
 
 impl ClosingPlugins {
     fn start(project: u64, rate: u32, requests: Vec<ClosingRequest>) -> Result<Self, String> {
         let (sender, replies) = std::sync::mpsc::sync_channel(1);
+        let (ask, checks) = std::sync::mpsc::channel();
+        #[cfg(test)]
+        let host = studio_plugin_start::plugin_host_path().ok();
         let deadline = Instant::now() + STATE_TIMEOUT;
         std::thread::Builder::new()
             .name("rusty-closing-presets".into())
             .spawn(move || {
+                #[cfg(test)]
+                studio_plugin_start::use_test_host(host);
                 let mut answers = HashMap::with_capacity(requests.len());
                 for request in requests {
                     let mut insert = request.insert;
@@ -55,6 +66,19 @@ impl ClosingPlugins {
                                 &request.class_id,
                                 request.instrument,
                                 bytes,
+                                |bundle| {
+                                    // Ask only now. A cached policy from the time the stream
+                                    // closed could start a plug-in after its permission was revoked.
+                                    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                                    ask.send(ReplayCheck {
+                                        bundle: bundle.to_owned(),
+                                        reply,
+                                    })
+                                    .map_err(|_| "project closed")?;
+                                    answer
+                                        .recv_timeout(STATE_TIMEOUT)
+                                        .map_err(|_| "plug-in permission check timed out")?
+                                },
                             )?;
                             Ok(insert)
                         });
@@ -70,7 +94,11 @@ impl ClosingPlugins {
                 let _ = sender.send(answers);
             })
             .map_err(|error| format!("could not keep plug-in settings: {error}"))?;
-        Ok(Self { project, replies })
+        Ok(Self {
+            project,
+            checks,
+            replies,
+        })
     }
 }
 
@@ -439,7 +467,7 @@ impl Studio {
                         return Ok(());
                     }
                     let starts = &mut self.plugin_starts;
-                    capture_insert_with(starts, insert, rate, runtime, callback, false)?;
+                    capture_insert(starts, insert, rate, runtime, callback, None)?;
                     // Both belong to one undo step.
                     if runtime.rack_uid.is_none() {
                         insert.last_touched = Some(param);
@@ -515,6 +543,11 @@ impl Studio {
             self.plugin_starts.closing = None;
             return true;
         }
+        if let Ok(check) = closing.checks.try_recv() {
+            let _ = check
+                .reply
+                .try_send(self.plugin_manager.check_replay(&check.bundle));
+        }
         let mut replies = match closing.replies.try_recv() {
             Ok(replies) => replies,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -531,7 +564,7 @@ impl Studio {
         };
         self.plugin_starts.closing = None;
         for track in &mut self.project.tracks {
-            let unkept = capture_track(
+            let unkept = studio_plugin_start::visit_worker_inserts(
                 track,
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
@@ -605,7 +638,14 @@ impl Studio {
                     // One try. A failed one leaves the values unsaved.
                     runtime.hand_set.borrow_mut().capture_due = false;
                     self.dirty |= !runtime.unsaved_values().is_empty();
-                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                    capture_insert(
+                        &mut self.plugin_starts,
+                        insert,
+                        rate,
+                        runtime,
+                        callback,
+                        Some(&self.plugin_manager),
+                    )
                 },
             ));
         }

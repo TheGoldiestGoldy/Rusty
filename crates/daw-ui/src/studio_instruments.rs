@@ -237,7 +237,16 @@ impl Studio {
         {
             return;
         }
-        self.midi_reset_routing();
+        // The first request reset the route. Another key in the chord, or
+        // resuming this request, must not release its still-held notes.
+        if self.publication_opening_rate.is_none()
+            && self.plugin_starts.pending() == Some(StartRequest::Monitor)
+        {
+            return;
+        }
+        if !self.plugin_starts.resuming_monitor() {
+            self.midi_reset_routing();
+        }
         let publication_opening_rate = self.publication_opening_rate.take();
         if let Some(expected) = publication_opening_rate
             && self.sample_rate != expected
@@ -295,11 +304,22 @@ impl Studio {
         let node = self.midi_selected_node()?;
         self.go_on_after_engine_loss();
         self.start_monitor_driver();
+        if self.driver.is_none()
+            && let Some(notes) = self.plugin_starts.monitor_notes()
+        {
+            notes.auditions.push((node, note, velocity));
+            return Some((node, note));
+        }
         self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity))
             .then_some((node, note))
     }
 
     pub(super) fn stop_audition_note(&mut self, (node, note): (u32, u8)) {
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes
+                .auditions
+                .retain(|&(n, pitch, _)| (node, note) != (n, pitch));
+        }
         self.midi_send(node, 0, LiveMidiMessage::NoteOff(note));
     }
 
