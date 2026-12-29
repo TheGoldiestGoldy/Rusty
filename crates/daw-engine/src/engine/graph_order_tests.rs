@@ -130,6 +130,40 @@ fn a_session_launch_waits_for_the_graph_it_was_sent_after() {
 }
 
 #[test]
+fn a_replaced_graph_cannot_record_into_an_older_take() {
+    for session in [false, true] {
+        let (mut controller, mut engine) = create_engine(graph_with(0.0));
+        let (capture, mut recorded, status) = TrackCapture::new(1, false, 4096);
+        if session {
+            controller
+                .begin_track_capture(capture, 37, 0, None)
+                .unwrap();
+        } else {
+            controller.start_track_capture(capture).unwrap();
+        }
+        // Same node number, different audio. The old command must not attach.
+        assert!(controller.replace_graph(tone_graph()).is_ok());
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 256], 2);
+        assert!(status.producer_stopped());
+        assert!(recorded.pop().is_err());
+        if session {
+            assert_eq!(
+                controller
+                    .telemetry()
+                    .session_recording_rejected
+                    .load(Ordering::Acquire),
+                37
+            );
+        }
+        let (next, _frames, next_status) = TrackCapture::new(1, false, 4096);
+        controller.start_track_capture(next).unwrap();
+        engine.process_interleaved(&mut [0.0; 256], 2);
+        assert_eq!(next_status.frames(), 128);
+    }
+}
+
+#[test]
 fn a_recording_waits_for_the_graph_it_was_sent_after() {
     let silent = graph_with(0.0);
     let (mut controller, mut engine) = create_engine(silent);

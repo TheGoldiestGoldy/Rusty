@@ -110,6 +110,29 @@ fn freed_pages_join_and_are_used_again() {
 }
 
 #[test]
+fn only_exact_live_returns_can_recycle_a_block() {
+    let mut heap = Heap::new();
+    let original = layout(63, 8);
+    let actual = layout(64, 8);
+    let block = heap.allocate(original, LIMIT).unwrap();
+    heap.resize(block, actual);
+    heap.returned(block, actual);
+    assert_eq!(heap.live, 64, "not handed over yet");
+    heap.take_unmapped(false);
+    heap.returned(0, actual);
+    heap.returned(block + 8, actual);
+    heap.returned(block, layout(64, 16));
+    heap.returned(block, original);
+    assert_eq!(heap.live, 64);
+    heap.returned(block, actual);
+    heap.returned(block, actual);
+    assert_eq!(heap.live, 0);
+    assert_eq!(heap.allocate(actual, LIMIT), Some(block));
+    heap.returned(block, actual);
+    assert_ne!(heap.allocate(actual, LIMIT), Some(block));
+}
+
+#[test]
 fn a_damaged_return_queue_is_left_alone() {
     // SAFETY: zero is a valid empty queue, and `Box` frees it with this layout.
     let queue = unsafe {
@@ -174,11 +197,11 @@ fn the_region_holds_what_is_written_and_gives_pages_back() {
     // SAFETY: the block is live and writable for its entire size. Its
     // underlying region stays mapped even after the pages are returned.
     unsafe {
-        start.write_bytes(7, block.size());
         map_pages(address, block.size());
+        assert_eq!(resident(address, block.size()), block.size() / PAGE);
+        start.write_bytes(7, block.size());
         assert_eq!(start.add(block.size() - 1).read(), 7);
     }
-    assert!(resident(address, block.size()) > 700);
     free(address, block);
     assert_eq!(resident(address, block.size()), 0, "memory is given back");
     assert!(!contains(0) && !contains(&raw const start as usize));

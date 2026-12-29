@@ -464,7 +464,7 @@ impl Studio {
         self.note_output_clock_reconfiguration("the audio driver changed.");
         self.capture_devices = None;
         self.capture_refresh = None;
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.auto_inputs.clear();
         self.pending_audio_add = None;
         self.input_monitors.0.clear();

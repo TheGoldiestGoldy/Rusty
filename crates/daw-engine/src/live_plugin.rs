@@ -196,6 +196,11 @@ pub struct PluginTransportTimeline {
 }
 
 impl PluginTransportTimeline {
+    pub(crate) fn is_shared(&self) -> bool {
+        // The tempo and meter tables are built together with their owner.
+        crate::process::is_shared(std::sync::Arc::as_ptr(&self.timing))
+    }
+
     pub fn new(sample_rate: u32, tempo_map: &TempoMap, time_signature: TimeSignature) -> Self {
         Self::with_meter_changes(sample_rate, tempo_map, time_signature, &[])
     }

@@ -2485,6 +2485,37 @@ fn the_first_held_chord_after_engine_loss_follows_the_pending_monitor() {
     });
 }
 #[test]
+fn new_project_waits_for_the_retiring_preset_before_offering_save() {
+    with_stopped(Place::Channel, |studio, folder| {
+        let path = folder.0.join("song.rusty");
+        studio.start_save(path.clone());
+        studio.wait_for_save();
+        load_a_preset(studio, folder, true);
+        studio.drop_all_drivers();
+        studio.dirty = false;
+        assert!(studio.plugin_starts.closing.is_some());
+        studio.new_project_request(NewProjectTarget::Blank);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            studio.new_project_window(ctx)
+        });
+        assert_eq!(studio.new_project_prompt, Some(NewProjectTarget::Blank));
+        assert!(studio.save_job.is_none());
+        folder.release();
+        wait_until("the closing preset was not returned", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        studio.save_before_new_project();
+        studio.wait_for_save();
+        let file = daw_core::load_project_bytes(&fs::read(path).unwrap())
+            .unwrap()
+            .project;
+        assert_level(project_level(&file), 0.9, "the saved preset");
+        assert!(studio.project.tracks.is_empty(), "{:?}", studio.error);
+    });
+}
+
+#[test]
 fn closing_presets_do_not_overwrite_a_newer_edit() {
     with_stopped(Place::Channel, |studio, folder| {
         load_a_preset(studio, folder, false);

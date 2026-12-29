@@ -179,14 +179,26 @@ impl Socket {
             message.msg_controllen = control.0.len();
             let length =
                 retry(|| libc::recvmsg(self.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC))?;
-            let entry = libc::CMSG_FIRSTHDR(&message);
-            let socket = (!entry.is_null()
-                && (*entry).cmsg_level == libc::SOL_SOCKET
-                && (*entry).cmsg_type == libc::SCM_RIGHTS)
-                .then(|| {
-                    let descriptor = libc::CMSG_DATA(entry).cast::<RawFd>().read_unaligned();
-                    Self(OwnedFd::from_raw_fd(descriptor))
-                });
+            // Linux installs complete descriptors even if it truncates the
+            // packet. Take ownership of all of them before rejecting it.
+            let mut invalid = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+            let mut socket = None;
+            let mut entry = libc::CMSG_FIRSTHDR(&message);
+            while !entry.is_null() {
+                if (*entry).cmsg_level == libc::SOL_SOCKET && (*entry).cmsg_type == libc::SCM_RIGHTS
+                {
+                    let bytes = (*entry).cmsg_len - libc::CMSG_LEN(0) as usize;
+                    let descriptors = libc::CMSG_DATA(entry).cast::<RawFd>();
+                    for i in 0..bytes / size_of::<RawFd>() {
+                        let fd = OwnedFd::from_raw_fd(descriptors.add(i).read_unaligned());
+                        invalid |= socket.replace(Self(fd)).is_some();
+                    }
+                }
+                entry = libc::CMSG_NXTHDR(&message, entry);
+            }
+            if invalid {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             (length, socket)
         };
         if length < size_of::<Head>() {
@@ -240,6 +252,53 @@ fn poll<const N: usize>(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn truncated_packets_and_extra_descriptors_are_rejected_without_leaks() {
+    let (writer, reader) = Socket::pair().unwrap();
+    for (extra, count) in [(1, 1), (0, 2), (0, 20)] {
+        let (lent, peer) = Socket::pair().unwrap();
+        let mut bytes = vec![0_u8; size_of::<Head>() + PAYLOAD + extra];
+        let mut part = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        let mut control = [0_u64; 16];
+        // SAFETY: the aligned control buffer holds the header and up to 20
+        // copies of a live descriptor. Both buffers outlive sendmsg.
+        unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &raw mut part;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            let size = (count * size_of::<RawFd>()) as u32;
+            message.msg_controllen = libc::CMSG_SPACE(size) as usize;
+            let entry = libc::CMSG_FIRSTHDR(&message);
+            (*entry).cmsg_level = libc::SOL_SOCKET;
+            (*entry).cmsg_type = libc::SCM_RIGHTS;
+            (*entry).cmsg_len = libc::CMSG_LEN(size) as usize;
+            for i in 0..count {
+                libc::CMSG_DATA(entry)
+                    .cast::<RawFd>()
+                    .add(i)
+                    .write_unaligned(lent.as_raw_fd());
+            }
+            assert_eq!(
+                libc::sendmsg(writer.as_raw_fd(), &message, libc::MSG_NOSIGNAL),
+                bytes.len() as isize
+            );
+        }
+        drop(lent);
+        assert!(
+            matches!(reader.receive(), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(
+            wait([peer.as_raw_fd()], Some(Duration::from_secs(1))).unwrap(),
+            [true]
+        );
+        assert!(peer.receive().unwrap().is_none());
+    }
+}
 #[cfg(test)]
 #[test]
 fn a_full_socket_times_out_or_delivers_one_whole_packet_when_drained() {

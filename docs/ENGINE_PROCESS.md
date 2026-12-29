@@ -2,7 +2,7 @@
 
 Rusty plays and records audio in a separate process. When that process crashes, hangs or is killed, the sound stops. The app and the open project carry on, and the next Play starts a new one.
 
-The code is in `crates/daw-engine/src/process/`, `driver_process.rs` and `crates/daw-ui/src/studio_capture_process.rs`.
+The code is in `crates/daw-engine/src/process/`, `crates/daw-engine/src/driver_process.rs` and `crates/daw-ui/src/studio_capture_process.rs`.
 
 ## What runs where
 
@@ -38,7 +38,7 @@ flowchart LR
 
 If RealtimeKit refuses a thread, at startup or after a warning, the engine asks again for about half a minute, with longer and longer pauses. A separate thread tries the audio callback first, then every waiting worker. A slow reply cannot hold up a request to stop or close a stream. Each live worker checks its own priority before taking a node, because RealtimeKit can revoke priority independently. The callback renders the song with the remaining workers, or alone if none qualify. A worker that regains priority can help again without reopening the device.
 
-On the system tested, RealtimeKit answers 25 requests in 20 seconds for all programs of an account together. Playback therefore defaults to at most three render workers when the account has no real-time permission of its own. Opening a stream then takes about five requests. `RUSTIE_RENDER_THREADS` can request 0–7 workers instead. Three workers cost much less processor time than seven and shorten the slowest blocks almost as much.
+On the system tested, RealtimeKit answers 25 requests in 20 seconds for all programs of an account together. Without direct real-time permission, playback normally makes up to four initial requests: one for the output callback and up to three for render workers. Recording inputs and retries can add requests. `RUSTIE_RENDER_THREADS` can request 0–7 workers instead. Three workers cost much less processor time than seven and shorten the slowest blocks almost as much.
 
 Ordinary priority pauses the kernel's count. The count starts from zero again only when a real-time thread sleeps. A thread that never sleeps would come closer to the kill with every try, so after four warnings in a row right after priority came back, threads stay at ordinary priority until the stream is opened again.
 
@@ -49,7 +49,7 @@ Ordinary priority pauses the kernel's count. The count starts from zero again on
 | The engine process ends | Playback stops with a message. A take keeps every frame that arrived. The next stream starts a new process |
 | It does not answer when a stream opens or closes | It is killed, and then as above |
 | A callback does not let go of a closed stream | The engine process ends itself, because the app is about to reuse that memory |
-| It ends four times within a minute | Rusty refuses to play until a minute has passed. It does not play in the app instead: what ends the engine would end the app too |
+| Four engine starts are attempted within a minute, including failed launches | Rusty waits until the oldest attempt is a minute old before allowing another. It does not play in the app instead: what ends the engine would end the app too |
 | Isolation cannot be prepared at startup | Audio runs in the app, as it did before there was an engine process. The reason is printed |
 | The prepared helper cannot start a child | Rusty reports why audio could not start. It does not move playback into the app |
 | The helper ends | Its engine ends with it, and nothing can start another. Rusty asks the user to save the project and restart |
@@ -83,7 +83,9 @@ Tests check rules 1 and 4 by rehearsing. With `RUSTY_SHARED_AUDIT=1`, a renderer
 
 The copies start from one frozen state of the shared memory, and a mistake has to show three times in a row, so what other threads do meanwhile does not count. When something is handed over while the memory is copied, the copy may hold only half of it. It does not play then, and the rehearsal starts over.
 
-A rehearsal holds up the callback: some 40 ms on a fast computer, 100 ms and sometimes 700 in CI. All rehearsals of one renderer stop after a second together, so a slow computer rehearses fewer hand-overs. A test should wait until the song plays instead of for a fixed time, and must not rehearse where it measures how long the window is held up. Tests that measure time themselves cannot run this way. CI leaves them to the ordinary job, so what they are the only ones to reach needs a test of its own, as in `tests/engine_process.rs`.
+A rehearsal holds up the callback: some 40 ms on a fast computer, 100 ms and sometimes 700 in CI. After a renderer has spent a second rehearsing, it starts no further rehearsals. That budget does not interrupt one in progress: each player has a 30-second timeout, and the parent allows the supervising copy 90 seconds in total before killing it.
+
+A test should wait until the song plays instead of for a fixed time, and must not rehearse where it measures how long the window is held up. Tests that measure time themselves cannot run this way. CI leaves them to the ordinary job, so what they are the only ones to reach needs a test of its own, as in `crates/daw-engine/tests/engine_process.rs`.
 
 A rehearsal covers nine blocks after each kind of hand-over. Data that is first read later needs a test that plays that far, such as `the_engine_process_can_read_what_the_app_plays`.
 

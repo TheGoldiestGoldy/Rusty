@@ -184,9 +184,19 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for SharedAllocator<A> {
             return std::ptr::null_mut();
         };
         if from_region && reserved(layout) == reserved(grown) {
-            if !BORROWED.load(Ordering::Relaxed) {
-                private(|| lock().resize(layout.size(), size));
+            if BORROWED.load(Ordering::Relaxed) {
+                // The engine cannot update the app's allocation record.
+                return if layout == grown {
+                    block
+                } else {
+                    std::ptr::null_mut()
+                };
             }
+            private(|| {
+                let mut heap = lock();
+                let offset = block as usize - heap.base;
+                heap.resize(offset, grown);
+            });
             return block;
         }
         // A block of the region stays there, so that data the engine process
@@ -238,16 +248,7 @@ fn free(address: usize, layout: Layout) {
         returns().give(address, layout);
         return;
     }
-    private(|| {
-        let offset = address - BASE.load(Ordering::Relaxed);
-        if let Reserved::Pages(length) = reserved(layout)
-            && length >= RELEASE
-        {
-            // Before the pages can be handed out again.
-            release_pages(address, length);
-        }
-        lock().free(offset, layout);
-    });
+    private(|| lock().release(address, layout));
 }
 
 /// Give the pages of a free range back to the system, for both processes.
@@ -320,6 +321,12 @@ struct Heap {
     unmapped: BTreeSet<usize>,
     /// Everything from here on has never been used.
     top: usize,
+    /// Exact live allocations, including sub-page slots. This ledger stays
+    /// private to the editor; queue entries alone cannot authorize a free.
+    allocations: BTreeMap<usize, (Layout, u64)>,
+    /// A block allocated or resized since the last handover cannot be a
+    /// return, even if an old queue entry matches its address and size.
+    handover: u64,
     /// Bytes the callers asked for.
     live: usize,
 }
@@ -335,6 +342,8 @@ impl Heap {
             unmapped: BTreeSet::new(),
             // Offset 0 holds `Returns`.
             top: Returns::BYTES,
+            allocations: BTreeMap::new(),
+            handover: 0,
             live: 0,
         }
     }
@@ -349,11 +358,42 @@ impl Heap {
             }
             Reserved::Pages(length) => self.take_pages(length, layout.align(), limit)?,
         };
+        self.allocations.insert(offset, (layout, self.handover));
         self.live += layout.size();
         Some(offset)
     }
 
+    fn release(&mut self, address: usize, layout: Layout) {
+        let offset = address.wrapping_sub(self.base);
+        // Validate before MADV_REMOVE as well as before changing free lists.
+        if !self
+            .allocations
+            .get(&offset)
+            .is_some_and(|&(actual, _)| actual == layout)
+        {
+            return;
+        }
+        if let Reserved::Pages(length) = reserved(layout)
+            && length >= RELEASE
+        {
+            release_pages(address, length);
+        }
+        self.free(offset, layout);
+    }
+
+    fn returned(&mut self, address: usize, layout: Layout) {
+        let offset = address.wrapping_sub(self.base);
+        if self
+            .allocations
+            .get(&offset)
+            .is_some_and(|&(_, epoch)| epoch < self.handover)
+        {
+            self.release(address, layout);
+        }
+    }
+
     fn free(&mut self, offset: usize, layout: Layout) {
+        self.allocations.remove(&offset);
         self.live -= layout.size();
         match reserved(layout) {
             Reserved::Class(class) => self.classes[class].push(offset),
@@ -366,8 +406,12 @@ impl Heap {
     }
 
     /// A block keeps its place and is now used up to another size.
-    fn resize(&mut self, before: usize, after: usize) {
-        self.live = self.live - before + after;
+    fn resize(&mut self, offset: usize, after: Layout) {
+        if let Some((before, epoch)) = self.allocations.get_mut(&offset) {
+            self.live = self.live - before.size() + after.size();
+            *before = after;
+            *epoch = self.handover;
+        }
     }
 
     fn refill(&mut self, class: usize, limit: usize) -> Option<()> {
@@ -428,6 +472,7 @@ impl Heap {
     /// Page ranges the engine process has not mapped yet, or all in use. They
     /// count as mapped from now on.
     fn take_unmapped(&mut self, everything: bool) -> Vec<(usize, usize)> {
+        self.handover += 1;
         let new = std::mem::take(&mut self.unmapped);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut add = |start: usize, length: usize| match ranges.last_mut() {
@@ -539,7 +584,11 @@ pub(super) fn collect_returns() {
     if LENGTH.load(Ordering::Relaxed) == 0 || BORROWED.load(Ordering::Relaxed) {
         return;
     }
-    returns().take(free);
+    // No address can be allocated again between two entries of this batch.
+    private(|| {
+        let mut heap = lock();
+        returns().take(|address, layout| heap.returned(address, layout));
+    });
 }
 
 /// Forget what an engine process was giving back when it ended. Call only

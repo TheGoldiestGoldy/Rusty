@@ -3039,11 +3039,12 @@ fn open_capture<S>(
     buffer_frames: u32,
     sink: S,
     callback_done: std::sync::mpsc::Receiver<()>,
+    process: Option<Arc<daw_engine::process::EngineProcess>>,
 ) -> Result<(PinnedCaptureStream, Option<CaptureReady>), String>
 where
     S: CaptureSinkCore + pulseaudio::RecordSink,
 {
-    if let Some(process) = daw_engine::process::engine()? {
+    if let Some(process) = process {
         let (capture, ready) =
             studio_capture_process::open(&process, &source.id, rate, buffer_frames, sink)?;
         return Ok((PinnedCaptureStream::EngineProcess(capture), ready));
@@ -3076,6 +3077,24 @@ impl CaptureInput {
         buffer_frames: u32,
         monitor: Arc<RecordingMonitor>,
     ) -> Result<Self, String> {
+        Self::open_with(
+            source,
+            channels,
+            rate,
+            buffer_frames,
+            monitor,
+            daw_engine::process::engine,
+        )
+    }
+
+    pub(super) fn open_with(
+        source: &CaptureSource,
+        channels: InputChannelMap,
+        rate: u32,
+        buffer_frames: u32,
+        monitor: Arc<RecordingMonitor>,
+        engine: impl FnOnce() -> Result<Option<Arc<daw_engine::process::EngineProcess>>, String>,
+    ) -> Result<Self, String> {
         if !channels.supported_by(source.channels) {
             return Err(format!(
                 "{} is unavailable on {}",
@@ -3103,7 +3122,8 @@ impl CaptureInput {
             done,
             clock: Arc::clone(&clock),
         };
-        let (stream, ready) = open_capture(source, rate, buffer_frames, sink, callback_done)?;
+        let (stream, ready) =
+            open_capture(source, rate, buffer_frames, sink, callback_done, engine()?)?;
         clock.input_opened(ready.is_none());
         Ok(Self {
             stream,
@@ -3397,7 +3417,14 @@ impl FanoutCaptureInput {
                 clock,
             });
         }
-        let (stream, ready) = open_capture(source, rate, buffer_frames, sink, callback_done)?;
+        let (stream, ready) = open_capture(
+            source,
+            rate,
+            buffer_frames,
+            sink,
+            callback_done,
+            daw_engine::process::engine()?,
+        )?;
         clock.input_opened(ready.is_none());
         Ok(Self {
             stream: Some(stream),
@@ -3793,6 +3820,7 @@ pub(super) fn select_track_capture_source<'a>(
 
 pub(super) enum TrackInputStatus<'a> {
     Selected,
+    Opening,
     Ready { peak: f32 },
     Unavailable(&'a str),
 }
@@ -4100,6 +4128,9 @@ impl Studio {
             return TrackInputStatus::Unavailable("the selected input or channel is unavailable");
         }
         let Some(probe) = self.input_probes.get(&track_id) else {
+            if self.opening_input_for(track_id) {
+                return TrackInputStatus::Opening;
+            }
             if self.capture_devices.is_some()
                 && self.track_capture_settings(Some(track_id)).is_err()
             {
@@ -4275,7 +4306,9 @@ impl Studio {
         {
             self.audio_health.missing_jack_capture = None;
         }
+        self.cancel_input_open(track_id);
         self.input_probes.remove(&track_id);
+        self.isolate_idle_monitor_ring(track_id);
     }
 
     fn recording_jack_lane_ids(recording: &ActiveRecording) -> Vec<u64> {
@@ -4352,7 +4385,8 @@ impl Studio {
             .is_some()
         {
             self.retire_failed_input_monitors();
-            self.input_probes.clear();
+            self.clear_input_probes();
+            self.poll_input_open(ctx, &[], &[]);
             if !self.wanted_input_tracks().is_empty() {
                 repaint::motion(ctx);
             }
@@ -4372,6 +4406,7 @@ impl Studio {
         } else {
             self.wanted_input_tracks()
         };
+        self.poll_input_open(ctx, &wanted, &recording_tracks);
         // Close inputs nobody needs any more (disarmed and deselected), and
         // retire any competing probe for a lane owned by the active take.
         // Keep each retired JACK probe's peer mapping for the next open.
@@ -4421,6 +4456,9 @@ impl Studio {
                 continue;
             };
             let source = source.clone();
+            if self.opening_input_for(track_id) {
+                continue;
+            }
             if source.id.host() == cpal::HostId::Jack
                 && self.audio_health.missing_jack_capture.is_some()
             {
@@ -4460,24 +4498,22 @@ impl Studio {
                 self.isolate_idle_monitor_ring(track_id);
             }
             drop(probe);
-            let monitor = Arc::clone(
-                self.track_monitors
-                    .entry(track_id)
-                    .or_insert_with(RecordingMonitor::shared),
-            );
-            let input = self
-                .check_capture_owner(&source, track_id)
-                .and_then(|()| self.open_track_capture(track_id, &source, channels, monitor));
-            self.input_probes.insert(
-                track_id,
-                InputProbe {
-                    source_id: source.id.clone(),
-                    channels,
-                    rate: self.sample_rate,
-                    input,
-                    attempted_at: Instant::now(),
-                },
-            );
+            if self.audio_health.input_opening.is_none()
+                && let Err(error) = self
+                    .check_capture_owner(&source, track_id)
+                    .and_then(|()| self.begin_input_open(track_id, &source, channels))
+            {
+                self.input_probes.insert(
+                    track_id,
+                    InputProbe {
+                        source_id: source.id,
+                        channels,
+                        rate: self.sample_rate,
+                        input: Err(error),
+                        attempted_at: Instant::now(),
+                    },
+                );
+            }
         }
         self.refresh_monitor_input_graph();
     }
@@ -4830,6 +4866,9 @@ impl Studio {
             }
         };
         let source = plans[0].source.clone();
+        if self.input_open_conflicts(&source, &track_ids) {
+            return;
+        }
         if source.id.host() == cpal::HostId::Jack
             && self.audio_health.missing_jack_capture.is_some()
         {
@@ -5237,6 +5276,9 @@ impl Studio {
         }
         let input_name = &source.label;
         let track_id = target.unwrap_or(self.next_id);
+        if self.input_open_conflicts(&source, &[track_id]) {
+            return;
+        }
         if target.is_none() && self.project.tracks.len() >= MAX_TRACKS {
             self.error = Some("maximum 48 tracks and groups".into());
             return;

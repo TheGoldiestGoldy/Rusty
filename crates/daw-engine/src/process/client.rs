@@ -54,17 +54,22 @@ struct State {
     excused: libc::pid_t,
     /// The last start failed, and the user has not gone on since.
     start_failed: bool,
-    /// Answers to `kind::START`, by request.
-    started: HashMap<u64, libc::pid_t>,
+    /// `Host::starts` serializes starts. A reply is valid only for this one.
+    starting: Option<u64>,
+    started: Option<libc::pid_t>,
     /// The engine processes that ended last.
     ended: VecDeque<libc::pid_t>,
 }
 
 impl State {
     fn note_start(&mut self, id: u64, pid: libc::pid_t) {
-        // The system may give a new process the number of one that ended.
-        self.ended.retain(|&ended| ended != pid);
-        self.started.insert(id, pid);
+        // A timed-out start loses its socket. Even if the fork was late the
+        // child reads EOF and exits. Never kill a possibly reused PID.
+        if self.starting == Some(id) && self.started.is_none() {
+            // The system may give a new process the number of one that ended.
+            self.ended.retain(|&ended| ended != pid);
+            self.started = Some(pid);
+        }
     }
 
     fn note_end(&mut self, pid: libc::pid_t) {
@@ -151,6 +156,11 @@ pub fn unavailable() -> Option<String> {
     lock(&UNAVAILABLE).clone()
 }
 
+/// Check isolation before starting an engine for an inadmissible graph.
+pub(crate) fn prepared() -> bool {
+    HOST.get().is_some()
+}
+
 /// The running engine process. Starts one if there is none.
 ///
 /// `None` means isolation was not prepared (see [`unavailable`]). Once prepared,
@@ -160,12 +170,27 @@ pub fn unavailable() -> Option<String> {
 ///
 /// Control threads only: starting a process waits for it.
 pub fn engine() -> Result<Option<Arc<EngineProcess>>, String> {
+    acquire(false)
+}
+
+/// A background input probe may start the first engine, never replace a
+/// lost one or retry a failed start without the user's acknowledgement.
+pub fn engine_for_probe() -> Result<Option<Arc<EngineProcess>>, String> {
+    acquire(true)
+}
+
+fn acquire(probe: bool) -> Result<Option<Arc<EngineProcess>>, String> {
     let Some(host) = HOST.get() else {
         return Ok(None);
     };
     let mut starts = lock(&host.starts);
     if let Some(engine) = host.running() {
         return Ok(Some(engine));
+    }
+    // Check under the same start lock: a slow previous launch may have
+    // failed while the probe was waiting for its turn.
+    if probe && waits_for_user() {
+        return Err("the audio engine stopped. press play to restart it.".into());
     }
     let now = Instant::now();
     starts.retain(|start| now.duration_since(*start) < RESTART_WINDOW);
@@ -235,8 +260,9 @@ pub(crate) fn engine_pid() -> Option<u32> {
 /// when nothing is new or no engine process runs.
 pub fn publish() {
     if let Some(engine) = HOST.get().and_then(Host::running) {
+        // Mapping is a page-fault optimization, not a transfer of ownership.
+        // Only a live collection request or successful CLOSE can return data.
         engine.map(&heap::take_unmapped(false));
-        heap::collect_returns();
     }
 }
 
@@ -284,18 +310,27 @@ impl Host {
         heap::reset_returns();
         let (ours, theirs) = Socket::pair().map_err(|error| error.to_string())?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.state).starting = Some(id);
         self.helper
             .send(Head::new(kind::START, id), &[], Some(&theirs))
             .map_err(|error| {
                 // Its thread may not have read the end of the socket yet.
-                lock(&self.state).helper_gone |= error.kind() == ErrorKind::BrokenPipe;
+                let mut state = lock(&self.state);
+                state.starting = None;
+                state.helper_gone |= error.kind() == ErrorKind::BrokenPipe;
                 format!("reach the audio helper: {error}")
             })?;
         drop(theirs);
-        let pid = self
-            .wait(|state| state.started.remove(&id))
-            .filter(|&pid| pid > 0)
-            .ok_or("the audio helper did not start an engine")?;
+        let _ = self.wait(|state| state.started);
+        let pid = {
+            let mut state = lock(&self.state);
+            state.starting = None;
+            state
+                .started
+                .take()
+                .filter(|&pid| pid > 0)
+                .ok_or("the audio helper did not start an engine")?
+        };
         let engine = EngineProcess::connect(ours, pid)?;
         engine.map(&heap::take_unmapped(true));
         engine.map(&lock(&CONSTANTS));
@@ -535,9 +570,7 @@ impl Link {
     fn read(&self) {
         while let Ok(Some(message)) = self.socket.receive() {
             if message.head.kind == kind::COLLECT && message.head.id == 0 {
-                if !lock(&self.calls).lost {
-                    heap::collect_returns();
-                }
+                self.collect_if_live();
                 continue;
             }
             let waiting = lock(&self.calls).waiting.remove(&message.head.id);
@@ -547,6 +580,13 @@ impl Link {
             }
         }
         self.lose();
+    }
+
+    fn collect_if_live(&self) {
+        let calls = lock(&self.calls);
+        if !calls.lost {
+            heap::collect_returns();
+        }
     }
 
     /// The process is gone: fail everyone who waits, and tell the streams.
@@ -630,7 +670,7 @@ impl Stream {
             .request(self.head(kind::CLOSE), &[], limit)
             .is_ok();
         if closed {
-            heap::collect_returns();
+            self.engine.link.collect_if_live();
         } else {
             // Also after a refusal: nobody could close the stream any more.
             self.engine.stop();
@@ -665,9 +705,25 @@ mod tests {
     }
 
     #[test]
+    fn late_start_replies_cannot_complete_the_next_launch() {
+        let mut state = State::default();
+        state.note_start(1, 11);
+        assert!(state.started.is_none());
+        state.starting = Some(3);
+        state.note_start(2, 12);
+        assert!(state.started.is_none());
+        state.note_start(3, 13);
+        state.note_start(1, 11);
+        assert_eq!(state.started, Some(13));
+    }
+
+    #[test]
     fn a_new_engine_with_a_reused_number_has_not_ended() {
         let mut state = State::default();
         state.note_end(7);
+        state.note_start(0, 7);
+        assert!(state.ended.contains(&7));
+        state.starting = Some(1);
         state.note_start(1, 7);
         assert!(!state.ended.contains(&7));
     }

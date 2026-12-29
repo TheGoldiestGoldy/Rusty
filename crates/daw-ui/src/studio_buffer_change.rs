@@ -191,7 +191,7 @@ impl Studio {
             None => fs::remove_file(&preference).map_err(|error| error.to_string()),
         };
         self.note_output_clock_reconfiguration("the audio buffer change failed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.buffer_frames = previous_frames;
         #[cfg(feature = "native-pipewire")]
         {

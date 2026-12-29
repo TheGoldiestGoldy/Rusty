@@ -568,6 +568,7 @@ pub(super) struct AudioHealthState {
     pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
+    pub(super) input_opening: Option<studio_input_open::OpeningInput>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
     pub(super) probed_at: Option<Instant>,
     /// Latest server rate from the probe; Play uses it instead of `pactl`.
@@ -714,7 +715,7 @@ impl Studio {
             !self.playing && self.driver.is_none() && self.plugin_starts.pending().is_none();
         self.begin_buffer_trial(frames, preference, previous_saved);
         self.note_output_clock_reconfiguration("the audio buffer changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.buffer_frames = frames;
         #[cfg(feature = "native-pipewire")]
         {
@@ -891,7 +892,7 @@ impl Studio {
         self.clear_device_recovery();
         self.error = None;
         self.note_output_clock_reconfiguration("the ALSA output device changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
         self.restart_stream();
@@ -909,7 +910,7 @@ impl Studio {
         self.error = None;
         self.status = "using jack default connections".into();
         self.note_output_clock_reconfiguration("the JACK output connections changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
     }
@@ -1460,7 +1461,7 @@ impl Studio {
             }
         }
         self.drop_all_drivers();
-        self.input_probes.clear();
+        self.clear_input_probes();
         // A device that comes back never brings a live return with it.
         self.clear_input_monitors();
         self.playing = false;

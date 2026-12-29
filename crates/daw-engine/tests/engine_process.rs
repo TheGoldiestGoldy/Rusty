@@ -42,6 +42,11 @@ use scenes::{BLOCK, RATE};
 static ALLOCATOR: SharedAllocator = SharedAllocator(System);
 
 const TESTS: &[(&str, fn())] = &[
+    (
+        "private_sources_are_rejected_before_start",
+        private_sources_are_rejected_before_start,
+    ),
+    ("cpu_time_uses_the_host_clock", cpu_time_uses_the_host_clock),
     #[cfg(feature = "native-pipewire")]
     ("pipewire_checks_both_inputs", pipewire_checks_both_inputs),
     ("edits_during_playback_sound_the_same", edits_sound_the_same),
@@ -1159,10 +1164,12 @@ fn reports_each_loss() {
     end(&first);
     assert_eq!(process::lost(), Some(first.pid()));
     assert!(process::waits_for_user());
+    assert!(process::engine_for_probe().is_err());
+    assert_eq!(process::lost(), Some(first.pid()));
     process::go_on(Some(first.pid()));
     assert_eq!(process::lost(), None);
     assert!(!process::waits_for_user());
-    let next = process::engine().unwrap().unwrap();
+    let next = process::engine_for_probe().unwrap().unwrap();
     process::go_on(Some(first.pid()));
     end(&next);
     assert_eq!(process::lost(), Some(next.pid()));
@@ -1175,6 +1182,12 @@ fn reports_each_loss() {
     assert!(
         process::waits_for_user(),
         "after a failed start nothing tries again by itself"
+    );
+    assert!(
+        process::engine_for_probe()
+            .err()
+            .expect("no automatic restart after failure")
+            .contains("press play")
     );
     assert_eq!(process::lost(), None, "the loss is reported once");
     process::go_on(None);
@@ -1334,6 +1347,59 @@ fn survives_a_refusal() {
         Some(Failure::Refused("the device is busy".into()))
     );
     assert_eq!(process::engine().unwrap().unwrap().pid(), engine.pid());
+}
+
+fn private_sources_are_rejected_before_start() {
+    use daw_engine::{
+        ClipPlayback, LaneClip,
+        driver::{AudioDriver, DriverConfig, DriverError},
+    };
+    let frames: Arc<[StereoFrame]> = shared(|| vec![StereoFrame::default(); 32].into());
+    let lane = || {
+        Source::clip_lane(vec![LaneClip {
+            frames: Arc::clone(&frames),
+            start_frame: 0,
+            end_frame: 32,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames: 0,
+            crossfade_curve: Default::default(),
+            play: ClipPlayback::NORMAL,
+        }])
+    };
+    // The node list and PCM are always shared. Only the source varies.
+    let graph = |node| {
+        shared(|| {
+            let mut graph = GraphBuilder::new(RATE);
+            graph.add_node(node).add_node(NodeSpec::master(2));
+            graph.route(1, 2, 1.0);
+            graph.build().unwrap()
+        })
+    };
+    for make in [
+        &(|| NodeSpec::audio(1, Source::midi_sine())) as &dyn Fn() -> NodeSpec,
+        &|| NodeSpec::rack_midi(1),
+        &|| NodeSpec::audio(1, lane()),
+    ] {
+        assert!(graph(shared(make)).is_shared());
+        let private = graph(make());
+        assert!(!private.is_shared());
+        let config = DriverConfig {
+            sample_rate: RATE,
+            ..Default::default()
+        };
+        assert!(
+            matches!(AudioDriver::start(private, &config), Err(DriverError::InvalidConfig(reason)) if reason.contains("shared audio memory"))
+        );
+    }
+    // This helper has no other children. Rejecting three bad inputs must
+    // not consume the four-start budget, or even fork a single engine.
+    let children =
+        |pid| std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+    let helper: u32 = children(std::process::id()).trim().parse().unwrap();
+    assert!(children(helper).is_empty());
 }
 
 #[cfg(feature = "native-pipewire")]
@@ -1896,9 +1962,22 @@ fn play_paced(request: Request<'_>) -> Result<Opened, String> {
     })
 }
 
+fn cpu_ms(ticks: u64, hz: u64) -> u64 {
+    (u128::from(ticks) * 1000 / u128::from(hz)) as u64
+}
+
+fn cpu_time_uses_the_host_clock() {
+    assert_eq!(cpu_ms(125, 250), 500);
+    assert_eq!(cpu_ms(1024, 1024), 1000);
+}
+
 /// The CPU time of the audio threads in ms, then each one's name, scheduling
 /// class, last processor and CPU time.
 fn thread_times() -> (u64, String) {
+    // SAFETY: sysconf reads a process-independent constant without pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    assert!(hz > 0, "could not read Linux CPU clock frequency");
+    let hz = hz as u64;
     let (mut total, mut threads) = (0, Vec::new());
     for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
         let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
@@ -1910,12 +1989,15 @@ fn thread_times() -> (u64, String) {
         let ticks: u64 = field[11].parse::<u64>().unwrap() + field[12].parse::<u64>().unwrap();
         if name == "callback" || name.starts_with("rusty-render") {
             let (cpu, policy) = (field[36], field[38]);
-            total += ticks * 10;
-            threads.push(format!("{name} cpu{cpu} policy{policy} {}ms", ticks * 10));
+            total += ticks;
+            threads.push(format!(
+                "{name} cpu{cpu} policy{policy} {}ms",
+                cpu_ms(ticks, hz)
+            ));
         }
     }
     threads.sort();
-    (total, threads.join(", "))
+    (cpu_ms(total, hz), threads.join(", "))
 }
 
 /// Block times and processor time with the workers this account gets against

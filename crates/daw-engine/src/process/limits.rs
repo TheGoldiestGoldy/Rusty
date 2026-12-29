@@ -46,6 +46,9 @@ const MOST_REFUSED: u32 = 6;
 /// Threads that have real-time priority, or should get it back, with their
 /// policy and priority (see [`Realtime`]). The signal handler reads this.
 static THREADS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+// Stream setup and the priority manager only. Neither the signal handler
+// nor a render callback ever takes this lock.
+static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Written on a warning and on a refusal, to wake the thread that ends the rest.
 static WARNED: AtomicI32 = AtomicI32::new(-1);
 /// The kernel warned since [`step_up`] began, so a thread without real-time
@@ -317,8 +320,17 @@ fn forget_ended() {
 /// Leave every thread at the ordinary priority it has now. Threads of streams
 /// that open later get real-time priority as usual.
 pub(super) fn forget_threads() {
+    let _registration = REGISTRATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    STEPPED_DOWN.store(true, Ordering::SeqCst);
+    // Claim and demote even the last registration after `after_warning`.
+    // A worker setting PENDING in parallel cannot make this pass skip it.
     for slot in &THREADS {
-        slot.store(0, Ordering::Release);
+        let packed = slot.swap(0, Ordering::AcqRel);
+        if let Some(thread) = Realtime::unpack(packed).filter(|thread| runs_here(thread.tid)) {
+            ordinary(thread);
+        }
     }
     STEPPED_DOWN.store(false, Ordering::SeqCst);
 }
@@ -420,26 +432,35 @@ fn scheduling(tid: i32) -> Option<Realtime> {
 }
 
 fn remember(thread: Realtime, flags: u64) -> Option<&'static AtomicU64> {
+    let _registration = REGISTRATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let packed = thread.pack() | flags;
     let tid = thread.tid;
     forget_ended();
     let known = |slot: &&AtomicU64| {
         Realtime::unpack(slot.load(Ordering::Relaxed)).is_some_and(|known| known.tid == tid)
     };
-    if let Some(slot) = THREADS.iter().find(known) {
-        slot.store(packed, Ordering::Release);
-        return Some(slot);
+    let slot = THREADS.iter().find(known).or_else(|| {
+        THREADS
+            .iter()
+            .find(|slot| slot.load(Ordering::Acquire) == 0)
+    });
+    if let Some(slot) = slot {
+        slot.store(packed, Ordering::SeqCst);
+        if flags & PENDING == 0 && STEPPED_DOWN.load(Ordering::SeqCst) {
+            demote();
+        }
+    } else if flags & PENDING == 0 && runs_here(tid) {
+        // Never allow an untracked real-time thread in a limited process.
+        ordinary(thread);
     }
-    THREADS.iter().find(|slot| {
-        slot.compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed)
-            .is_ok()
-    })
+    slot
 }
 
 /// Every real-time thread to ordinary priority. The kernel does not count the
 /// time of a thread that is not real-time.
 fn demote() {
-    let ordinary = libc::sched_param { sched_priority: 0 };
     for slot in &THREADS {
         // The ID of a thread that ended may belong to another program by now.
         let packed = slot.load(Ordering::Relaxed);
@@ -457,13 +478,17 @@ fn demote() {
             {
                 continue;
             }
-            // SAFETY: a plain system call with a valid struct. If the thread
-            // ends just now, it fails, which changes nothing.
-            // Without CAP_SYS_NICE, a demotion must keep RTKit's reset flag.
-            let policy = libc::SCHED_OTHER | (thread.policy & libc::SCHED_RESET_ON_FORK);
-            unsafe { libc::sched_setscheduler(thread.tid, policy, &ordinary) };
+            ordinary(thread);
         }
     }
+}
+
+fn ordinary(thread: Realtime) {
+    let normal = libc::sched_param { sched_priority: 0 };
+    let policy = libc::SCHED_OTHER | (thread.policy & libc::SCHED_RESET_ON_FORK);
+    // SAFETY: a plain system call with a valid struct. A thread ending
+    // before the call makes it fail. Keep RTKit's reset-on-fork flag.
+    unsafe { libc::sched_setscheduler(thread.tid, policy, &normal) };
 }
 
 /// The kernel's warning. Runs on whichever thread the kernel picked.

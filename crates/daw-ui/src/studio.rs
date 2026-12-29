@@ -295,6 +295,9 @@ use studio_session_mix::*;
 mod studio_hover_help;
 use studio_hover_help::*;
 
+#[path = "studio_input_open.rs"]
+mod studio_input_open;
+
 #[path = "studio_recording.rs"]
 mod studio_recording;
 pub(crate) use studio_recording::*;
@@ -4412,7 +4415,7 @@ impl Studio {
         self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.factory.previewer.clear();
         // Publish the replacement generation synchronously so an already-active
         // bounded multi-path classifier aborts stale tails before its next path

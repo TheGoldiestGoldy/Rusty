@@ -687,7 +687,19 @@ fn a_lost_engine_keeps_inputs_closed_until_the_user_goes_on() {
     studio.toggle_arm(1);
     assert!(!studio.engine_is_lost());
     poll(&mut studio);
-    assert!(studio.input_probes.contains_key(&1));
+    assert!(matches!(
+        studio.track_input_status(1),
+        TrackInputStatus::Opening
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !studio.input_probes.contains_key(&1) {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never returned a result"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        poll(&mut studio);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

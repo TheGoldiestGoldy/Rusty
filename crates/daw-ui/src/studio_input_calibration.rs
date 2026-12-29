@@ -589,7 +589,12 @@ impl Studio {
         if self.backend != Backend::Jack && self.follows_stream_rate() {
             config.sample_rate = self.play_sample_rate();
         }
-        self.input_probes.clear();
+        if self.audio_health.input_opening.is_some() {
+            self.settings.calibration_status =
+                Some("wait for the input to finish opening, then measure again".into());
+            return;
+        }
+        self.clear_input_probes();
         self.drop_all_drivers();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));

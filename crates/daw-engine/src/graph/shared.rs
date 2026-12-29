@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use super::{AudioGraph, LaneClipSource, Source, StereoFrame};
+use super::{AudioGraph, LaneClipSource, Source};
 use crate::process;
 
 /// Something the app keeps running for a graph until the graph is dropped.
@@ -85,11 +85,10 @@ impl AudioGraph {
         work
     }
 
-    /// Whether this graph was built inside [`process::shared`], as far as a
-    /// quick look tells: its own lists, and the audio that other code decoded
-    /// and handed to it. A graph that was not cannot be sent to the engine process.
+    /// Check the graph and its sources before handing them to the engine.
+    /// A shared node list does not imply a shared source: the caller may
+    /// have built the voice, lane or sample buffer before entering `shared`.
     pub fn is_shared(&self) -> bool {
-        let audio = |frames: &[StereoFrame]| frames.is_empty() || process::is_shared(frames);
         process::is_shared(self.nodes.as_ptr())
             && process::is_shared(self.topological_order.as_ptr())
             && self
@@ -99,11 +98,25 @@ impl AudioGraph {
             && self.nodes.iter().all(|node| match &node.source {
                 Source::Samples { frames, .. }
                 | Source::TrimmedSamples { frames, .. }
-                | Source::LoopedSamples { frames, .. } => audio(frames),
-                Source::ClipLane(lane) => lane.clips.iter().all(|clip| match clip {
-                    LaneClipSource::Resident(clip) => audio(&clip.frames),
-                    _ => true,
-                }),
+                | Source::LoopedSamples { frames, .. } => process::is_shared(Arc::as_ptr(frames)),
+                Source::ClipLane(lane) => {
+                    shared_slice(&lane.clips)
+                        && shared_slice(&lane.gains)
+                        && shared_slice(&lane.max_end)
+                        && lane.clips.iter().all(|clip| match clip {
+                            LaneClipSource::Resident(clip) => {
+                                process::is_shared(Arc::as_ptr(&clip.frames))
+                            }
+                            LaneClipSource::Streamed(clip) => clip.is_shared(),
+                            LaneClipSource::Beats(clip) => clip.is_shared(),
+                            LaneClipSource::Warped(clip) => clip.is_shared(),
+                            // File-backed readers belong to the offline renderer.
+                            LaneClipSource::Offline(_) => false,
+                        })
+                }
+                Source::MidiSine { voices, .. } => process::is_shared(&**voices),
+                Source::RackMidi(source) => source.is_shared(),
+                Source::TimelineMetronome { timeline, .. } => timeline.is_shared(),
                 Source::LiveInput { monitor, .. } => process::is_shared(Arc::as_ptr(monitor)),
                 #[cfg(feature = "native-pipewire")]
                 Source::PipeWireInput {
@@ -113,7 +126,12 @@ impl AudioGraph {
                         && process::is_shared(Arc::as_ptr(fallback))
                 }
                 Source::SoundFont { instrument } => process::is_shared(&raw const **instrument),
-                _ => true,
+                Source::Silence | Source::Metronome { .. } | Source::Tone { .. } => true,
             })
     }
+}
+
+// Empty boxed slices have no allocation. Arcs, even empty ones, own counters.
+pub(super) fn shared_slice<T>(items: &[T]) -> bool {
+    items.is_empty() || process::is_shared(items.as_ptr())
 }

@@ -18,7 +18,7 @@
 use std::{
     alloc::Layout,
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     hash::{BuildHasherDefault, Hasher},
     ops::Range,
@@ -39,9 +39,20 @@ static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 
 /// Blocks in the app's own memory: start, length and where they came from. In
 /// parts, since every allocation of every thread comes through here.
-static PRIVATE: [Mutex<Blocks>; 64] =
-    [const { Mutex::new(HashMap::with_hasher(BuildHasherDefault::new())) }; 64];
-type Blocks = HashMap<usize, (usize, u32), BuildHasherDefault<Address>>;
+const PAGE: usize = 4096;
+static PRIVATE: [Mutex<Blocks>; 64] = [const {
+    Mutex::new(Blocks {
+        live: HashMap::with_hasher(BuildHasherDefault::new()),
+        freed: BTreeSet::new(),
+    })
+}; 64];
+
+struct Blocks {
+    live: HashMap<usize, (usize, u32), BuildHasherDefault<Address>>,
+    // One marker per page, not one record per former object. A marker
+    // protects its entire mapping but never supplies a live stack trace.
+    freed: BTreeSet<usize>,
+}
 
 /// Spreads block addresses, which end in zeros.
 #[derive(Default)]
@@ -62,13 +73,17 @@ impl Hasher for Address {
 }
 
 fn part(block: usize) -> &'static Mutex<Blocks> {
-    &PRIVATE[(block >> 4 ^ block >> 12) % PRIVATE.len()]
+    &PRIVATE[block / PAGE % PRIVATE.len()]
 }
 
 /// All of [`PRIVATE`], in order.
 fn blocks() -> BTreeMap<usize, (usize, u32)> {
     let copy = |part: &Mutex<Blocks>| {
-        let part: Vec<_> = lock(part).iter().map(|(&at, &block)| (at, block)).collect();
+        let part: Vec<_> = lock(part)
+            .live
+            .iter()
+            .map(|(&at, &block)| (at, block))
+            .collect();
         part
     };
     PRIVATE.iter().flat_map(copy).collect()
@@ -131,6 +146,22 @@ pub(super) fn on() -> bool {
     }
 }
 
+/// The pathname is everything after the inode, including embedded spaces.
+fn mapping(line: &str) -> Option<(Range<usize>, &str, Option<&str>)> {
+    let (addresses, rest) = line.split_once(char::is_whitespace)?;
+    let (start, end) = addresses.split_once('-')?;
+    let range = usize::from_str_radix(start, 16).ok()?..usize::from_str_radix(end, 16).ok()?;
+    let (access, mut rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    for _ in 0..3 {
+        rest = rest
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest);
+    }
+    let name = rest.trim_start();
+    Some((range, access, (!name.is_empty()).then_some(name)))
+}
+
 /// The program's own writable sections, from `/proc/self/maps`. This runs at
 /// the program's first allocation, when it has one thread.
 fn writable_statics() -> Vec<(usize, Vec<u8>)> {
@@ -140,18 +171,10 @@ fn writable_statics() -> Vec<(usize, Vec<u8>)> {
     let mut found = Vec::new();
     let mut after_program = false;
     for line in maps.lines() {
-        let mut words = line.split_whitespace();
-        let (Some(range), Some(access)) = (words.next(), words.next()) else {
+        let Some((Range { start, end }, access, named)) = mapping(line) else {
             continue;
         };
-        let named = words.nth(3);
         let ours = named == Some(&*program);
-        let mut ends = range
-            .split('-')
-            .filter_map(|end| usize::from_str_radix(end, 16).ok());
-        let (Some(start), Some(end)) = (ends.next(), ends.next()) else {
-            continue;
-        };
         if ours {
             LOADED.get_or_init(|| start);
         }
@@ -182,7 +205,9 @@ pub(super) fn allocated(block: *mut u8, size: usize) {
             stacks.push(std::backtrace::Backtrace::force_capture().to_string());
             stack = stacks.len() as u32;
         }
-        lock(part(block as usize)).insert(block as usize, (size, stack));
+        lock(part(block as usize))
+            .live
+            .insert(block as usize, (size, stack));
     });
 }
 
@@ -190,7 +215,13 @@ pub(super) fn freed(block: *mut u8) {
     if INSIDE.get() || !on() {
         return;
     }
-    heap::private(|| lock(part(block as usize)).remove(&(block as usize)));
+    heap::private(|| {
+        let address = block as usize;
+        let mut part = lock(part(address));
+        if part.live.remove(&address).is_some() {
+            part.freed.insert(address / PAGE * PAGE);
+        }
+    });
 }
 
 /// What the copies tell the test. All of them and the test see one mapping.
@@ -384,12 +415,47 @@ fn report(report: String) {
     std::process::abort();
 }
 
+// A fresh maps snapshot drops history for ranges the allocator gave back.
+// A reused anonymous mapping is conservatively private, never a named file.
+fn private_markers(part: &mut Blocks, mappings: &[Range<usize>], markers: &mut BTreeSet<usize>) {
+    part.freed.retain(|page| {
+        let index = mappings.partition_point(|range| range.end <= *page);
+        mappings
+            .get(index)
+            .is_some_and(|range| range.contains(page))
+    });
+    markers.extend(&part.freed);
+    markers.extend(part.live.keys().map(|address| address / PAGE * PAGE));
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapping_stays_private_after_its_last_free_until_unmapped() {
+    assert_eq!(
+        mapping("a000-b000 rw-p 001 08:02 45     /build  one/Rusty test"),
+        Some((0xa000..0xb000, "rw-p", Some("/build  one/Rusty test")))
+    );
+    assert_eq!(
+        mapping("1000-3000 rw-p 000 00:00 0"),
+        Some((0x1000..0x3000, "rw-p", None))
+    );
+    let mut part = Blocks {
+        live: HashMap::default(),
+        freed: BTreeSet::from([0x2000, 0x5000]),
+    };
+    let mut markers = BTreeSet::new();
+    private_markers(&mut part, &[0x1000..0x3000, 0x6000..0x7000], &mut markers);
+    assert_eq!(markers, BTreeSet::from([0x2000]));
+    markers.clear();
+    private_markers(&mut part, &[], &mut markers);
+    assert!(markers.is_empty());
+}
+
 /// The app's own heap: every mapping with a block of the app in it, freed
 /// blocks and all. Pages with something in `own`, and this thread's stack, stay
 /// usable.
 fn private_pages(own: &[Range<usize>]) -> Vec<(usize, usize)> {
-    const PAGE: usize = 4096;
-    let private = blocks();
+    let mut private = BTreeSet::new();
     let mut kept: Vec<(usize, usize)> = own
         .iter()
         .map(|own| (own.start / PAGE * PAGE, own.end.next_multiple_of(PAGE)))
@@ -397,22 +463,18 @@ fn private_pages(own: &[Range<usize>]) -> Vec<(usize, usize)> {
     kept.push(stack());
     kept.sort_unstable();
     let maps = std::fs::read_to_string("/proc/self/maps").expect("the list of mappings");
+    let mappings: Vec<_> = maps
+        .lines()
+        .filter_map(mapping)
+        .filter_map(|(range, access, name)| {
+            (access == "rw-p" && matches!(name, None | Some("[heap]"))).then_some(range)
+        })
+        .collect();
+    for part in &PRIVATE {
+        private_markers(&mut lock(part), &mappings, &mut private);
+    }
     let mut pages: Vec<(usize, usize)> = Vec::new();
-    for line in maps.lines() {
-        let mut words = line.split_whitespace();
-        let (Some(range), Some("rw-p")) = (words.next(), words.next()) else {
-            continue;
-        };
-        // Names of files, and the first thread's stack.
-        if words.nth(3).is_some_and(|name| name != "[heap]") {
-            continue;
-        }
-        let mut ends = range
-            .split('-')
-            .filter_map(|end| usize::from_str_radix(end, 16).ok());
-        let (Some(mut start), Some(end)) = (ends.next(), ends.next()) else {
-            continue;
-        };
+    for Range { mut start, end } in mappings {
         if private.range(start..end).next().is_none() {
             continue;
         }

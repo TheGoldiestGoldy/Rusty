@@ -429,12 +429,12 @@ impl AudioDriver {
             channels: graph.required_output_channels(),
             workload: graph.spatial_workload_frames(),
         };
-        let process = process::engine().map_err(DriverError::Cpal)?;
-        if process.is_some() && !graph.is_shared() {
+        if process::prepared() && !graph.is_shared() {
             return Err(DriverError::InvalidConfig(
                 "playback graph was not built in shared audio memory".into(),
             ));
         }
+        let process = process::engine().map_err(DriverError::Cpal)?;
         let (controller, engine, startup) = process::shared(|| {
             let (controller, mut engine) = create_engine(graph);
             engine.soften_transport_cuts();

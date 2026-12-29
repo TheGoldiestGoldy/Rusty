@@ -111,6 +111,12 @@ pub struct StreamedLaneClip {
 }
 
 impl StreamedLaneClip {
+    pub(super) fn is_shared(&self) -> bool {
+        crate::process::is_shared(self)
+            && self.voice.is_shared()
+            && self.seam.as_ref().is_none_or(SeamReader::is_shared)
+    }
+
     pub(super) fn app_work(&self) -> super::shared::AppWorkItem {
         self._control.app_work()
     }

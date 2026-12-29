@@ -146,7 +146,7 @@ The separate process itself costs almost nothing. The same program with audio in
 
 - Branch `claude/engine-process`, including `main` at `1d378ff`. The pull request names the exact commit, review and checks.
 - Not installed.
-- [Design and rules](../ENGINE_PROCESS.md). Tests: `crates/daw-engine/tests/engine_process.rs`, `heap_tests.rs`, `studio_graph_build_tests.rs`, `studio_plugin_start_tests.rs`, and unit tests in `process/`, `parallel.rs` and `realtime.rs`.
+- [Design and rules](../ENGINE_PROCESS.md). Tests: `crates/daw-engine/tests/engine_process.rs`, `crates/daw-engine/src/process/heap_tests.rs`, `crates/daw-ui/src/studio_graph_build_tests.rs`, `crates/daw-ui/src/studio_plugin_start_tests.rs`, and unit tests in `crates/daw-engine/src/process/`, `crates/daw-engine/src/parallel.rs` and `crates/daw-engine/src/realtime.rs`.
 - Tests ran in throwaway homes with private displays and sound servers. The owner's profile and projects were not touched. No private paths, recordings or core dumps are included.
 
 ## 7. Next-agent handoff

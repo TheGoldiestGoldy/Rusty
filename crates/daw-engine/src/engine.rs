@@ -7,6 +7,7 @@
 
 use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
+mod capture;
 #[cfg(test)]
 mod graph_order_tests;
 #[cfg(feature = "test-gates")]
@@ -3353,31 +3354,6 @@ impl RenderEngine {
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         self.mix_count_in(len);
         (len, fading)
-    }
-
-    fn update_track_capture(&mut self) {
-        if self.capture.as_ref().is_some_and(TrackCapture::stopped)
-            && !self.retired_captures.is_full()
-            && let Some(capture) = self.capture.take()
-            && let Err(rtrb::PushError::Full(capture)) = self.retired_captures.push(capture)
-        {
-            // Retain ownership on the callback if publication fails.
-            self.capture = Some(capture);
-        }
-        if self.capture.is_none()
-            && (self.captures.peek()).is_ok_and(|next| self.has_graph(next.epoch))
-            && let Ok(pending) = self.captures.pop()
-        {
-            // Takes and launches bypass the command queue a seek waits in.
-            self.finish_held_seek();
-            if !pending.capture.stopped()
-                && let Some((ticket, start_frame, count_in)) = pending.begin
-                && !self.begin_session_recording(ticket, start_frame, count_in, true)
-            {
-                pending.capture.cancel();
-            }
-            self.capture = Some(pending.capture);
-        }
     }
 
     fn begin_session_recording(

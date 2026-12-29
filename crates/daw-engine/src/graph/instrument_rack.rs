@@ -29,6 +29,11 @@ pub struct RackMidiSource {
 }
 
 impl RackMidiSource {
+    pub(super) fn is_shared(&self) -> bool {
+        crate::process::is_shared(self)
+            && (self.messages.capacity() == 0 || crate::process::is_shared(self.messages.as_ptr()))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             messages: Vec::with_capacity(PENDING_EVENTS),

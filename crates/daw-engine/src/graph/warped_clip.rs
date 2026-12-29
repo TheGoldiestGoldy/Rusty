@@ -643,6 +643,26 @@ pub struct WarpedLaneClip {
     loop_target: Option<u64>,
 }
 
+impl WarpedLaneClip {
+    pub(super) fn is_shared(&self) -> bool {
+        use crate::process::is_shared;
+        // `work` stays on the app's stretch workers. The engine reads the
+        // published rings, map and counters, never the source file or DSP.
+        let output = &self.job.shared;
+        is_shared(self)
+            && is_shared(Arc::as_ptr(&self.job))
+            && is_shared(Arc::as_ptr(output))
+            && super::shared::shared_slice(&output.ring)
+            && super::shared::shared_slice(&output.seam_ring)
+            && is_shared(Arc::as_ptr(&output.underruns))
+            && self.map_points.as_ref().is_none_or(|map| {
+                is_shared(Arc::as_ptr(map))
+                    && is_shared(Arc::as_ptr(&map.points))
+                    && is_shared(Arc::as_ptr(&map.anchors))
+            })
+    }
+}
+
 impl std::fmt::Debug for WarpedLaneClip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WarpedLaneClip")

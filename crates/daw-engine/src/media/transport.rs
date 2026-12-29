@@ -347,6 +347,15 @@ impl Recovery {
 }
 
 impl VoiceReader {
+    pub(crate) fn is_shared(&self) -> bool {
+        use crate::process::is_shared;
+        // `create_voice` allocates the ring and VoiceShared in one scope.
+        is_shared(Arc::as_ptr(&self.shared))
+            && is_shared(Arc::as_ptr(&self.transport_underruns))
+            && (self.windows.capacity() == 0 || is_shared(self.windows.as_ptr()))
+            && self.windows.iter().all(|(_, window)| shared_window(window))
+    }
+
     pub(crate) fn account_windows(&self, memory: &mut super::MediaMemory) {
         for (_, window) in &self.windows {
             memory.include(window);
@@ -1182,7 +1191,16 @@ pub struct SeamReader {
     frames: u64,
 }
 
+fn shared_window(window: &Arc<SampleWindow>) -> bool {
+    crate::process::is_shared(Arc::as_ptr(window))
+        && crate::process::is_shared(window.frames().as_ptr())
+}
+
 impl SeamReader {
+    pub(crate) fn is_shared(&self) -> bool {
+        shared_window(&self.window)
+    }
+
     pub(crate) fn account_window(&self, memory: &mut super::MediaMemory) {
         memory.include(&self.window);
     }
