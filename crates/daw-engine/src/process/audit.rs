@@ -371,8 +371,9 @@ fn report(report: String) {
     std::process::abort();
 }
 
-/// Pages that hold blocks of the app alone, joined where they touch. Pages with
-/// something in `own` stay usable.
+/// The app's own heap: every mapping with a block of the app in it, freed
+/// blocks and all. Pages with something in `own`, and this thread's stack, stay
+/// usable.
 fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
     const PAGE: usize = 4096;
     let private = blocks();
@@ -384,12 +385,27 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
                 .then(|| (block / PAGE * PAGE, (block + size).next_multiple_of(PAGE)))
         })
         .collect();
+    kept.push(stack());
     kept.sort_unstable();
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("the list of mappings");
     let mut pages: Vec<(usize, usize)> = Vec::new();
-    for (&block, &(size, _)) in private.iter().filter(|(_, (size, _))| *size != 0) {
-        let (mut start, end) = (block / PAGE * PAGE, (block + size).next_multiple_of(PAGE));
-        if let Some(&(_, last)) = pages.last() {
-            start = start.max(last);
+    for line in maps.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(range), Some("rw-p")) = (words.next(), words.next()) else {
+            continue;
+        };
+        // Names of files, and the first thread's stack.
+        if words.nth(3).is_some_and(|name| name != "[heap]") {
+            continue;
+        }
+        let mut ends = range
+            .split('-')
+            .filter_map(|end| usize::from_str_radix(end, 16).ok());
+        let (Some(mut start), Some(end)) = (ends.next(), ends.next()) else {
+            continue;
+        };
+        if private.range(start..end).next().is_none() {
+            continue;
         }
         for &(from, to) in &kept {
             if from < end && to > start {
@@ -399,20 +415,31 @@ fn private_pages(own: &[usize]) -> Vec<(usize, usize)> {
                 start = to;
             }
         }
-        if start >= end {
-            continue;
-        }
-        match pages.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => pages.push((start, end)),
+        if start < end {
+            pages.push((start, end));
         }
     }
     pages
 }
 
+/// Where this thread's stack and its thread-local variables are.
+fn stack() -> (usize, usize) {
+    let (mut start, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: asks for the running thread's own attributes, and takes them
+    // back afterwards.
+    unsafe {
+        let mut about = std::mem::zeroed();
+        assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &mut about), 0);
+        libc::pthread_attr_getstack(&about, &mut start, &mut size);
+        libc::pthread_attr_destroy(&mut about);
+    }
+    (start as usize, start as usize + size)
+}
+
 /// Let copies of this program play: as the engine process, as it is, and as it
 /// is once more when the two sound different.
 fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
+    let began = Instant::now();
     let (pages, used) = heap::private(|| (private_pages(own), heap::used_pages()));
     let bytes = size_of::<Stage>() + size_of_val(&*pages);
     // SAFETY: a new mapping that all copies see. It is page aligned, long
@@ -442,6 +469,15 @@ fn perform(own: &[usize], play: &mut dyn FnMut() -> u64) -> [Ending; 3] {
     assert!(pid > 0, "could not start a rehearsal");
     // `direct` waits for players twice.
     assert_eq!(wait(pid, 3 * LIMIT), 0, "the rehearsal itself failed");
+    if let Some(file) = std::env::var_os("RUSTY_X_TIMES") {
+        use std::io::Write as _;
+        // SAFETY: filled above.
+        let outcomes: [usize; 3] = std::array::from_fn(|index| unsafe { (*stage).endings[index].ending().0 });
+        heap::private(|| {
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            let _ = log.write_all(format!("total_ms {:.1} outcomes {outcomes:?} renderer {}-{}\n", began.elapsed().as_secs_f64() * 1e3, unsafe { libc::getpid() }, own.first().copied().unwrap_or(0)).as_bytes());
+        });
+    }
     heap::private(|| drop((pages, used)));
     // SAFETY: the mapping made above, whose other users have ended.
     unsafe {
@@ -603,6 +639,16 @@ extern "C" fn crashed(_: i32, info: *mut libc::siginfo_t, _context: *mut libc::c
                 .store((*info).si_addr() as usize, Ordering::Relaxed);
             slot.code.store(code, Ordering::Relaxed);
             slot.outcome.store(CRASHED, Ordering::Relaxed);
+            if !libc::getenv(c"RUSTY_X_TRACE".as_ptr()).is_null() {
+                let stage = (slot as *const Slot).cast::<Stage>();
+                let ranges = stage.add(1).cast::<(usize, usize)>();
+                for index in 0..(*stage).ranges {
+                    let (start, end) = *ranges.add(index);
+                    libc::mprotect(start as *mut libc::c_void, end - start, libc::PROT_READ | libc::PROT_WRITE);
+                }
+                let text = format!("XTRACE address {:#x} code {code:#x}\n{}\nXTRACE END\n", (*info).si_addr() as usize, std::backtrace::Backtrace::force_capture());
+                libc::write(2, text.as_ptr().cast(), text.len());
+            }
         }
         libc::_exit(1);
     }

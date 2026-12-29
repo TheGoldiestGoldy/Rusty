@@ -84,6 +84,7 @@ const HELPERS: &[(&str, fn())] = &[
     ("rehearse_shared_audio", || rehearse_reading(shared(audio))),
     ("rehearse_private_audio", || rehearse_reading(audio())),
     ("rehearse_a_private_meter", rehearse_a_private_meter),
+    ("rehearse_a_freed_clip", rehearse_a_freed_clip),
     ("rehearse_a_late_static", rehearse_a_late_static),
     (
         "rehearse_changing_shared_data",
@@ -184,6 +185,7 @@ fn rehearsals_find_mistakes() {
             "rehearse_a_private_meter",
             Some("0 bytes into 4 bytes of the app"),
         ),
+        ("rehearse_a_freed_clip", Some("cannot use a clip")),
         (
             "rehearse_dropping_a_private_clip",
             Some("0 bytes into 4000 bytes of the app"),
@@ -350,6 +352,19 @@ fn rehearse_a_private_meter() {
     process::rehearse("a meter", &[], &mut || {
         meter.store(1, Ordering::Relaxed);
         0
+    });
+}
+
+/// The app's memory is out of reach also where the app no longer uses it.
+fn rehearse_a_freed_clip() {
+    // Below what the system would take back, and with free pages of its own.
+    let clip = vec![1.0_f32; 16_000];
+    let freed = clip.as_ptr() as usize + 32_000;
+    drop(clip);
+    process::rehearse("a clip", &[], &mut || {
+        // SAFETY: a wrong read on purpose. The heap keeps these pages mapped,
+        // and only copies of the program get here.
+        unsafe { (freed as *const u64).read_volatile() }
     });
 }
 
