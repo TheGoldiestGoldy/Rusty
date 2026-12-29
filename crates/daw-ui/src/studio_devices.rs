@@ -1665,7 +1665,7 @@ pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32
         next
     };
     ctx.data_mut(|d| d.insert_temp(id, next));
-    if (next - target_db).abs() > 0.0 || target_db > 0.0 {
+    if next != target_db {
         repaint::motion(ctx);
     }
     next

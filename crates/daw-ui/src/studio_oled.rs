@@ -3,15 +3,11 @@
 //
 // This painter is deliberately independent of the audio graph. Musical phase
 // selects the pose while playing, with slower motion for dense scenes and short bars.
-// The stopped pose uses only egui's UI clock.
+// Stopped, it holds one pose and asks for no frame.
 
 use super::*;
 
-const OLED_IDLE_CYCLE: f64 = 4.0;
-const OLED_IDLE_TIMEOUT: f64 = 60.0;
 const OLED_SLOW_CYCLE: f64 = 2.0;
-const OLED_IDLE_REPAINT: Duration = Duration::from_millis(250);
-const OLED_TRANSITION_REPAINT: Duration = Duration::from_millis(34);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum OledScene {
@@ -68,8 +64,6 @@ pub(super) struct OledState {
     pub(super) seed: u64,
     last_position: Option<(u64, f32)>,
     last_frame: Option<(u64, u64, Option<f64>)>,
-    pub(super) last_input: Option<f64>,
-    idle_start: Option<f64>,
     transition: Option<f64>,
 }
 
@@ -87,8 +81,6 @@ impl OledState {
             seed,
             last_position: None,
             last_frame: None,
-            last_input: None,
-            idle_start: None,
             transition: None,
         };
         state.shuffle();
@@ -125,57 +117,32 @@ impl OledState {
     }
 
     // One position snapshot from the same LCD pass, including meter changes and
-    // external clock. Only the stopped display needs to schedule its own frames.
-    fn pose(
-        &mut self,
-        now: f64,
-        position: Option<(u64, f32)>,
-        input: bool,
-        still: bool,
-    ) -> (f32, f32, bool) {
-        if input {
-            self.last_input = Some(now);
-        }
-        let inactive = now - *self.last_input.get_or_insert(now) >= OLED_IDLE_TIMEOUT;
-        if still || (inactive && position.is_none()) {
+    // external clock. The playhead draws the frames for it.
+    fn pose(&mut self, now: f64, position: Option<(u64, f32)>, still: bool) -> (f32, f32) {
+        let Some((bar, phase)) = position.filter(|_| !still) else {
             self.reset_motion();
-            return (0.36, 1.0, false);
-        }
-        let phase = if let Some((bar, phase)) = position {
-            self.idle_start = None;
-            // A one-bar loop can cross the downbeat without changing bar number.
-            let boundary = self.last_position.is_some_and(|(last, prior)| {
-                if last == bar {
-                    prior > 0.75 && phase < 0.25
-                } else {
-                    phase < 0.5 && phase < prior
-                }
-            });
-            if boundary && self.transition.is_none_or(|last| now - last >= 0.4) {
-                self.advance(now);
-            }
-            self.last_position = position;
-            phase
-        } else {
-            self.last_position = None;
-            let elapsed = now - *self.idle_start.get_or_insert(now);
-            if elapsed >= OLED_IDLE_CYCLE {
-                self.advance(now);
-                self.idle_start = Some(now);
-                0.0
-            } else {
-                (elapsed / OLED_IDLE_CYCLE) as f32
-            }
+            return (0.36, 1.0);
         };
+        // A one-bar loop can cross the downbeat without changing bar number.
+        let boundary = self.last_position.is_some_and(|(last, prior)| {
+            if last == bar {
+                prior > 0.75 && phase < 0.25
+            } else {
+                phase < 0.5 && phase < prior
+            }
+        });
+        if boundary && self.transition.is_none_or(|last| now - last >= 0.4) {
+            self.advance(now);
+        }
+        self.last_position = position;
         let reveal = self
             .transition
             .map_or(1.0, |start| ((now - start) / 0.09).clamp(0., 1.) as f32);
-        (phase, reveal, position.is_none())
+        (phase, reveal)
     }
 
     pub(super) fn reset_motion(&mut self) {
         self.last_position = None;
-        self.idle_start = None;
         self.transition = None;
     }
 
@@ -215,28 +182,20 @@ impl OledState {
         if !ui.is_rect_visible(rect) || ui.input(|i| i.viewport().minimized == Some(true)) {
             return;
         }
-        let (time, input, focused) = ui.input(|i| (i.time, !i.events.is_empty(), i.focused));
+        let (time, focused) = ui.input(|i| (i.time, i.focused));
         self.observe_frame(
             ui.ctx().cumulative_frame_nr(),
             seek_revision,
             position.map(|_| time),
         );
         let still = !focused || ui.ctx().style().animation_time <= 0.0;
-        let (phase, reveal, repaint) = self.pose(time, position, input, still);
+        let (phase, reveal) = self.pose(time, position, still);
         let scene = self.bag[self.index];
-        let moving = !still && (position.is_some() || repaint);
+        let moving = !still && position.is_some();
         let phase = oled_motion_phase(scene, phase, time, bar_seconds, moving);
         let grid = oled_scene(scene, phase, reveal);
         ui.painter_at(rect)
             .add(egui::Shape::mesh(grid.mesh(rect.min, step)));
-        if repaint {
-            let interval = if reveal < 1.0 {
-                OLED_TRANSITION_REPAINT
-            } else {
-                OLED_IDLE_REPAINT
-            };
-            repaint::idle(ui.ctx(), interval);
-        }
     }
 }
 

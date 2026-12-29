@@ -85,6 +85,18 @@ fn frame_at(
     events: Vec<egui::Event>,
     animation_time: f32,
 ) -> (egui::FullOutput, bool) {
+    song_frame_at(ctx, effect, time, events, animation_time, false)
+}
+
+/// `live`: the song plays, or a meter still moves.
+fn song_frame_at(
+    ctx: &egui::Context,
+    effect: &mut BuiltinEffect,
+    time: f64,
+    events: Vec<egui::Event>,
+    animation_time: f32,
+    live: bool,
+) -> (egui::FullOutput, bool) {
     ctx.style_mut(|style| style.animation_time = animation_time);
     let mut changed = false;
     let output = ctx.run(
@@ -95,6 +107,7 @@ fn frame_at(
             ..Default::default()
         },
         |ctx| {
+            repaint::begin_frame(ctx, live, false, false);
             egui::CentralPanel::default().show(ctx, |ui| {
                 changed = draw_beat_fx(ui, effect, 1, 0, 0.0, 48_000);
             });
@@ -216,7 +229,7 @@ fn stage_signature(
                         values,
                         page,
                         enabled,
-                        true,
+                        false,
                         0.0,
                     );
                 });
@@ -514,7 +527,7 @@ fn stepped_modulation_controls_accept_wheels_and_slow_multi_frame_drags() {
 }
 
 #[test]
-fn modulation_face_reduced_motion_and_timeout_stop_idle_repaints() {
+fn modulation_face_sways_only_while_the_song_moves() {
     for kind in [
         BuiltinEffectKind::Flanger,
         BuiltinEffectKind::Phaser,
@@ -522,43 +535,44 @@ fn modulation_face_reduced_motion_and_timeout_stop_idle_repaints() {
     ] {
         let ctx = eg_test_context();
         let mut effect = BuiltinEffect::new(kind);
+        let mut draw = |time: f64, live: bool, animation_time: f32, enabled: bool| {
+            effect.enabled = enabled;
+            let (output, _) =
+                song_frame_at(&ctx, &mut effect, time, Vec::new(), animation_time, live);
+            let due = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (output, due)
+        };
         for warm in 0..3 {
-            let _ = frame_at(&ctx, &mut effect, warm as f64 * 0.1, Vec::new(), 0.1);
+            draw(f64::from(warm) * 0.1, false, 0.1, true);
         }
-        let (animated, _) = frame_at(&ctx, &mut effect, 1.0, Vec::new(), 0.1);
-        let animated_delay = animated.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!(
-            !animated_delay.is_zero() && animated_delay <= std::time::Duration::from_millis(33),
-            "{kind:?} idle glint schedules a bounded 30 fps wake, got {animated_delay:?}"
-        );
-        let (timed_out, _) = frame_at(&ctx, &mut effect, 62.0, Vec::new(), 0.1);
-        assert_eq!(
-            timed_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            std::time::Duration::MAX,
-            "{kind:?} idle glint stops after 60 s without input"
-        );
-        assert!(
-            has_text(&timed_out, "■ still"),
-            "{kind:?} stopped face shows a still label"
-        );
-        let (reduced, _) = frame_at(&ctx, &mut effect, 63.0, Vec::new(), 0.0);
-        assert_eq!(
-            reduced.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            std::time::Duration::MAX,
-            "{kind:?} reduced motion removes idle repaint"
-        );
-        assert!(has_text(&reduced, "■ still"));
+        let (stopped, due) = draw(1.0, false, 0.1, true);
+        assert_eq!(due, std::time::Duration::MAX, "{kind:?} stopped");
+        let (later, _) = draw(1.7, false, 0.1, true);
+        assert!(later.shapes == stopped.shapes, "{kind:?} moved by itself");
 
-        // Bypass also parks the drawing.
-        let _ = frame_at(&ctx, &mut effect, 64.0, Vec::new(), 0.1);
-        effect.enabled = false;
-        let (bypassed, _) = frame_at(&ctx, &mut effect, 65.0, Vec::new(), 0.1);
-        assert_eq!(
-            bypassed.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            std::time::Duration::MAX,
-            "{kind:?} bypassed face does not schedule idle wakes"
-        );
-        assert!(has_text(&bypassed, "bypassed"));
+        let (first, due) = draw(2.0, true, 0.1, true);
+        assert_eq!(due, repaint::MOTION, "the playhead's frames, no others");
+        let (second, _) = draw(2.6, true, 0.1, true);
+        assert!(second.shapes != first.shapes, "{kind:?} sways");
+
+        // A minute without input, reduced motion and bypass hold it even then.
+        // Only the last two need a word of explanation.
+        for (time, animation_time, enabled, label) in [
+            (62.0, 0.1, true, None),
+            (64.0, 0.0, true, Some("■ still")),
+            (66.0, 0.1, false, Some("bypassed")),
+        ] {
+            let (held, _) = draw(time, true, animation_time, enabled);
+            let (later, _) = draw(time + 0.7, true, animation_time, enabled);
+            assert!(later.shapes == held.shapes, "{kind:?} at {time} s");
+            for word in ["■ still", "bypassed"] {
+                assert_eq!(
+                    has_text(&held, word),
+                    label == Some(word),
+                    "{kind:?} {word}"
+                );
+            }
+        }
     }
 }
 
@@ -601,7 +615,7 @@ fn modulation_face_stage_paint_budget_is_measured() {
                                     &values,
                                     page,
                                     true,
-                                    true,
+                                    false,
                                     0.0,
                                 );
                                 start.set(thread_cpu_time() - begin);

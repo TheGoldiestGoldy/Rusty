@@ -432,7 +432,8 @@ pub(super) fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
         let offset = pitch.cents.clamp(-50.0, 50.0) * 1.6;
         painter.circle_filled(center + Vec2::new(offset, 0.0), 4.0, EG_COBALT);
         let mills = pitch.cents * ui.input(|input| input.time as f32) * 0.12;
-        let strobe = ui.style().animation_time > 0.0;
+        // A hum too quiet for the meters still has a pitch.
+        let strobe = ui.style().animation_time > 0.0 && repaint::lively(ui.ctx());
         for marker in -8..=8 {
             let phase = marker as f32 * 9.0 + if strobe { mills } else { 0.0 };
             let x = center.x - 75.0 + phase.rem_euclid(150.0);

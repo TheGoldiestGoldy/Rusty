@@ -2057,8 +2057,8 @@ pub(super) fn eg_drop_slot(ui: &mut egui::Ui, size: Vec2, line: &str) {
 }
 
 /// Empty state: a small object, one plain line and an optional key. The crate
-/// has the screen's one idle detail, a dust mote that drifts down while the
-/// user is around (never with reduced motion).
+/// has the screen's one small detail, a dust mote that drifts down while a song
+/// plays and the user is around (never with reduced motion).
 pub(super) fn eg_empty_state(
     ui: &mut egui::Ui,
     glyph: EgGlyph,
@@ -2076,7 +2076,7 @@ pub(super) fn eg_empty_state(
         let (time, quiet) =
             ui.input(|input| (input.time, input.pointer.time_since_last_movement()));
         let still = ui.ctx().style().animation_time <= 0.0;
-        if glyph == EgGlyph::Crate && !still && quiet < 60.0 {
+        if glyph == EgGlyph::Crate && !still && quiet < 60.0 && repaint::lively(ui.ctx()) {
             let phase = (time % 3.0 / 3.0) as f32;
             let mote = Pos2::new(
                 object.center().x + 2.0,
@@ -2084,7 +2084,6 @@ pub(super) fn eg_empty_state(
             );
             ui.painter()
                 .circle_filled(mote, 1.0, EG_ASH.gamma_multiply(1.0 - phase * 0.6));
-            repaint::idle(ui.ctx(), std::time::Duration::from_millis(33));
         }
         ui.vertical(|ui| {
             ui.add_space(1.0);

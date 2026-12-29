@@ -486,15 +486,11 @@ impl Panel {
         };
         ui.ctx().data_mut(|d| d.insert_temp(id, last));
         let age = (now - last).max(0.0);
-        let idle = age < 60.0 && ui.ctx().style().animation_time > 0.0 && held == 0;
-        let blink = idle && age % 4.0 > 3.84;
-        if idle {
-            let delay = if blink { 4.0 } else { 3.85 } - age % 4.0;
-            repaint::idle(
-                ui.ctx(),
-                std::time::Duration::from_secs_f64(delay.max(0.01)),
-            );
-        }
+        let blink = age < 60.0
+            && age % 4.0 > 3.84
+            && held == 0
+            && ui.ctx().style().animation_time > 0.0
+            && repaint::lively(ui.ctx());
         for x in [308.0, 332.0] {
             s.painter.rect_filled(
                 s.rect(x, y - 16.0, 6.0, if blink { 2.0 } else { 11.0 }),

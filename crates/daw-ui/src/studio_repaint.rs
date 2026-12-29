@@ -18,6 +18,7 @@ const SETTLE: Duration = Duration::from_millis(250);
 /// What this frame's requests depend on.
 #[derive(Clone, Copy)]
 struct Pace {
+    live: bool,
     away: bool,
     last_input: f64,
 }
@@ -28,6 +29,7 @@ fn pace_id() -> egui::Id {
 
 fn pace(ctx: &egui::Context) -> Pace {
     ctx.data(|data| data.get_temp(pace_id())).unwrap_or(Pace {
+        live: false,
         away: false,
         last_input: f64::NEG_INFINITY,
     })
@@ -52,6 +54,7 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     });
     let last_input = if input { now } else { pace(ctx).last_input };
     let pace = Pace {
+        live,
         away: minimized || !(focused || other_window),
         last_input,
     };
@@ -61,13 +64,14 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     }
 }
 
-/// The next frame of a face's idle detail, after `delay`. Nobody sees it in a
-/// window that is minimised or behind another one, so there it holds still.
-#[track_caller]
-pub(super) fn idle(ctx: &egui::Context, delay: Duration) {
-    if !pace(ctx).away {
-        after(ctx, delay);
-    }
+/// Whether a small detail, a blink or a sway, may move in this frame. Nothing
+/// moves by itself while Rusty is idle (the owner's choice, 28 December 2026),
+/// so it takes the playhead or a meter, whose frames it shares. A detail never
+/// asks for a frame of its own. Nobody sees it in a window that is minimised or
+/// behind another one, so there it holds still.
+pub(super) fn lively(ctx: &egui::Context) -> bool {
+    let pace = pace(ctx);
+    pace.live && !pace.away
 }
 
 /// Draw again after `delay`, whoever is looking: deadlines, takes and other
