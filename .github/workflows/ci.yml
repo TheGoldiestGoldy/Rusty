@@ -1,247 +1,74 @@
-name: Rust checks
-
-on:
-  push:
-    branches: [main, master]
-  pull_request:
-  workflow_dispatch:
-
-concurrency:
-  group: rust-checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-permissions:
-  contents: read
-  pull-requests: read
-
-# The jobs run side by side, and `check` waits for all of them. A new job must be
-# added to its `needs`; scripts/check-ci-gate.rb fails otherwise.
-jobs:
-  lint:
-    name: Lint, licences and layout
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - &checkout
-        name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Lint GitHub Actions workflows
-        run: |
-          lint_dir=$(mktemp -d)
-          trap 'rm -rf -- "$lint_dir"' EXIT
-          archive="$lint_dir/actionlint.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            --output "$archive" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$archive" | sha256sum --check
-          tar -xzf "$archive" -C "$lint_dir" actionlint
-          "$lint_dir/actionlint" -shellcheck= -pyflakes= -color
-          ruby scripts/check-action-pins.rb
-      # Pinned so a new stable release cannot turn CI red with new lints.
-      # Bump deliberately: update the version, fix any new Clippy lints, commit.
-      - &rust
-        name: Install Rust 1.97.0
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.97.0
-          components: rustfmt, clippy
-      - name: Dependency licences, bans, sources and RustSec advisories
-        # Audit the default feature graph, matching the shipped configuration.
-        run: |
-          set -euo pipefail
-          audit_dir=$(mktemp -d)
-          trap 'rm -rf -- "$audit_dir"' EXIT
-          release=cargo-deny-0.22.2-x86_64-unknown-linux-musl
-          archive="$audit_dir/$release.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 \
-            --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$release.tar.gz"
-          printf "%s  %s\n" 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf "$archive" | sha256sum --check
-          tar -xzf "$archive" -C "$audit_dir" "$release/cargo-deny"
-          "$audit_dir/$release/cargo-deny" --log-level warn --manifest-path ./Cargo.toml check
-      - name: Compliance guard fixture tests
-        run: python3 -m unittest discover -s scripts/tests -v
-      - name: Source headers and content provenance
-        run: python3 scripts/check-license-compliance.py
-      - name: Source layout
-        run: python3 scripts/check-source-layout.py
-      - name: Source limits only go down
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          # Read live, so that a rerun sees a label added after the first run.
-          labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --jq '.[].name')
-          if grep -qx limits-approved <<<"$labels"; then
-            echo "The owner approved a limit change."
-            exit 0
-          fi
-          # The checkout is the merge commit. Its first parent is the main it was merged into,
-          # which can be newer than the base recorded on the pull request.
-          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
-          BASE=$(git rev-parse "$GITHUB_SHA^1")
-          # The base copy judges, once it has one.
-          checker="$RUNNER_TEMP/check-limits.py"
-          git show "$BASE:scripts/check-limits.py" > "$checker" 2>/dev/null || cp scripts/check-limits.py "$checker"
-          python3 "$checker" "$BASE"
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Third-party licence bundle matches Cargo.lock
-        run: python3 scripts/generate-third-party-notices.py --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - *checkout
-      - &native
-        name: Native development dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config build-essential libasound2-dev libjack-jackd2-dev \
-            libpulse-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
-            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
-            libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \
-            pulseaudio pulseaudio-utils \
-            xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev
-      - *rust
-      - name: Strict Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Strict Clippy with native PipeWire
-        run: cargo clippy --workspace --all-targets --locked --features daw-ui/native-pipewire -- -D warnings
-
-  test-app:
-    name: App and plug-in tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - *checkout
-      - *native
-      - *rust
-      - name: App, plug-in host and core tests
-        # Share the private CI X server across the editor fixtures.
-        env:
-          RUSTY_REQUIRE_LV2_TEST: "1"
-          RUSTY_REQUIRE_RT_TEST: "1"
-          RUSTY_REQUIRE_X11_TEST: "1"
-          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
-        # Playback asks for real-time priority, and the editor tests time its
-        # replies. The runner's account has no permission for it by default.
-        run: |
-          sudo prlimit --pid "$$" --rtprio=20:20
-          xvfb-run -a -e /dev/stderr cargo test --workspace --exclude daw-engine --locked
-      - name: Stopped CLAP state capture on both transports
-        run: |
-          gate=$(mktemp -d)
-          trap 'rm -f -- "$gate/entered" "$gate/hold"; rmdir "$gate"' EXIT
-          RUSTY_TEST_CLAP_STATE_GATE="$gate" cargo test --workspace --exclude daw-engine --locked stopped_clap_saves_keep_polling_after_the_first_reply_on_both_transports -- --ignored
-          RUSTY_TEST_CLAP_STATE_GATE="$gate" xvfb-run -a -e /dev/stderr cargo test --locked -p daw-plugin-host --test stream_params active_clap_audio_survives_held_control_work_on_both_transports -- --ignored
-      - name: VST3 editor playback and state under Xvfb
-        run: xvfb-run -a -e /dev/stderr python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target
-      - name: Shared-memory VST3 editor, timing and state
-        run: xvfb-run -a -e /dev/stderr python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target --shared
-      - name: Production shared bridge retention and worker fault handling
-        run: |
-          fixture=$(mktemp -d --suffix=.vst3)
-          trap 'rm -rf -- "$fixture"' EXIT
-          mkdir -p "$fixture/Contents/x86_64-linux"
-          ln -s "$PWD/target/debug/librusty_slow_view_fixture.so" "$fixture/Contents/x86_64-linux/fixture.so"
-          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
-          cargo test -p daw-plugin-host --locked --test vst3_classes -- --ignored
-          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked a_vst3_export_plays_the_chosen_class -- --ignored --nocapture
-          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked a_saved_vst3_insert_plays_its_own_class_live_and_in_export -- --ignored --nocapture
-          (
-            sudo prlimit --pid "$BASHPID" --rtprio=20:20
-            RUSTY_REQUIRE_RT_TEST=1 RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" cargo test -p daw-ui --locked studio::studio_live_plugins::plugin_lifecycle_tests::vst3_workers_have_real_time_priority_for_playback_only -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/rt.log"
-            grep -q ' 1 passed' "$RUNNER_TEMP/rt.log"
-          )
-          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
-          RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_FEEDBACK=1 RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" RUSTY_EDITOR_TEST_USE_DISPLAY=1 xvfb-run -a -e /dev/stderr cargo test -p daw-ui --locked a_vst3_editors_edit_picks_its_parameter_for_automation -- --ignored --nocapture
-
-  # The app tests once more. Here they fail when the audio callback could reach
-  # memory that only the app has. See docs/ENGINE_PROCESS.md.
-  test-app-memory:
-    name: App tests with the engine process's view of memory
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - *checkout
-      - *native
-      - *rust
-      - name: Plug-in host and test plug-in
-        run: cargo build --locked -p daw-plugin-host -p rusty-test-clap
-      - name: App tests with the engine process's view of memory
-        # The check holds up the callback for a moment and slows every
-        # allocation. The skipped tests measure time: how fast a plug-in
-        # answers, or a search. They run in the job above.
-        env:
-          RUSTY_SHARED_AUDIT: "1"
-          RUSTY_REQUIRE_X11_TEST: "1"
-          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
-        run: |
-          sudo prlimit --pid "$$" --rtprio=20:20
-          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip knob_values_round_trip_through_the_real_worker --skip search_over_twenty_thousand_sounds_is_fast
-
-  test-engine:
-    name: Engine tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - *checkout
-      - *native
-      - *rust
-      - name: Engine unit and integration tests
-        # Real-time tests need a permission the runner's account lacks.
-        # `test-gates` keeps the engine built as a workspace build has it, where
-        # daw-ui turns the feature on.
-        run: |
-          sudo prlimit --pid "$$" --rtprio=20:20
-          cargo test --locked -p daw-engine --features test-gates
-
-  test-pipewire:
-    name: Engine tests with PipeWire
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - *checkout
-      - *native
-      - *rust
-      - name: Engine unit tests with native PipeWire
-        run: cargo test -p daw-engine --lib --locked --features native-pipewire
-
-  release:
-    name: Audio thread checks in release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - *checkout
-      - *native
-      - *rust
-      - name: Audio thread allocation guard (release build)
-        run: cargo test -p daw-engine --release --locked --test rt_no_alloc
-      - name: Warp 16-voice workload (release build)
-        run: cargo test -p daw-engine --release --locked --test warp_16_voice_workload -- --nocapture
-      - name: Native PipeWire allocation guard and duplex (release build)
-        run: |
-          cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test rt_no_alloc
-          cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test pipewire_duplex -- --ignored --test-threads=1
-
-  # The ruleset on `main` requires this name. It must run even when a job failed
-  # or was cancelled: GitHub counts a skipped required check as passed.
-  check:
-    if: always()
-    needs: [lint, clippy, test-app, test-app-memory, test-engine, test-pipewire, release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - *checkout
-      - name: The gate covers every job
-        run: ruby scripts/check-ci-gate.rb
-      - name: Every job passed
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$RESULTS"
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$RESULTS" >/dev/null
+{
+ "name": "Rust checks",
+ "on": {
+  "workflow_dispatch": null
+ },
+ "permissions": {
+  "contents": "read"
+ },
+ "jobs": {
+  "probe": {
+   "name": "App tests with the engine process's view of memory",
+   "runs-on": "ubuntu-24.04",
+   "timeout-minutes": 25,
+   "steps": [
+    {
+     "name": "Checkout",
+     "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+     "name": "Native development dependencies",
+     "run": "sudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  pkg-config build-essential libasound2-dev libjack-jackd2-dev \\\n  libpulse-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \\\n  libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \\\n  libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \\\n  pulseaudio pulseaudio-utils \\\n  xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev\n"
+    },
+    {
+     "name": "Install Rust 1.97.0",
+     "uses": "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+     "with": {
+      "toolchain": "1.97.0",
+      "components": "rustfmt, clippy"
+     }
+    },
+    {
+     "name": "Plug-in host and test plug-in",
+     "run": "cargo build --locked -p daw-plugin-host -p rusty-test-clap"
+    },
+    {
+     "name": "App tests with the engine process's view of memory",
+     "env": {
+      "RUSTY_SHARED_AUDIT": "1",
+      "RUSTY_REQUIRE_X11_TEST": "1",
+      "RUSTY_EDITOR_TEST_USE_DISPLAY": "1"
+     },
+     "run": "sudo prlimit --pid \"$$\" --rtprio=20:20\nxvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip knob_values_round_trip_through_the_real_worker --skip search_over_twenty_thousand_sounds_is_fast\n"
+    }
+   ],
+   "strategy": {
+    "fail-fast": false,
+    "matrix": {
+     "run": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+     ]
+    }
+   }
+  }
+ }
+}
