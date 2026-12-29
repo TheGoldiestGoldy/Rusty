@@ -38,6 +38,26 @@ CI checks the first three with `scripts/check-source-layout.py`.
 - **New source files** start with `// SPDX-License-Identifier: GPL-3.0-or-later`. A new dependency needs a compatible licence.
 - **New controls** need `.help("TITLE", "plain sentence.")`.
 
+## Keep changes small
+
+Adapted from [Ponytail](https://github.com/DietrichGebert/ponytail) at `c018488` ([MIT](third_party/ponytail/LICENSE)). Every other rule on this page, and every owner instruction, comes before these. They never justify skipping a test, review, report or safety check.
+
+Read the task and the code it touches first. List what the change must reach (callers, tests, fixtures, config) and what it could break. Then take the first option that fully works:
+
+1. Skip features, options and flexibility nobody asked for, and say what you skipped.
+2. Reuse what the codebase already has, the way the surrounding code does.
+3. Use the standard library or a platform feature, unless the project has its own.
+4. Use an installed dependency. Don't add one for a few lines.
+5. Otherwise, write the least code that works and stays readable.
+
+- Finish every part the task needs. The smallest diff wins only after that.
+- No abstraction, wrapper or "for later" code. Prefer deleting to adding.
+- Fix a bug at its root, in the shared code, after checking every caller.
+- Moved or merged code keeps its error handling and validation.
+- Mark a shortcut that has a known limit: `shortcut: <the limit>, <when to upgrade>`.
+
+Never cut validation at trust boundaries, protection against data loss, security, accessibility, hardware calibration, or anything the owner asked for.
+
 ## Check
 
 ```bash
