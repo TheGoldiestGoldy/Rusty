@@ -93,6 +93,7 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     pub(super) fn drop_all_drivers(&mut self) {
+        self.keep_plugin_states();
         // A Session take keeps its own stop and trace order below.
         if self.session_performance.is_none()
             && !self.audio_health.stream_stalled
@@ -144,9 +145,7 @@ impl Studio {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
-            let health = &parked.driver.telemetry().health;
-            let healthy = !health.panicked.load(Ordering::Relaxed)
-                && !health.device_lost.load(Ordering::Relaxed);
+            let healthy = !parked.driver.telemetry().health.stopped();
             if !alive || !healthy {
                 self.settings.confirmed_input_calibrations.clear();
             }
@@ -219,6 +218,7 @@ impl Studio {
     /// Open a silent stream once at startup so the first Play reuses it.
     pub(super) fn warm_output_once(&mut self) {
         if self.output_warm_attempted
+            || self.engine_is_lost()
             || self.playing
             || self.publication_rebuild_job.is_some()
             || self.publication_rebuild_needed
@@ -238,9 +238,12 @@ impl Studio {
                 self.switch_sample_rate(rate);
             }
         }
-        let mut builder = GraphBuilder::new(self.sample_rate);
-        builder.add_node(NodeSpec::master(MASTER_ID));
-        let Ok(graph) = builder.build() else {
+        let graph = daw_engine::process::shared(|| {
+            let mut builder = GraphBuilder::new(self.sample_rate);
+            builder.add_node(NodeSpec::master(MASTER_ID));
+            builder.build()
+        });
+        let Ok(graph) = graph else {
             return;
         };
         let config = self.driver_config();

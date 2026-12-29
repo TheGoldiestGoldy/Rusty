@@ -42,6 +42,7 @@ pub mod plugin_params;
 pub mod plugin_sandbox;
 pub mod plugin_state_parts;
 pub mod preview_render;
+pub mod process;
 pub mod realtime;
 mod recorded_drums;
 pub mod sampler;

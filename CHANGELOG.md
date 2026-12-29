@@ -1,5 +1,17 @@
 # Rusty changelog
 
+## Unreleased · Audio engine recovery
+
+- Playback and recording run in their own process. If it stops, Rusty and your open project stay. An interrupted take keeps the audio recorded so far. Press Play to start the engine again.
+- When audio stops or restarts, Rusty asks running plug-ins for unsaved presets in the background. It keeps the previous settings if a plug-in cannot answer, or if a Session clip automates it and it did not report a change.
+- New Project waits for those settings before asking whether to save. Opening an input for its meter no longer holds up the window while the audio engine starts.
+- On an ordinary Linux account, playback now uses up to four processor cores by default. If RealtimeKit refuses or withdraws priority, Rusty uses fewer cores, down to one. The system's real-time limit applies to the audio engine, not the editor.
+- If RealtimeKit temporarily refuses or takes back real-time priority, Rusty can use the affected workers again without reopening the sound card.
+- If the engine stops while finishing a multitrack recording, Rusty keeps the tracks the same length, filling a missing last sample with silence.
+- On accounts that already played on several cores, songs with few tracks now take less processor time.
+- Play could now and then do nothing while Rusty showed a playing song. The audio engine could take Play a moment before the song it was meant for. Session launches, mixer changes and the start of a recording had the same gap.
+- An edit right after Play, or a jump right after two quick edits, could leave the playhead standing still while the song played. It moves now.
+
 ## Unreleased · Browser studio
 
 - The [press kit](README.md#press-kit) links straight to the playable studio.

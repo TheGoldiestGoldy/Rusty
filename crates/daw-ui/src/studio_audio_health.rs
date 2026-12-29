@@ -560,8 +560,15 @@ pub(super) struct AudioHealthState {
     pub(super) pinned_output: Option<cpal::DeviceId>,
     pub(super) jack_output_to_restore: Option<daw_engine::driver::JackRoute>,
     pub(super) missing_jack_capture: Option<daw_engine::driver::JackRoute>,
+    /// The lost engine process that was reported.
+    pub(super) reported_engine: Option<i32>,
+    /// Plug-ins whose sound could not be kept when their stream closed.
+    pub(super) unkept_plugins: Vec<String>,
+    #[cfg(test)]
+    pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
+    pub(super) input_opening: Option<studio_input_open::OpeningInput>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
     pub(super) probed_at: Option<Instant>,
     /// Latest server rate from the probe; Play uses it instead of `pactl`.
@@ -708,7 +715,7 @@ impl Studio {
             !self.playing && self.driver.is_none() && self.plugin_starts.pending().is_none();
         self.begin_buffer_trial(frames, preference, previous_saved);
         self.note_output_clock_reconfiguration("the audio buffer changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.buffer_frames = frames;
         #[cfg(feature = "native-pipewire")]
         {
@@ -885,7 +892,7 @@ impl Studio {
         self.clear_device_recovery();
         self.error = None;
         self.note_output_clock_reconfiguration("the ALSA output device changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
         self.restart_stream();
@@ -903,7 +910,7 @@ impl Studio {
         self.error = None;
         self.status = "using jack default connections".into();
         self.note_output_clock_reconfiguration("the JACK output connections changed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
     }
@@ -1183,9 +1190,86 @@ impl Studio {
         }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack uses the server's period. native pipewire follows the server until you select a fixed size.")
     }
 
+    /// The audio engine process was lost or could not be started, and the user
+    /// has not gone on yet. Until then nothing starts the next one by itself.
+    pub(super) fn engine_is_lost(&self) -> bool {
+        #[cfg(test)]
+        if self.audio_health.test_engine_lost {
+            return true;
+        }
+        daw_engine::process::waits_for_user()
+    }
+
+    /// The open output is that of a lost engine process.
+    pub(super) fn output_is_lost(&self) -> bool {
+        self.current_audio_driver().is_some_and(|driver| {
+            let health = &driver.telemetry().health;
+            health.engine_lost.load(Ordering::Acquire)
+        })
+    }
+
+    /// The user asked for something that needs the audio engine. Play and Record
+    /// start it themselves. Process even a loss the health poll hasn't seen.
+    pub(super) fn go_on_after_engine_loss(&mut self) {
+        // The user can audition a note between the process exit and the
+        // next health poll. Finish the stale stream and take before reopening.
+        let lost = daw_engine::process::lost();
+        if self.output_is_lost() || (lost.is_some() && lost != self.audio_health.reported_engine) {
+            self.stop_after_engine_loss();
+        }
+        self.restart_after_engine_loss();
+    }
+
+    /// After closing the old streams: a hung engine may only now count as lost.
+    pub(super) fn restart_after_engine_loss(&mut self) {
+        self.audio_health.reported_engine =
+            daw_engine::process::lost().or(self.audio_health.reported_engine);
+        #[cfg(test)]
+        {
+            self.audio_health.test_engine_lost = false;
+        }
+        daw_engine::process::go_on(self.audio_health.reported_engine);
+    }
+
+    pub(super) fn stop_after_engine_loss(&mut self) {
+        self.audio_health.reported_engine =
+            daw_engine::process::lost().or(self.audio_health.reported_engine);
+        eprintln!("[{}] the audio engine process ended", unix_now());
+        let had_take = self.audio_take_present() || self.session_performance.is_some();
+        self.stop_after_stream_failure();
+        let outcome = if had_take {
+            self.interrupted_take_outcome().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.error = Some(
+            format!(
+                "the audio engine stopped. your project is safe; press play to go on. {outcome}"
+            )
+            .trim_end()
+            .to_owned(),
+        );
+        self.status = "audio engine stopped".into();
+    }
+
     /// Read the stream's health counters once per frame.
     pub(super) fn poll_audio_health(&mut self, ctx: &egui::Context) {
         self.poll_device_probe(ctx);
+        self.poll_closing_plugins(ctx);
+        // Whatever closed the stream has set its own message since.
+        for unkept in std::mem::take(&mut self.audio_health.unkept_plugins) {
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{error} {unkept}"),
+                None => unkept,
+            });
+        }
+        // An input can be open without an output. And an output can outlast its
+        // engine when an input has started the next one.
+        let lost = daw_engine::process::lost();
+        if self.output_is_lost() || (lost.is_some() && lost != self.audio_health.reported_engine) {
+            self.stop_after_engine_loss();
+            return;
+        }
         let Some(driver) = self
             .driver
             .as_ref()
@@ -1218,11 +1302,8 @@ impl Studio {
             callback_progress(previous, callbacks, Instant::now(), Duration::from_secs(2));
         self.audio_health.callback_watch = Some((stream, count, at));
         self.audio_health.stream_stalled = stalled;
-        if stalled
-            && !self.audio_health.logged_stall
-            && !health.panicked.load(Ordering::Acquire)
-            && !health.device_lost.load(Ordering::Acquire)
-        {
+        driver.set_stalled(stalled);
+        if stalled && !self.audio_health.logged_stall && !health.stopped() {
             self.audio_health.logged_stall = true;
             eprintln!(
                 "[{}] audio output stalled: no callback for over 2 s",
@@ -1232,8 +1313,7 @@ impl Studio {
             self.status = "audio output stalled".into();
             self.audio_health.engine_failed = true;
         }
-        let explained =
-            health.panicked.load(Ordering::Acquire) || health.device_lost.load(Ordering::Acquire);
+        let explained = health.stopped();
         if stalled && !explained && !self.playing && self.session_performance.is_some() {
             // The transport watchdog only covers playback. After Stop, a dead
             // stream never confirms the end of the take, and the open take
@@ -1381,7 +1461,7 @@ impl Studio {
             }
         }
         self.drop_all_drivers();
-        self.input_probes.clear();
+        self.clear_input_probes();
         // A device that comes back never brings a live return with it.
         self.clear_input_monitors();
         self.playing = false;
@@ -1415,6 +1495,7 @@ impl Studio {
         self.error = None;
         self.clear_publication_failure();
         self.drop_all_drivers();
+        self.restart_after_engine_loss();
         self.output_warm_attempted =
             self.playing || self.any_audio_input_wanted() || !self.midi_connections.is_empty();
         self.restart_for_edit();

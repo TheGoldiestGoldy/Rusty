@@ -2631,7 +2631,8 @@ impl MultiSampleCache {
         self.slots.insert(
             sfz.clone(),
             match result {
-                Ok(set) => MultiSlot::Ready(Arc::new(set)),
+                // The audio callback holds and reads it.
+                Ok(set) => MultiSlot::Ready(daw_engine::process::shared(|| Arc::new(set))),
                 Err(error) => MultiSlot::Failed(error),
             },
         );

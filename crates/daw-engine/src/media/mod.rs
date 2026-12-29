@@ -110,6 +110,8 @@ impl ResidentAsset {
     fn from_decoded(id: AssetId, frames: Arc<[StereoFrame]>) -> Arc<Self> {
         Self { id, frames }.shared(|a, b| {
             a.len() == b.len()
+                && (!crate::process::is_shared(Arc::as_ptr(a))
+                    || crate::process::is_shared(Arc::as_ptr(b)))
                 && a.iter().zip(b.iter()).all(|(a, b)| {
                     a.left.to_bits() == b.left.to_bits() && a.right.to_bits() == b.right.to_bits()
                 })

@@ -443,6 +443,57 @@ fn check(name: &str, built: &Built, expected: &str) {
     }
 }
 
+/// The engine process refuses a graph it cannot read, so
+/// every kind of channel has to be built in shared memory.
+#[test]
+fn the_engine_process_can_read_what_the_app_plays() {
+    // The test binary only reserves shared memory when the audit is enabled.
+    if std::env::var_os("RUSTY_SHARED_AUDIT").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rusty-graph-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut studio = full_project(&dir);
+    for (view, name) in [
+        (View::Arrangement, "Arrangement"),
+        (View::Session, "Session"),
+    ] {
+        studio.view = view;
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        if view == View::Arrangement {
+            let schedule = studio.compiled_arrangement_schedule();
+            graph.set_sequencer(studio.arrangement_sequencer(&schedule));
+        }
+        assert!(graph.is_shared(), "{name} cannot reach the engine process");
+        if view == View::Session {
+            // Plays without a launch only outside a renderer.
+            daw_engine::process::rehearse("the Session graph", &[], &mut || {
+                let mut sum = 0_u64;
+                let mut block = [daw_engine::StereoFrame::ZERO; BLOCK];
+                for start in (0..FRAMES).step_by(BLOCK) {
+                    graph.render_block(start as u64, &mut block);
+                    for frame in block {
+                        let bits = frame.left.to_bits() ^ frame.right.to_bits().rotate_left(16);
+                        sum = sum.rotate_left(5) ^ u64::from(bits);
+                    }
+                }
+                sum
+            });
+        }
+        let (mut controller, mut renderer) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        // Long enough for the notes and clips of every channel to have started.
+        let mut song = vec![0.0; FRAMES * 2];
+        renderer.process_interleaved(&mut song, 2);
+        controller
+            .schedule_session_scene(studio.meter_clock_update().unwrap())
+            .unwrap();
+        renderer.process_interleaved(&mut song, 2);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn every_channel_kind_keeps_its_node_order_routes_and_sound() {
     let dir = std::env::temp_dir().join(format!("rusty-graph-order-{}", std::process::id()));

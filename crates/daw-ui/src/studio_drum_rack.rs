@@ -133,9 +133,10 @@ pub(super) fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<Native
             }
         }
         SampleRef::Factory { kit, voice } => {
-            daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
-                .ok_or_else(|| format!("factory voice not found: {kit} / {voice}"))?
-                .into()
+            let frames = daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
+                .ok_or_else(|| format!("factory voice not found: {kit} / {voice}"))?;
+            // The audio callback plays it.
+            daw_engine::process::shared(|| frames.into())
         }
     };
     let peaks = native_sample_peaks(&frames);

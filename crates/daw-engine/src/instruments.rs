@@ -764,6 +764,7 @@ pub fn build_synth(
     channel: u8,
     program: u8,
 ) -> Result<rustysynth::Synthesizer, String> {
+    let _shared = crate::process::shared_scope();
     let mut settings = rustysynth::SynthesizerSettings::new(sample_rate as i32);
     settings.maximum_polyphony = 96;
     settings.enable_reverb_and_chorus = true;
@@ -832,6 +833,7 @@ pub fn build_synth_with_tone(
 /// Parse a `.sf2` SoundFont from disk. This reads and allocates, so callers must
 /// invoke it on a background/non-realtime thread only.
 pub fn load_sound_font(path: &Path) -> Result<Arc<rustysynth::SoundFont>, String> {
+    let _shared = crate::process::shared_scope();
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let sound_font = rustysynth::SoundFont::new(&mut file)
@@ -856,6 +858,7 @@ impl SoundFontInstrument {
     /// Wrap an already-built synthesizer (e.g. one produced by
     /// [`build_synth_with_tone`]) and create its live-swap channel.
     pub fn with_synth(synth: rustysynth::Synthesizer, channel: u8) -> (Self, SoundFontHandle) {
+        let _shared = crate::process::shared_scope();
         let (producer, consumer) = RingBuffer::new(SYNTH_UPDATE_CAPACITY);
         let (retire, reclaim) = RingBuffer::new(SYNTH_UPDATE_CAPACITY);
         (

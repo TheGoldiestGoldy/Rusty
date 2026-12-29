@@ -359,7 +359,7 @@ fn single_track_overflow_stops_at_common_prefix_and_ignores_recovered_capacity()
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -409,7 +409,7 @@ fn selected_channel_meters_before_arm_and_keeps_raw_samples_in_wav() {
         let (producer, mut consumer) = rtrb::RingBuffer::<StereoFrame>::new(4);
         let (done, _callback_done) = std::sync::mpsc::sync_channel(1);
         let clock = Arc::new(CaptureClock::default());
-        let monitor = Arc::new(RecordingMonitor::new());
+        let monitor = RecordingMonitor::shared();
         let mut sink = CaptureSink {
             timed_next_frame: None,
             physical_channels: 2,
@@ -1492,6 +1492,23 @@ fn take_fake_fanout_sink() -> CaptureFanoutSink {
         .expect("fake fanout sink was not opened")
 }
 
+/// The engine process can go on with this recording. For a sink that has just
+/// recorded, where no time is measured.
+fn rehearse_recording(sink: &mut CaptureFanoutSink, callback_ns: u64) {
+    // The first use of this registers with the C library, which a copy cannot do.
+    TEST_CAPTURE_HOOK.with(|_| ());
+    let recorded = sink.clock.committed_frames();
+    assert!(recorded > 0, "the input does not record");
+    daw_engine::process::rehearse("a recording input", &[], &mut || {
+        let silence = [0; 4096];
+        let bytes = silence.len() / (4 * sink.physical_channels) * 4 * sink.physical_channels;
+        sink.write_at(&silence[..bytes], callback_ns);
+        let more = sink.clock.committed_frames() - recorded;
+        assert!(more > 0, "the copy does not record");
+        more
+    });
+}
+
 fn fake_capture_source(id: &str, label: &str, channels: usize) -> CaptureSource {
     CaptureSource {
         id: cpal::DeviceId::new(cpal::HostId::PulseAudio, id),
@@ -1538,7 +1555,7 @@ impl ManualCapture {
                 track_id,
                 selected_channels: channels.byte_offsets(),
                 producer,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::clone(&peak),
             });
             consumers.push(FanoutLaneConsumer {
@@ -2621,6 +2638,8 @@ fn queued_record_during_finalization_cancels_on_escape_and_stop_then_resumes() {
     let mut sink = take_fake_fanout_sink();
     let (_left, _right, bytes) = fixture_bytes(rate, 1, frames);
     pulseaudio::RecordSink::write(&mut sink, &bytes);
+    let now = sink.clock.elapsed_ns();
+    rehearse_recording(&mut sink, now);
     drop(sink);
     studio.toggle_recording();
     assert!(studio.recorder_is_finalizing());
@@ -3524,7 +3543,7 @@ fn open_fake_single_input(
         selected_channels: channels.byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -4030,14 +4049,14 @@ fn shared_fanout_overflow_latches_common_prefix_and_does_not_resume() {
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -5315,7 +5334,7 @@ fn private_alsa_input_thread_becomes_realtime() {
         InputChannelMap::Stereo(0),
         48_000,
         128,
-        Arc::new(RecordingMonitor::new()),
+        RecordingMonitor::shared(),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -5756,7 +5775,7 @@ fn ordinary_capture_arm_boundary_keeps_post_boundary_samples_sample_accurately()
         ..CaptureClock::default()
     });
     let dropped = Arc::new(AtomicU64::new(0));
-    let monitor = Arc::new(RecordingMonitor::new());
+    let monitor = RecordingMonitor::shared();
     let mut sink = CaptureSink {
         timed_next_frame: None,
         physical_channels: 1,
@@ -5838,14 +5857,14 @@ fn ordinary_shared_gate_keeps_impulse_spanning_start_boundary_after_delayed_outp
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -5934,7 +5953,7 @@ fn calibrated_ordinary_start_uses_measured_offset_through_timed_gate() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -5989,7 +6008,7 @@ fn stop_during_in_flight_callback_linearizes_committed_prefix() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -6023,6 +6042,97 @@ fn stop_during_in_flight_callback_linearizes_committed_prefix() {
     drop(_hook);
 }
 
+/// The callback counts a frame before it hands it to the tracks. An engine
+/// process that ends in between must not cost the take its place in the song.
+#[test]
+fn an_engine_lost_between_two_tracks_leaves_takes_of_equal_length() {
+    let folder = std::env::temp_dir().join(format!("rusty-lost-frame-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let paths = [folder.join("one.wav"), folder.join("two.wav")];
+    let targets = [(1, InputChannelMap::Mono(0)), (2, InputChannelMap::Mono(1))];
+    let mut capture = ManualCapture::new(&paths, &targets, 2, 48_000, 256);
+    let bytes: Vec<u8> = [0.25_f32; 200]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    capture.feed_blocks(&bytes, &[50], 0);
+    assert!(capture.clock.commit_frame());
+    let frame = StereoFrame {
+        left: 0.5,
+        right: 0.5,
+    };
+    capture.sink.lanes[0].producer.push(frame).unwrap();
+    capture.clock.note_device_failure();
+    capture.stop.store(true, Ordering::Release);
+    for worker in capture.workers.drain(..) {
+        worker.join().unwrap().unwrap();
+    }
+    assert_eq!(capture.clock.expected_wav_frames(), 101);
+    for (path, last) in paths.iter().zip([0.5, 0.0]) {
+        let samples: Vec<f32> = hound::WavReader::open(partial_path(path))
+            .unwrap()
+            .into_samples()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(samples.len(), 101, "{}", path.display());
+        assert!(samples[..100].iter().all(|&sample| sample == 0.25));
+        assert_eq!(samples[100], last);
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn losing_the_engine_during_stop_preserves_even_the_first_committed_frame() {
+    let folder = std::env::temp_dir().join(format!("rusty-stop-loss-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for (prefix, padding) in [(0, 0), (0, 3), (2, 0)] {
+        let paths = [1, 2].map(|lane| folder.join(format!("{prefix}-{padding}-{lane}.wav")));
+        let targets = [(1, InputChannelMap::Mono(0)), (2, InputChannelMap::Mono(1))];
+        let mut capture = ManualCapture::new(&paths, &targets, 2, 48_000, 256);
+        let clock = Arc::clone(&capture.clock);
+        clock.timed_first_offset.store(padding, Ordering::Release);
+        let hook = capture_hook(move |point| {
+            if point == (CaptureHookPoint::LaneDelivered { frame: prefix }) {
+                clock.request_stop();
+                clock.begin_teardown();
+                // The engine dies here. No more of this callback will run.
+                std::panic::panic_any(point);
+            }
+        });
+        let loss = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture.feed_blocks(&constant_stereo_bytes(prefix + 1, 0.5, -0.5), &[8], 0);
+        }))
+        .unwrap_err();
+        drop(hook);
+        assert_eq!(
+            loss.downcast_ref::<CaptureHookPoint>(),
+            Some(&CaptureHookPoint::LaneDelivered { frame: prefix })
+        );
+        capture.clock.note_engine_loss();
+        capture.stop.store(true, Ordering::Release);
+        for worker in capture.workers.drain(..) {
+            worker.join().unwrap().unwrap();
+        }
+        for (index, path) in paths.iter().enumerate() {
+            let samples: Vec<f32> = hound::WavReader::open(partial_path(path))
+                .unwrap()
+                .into_samples()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(samples.len(), padding as usize + prefix + 1);
+            assert!(samples[..padding as usize].iter().all(|&v| v == 0.0));
+            let delivered = if index == 0 { 0.5 } else { -0.5 };
+            assert!(
+                samples[padding as usize..][..prefix]
+                    .iter()
+                    .all(|&v| v == delivered)
+            );
+            assert_eq!(*samples.last().unwrap(), if index == 0 { 0.5 } else { 0.0 });
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn stop_between_fanout_lane_deliveries_keeps_both_lanes_equal() {
     let (producer_one, mut consumer_one) = rtrb::RingBuffer::<StereoFrame>::new(8);
@@ -6040,14 +6150,14 @@ fn stop_between_fanout_lane_deliveries_keeps_both_lanes_equal() {
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -6564,7 +6674,7 @@ fn backend_xrun_before_take_is_ignored_and_mid_take_xrun_freezes_prefix() {
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -6716,7 +6826,7 @@ fn overflow_with_blocked_writer_finalizes_off_ui_thread_and_cancels_queued_resta
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::clone(&dropped),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };
@@ -7750,6 +7860,29 @@ fn install_private_alsa_driver(studio: &mut Studio) {
         .open_playback_route(graph, &config)
         .expect("private null ALSA output");
     studio.driver = Some(driver);
+}
+
+#[test]
+fn the_first_audition_note_after_a_loss_replaces_the_stale_stream_before_polling() {
+    let mut studio = Studio::with_project(48_000, Studio::empty_project());
+    studio
+        .project
+        .tracks
+        .push(Track::new(1, "Keys", TrackKind::Midi));
+    studio.selected_track = Some(1);
+    install_private_alsa_driver(&mut studio);
+    let old = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+    old.health.engine_lost.store(true, Ordering::Release);
+    studio.audio_health.test_engine_lost = true;
+    let held = studio
+        .start_audition_note(60)
+        .expect("first note reached the replacement driver");
+    studio.poll_audio_health(&egui::Context::default());
+    let current = studio
+        .current_audio_driver()
+        .expect("not stopped by a repeated loss");
+    assert!(!Arc::ptr_eq(&old, current.telemetry()));
+    studio.stop_audition_note(held);
 }
 
 #[test]
@@ -9276,7 +9409,7 @@ fn failed_automatic_arm_keeps_live_monitor_silent_and_empty_detail_transaction_c
             studio
                 .track_monitors
                 .entry(1)
-                .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                .or_insert_with(RecordingMonitor::shared),
         );
         let mut graph = studio.compiled_graph().unwrap();
         let mut peak = 0.0_f32;
@@ -15052,26 +15185,37 @@ fn queued_recording_uses_one_saved_map_plan_for_engine_gate_and_clip_placement()
     );
     let mut sink = take_fake_fanout_sink();
     let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
-    let snapshot = telemetry.live_clock().expect("live clock");
-    let start = telemetry.recording_start.load(Ordering::Acquire) - 1;
-    let delay_ns = (telemetry
-        .predicted_playback_delay_us
-        .load(Ordering::Relaxed) as f64
-        * 1000.0)
-        .round() as i128;
-    let delta = (i128::from(start) - i128::from(snapshot.clock.ref_frame)) * 1_000_000_000
-        / i128::from(rate);
-    let desired_stamp = (snapshot.clock.ref_ns.round() as i128 + delta + delay_ns).max(0) as u64;
-    let callback_ns = desired_stamp.saturating_sub(clock.live_origin_ns);
     let marker_left = 0.25_f32;
     let marker_right = -0.5_f32;
     let marker_bytes = constant_stereo_bytes(4_096, marker_left, marker_right);
-    CaptureSinkCore::write_at(&mut sink, &marker_bytes, callback_ns);
-    drop(sink);
+    // The input reads the live clock again. When a late callback has moved it by
+    // more than the marker, the marker came before the start and left no trace.
+    let mut callback_ns = 0;
+    for _ in 0..20 {
+        let snapshot = telemetry.live_clock().expect("live clock");
+        let start = telemetry.recording_start.load(Ordering::Acquire) - 1;
+        let delay_ns = (telemetry
+            .predicted_playback_delay_us
+            .load(Ordering::Relaxed) as f64
+            * 1000.0)
+            .round() as i128;
+        let delta = (i128::from(start) - i128::from(snapshot.clock.ref_frame)) * 1_000_000_000
+            / i128::from(rate);
+        let desired_stamp =
+            (snapshot.clock.ref_ns.round() as i128 + delta + delay_ns).max(0) as u64;
+        callback_ns = desired_stamp.saturating_sub(clock.live_origin_ns);
+        CaptureSinkCore::write_at(&mut sink, &marker_bytes, callback_ns);
+        if clock.committed_frames() > 0 {
+            break;
+        }
+    }
     assert!(
         clock.committed_frames() > 0,
         "timed marker was not accepted"
     );
+    let marker_ns = 4_096 * 1_000_000_000 / u64::from(rate);
+    rehearse_recording(&mut sink, callback_ns + marker_ns);
+    drop(sink);
     let padding = clock.timed_first_offset.load(Ordering::Acquire) as usize;
     studio.toggle_recording();
     assert!(studio.recorder_is_finalizing());
@@ -16765,14 +16909,14 @@ fn finalizer_and_teardown_spawn_failures_keep_writers_alive_until_callback_retir
                 track_id: 1,
                 selected_channels: InputChannelMap::Mono(0).byte_offsets(),
                 producer: producer_one,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
             FanoutLane {
                 track_id: 2,
                 selected_channels: InputChannelMap::Mono(1).byte_offsets(),
                 producer: producer_two,
-                monitor: Arc::new(RecordingMonitor::new()),
+                monitor: RecordingMonitor::shared(),
                 peak: Arc::new(AtomicU32::new(0)),
             },
         ],
@@ -17173,22 +17317,24 @@ fn playing_return_keeps_frame_zero_destination_across_deferred_publication() {
     assert!(studio.publication_rebuild_job.is_some());
     let ctx = eg_test_context();
     let mut frame = eframe::Frame::_new_kittest();
-    std::thread::sleep(Duration::from_millis(20));
-    full_ui_step(&ctx, &mut studio, &mut frame);
-    assert!(studio.playhead_frame > 0);
+    let mut plays_on = |studio: &mut Studio, or: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.playhead_frame == 0 {
+            assert!(Instant::now() < deadline, "{or}");
+            std::thread::sleep(Duration::from_millis(10));
+            full_ui_step(&ctx, studio, &mut frame);
+        }
+    };
+    plays_on(&mut studio, "the song never started");
     let before_compiles = studio.graph_compiles;
     assert_eq!(studio.return_to_start_action(), Some("refresh"));
     studio.menu_action(Some("refresh"));
     assert!(studio.pending_queued_resume.is_none());
     assert_eq!(studio.playhead_frame, 0);
     assert!(studio.explicit_restart_destination.is_some());
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(10));
-        full_ui_step(&ctx, &mut studio, &mut frame);
-    }
-    assert!(
-        studio.playhead_frame > 0,
-        "advancing telemetry did not overwrite the deferred cursor"
+    plays_on(
+        &mut studio,
+        "advancing telemetry did not overwrite the deferred cursor",
     );
     assert!(studio.publication_rebuild_job.is_some());
     assert!(matches!(
