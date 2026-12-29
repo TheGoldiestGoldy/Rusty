@@ -37,20 +37,20 @@ No running-app screenshot was captured. UI visual qualification was not tested.
 - Native scope telemetry currently identifies the flat built-in track node and intentionally rejects instrument racks; nested rack identity is not implemented.
 - The raw-source mailbox publishes bounded spans but has not yet received dedicated wrong-node, stale, graph-swap, or RT no-allocation regression coverage.
 - Workspace clippy is blocked by 13 pre-existing warnings in unrelated files (mostly `chunks_exact` modernization and one `NonZero` accessor); no new-file warning was reported.
-- The implementation checkout is uncommitted. No PR review or merge exists.
+- Commits `c2847d9ed7`, `2fd846f70b` and `811760e371` contain the implementation. Independent review requests were blocked by the review service credit limit; no PR review or merge exists.
 - Visual sizing, waveform identity, stale clearing and quiet-idle behavior have not been qualified in the running app.
 
 ## 5. What remains: next priorities
 
-- **P0:** Rerun formatting and focused checks after the latest assertion edit; run `rt_no_alloc`, source-layout, license, clippy and the required local checks.
-- **P0:** Add independent Astra review of the exact commit and fix/recheck every finding.
+- **P0:** Run the remaining local/release checks; formatting, source-layout, license, focused tests and `rt_no_alloc` have passed, while clippy is blocked by unrelated existing warnings.
+- **P0:** Obtain independent Astra review of exact commit `183ac55367` when the review service is available, then fix/recheck every finding.
 - **P1:** Run disposable-profile visual qualification at required sizes and DPI, then install from clean `main` and launch once.
 - **P1:** Add focused telemetry tests for wrong node, stale publication, graph generation isolation and rack/session boundaries if the brief requires them.
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `main` at the isolated checkout's `origin/main` base; exact commit not recorded in this report.
-- Committed: No. Pushed: No.
+- Branch and HEAD: `main` at `183ac55367`.
+- Committed: Yes. Pushed: No.
 - Changed/untracked files: `crates/daw-engine/src/engine.rs`, `crates/daw-engine/src/native_scope.rs`, `crates/daw-engine/src/graph.rs`, `crates/daw-engine/src/graph/block.rs`, `crates/daw-ui/src/studio.rs`, `studio_meters.rs`, `studio_june.rs`, `studio_ladder.rs`, `studio_piano.rs`, `studio_piano_tool_tests.rs`, `studio_piano_tools.rs`, `studio_native_scope.rs`, `studio_native_window.rs`, `CHANGELOG.md`, this report.
 - New screenshots: None.
 - Secret/privacy checks: No secrets were added; no owner checkout changes were made.
