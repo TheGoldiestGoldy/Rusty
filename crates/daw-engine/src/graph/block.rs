@@ -37,6 +37,7 @@ pub(crate) struct BlockJob {
     key_delays: *mut Vec<DelayLine>,
     source_delays: *mut DelayLine,
     keys: *const KeyInputs,
+    scope_offset: usize,
     key_out_index: *const usize,
     node_out: *mut StereoFrame,
     loans: BlockLoans,
@@ -216,6 +217,7 @@ impl AudioGraph {
             key_delays: self.key_delays.as_mut_ptr(),
             source_delays: self.source_delays.as_mut_ptr(),
             keys: self.keys.as_ptr(),
+            scope_offset: dry_base,
             key_out_index: self.key_out_index.as_ptr(),
             node_out: self.node_out.as_mut_ptr(),
             loans: BlockLoans::None,
@@ -288,6 +290,16 @@ impl BlockJob {
             for first in (0..self.len).step_by(run) {
                 let span = first..(first + run).min(self.len);
                 self.render_run(node, index, span, &mut scratch, out);
+            }
+            if let Some(lane) = &mut node.native_scope
+                && lane.active
+            {
+                for (dst, &frame) in lane.mono[self.scope_offset..]
+                    .iter_mut()
+                    .zip(&scratch.source[..self.len])
+                {
+                    *dst = super::scope::mono(frame);
+                }
             }
             if let BlockLoans::Publish {
                 slots,

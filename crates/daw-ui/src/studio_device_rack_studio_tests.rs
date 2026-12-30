@@ -327,6 +327,43 @@ fn saved_instrument_rack_plays_arrangement_session_and_monitor_notes() {
     engine.process_interleaved(&mut out, 2);
     assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
     assert!(out.chunks_exact(2).all(|pair| pair[1] == 0.0));
+
+    // The Session clip hits only the high branch. The monitor can then
+    // sound the low branch independently without changing the selection.
+    let chains = &mut studio.project.tracks[0].racks[0].chains;
+    for (chain, kind) in chains
+        .iter_mut()
+        .zip([BuiltinKind::June, BuiltinKind::Ladder])
+    {
+        let preset = &kind.presets()[0];
+        let mut device =
+            BuiltinInstrument::native(kind.bank(), preset.name, preset.values.to_vec());
+        device.uid = chain.uid + 100;
+        chain.instrument = Some(RackInstrument::Native(Box::new(device)));
+    }
+    let (mut control, mut engine) =
+        daw_engine::create_engine(studio.compiled_graph_with_live(true).unwrap());
+    let low = studio.instrument_handles.native(&(1, 103)).unwrap();
+    let high = studio.instrument_handles.native(&(1, 104)).unwrap();
+    let t = control.telemetry().clone();
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut trace = [0.; 256];
+    let mut render = |store: &NativeParamStore| {
+        let request = t.request_native_scope(store);
+        engine.process_interleaved(&mut [0.; 1024], 2);
+        let (_, len) = t.read_native_scope(request, &mut trace).unwrap();
+        trace[..len].iter().any(|sample| sample.abs() > 0.00001)
+    };
+    assert!(render(high));
+    assert!(!render(low));
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: Studio::track_midi_node(1).unwrap(),
+            note: 55,
+            velocity: 127,
+        })
+        .unwrap();
+    assert!(render(low));
 }
 
 #[test]
