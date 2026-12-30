@@ -3,7 +3,16 @@ use super::*;
 use daw_engine::{GraphBuilder, NodeSpec, Source, StereoFrame, create_engine};
 
 #[test]
+fn an_unread_first_signal_cannot_reappear_on_a_late_silent_block() {
+    check_trace(true);
+}
+
+#[test]
 fn stale_trace_expires_and_reopen_or_replacement_needs_new_audio() {
+    check_trace(false);
+}
+
+fn check_trace(delayed_first_read: bool) {
     let store = NativeParamStore::new(&[]);
     let other = NativeParamStore::new(&[]);
     let mut node = NodeSpec::audio(
@@ -35,6 +44,15 @@ fn stale_trace_expires_and_reopen_or_replacement_needs_new_audio() {
     let mut state = NativeScopeState::default();
     state.update(0., t, &store);
     engine.process_interleaved(&mut [0.; 16], 2);
+    if delayed_first_read {
+        engine.process_interleaved(&mut [0.; 16], 2);
+        state.update(0.20, t, &store);
+        assert!(state.samples.is_empty());
+        engine.process_interleaved(&mut [0.; 16], 2);
+        state.update(0.24, t, &store);
+        assert_eq!(state.samples, [0.375; 8]);
+        return;
+    }
     state.update(0.04, t, &store);
     assert_eq!(state.samples, [0.375; 8]);
     state.update(0.14, t, &store);

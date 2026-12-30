@@ -15,7 +15,7 @@ pub(super) struct NativeScopeState {
     graph: u64,
     publication: Option<u64>,
     last_read: f64,
-    last_signal: f64,
+    fresh_since: f64,
     visible: bool,
 }
 
@@ -42,7 +42,9 @@ impl NativeScopeState {
         if self.owner.as_ptr() != Arc::as_ptr(telemetry)
             || self.store.as_ptr() != Arc::as_ptr(store)
             || self.graph != graph
-            || (!self.samples.is_empty() && now - self.last_signal >= STALE)
+            // A stalled UI cannot date even an unread first publication.
+            // Renew the ticket before reading so its entire history expires.
+            || now - self.fresh_since >= STALE
         {
             self.close();
             self.owner = Arc::downgrade(telemetry);
@@ -51,6 +53,7 @@ impl NativeScopeState {
         }
         let request = *self.request.get_or_insert_with(|| {
             self.last_read = f64::NEG_INFINITY;
+            self.fresh_since = now;
             telemetry.request_native_scope(store)
         });
         if now - self.last_read >= REFRESH {
@@ -60,10 +63,10 @@ impl NativeScopeState {
                 && Some(publication) != self.publication
             {
                 self.publication = Some(publication);
+                self.fresh_since = now;
                 self.samples.clear();
                 let signal = &scratch[..len];
                 if signal.iter().any(|sample| sample.abs() > 0.0001) {
-                    self.last_signal = now;
                     self.samples.extend_from_slice(signal);
                 }
             }

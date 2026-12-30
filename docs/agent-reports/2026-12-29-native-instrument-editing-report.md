@@ -32,6 +32,8 @@ Rust 1.97.0, shared target, three build jobs, two test threads. Python and the i
 | Focused UI tests including piano, window switching, scopes, rack Session/monitor, instrument families and repaint | 182 passed before review; 190 focused engine/UI cases passed after repair |
 | `cargo build --locked -p daw-plugin-host -p rusty-test-clap`, then `CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/test-local.py` | 3971 passed, 0 failed. One recording admission test passed on the harness's isolated retry. The earlier missing CLAP fixture did not recur. |
 
+The second review found a delay before the first scope read could revive old audio. The final change expires the request from creation or the last distinct publication, even before the first display. The regression renders signal and silence without an intervening UI frame, checks a blank trace at 200 ms and verifies fresh audio at 240 ms. Repeated format, layout, licence, Clippy, release build and the fixture-backed isolated matrix: 3972 passed, 0 failed. Repeated nested rack low → high → low → stop; settled captures matched.
+
 ## 4. Known issues and limitations
 
 The null-sink sessions logged callback timing gaps during startup. First key captures sometimes preceded active audio; traces appeared with active output, not on the key press alone. This is not a hardware latency or dropout qualification. Stable pixels are not proof of zero CPU use. No physical listening, hardware, owner feel or Beta acceptance.
