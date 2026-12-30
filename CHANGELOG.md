@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · Time signatures
+
+- Choose the opening time signature from the transport dropdown. Show the separate beats-per-bar and beat-value controls from the View menu.
+
 ## Unreleased · Audio engine recovery
 
 - Playback and recording run in their own process. If it stops, Rusty and your open project stay. An interrupted take keeps the audio recorded so far. Press Play to start the engine again.

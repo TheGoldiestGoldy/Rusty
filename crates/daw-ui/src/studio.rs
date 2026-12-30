@@ -244,6 +244,10 @@ use studio_arrange_row::*;
 mod studio_views;
 use studio_views::*;
 
+#[path = "studio_time_signature.rs"]
+mod studio_time_signature;
+use studio_time_signature::*;
+
 #[path = "studio_oled.rs"]
 mod studio_oled;
 use studio_oled::*;

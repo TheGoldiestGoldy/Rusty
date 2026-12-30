@@ -667,6 +667,97 @@ fn arrangement_header_places_the_only_loop_after_fit_and_follow() {
     );
 }
 
+fn time_signature_control_position(ctx: &egui::Context, studio: &mut Studio, label: &str) -> Pos2 {
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            ..Default::default()
+        },
+        |ctx| studio.studio_transport(ctx),
+    );
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.visual_bounding_rect().center();
+                clipped.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the transport shows {label}"))
+}
+
+#[test]
+fn time_signature_picker_selects_opening_meter_and_preserves_later_changes() {
+    let ctx = eg_test_context();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut studio = Studio::new(&creation, None);
+    let later = (4, TimeSignature::new(5, 4).unwrap());
+    studio.project.meter_changes.push(later);
+    let nothing = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, nothing.clone(), false);
+
+    top_bar_frame(&ctx, &mut studio, vec![]);
+    let picker = ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .expect("the transport has a single time signature picker")
+        .rect;
+    assert!(
+        ctx.read_response(egui::Id::new(("time_signature_lcd", "beats_per_bar")))
+            .is_none(),
+        "the split controls are hidden by default"
+    );
+    top_bar_click(&ctx, &mut studio, picker.center());
+    let option = time_signature_control_position(&ctx, &mut studio, "6/8");
+    top_bar_click(&ctx, &mut studio, option);
+    assert_eq!(
+        studio.opening_time_signature(),
+        TimeSignature::new(6, 8).unwrap()
+    );
+    assert_eq!(studio.project.meter_changes, vec![later]);
+
+    studio
+        .history
+        .observe(&mut studio.project, nothing.clone(), false);
+    studio.history.undo(&mut studio.project, nothing);
+    assert_eq!(studio.opening_time_signature(), TimeSignature::default());
+    assert_eq!(studio.project.meter_changes, vec![later]);
+
+    studio.view = View::Session;
+    top_bar_frame(&ctx, &mut studio, vec![]);
+    let picker = ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .expect("the picker is also available in Session")
+        .rect;
+    top_bar_click(&ctx, &mut studio, picker.center());
+    let list_row = time_signature_control_position(&ctx, &mut studio, "1/32");
+    top_bar_frame(
+        &ctx,
+        &mut studio,
+        vec![
+            egui::Event::PointerMoved(list_row),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -1800.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..24 {
+        top_bar_frame(&ctx, &mut studio, vec![]);
+    }
+    let last = time_signature_control_position(&ctx, &mut studio, "32/32");
+    top_bar_click(&ctx, &mut studio, last);
+    assert_eq!(
+        studio.opening_time_signature(),
+        TimeSignature::new(32, 32).unwrap()
+    );
+    assert_eq!(studio.project.meter_changes, vec![later]);
+}
+
 #[test]
 fn time_signature_controls_change_numerator_and_denominator_independently() {
     let ctx = eg_test_context();
@@ -676,6 +767,10 @@ fn time_signature_controls_change_numerator_and_denominator_independently() {
     studio
         .history
         .observe(&mut studio.project, nothing.clone(), false);
+    let view = time_signature_control_position(&ctx, &mut studio, "VIEW");
+    top_bar_click(&ctx, &mut studio, view);
+    let split = time_signature_control_position(&ctx, &mut studio, "split time signature controls");
+    top_bar_click(&ctx, &mut studio, split);
     top_bar_frame(&ctx, &mut studio, vec![]);
     let lcd = |row: &str| {
         ctx.read_response(egui::Id::new(("time_signature_lcd", row)))
@@ -686,6 +781,14 @@ fn time_signature_controls_change_numerator_and_denominator_independently() {
     assert!(
         beats.bottom() <= value.top(),
         "BEATS/BAR sits above BEAT VALUE"
+    );
+    let picker = ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .unwrap()
+        .rect;
+    assert!(
+        value.bottom() <= picker.top(),
+        "the picker sits below both rows"
     );
     // Up key of the BEATS/BAR row: 4/4 -> 5/4, beat value untouched.
     let up = |lcd: Rect| Pos2::new(lcd.right() + 3.0 + 16.0 + 2.0 + 8.0, lcd.center().y);
