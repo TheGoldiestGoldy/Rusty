@@ -104,9 +104,8 @@ fn time_signature_menu(ui: &mut egui::Ui, current: TimeSignature) -> Option<(u8,
     ui.label(egui::RichText::new("all time signatures").color(EG_ASH));
     egui::ScrollArea::vertical()
         .max_height(196.0)
-        .show_rows(ui, 20.0, 32, |ui, rows| {
-            for row in rows {
-                let numerator = (row + 1) as u8;
+        .show(ui, |ui| {
+            for numerator in 1..=32 {
                 ui.horizontal(|ui| {
                     for denominator in DENOMINATORS {
                         if signature_option(ui, current, numerator, denominator) {
@@ -196,7 +195,7 @@ impl Studio {
                 arrow + Vec2::new(0.0, 2.0),
                 arrow + Vec2::new(4.0, -2.0),
             ],
-            Stroke::new(1.0, color),
+            Stroke::new(1.0_f32, color),
         ));
         if recording {
             egui::Popup::close_id(ui.ctx(), popup_id);
@@ -207,7 +206,7 @@ impl Studio {
             painter.rect_stroke(
                 rect.shrink(1.5),
                 3.0,
-                Stroke::new(1.0, EG_COBALT),
+                Stroke::new(1.0_f32, EG_COBALT),
                 egui::StrokeKind::Inside,
             );
         }
