@@ -15,7 +15,7 @@
 
 ## 1. What I implemented
 
-`RUSTY_EXPERIMENT_HYBRID=2` starts two ordinary-priority threads. Without the variable nothing starts.
+With an ordinary-priority creating thread, `RUSTY_EXPERIMENT_HYBRID=2` starts two ordinary-priority threads; without the variable, or when the creating thread already has real-time priority, nothing starts.
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
