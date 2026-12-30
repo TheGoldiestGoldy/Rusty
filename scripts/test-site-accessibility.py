@@ -35,17 +35,24 @@ def check_site(address, axe_script):
                 has_touch=width < 900,
                 reduced_motion="reduce",
             )
-            for path in ("/", "/manual/"):
+            for path in ("/", "/manual/", "/#studio"):
                 response = page.goto(address + path)
                 assert response is not None and response.ok, f"Could not load {path}"
                 expect(page.locator("[data-fx] canvas")).to_have_count(6)
                 if path == "/":
                     expect(page.locator("#pads button")).to_have_count(16)
+                if path == "/#studio":
+                    page.locator('.studio-cell[data-track="chords"][data-section="intro"]').click()
+                    if width < 900:
+                        page.locator('[data-studio-view="notes"]').click()
+                    expect(page.locator("#studioChordBank")).to_be_visible()
+                    page.locator("#studioScaleRoot").select_option("5")
+                    page.locator("#studioScaleMode").select_option("NaturalMinor")
                 page.evaluate("document.fonts.ready.then(() => undefined)")
                 page.add_script_tag(path=axe_script)
                 result = page.evaluate(
-                    "(tags) => axe.run({runOnly: {type: 'tag', values: tags}})",
-                    WCAG_TAGS,
+                    "([target, tags]) => axe.run(target ? document.querySelector(target) : document, {runOnly: {type: 'tag', values: tags}})",
+                    ["#studioNotes" if path == "/#studio" else None, WCAG_TAGS],
                 )
                 before = len(failures)
                 for violation in result["violations"]:

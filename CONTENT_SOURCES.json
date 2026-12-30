@@ -129,7 +129,7 @@
     },
     {
       "id": "afterburn-showcase",
-      "name": "Afterburn film, session playback and project",
+      "name": "Afterburn film, session playback, project and instrument previews",
       "author": "Rusty contributors",
       "source": "site/media/afterburn.zip",
       "license": "GPL-3.0-or-later",
@@ -140,20 +140,20 @@
         "site/media/afterburn-film.mp4",
         "site/media/afterburn-film.jpg",
         "site/media/afterburn-session.mp4",
-        "site/media/afterburn-session.jpg"
+        "site/media/afterburn-session.jpg",
+        "site/media/instruments/*.mp3"
       ],
-      "notes": "Original composition, synthesized audio and Rusty screen recordings. The project includes the MIDI, stems and processed drum hits, with CC0 credits and licences for Big Rusty Drums and Virtuosity Drums in Credits. The piano port is credited in THIRD_PARTY_NOTICES.md."
+      "notes": "Original composition, synthesized audio and Rusty screen recordings. The project includes the MIDI, stems and processed drum hits, with CC0 credits and licences for Big Rusty Drums and Virtuosity Drums in Credits. The seven previews play Grand bars 1–8 through Rusty’s browser instruments. Tines 73 uses Jeffrey Learman's jRhodes3d recordings (CC BY 4.0, see site/media/studio/README.md). The piano port is credited in THIRD_PARTY_NOTICES.md."
     },
     {
       "id": "original-showcase-audio",
-      "name": "Ember Night and built-in instrument previews",
+      "name": "Ember Night",
       "author": "Rusty contributors",
       "source": "scripts/showcase/capture.sh",
       "license": "GPL-3.0-or-later",
       "status": "ships",
       "files": [
-        "site/media/ember-night.mp3",
-        "site/media/instruments/*.mp3"
+        "site/media/ember-night.mp3"
       ],
       "source_files": [
         "crates/daw-engine/examples/native_demo.rs",

@@ -2,7 +2,7 @@
 import { BARS, SECTIONS, TRACKS, BarClock, LoopTake, timing, makeClip, linkBars, unlinkBar, detachBar, swingTick } from "./studio-model.js";
 import { StudioMix } from "./studio-mix.js";
 import { StudioVoices, INSTRUMENT_NAMES } from "./studio-voices.js";
-import { NoteEditor } from "./studio-notes.js";
+import { NoteEditor } from "./studio-notes.js?v=studio-3";
 
 const byId = (id) => document.getElementById(id);
 const ui = (id) => byId("studio" + id);
@@ -50,7 +50,14 @@ class Studio {
     this.rackParts = [byId("beatScreen"), this.rack.querySelector(".rack-scope"), byId("rackTiming")];
     this.controls = ["bpm", "swing", "meter"].map(byId);
     const header = document.querySelector(".topbar");
-    new ResizeObserver(() => ui("Panel").style.setProperty("--studio-top", header.offsetHeight + "px")).observe(header);
+    const panel = ui("Panel");
+    const studioHead = panel.querySelector(".studio-head");
+    const measure = new ResizeObserver(() => {
+      panel.style.setProperty("--studio-top", header.offsetHeight + "px");
+      panel.style.setProperty("--studio-scroll-top", header.offsetHeight + studioHead.offsetHeight + 8 + "px");
+    });
+    measure.observe(header);
+    measure.observe(studioHead);
     const palette = getComputedStyle(document.documentElement);
     this.ink = Object.fromEntries(TRACKS.map((track) => [track, palette.getPropertyValue(color[track]).trim()]));
     for (const track of TRACKS) {
@@ -141,7 +148,6 @@ class Studio {
         if (this.selection) this.redrawEditor();
       });
     }
-    byId("seqResolution").addEventListener("change", () => this.drawNotes());
     byId("kitSelect").addEventListener("change", () => {
       this.labels.get("drums").textContent = byId("kitSelect").value;
     });
@@ -271,6 +277,7 @@ class Studio {
   }
 
   select(track, section) {
+    this.notes.cancelChord();
     if (track !== this.selection?.track) this.notes.release();
     this.selection = { track, section };
     if (this.take?.target === this.target) this.take.showArrangement = false;
@@ -282,7 +289,10 @@ class Studio {
   }
 
   setView(view) {
-    if (view !== this.view) this.notes.release();
+    if (view !== this.view) {
+      this.notes.release();
+      this.notes.cancelChord();
+    }
     this.view = view;
     this.showRack(view === "drums");
     if (view === "fx") this.paintFx();
@@ -309,6 +319,7 @@ class Studio {
   showStandalone() {
     this.stop("", true);
     this.selection = null;
+    this.notes.cancelChord();
     this.notes.setEnabled(false);
     this.mix.hideEditor();
     this.drums.attach(null);
@@ -452,8 +463,7 @@ class Studio {
 
   drawNotes() {
     if (!this.selection || this.selection.track === "drums" || this.view === "fx") return;
-    this.notes.show(this.editClip.bars[this.bar], this.map, BARS - this.bar,
-      32 / Number(byId("seqResolution").value));
+    this.notes.show(this.editClip, this.bar, this.map);
   }
 
   async loadCatalog() {
@@ -818,7 +828,10 @@ class Studio {
   }
 
   setTimingLock() {
-    for (const control of this.controls) control.disabled = !!this.locked;
+    const locked = Boolean(this.locked);
+    for (const control of this.controls) control.disabled = locked;
+    for (const play of document.querySelectorAll(".card .play")) play.disabled = locked;
+    this.notes.setEditable(!locked);
     this.redrawTransport();
     this.drawSound();
     this.drawTake();
