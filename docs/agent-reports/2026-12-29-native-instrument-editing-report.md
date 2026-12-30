@@ -18,7 +18,9 @@ Design card: JUNE-6, shape a six-voice synth; landscape, cobalt drift → ridge,
 
 ## 3. Verification
 
-Rust 1.97.0, shared target, three build jobs, two test threads. Results for the source in `c84a78c7d65c11c41107d476078c248b89e5c14d`:
+Private review of `427ea668eb` requested changes. The repaired build `b893e745437b8edc4bf33dbf8cd8f04833fcecb3` rejects growth over trimmed notes before touching any owner, handles Shift and Command chord marquees, discards expired and cut source history, and scales Ladder with the same transformed hit targets as the device strip. Repeated Ladder corner resizing and keyboard audition at all three sizes. Reopening at 2× restored the smaller chassis. The middle right capture is from this repaired build.
+
+Rust 1.97.0, shared target, three build jobs, two test threads. Python and the initial isolated process checks preceded the repairs; the full matrix, release tests, build, format, layout, licences and Clippy ran again after them.
 
 | Check | Result |
 | --- | --- |
@@ -27,8 +29,8 @@ Rust 1.97.0, shared target, three build jobs, two test threads. Results for the 
 | `python3 scripts/test-local.py -p daw-engine --lib -- native_scope` | 2 passed, including concurrent publication and live swap |
 | `python3 scripts/test-local.py -p daw-engine --test engine_process -- a_knob_reaches_the_engine_process render_workers_sound_the_same` | 2 passed |
 | `python3 scripts/test-local.py -p daw-engine --release --test rt_no_alloc --test live_swap` | 108 passed, including monitored JUNE and Ladder output equality with and without observation |
-| Focused UI tests including piano, window switching, scopes, rack Session/monitor, instrument families and repaint | 182 passed |
-| `cargo build --locked -p daw-plugin-host -p rusty-test-clap`, then `CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/test-local.py` | 3969 passed, 0 failed. One recording admission test passed on the harness's isolated retry. The earlier missing CLAP fixture did not recur. |
+| Focused UI tests including piano, window switching, scopes, rack Session/monitor, instrument families and repaint | 182 passed before review; 190 focused engine/UI cases passed after repair |
+| `cargo build --locked -p daw-plugin-host -p rusty-test-clap`, then `CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/test-local.py` | 3971 passed, 0 failed. One recording admission test passed on the harness's isolated retry. The earlier missing CLAP fixture did not recur. |
 
 ## 4. Known issues and limitations
 
