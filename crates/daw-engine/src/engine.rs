@@ -612,6 +612,8 @@ pub struct Controller {
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
     master_output_pair: usize,
+    /// Threads that read clips ahead, in the hybrid playback experiment.
+    playback_workers: Option<crate::graph::PlaybackWorkers>,
 }
 
 #[derive(Clone, Copy)]
@@ -835,7 +837,19 @@ impl Controller {
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
             QueueError::Full
-        })
+        })?;
+        if let Some(workers) = &self.playback_workers {
+            match command {
+                QueuedCommand::SeekArrangement { project_frame, .. }
+                | QueuedCommand::Engine(ScheduledCommand {
+                    command: EngineCommand::Seek { project_frame },
+                    ..
+                }) => workers.wake(Some(project_frame)),
+                QueuedCommand::Engine(_) => workers.wake(None),
+                QueuedCommand::Arrangement { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Ordered barrier: discard old Arrangement events and reset voices without
@@ -867,11 +881,14 @@ impl Controller {
     /// transport and clears pending events; send Seek/Play afterwards. Opening a
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
-    pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+    pub fn replace_graph(&mut self, mut graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
         if graph.has_blocking_media() {
             return Err(Box::new(graph));
         }
         self.collect_retired();
+        if let Some(workers) = &self.playback_workers {
+            workers.prepare(&mut graph);
+        }
         let keys = graph.node_keys();
         let master_output_pair = graph.master_output_pair();
         self.graphs
@@ -904,6 +921,9 @@ impl Controller {
             return Err(Box::new(graph));
         }
         self.collect_retired();
+        if let Some(workers) = &self.playback_workers {
+            workers.prepare(&mut graph);
+        }
         graph.live_swap = Some(revision);
         graph.set_previous(&self.last_nodes);
         let keys = graph.node_keys();
@@ -933,6 +953,10 @@ impl Controller {
         self.sequencers
             .push(Box::new(sequencer))
             .map_err(|rtrb::PushError::Full(sequencer)| sequencer)
+    }
+
+    pub(crate) fn reads_ahead(&self) -> bool {
+        self.playback_workers.is_some()
     }
 
     /// Drop graphs the callback has released. Cheap; call from the UI loop.
@@ -1297,10 +1321,20 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         !graph.has_blocking_media(),
         "blocking media requires the offline renderer"
     );
-    create_render_engine(graph)
+    create_playback_engine(graph, crate::graph::PlaybackWorkers::from_environment())
 }
 
 pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    create_playback_engine(graph, None)
+}
+
+pub(crate) fn create_playback_engine(
+    mut graph: AudioGraph,
+    playback_workers: Option<crate::graph::PlaybackWorkers>,
+) -> (Controller, RenderEngine) {
+    if let Some(workers) = &playback_workers {
+        workers.prepare(&mut graph);
+    }
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
@@ -1332,6 +1366,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let controller = Controller {
         last_nodes,
         master_output_pair: graph.master_output_pair(),
+        playback_workers,
         live_midi: LiveMidiSender::new(
             live_midi_queue,
             Arc::clone(&telemetry),

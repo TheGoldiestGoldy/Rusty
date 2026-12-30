@@ -3,7 +3,7 @@
 
 use super::{
     ClipLane, CrossfadeGain, LaneClip, LaneClipSource, MAX_BLOCK, Source, StereoFrame,
-    envelope_gain,
+    envelope_gain, hybrid::Pages,
 };
 
 impl Source {
@@ -47,16 +47,36 @@ impl ClipLane {
     fn render(&mut self, position: u64, out: &mut [StereoFrame]) {
         let mut done = 0;
         while done < out.len() {
-            let at = position + done as u64;
+            let at = position.saturating_add(done as u64);
             let left = out.len() - done;
-            let run = self.frames_to_seam(at).min(left as u64) as usize;
+            let mut run = self.frames_to_seam(at).min(left as u64);
             if run == 0 {
                 out[done] = self.sample(at);
                 done += 1;
-            } else {
-                self.render_outside_seam(at, &mut out[done..done + run]);
-                done += run;
+                continue;
             }
+            if self.prefetch.is_some() {
+                run = run.min(Pages::run_from(at));
+            }
+            let out = &mut out[done..done + run as usize];
+            let ready = |pages: &std::sync::Arc<Pages>| pages.read(at, out);
+            if self.prefetch.as_ref().is_some_and(ready) {
+                self.skip_to(at);
+                self.last_position = at + (run - 1);
+            } else {
+                self.render_outside_seam(at, out);
+            }
+            done += run as usize;
+        }
+    }
+
+    /// Leave behind the clips that ended by `position`.
+    fn skip_to(&mut self, position: u64) {
+        if position < self.last_position {
+            self.cursor = 0; // Seek or loop back: rescan once.
+        }
+        while self.cursor < self.clips.len() && self.max_end[self.cursor] <= position {
+            self.cursor += 1;
         }
     }
 
@@ -79,14 +99,9 @@ impl ClipLane {
 
     /// `sample_tracked` for consecutive frames, one clip at a time. Clips
     /// share no state and are added in lane order, as frame by frame.
-    fn render_outside_seam(&mut self, position: u64, out: &mut [StereoFrame]) {
+    pub(super) fn render_outside_seam(&mut self, position: u64, out: &mut [StereoFrame]) {
         let end = position.saturating_add(out.len() as u64);
-        if position < self.last_position {
-            self.cursor = 0; // Seek or loop back: rescan once.
-        }
-        while self.cursor < self.clips.len() && self.max_end[self.cursor] <= position {
-            self.cursor += 1;
-        }
+        self.skip_to(position);
         if self.cued_block != self.block {
             self.cued_block = self.block;
             self.cue_upcoming_warps(position);

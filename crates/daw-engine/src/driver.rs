@@ -390,6 +390,7 @@ impl AudioDriver {
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
         // Multi-core rendering only with real-time workers (see `parallel`).
+        // The hybrid playback experiment needs none and is measured without.
         processor.set_render_pool(crate::parallel::RenderPool::start(
             crate::parallel::default_workers(),
             true,
