@@ -9,14 +9,17 @@ fn stale_trace_expires_and_reopen_or_replacement_needs_new_audio() {
     let mut node = NodeSpec::audio(
         1,
         Source::Samples {
-            frames: vec![
-                StereoFrame {
-                    left: 0.5,
-                    right: 0.25
-                };
-                1024
-            ]
-            .into(),
+            frames: {
+                let mut frames = vec![
+                    StereoFrame {
+                        left: 0.5,
+                        right: 0.25
+                    };
+                    1024
+                ];
+                frames[8..16].fill(StereoFrame::ZERO);
+                frames.into()
+            },
             start_frame: 0,
         },
     );
@@ -40,7 +43,10 @@ fn stale_trace_expires_and_reopen_or_replacement_needs_new_audio() {
     assert!(state.samples.is_empty());
     engine.process_interleaved(&mut [0.; 16], 2);
     state.update(0.24, t, &store);
-    assert_eq!(state.samples, [0.375; 16]);
+    assert!(
+        state.samples.is_empty(),
+        "silent frames revived expired history"
+    );
     state.update(0.25, t, &other);
     assert!(state.samples.is_empty());
     state.update(0.26, t, &store);

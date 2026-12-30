@@ -2354,6 +2354,7 @@ impl RenderEngine {
     /// The output is about to jump. Call before the transport state changes:
     /// a cut while nothing sounds must not restart a tail.
     fn mark_transport_cut(&mut self) {
+        self.telemetry.native_scope.discard_history();
         if (self.playing || self.monitoring)
             && let Some(tail) = &mut self.transport_tail
         {

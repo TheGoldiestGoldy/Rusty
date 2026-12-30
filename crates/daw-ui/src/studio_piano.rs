@@ -1747,7 +1747,13 @@ impl Studio {
                         }
                         self.piano_selection.extend(hit.iter().copied());
                         self.piano_selected = self.piano_selection.iter().next().copied();
-                        if additive {
+                        let mut starts = roll.notes.iter()
+                            .filter(|(id, _)| self.piano_selection.contains(id))
+                            .map(|(_, note)| note.start.ticks());
+                        let first = starts.next();
+                        if (!additive || previous_span.is_none()) && starts.all(|tick| Some(tick) == first) {
+                            self.piano_span = None;
+                        } else if additive {
                             let added = hit.iter().any(|id| !previous_selection.contains(id));
                             self.piano_span = if added {
                                 Some(match previous_bounds {
@@ -1761,11 +1767,7 @@ impl Studio {
                                 previous_span
                             };
                         } else {
-                            let mut starts = roll.notes.iter()
-                                .filter(|(id, _)| hit.contains(id))
-                                .map(|(_, note)| note.start.ticks());
-                            let first = starts.next();
-                            self.piano_span = starts.any(|tick| Some(tick) != first).then_some(band_span);
+                            self.piano_span = Some(band_span);
                         }
                         self.piano_rubber = None;
                     }

@@ -38,6 +38,19 @@ pub(super) fn device_strip<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui,
     let style = ui.spacing().scroll;
     let bar = style.bar_inner_margin + style.bar_width + style.bar_outer_margin;
     let zoom = strip_zoom(room.height(), DEVICE_HEIGHT + bar);
+    scaled_device(ui, room, zoom, |strip| {
+        let height = (room.height() / zoom - bar).max(DEVICE_HEIGHT);
+        add(strip, height)
+    })
+}
+
+/// Keep paint, clipping, pointer coordinates and text rasterization together.
+pub(super) fn scaled_device<R>(
+    ui: &mut egui::Ui,
+    room: Rect,
+    zoom: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let to_screen = TSTransform::new(room.min.to_vec2() * (1.0 - zoom), zoom);
     let from_screen = to_screen.inverse();
     let ctx = ui.ctx().clone();
@@ -59,8 +72,7 @@ pub(super) fn device_strip<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui,
     ctx.set_transform_layer(layer, to_screen);
     let mut strip = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(local));
     strip.set_clip_rect(from_screen * ui.clip_rect().intersect(room));
-    let height = (room.height() / zoom - bar).max(DEVICE_HEIGHT);
-    let result = add(&mut strip, height);
+    let result = add(&mut strip);
     if zoom != 1.0 {
         sharpen_text(&ctx, layer, zoom);
     }

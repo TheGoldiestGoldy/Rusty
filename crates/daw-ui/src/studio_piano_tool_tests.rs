@@ -610,6 +610,23 @@ fn conflicting_piano_drag_does_not_commit_earlier_valid_preview() {
 }
 
 #[test]
+fn paste_growth_cannot_uncover_a_trimmed_onset_in_any_owner() {
+    let mut studio = studio_with_open_clips();
+    let clip = &mut studio.project.tracks[1].clips[0];
+    clip.duration = MusicalTime::from_ticks(362);
+    clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(65, 364, 30)]));
+    let before = studio.project.clone();
+    let roll = open_roll(&studio);
+    let groups = BTreeMap::from([
+        (2, vec![test_note(71, 360, 120)]),
+        (4, vec![test_note(70, 360, 120)]),
+    ]);
+    assert!(!studio.apply_piano_edit(&roll, PianoEdit::Paste(groups, None)));
+    assert_eq!(studio.error.as_deref(), Some(TRIMMED_NOTE_ERROR));
+    assert_eq!(studio.project, before);
+}
+
+#[test]
 fn precision_growth_rejects_revealing_hidden_onsets() {
     for resize in [true, false] {
         let mut studio = studio_with_open_clips();
@@ -2072,58 +2089,65 @@ fn pasted_band_survives_recopy_cut_undo_and_redo() {
 
 #[test]
 fn marquee_chord_starts_on_clicked_ruler_even_when_band_crosses_notes() {
-    let (mut studio, id, ctx) = phrase_studio();
-    let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
-        unreachable!()
-    };
-    midi.notes = vec![
-        test_note(60, 240, 480),
-        test_note(64, 240, 720),
-        test_note(67, 240, 960),
-    ];
-    studio.history = ProjectHistory::new(&studio.project);
-    studio.piano_snap = false;
-    prime_editor(&mut studio, &ctx);
-    let output = editor_frame(&mut studio, &ctx, vec![]);
-    let rects = note_rects(&output);
-    let band = rects.iter().copied().reduce(Rect::union).unwrap();
-    let px = band.width() / 960.0;
-    drag_band(
-        &mut studio,
-        &ctx,
-        Pos2::new(band.left() + 120.0 * px, band.bottom() + 2.0),
-        Pos2::new(band.left() + 400.0 * px, band.top() - 2.0),
-    );
-    assert_eq!(studio.piano_selection.len(), 3);
-    let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
-    let ruler = ruler_rect(&output);
-    click_at(
-        &mut studio,
-        &ctx,
-        Pos2::new(band.left() + 3600.0 * px, ruler.center().y),
-    );
-    let line = studio.piano_insertion.unwrap();
-    let before = studio.project.clone();
-    let _ = editor_frame(
-        &mut studio,
-        &ctx,
-        vec![
-            note_key(egui::Key::V, egui::Modifiers::COMMAND),
-            egui::Event::Paste("notes".into()),
-        ],
-    );
-    observe_frame(&mut studio);
-    assert_eq!(starts(&studio, id), [240, 240, 240, line, line, line]);
-    let notes = clip_notes(&studio, id);
-    for mut note in notes[..3].iter().cloned() {
-        note.start = MusicalTime::from_ticks(line);
-        assert!(notes[3..].contains(&note));
+    for modifiers in [
+        egui::Modifiers::NONE,
+        egui::Modifiers::SHIFT,
+        egui::Modifiers::COMMAND,
+    ] {
+        let (mut studio, id, ctx) = phrase_studio();
+        let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+            unreachable!()
+        };
+        midi.notes = vec![
+            test_note(60, 240, 480),
+            test_note(64, 240, 720),
+            test_note(67, 240, 960),
+        ];
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_snap = false;
+        prime_editor(&mut studio, &ctx);
+        let output = editor_frame(&mut studio, &ctx, vec![]);
+        let rects = note_rects(&output);
+        let band = rects.iter().copied().reduce(Rect::union).unwrap();
+        let px = band.width() / 960.0;
+        drag_band_with(
+            &mut studio,
+            &ctx,
+            Pos2::new(band.left() + 120.0 * px, band.bottom() + 2.0),
+            Pos2::new(band.left() + 400.0 * px, band.top() - 2.0),
+            modifiers,
+        );
+        assert_eq!(studio.piano_selection.len(), 3);
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
+        let ruler = ruler_rect(&output);
+        click_at(
+            &mut studio,
+            &ctx,
+            Pos2::new(band.left() + 3600.0 * px, ruler.center().y),
+        );
+        let line = studio.piano_insertion.unwrap();
+        let before = studio.project.clone();
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![
+                note_key(egui::Key::V, egui::Modifiers::COMMAND),
+                egui::Event::Paste("notes".into()),
+            ],
+        );
+        observe_frame(&mut studio);
+        assert_eq!(starts(&studio, id), [240, 240, 240, line, line, line]);
+        let notes = clip_notes(&studio, id);
+        for mut note in notes[..3].iter().cloned() {
+            note.start = MusicalTime::from_ticks(line);
+            assert!(notes[3..].contains(&note));
+        }
+        let after = studio.project.clone();
+        studio.history_step(false);
+        assert_eq!(studio.project, before);
+        studio.history_step(true);
+        assert_eq!(studio.project, after);
     }
-    let after = studio.project.clone();
-    studio.history_step(false);
-    assert_eq!(studio.project, before);
-    studio.history_step(true);
-    assert_eq!(studio.project, after);
 }
 
 #[test]
@@ -2860,6 +2884,15 @@ fn multi_clip_selection_pastes_back_into_its_own_clips() {
     let _ = editor_frame(&mut studio, &ctx, vec![]);
     let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
     studio.piano_insertion = Some(5000);
+    let before = studio.project.clone();
+    let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Paste("n".into())]);
+    assert_eq!(studio.project, before);
+    assert_eq!(studio.error.as_deref(), Some(TRIMMED_NOTE_ERROR));
+    // Both clips have a trimmed fourth note. Explicitly untrim those
+    // onsets before testing a legal paste that grows both owners.
+    for track in &mut studio.project.tracks[..2] {
+        track.clips[0].duration = MusicalTime::from_ticks(5 * PPQ);
+    }
     let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Paste("n".into())]);
     let notes_of = |studio: &Studio, id: u64| -> Vec<(i64, u8)> {
         clip_notes(studio, id)

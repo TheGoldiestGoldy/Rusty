@@ -77,10 +77,21 @@ impl EngineTelemetry {
 }
 
 impl NativeScopeRing {
+    pub(super) fn discard_history(&self) {
+        let request = self.requested.load(Ordering::Acquire);
+        if request != 0 {
+            self.append(
+                request,
+                self.graph.load(Ordering::Relaxed),
+                std::iter::empty(),
+            );
+        }
+    }
+
     fn append(&self, request: u64, graph: u64, samples: impl ExactSizeIterator<Item = f32>) {
         let same = self.published.load(Ordering::Relaxed) == request
             && self.graph.load(Ordering::Relaxed) == graph;
-        let old = if same {
+        let old = if same && samples.len() != 0 {
             self.len.load(Ordering::Relaxed) as usize
         } else {
             0
@@ -176,6 +187,9 @@ mod tests {
         engine.process_interleaved(&mut out[..2], 2);
         assert_eq!(t.read_native_scope(next, &mut trace).unwrap().1, 1);
         assert_eq!(trace[0], 0.7);
+        control.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(t.read_native_scope(next, &mut trace).unwrap().1, 0);
     }
 
     #[test]

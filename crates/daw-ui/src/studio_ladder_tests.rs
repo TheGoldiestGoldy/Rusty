@@ -2,6 +2,63 @@
 use super::*;
 
 #[test]
+fn ladder_window_scales_the_keys_with_the_chassis_at_both_pixel_densities() {
+    for dpi in [1., 2.] {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(48000);
+        studio.assign_native_device(BuiltinKind::Ladder, 0);
+        let mut key_size = |width| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut draw = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.device_editor_compact(ui));
+            };
+            let _ = ctx.run(input.clone(), &mut draw);
+            let output = ctx.run(input, draw);
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(key)
+                        if key.fill == EG_BONE
+                            && key.rect.height() > 25.
+                            && key.rect.width() < 45. =>
+                    {
+                        Some(key.rect.size())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no visible white key at {width} points, {dpi}x: {:?}",
+                        output
+                            .shapes
+                            .iter()
+                            .filter_map(|s| match &s.shape {
+                                egui::Shape::Text(t) => Some(t.galley.text()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+        let full = key_size(816.);
+        let small = key_size(616.);
+        assert!(small.y < full.y - 5.);
+        assert!((small.x / full.x - small.y / full.y).abs() < 0.04);
+        assert_eq!(key_size(816.), full);
+    }
+}
+
+#[test]
 fn ladder_panel_visits_every_page_and_preserves_a_high_index_edit() {
     let ctx = eg_test_context();
     install_midnight_ember_theme(&ctx);

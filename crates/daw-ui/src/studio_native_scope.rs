@@ -42,6 +42,7 @@ impl NativeScopeState {
         if self.owner.as_ptr() != Arc::as_ptr(telemetry)
             || self.store.as_ptr() != Arc::as_ptr(store)
             || self.graph != graph
+            || (!self.samples.is_empty() && now - self.last_signal >= STALE)
         {
             self.close();
             self.owner = Arc::downgrade(telemetry);
@@ -66,9 +67,6 @@ impl NativeScopeState {
                     self.samples.extend_from_slice(signal);
                 }
             }
-        }
-        if now - self.last_signal >= STALE {
-            self.samples.clear();
         }
     }
 }

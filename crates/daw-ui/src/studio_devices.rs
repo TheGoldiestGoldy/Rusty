@@ -283,6 +283,13 @@ impl Studio {
             self.native_instrument_automation_menu(ui, track);
         }
         let native = matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1);
+        let ladder = self.device_tab == DeviceTab::Native
+            && self
+                .selected_track
+                .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
+                .and_then(|t| t.instrument.as_ref())
+                .is_some_and(|device| device.bank == daw_core::LDR3_BANK);
+        let room = ui.available_size();
         egui::ScrollArea::new([native, true])
             .id_salt("slate_device_scroll")
             .auto_shrink([false, false])
@@ -293,6 +300,12 @@ impl Studio {
                 match self.device_tab {
                     DeviceTab::Instrument => self.instrument_device_editor(ui),
                     DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
+                    DeviceTab::Native if ladder => {
+                        let design = Vec2::new(800., 270.);
+                        let zoom = (room.x / design.x).min(room.y / design.y).max(0.75);
+                        let (rect, _) = ui.allocate_exact_size(design * zoom, Sense::hover());
+                        scaled_device(ui, rect, zoom, |face| self.draw_native_device(face));
+                    }
                     DeviceTab::Native => self.draw_native_device(ui),
                     DeviceTab::Hardware => self.draw_hardware_controls(ui),
                 }

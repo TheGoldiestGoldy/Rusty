@@ -326,9 +326,10 @@ impl Studio {
             PianoEdit::Resize(edge, _) => Some(*edge),
             _ => None,
         };
-        let precision_edit = matches!(
+        let protect_trimmed = matches!(
             &edit,
-            PianoEdit::Resize(..)
+            PianoEdit::Paste(..)
+                | PianoEdit::Resize(..)
                 | PianoEdit::Positions(_)
                 | PianoEdit::Transform(PianoTool::Quantize(_))
         );
@@ -575,7 +576,7 @@ impl Studio {
             if let Some(span) = pasted_span {
                 end = end.max(span.end.saturating_sub(roll.clip_offset(id)));
             }
-            if precision_edit && self.piano_growth_conflict(id, end) {
+            if protect_trimmed && self.piano_growth_conflict(id, end) {
                 self.error = Some(TRIMMED_NOTE_ERROR.into());
                 return false;
             }
