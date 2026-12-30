@@ -142,4 +142,13 @@ assert.deepEqual(chordPlacement(harmony, 1, common, common.ticks, common.ticks +
 harmony.bars[3] = harmony.bars[1];
 harmony.bars[2].notes.push({ pitch: 67, start: common.ticks - 1, duration: 2, velocity: 80 });
 assert.deepEqual(chordPlacement(harmony, 1, common, 0, common.ticks, [60, 64, 67, 72]).map(({ pitch }) => pitch), [72]);
+// A six-beat note entered in the last bar of 7/4 carries two beats into
+// the next loop when the meter changes to 4/4. An exact boundary is safe.
+const wrapped = makeClip(() => ({ notes: [] }));
+wrapped.bars[3].notes.push({ pitch: 60, start: 0, duration: 6 * common.beat, velocity: 80 },
+  { pitch: 64, start: 0, duration: common.ticks, velocity: 80 });
+assert.deepEqual(chordPlacement(wrapped, 0, common, 0, common.ticks, [60, 64, 67]).map(n => n.pitch), [64, 67]);
+assert.deepEqual(chordPlacement(wrapped, 0, common, 2 * common.beat, common.ticks, [60]).map(n => n.pitch), [60]);
+wrapped.bars[1] = wrapped.bars[0];
+assert.deepEqual(chordPlacement(wrapped, 1, common, 0, common.ticks, [60]), []);
 console.log("PASS bar-local links, transport, unsnapped capture, 144 scales, in-key chords, swung note grids and safe chord placement");

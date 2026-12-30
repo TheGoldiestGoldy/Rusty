@@ -4,7 +4,7 @@
 
 ## 1. What changed
 
-The Notes editor uses the 12 modes in `crates/daw-core/src/scales.rs` with all 12 roots. It marks the tonic and other scale tones. The guide starts in C major and can be turned off. The bank offers triads and sevenths in seven-note scales and compatible shapes in pentatonic and blues scales. Drag onto a step, tap a chord and a step, or choose a chord with Enter and position it with the arrow keys. The tones fit in the visible octave. A single Undo removes the additions together. Overlapping pitches are skipped, including across linked bars.
+The Notes editor uses the 12 modes in `crates/daw-core/src/scales.rs` with all 12 roots. It marks the tonic and other scale tones. The guide starts in C major and can be turned off. The bank offers triads and sevenths in seven-note scales and compatible shapes in pentatonic and blues scales. Drag onto a step, tap a chord and a step, or choose a chord with Enter and position it with the arrow keys. The tones fit in the visible octave. A single Undo removes the additions together. Overlapping pitches are skipped, including across linked bars and the loop boundary after a meter change.
 
 The note grid has its own sixteenth-note default and 1, 2, 4, 8 or 16 divisions per bar. Changing the grid preserves notes. Snap moves starts explicitly. Whole-bar placement gives each new tone a single onset and a full bar of sustain.
 
@@ -42,7 +42,7 @@ Confirm the reviewed revision, hosted checks and deployment. After deployment, v
 
 ## 6. Git state
 
-Prepared on `codex/web-chords-afterburn` from `1d378ffcbd47af45f09147e24aa848301cba5941`. The PR records the reviewed revision and checks. The change covers the website, manual, preview media, source inventory, tests, changelog and this report. Source projects and private screenshots stay out of the patch.
+Prepared on `codex/web-chords-afterburn` from `1d378ffcbd47af45f09147e24aa848301cba5941`. Integrated main at `379b88ad55f3fd378479360e465604a8d05a8427` on 30 December. The PR records the reviewed revision and checks. The change covers the website, manual, preview media, source inventory, tests, changelog and this report. Source projects and private screenshots stay out of the patch.
 
 ## 7. Handoff
 

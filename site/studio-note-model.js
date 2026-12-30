@@ -99,7 +99,11 @@ export function chordPlacement(clip, bar, map, start, end, pitches) {
   // their bar lines too, so another note-on never cuts an existing tone short.
   const finish = Math.min(end, map.ticks);
   if (start < 0 || finish <= start) return [];
-  const anchors = clip.bars.flatMap((item, index) => item === clip.bars[bar] ? [index * map.ticks] : []);
+  // Shortening the meter can leave a tail across the loop boundary.
+  // Check each destination in this pass and the next against the original note.
+  const cycle = clip.bars.length * map.ticks;
+  const anchors = clip.bars.flatMap((item, index) =>
+    item === clip.bars[bar] ? [index * map.ticks, cycle + index * map.ticks] : []);
   const sounding = clip.bars.flatMap(({ notes }, index) => notes
     .filter((note) => note.start < map.ticks)
     .map((note) => ({ pitch: note.pitch, start: index * map.ticks + note.start, duration: note.duration })));
