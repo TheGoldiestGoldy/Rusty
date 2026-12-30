@@ -15,7 +15,7 @@
 
 ## 2. Current state and real screenshots
 
-No running-app screenshot was captured. UI visual qualification was not tested.
+Disposable Xvfb/private-PulseAudio smoke captures were taken at 1024×640 1×, 1024×640 2× and 1600×1000 1×: `/tmp/rusty-visual-1024-1.png`, `/tmp/rusty-visual-1024-2.png`, `/tmp/rusty-visual-1600.png`, `/tmp/rusty-visual-project2.png`. Feature-specific instrument interaction was not qualified.
 
 ## 3. Verification
 
@@ -28,8 +28,8 @@ No running-app screenshot was captured. UI visual qualification was not tested.
 | LDR focused tests | `python3 scripts/test-local.py -p daw-ui -- studio_ladder` | 9 passed; wrapper later stopped on storage post-check |
 | Native scope engine test | `python3 scripts/test-local.py -p daw-engine -- engine::tests::native_scope_publishes_requested_node_raw_source_with_revision` | 1 passed; wrapper later stopped on storage post-check |
 | Storage | `storage-guard.py --check` | Passed after authorized reproducible build-cache cleanup at 58.69 GB; requires final rerun |
-| Clippy, local suite, RT suite, release | Required repository commands | Clippy blocked by 13 unrelated pre-existing warnings; `rt_no_alloc` passed 100 tests; local/release not run |
-| App launch/UI | Disposable profile / Xvfb / private PulseAudio | Not tested |
+| Clippy, local suite, RT suite, release | Required repository commands | Clippy blocked by 13 unrelated warnings; full local matrix built but had 9 unrelated plugin-fixture failures (`librusty_test_clap.so` dev-dependency); `rt_no_alloc` passed 100 tests; `cargo build --release -p daw-ui --locked` passed |
+| App launch/UI | Disposable profile / Xvfb / private PulseAudio | Smoke launch and screenshots verified at 1024×640 1×/2× and 1600×1000 1×; feature interactions not tested |
 | Audio output/listening | Hardware and listening | Not tested |
 
 ## 4. Known issues and limitations
@@ -37,8 +37,8 @@ No running-app screenshot was captured. UI visual qualification was not tested.
 - Native scope telemetry currently identifies the flat built-in track node and intentionally rejects instrument racks; nested rack identity is not implemented.
 - The raw-source mailbox publishes bounded spans but has not yet received dedicated wrong-node, stale, graph-swap, or RT no-allocation regression coverage.
 - Workspace clippy is blocked by 13 pre-existing warnings in unrelated files (mostly `chunks_exact` modernization and one `NonZero` accessor); no new-file warning was reported.
-- Commits `c2847d9ed7`, `2fd846f70b` and `811760e371` contain the implementation. Independent review requests were blocked by the review service credit limit; no PR review or merge exists.
-- Visual sizing, waveform identity, stale clearing and quiet-idle behavior have not been qualified in the running app.
+- Commits `c2847d9ed7`, `2fd846f70b`, `811760e371`, `183ac55367`, `f7bbc8fb67` and `581e21ce89` contain the implementation. Independent review requests were blocked by the review service credit limit; no PR review or merge exists.
+- Visual sizing, waveform identity, stale clearing and quiet-idle behavior were not feature-qualified in the running app; only window-launch smoke captures were completed.
 
 ## 5. What remains: next priorities
 
