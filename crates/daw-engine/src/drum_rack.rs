@@ -186,9 +186,11 @@ pub type DrumRackHandle = Arc<DrumRackShared>;
 
 impl DrumRackShared {
     pub fn new(params: DrumRackParams) -> DrumRackHandle {
-        Arc::new(Self {
-            params: ParamCells::new(params.to_cells()),
-            hits: core::array::from_fn(|_| AtomicU32::new(0)),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                params: ParamCells::new(params.to_cells()),
+                hits: core::array::from_fn(|_| AtomicU32::new(0)),
+            })
         })
     }
 
@@ -287,6 +289,7 @@ pub fn prepare_drum_sample(
     if !pad.has_sample_edits() {
         return frames;
     }
+    let _shared = crate::process::shared_scope();
     let frames = &frames[start.min(frames.len() as u64) as usize..];
     let len = frames.len();
     let [fade_in, fade_out] = pad.fade_frames(rate, len);

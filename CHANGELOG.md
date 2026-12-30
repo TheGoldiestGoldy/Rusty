@@ -3,16 +3,121 @@
 ## 27 December 2026 · Rack effects on compact screens
 
 - Scroll the rack’s add effect menu to reach the last effects when the full list would extend below the window.
+## Unreleased · Time signatures
+
+- Choose the opening time signature from the transport dropdown. Show the separate beats-per-bar and beat-value controls from the View menu.
+
+## Unreleased · Piano roll and instruments
+
+- Paste notes or a chord at the blue line without including the space around the selection. A phrase selected across several starts keeps its rests.
+- Resize the JUNE-6 panel and keyboard together. Built-in editors open sized for the instrument and scroll on smaller screens.
+- JUNE-6 and LDR-3 show the instrument's sound before effects. In an instrument rack, select a branch's preset label to see its source.
+
+## Unreleased · Audio engine recovery
+
+- Playback and recording run in their own process. If it stops, Rusty and your open project stay. An interrupted take keeps the audio recorded so far. Press Play to start the engine again.
+- When audio stops or restarts, Rusty asks running plug-ins for unsaved presets in the background. It keeps the previous settings if a plug-in cannot answer, or if a Session clip automates it and it did not report a change.
+- New Project waits for those settings before asking whether to save. Opening an input for its meter no longer holds up the window while the audio engine starts.
+- On an ordinary Linux account, playback now uses up to four processor cores by default. If RealtimeKit refuses or withdraws priority, Rusty uses fewer cores, down to one. The system's real-time limit applies to the audio engine, not the editor.
+- If RealtimeKit temporarily refuses or takes back real-time priority, Rusty can use the affected workers again without reopening the sound card.
+- If the engine stops while finishing a multitrack recording, Rusty keeps the tracks the same length, filling a missing last sample with silence.
+- On accounts that already played on several cores, songs with few tracks now take less processor time.
+- Play could now and then do nothing while Rusty showed a playing song. The audio engine could take Play a moment before the song it was meant for. Session launches, mixer changes and the start of a recording had the same gap.
+- An edit right after Play, or a jump right after two quick edits, could leave the playhead standing still while the song played. It moves now.
+
+## Unreleased · Browser studio
+
+- In Notes, choose a root and scale to highlight matching rows. Drag a chord onto the grid or select it and place it by touch or keyboard. Set one division per bar for a sustained chord.
+- Hear the same eight bars of Afterburn on all seven instrument cards, including JUNE-6, LDR-3 and Tines 73, without opening the studio.
+
+- The [press kit](README.md#press-kit) links straight to the playable studio.
+
+- Arrange four tracks through Intro, Groove, Hook and Outro. Launch a section on the next available downbeat, edit and link four-bar clips, and give each track its own six effects.
+- Play 62 factory presets across JUNE-6, LDR-3, Tines 73, PNO-1, EPN-1, SYN-1 and FM-1 in the browser.
+- Play the piano keys, record a four-bar take and export editable notes to an arrangement cell.
+- The drum rack starts with Big Rusty Drums at 80 BPM and 63% swing. The typing and numeric keypads play all sixteen pads, and the rack shows ten lanes on larger displays.
+
+## Unreleased · Guided scan status
+
+- Guided mastering now reports when its bar-by-bar scan is complete, incomplete or missing, so a result is not mistaken for full evidence.
+
+## 28 December 2026 · Nothing moves while Rusty is idle
+
+- When the song is stopped and nothing sounds, the window stands still. The small picture in the toolbar, the blinking eyes on JUNE-6 and Rusty Tines 73, and the sway on FLANGER, PHASER and AUTO PAN used to go on for up to a minute. Now the picture moves only during playback, and the others while the song plays or a meter moves.
+- The cursor in a text field no longer blinks.
+
+## 28 December 2026 · Less processor work during playback
+
+- Playback uses roughly a third less processor time in our test songs, and they come out sample for sample the same as before. Silent tracks and idle samplers cost almost nothing.
+- On a computer where Rusty can use only one core for audio, large songs play with fewer dropouts.
+
+## 28 December 2026 · Damaged audio files
+
+- A damaged M4A, CAF, MKV, FLAC, OGG or WAV file can no longer close Rusty by claiming an absurd size, and a damaged MKV can no longer load for ever. Rusty now refuses such a file, or loads the part it can read. Files that are whole sound the same as before.
+
+## 28 December 2026 · Crossfade edits while playing
+
+- Changing a crossfade while the song plays is now heard: a new curve at once, a new length when you let go of the handle. Before, the old crossfade could keep playing until you changed that track in another way.
+
+## 27 December 2026 · Every plug-in in a VST3 file
+
+- A VST3 file that holds several plug-ins now lists all of them, and you choose which one goes on the track. Before, Rusty showed only the first.
+- When you insert one, the chooser has a search box and scrolls, so files with hundreds of plug-ins stay usable.
+- Rendering a clip through a VST3 uses the plug-in you chose.
+
+## Unreleased · LDR-3
+
+- Play ladder, an eight-voice synth with three oscillators, a resonant filter, an arpeggiator, chorus and delay. The 38 patches include walnut bass. Drag a knob to change it or double-click to return to the patch setting.
+- Ladder's filter and delay stop processing traces of an inaudible tail once the input is silent.
+
+## 27 December 2026 · D-Bus reliability
+
+- Updated zbus to 6.9.0 to keep D-Bus connections responsive when a message contains an unfamiliar header field (RUSTSEC-2026-0724).
+
+## 27 December 2026 · Less work while idle
+
+- Rusty uses less processor time while it is open and silent on PulseAudio or PipeWire. The PulseAudio client no longer clears a megabyte of memory for every message it reads.
+
+## 27 December 2026 · Less drawing while idle
+
+- The playhead and meters update about 30 times a second during playback, and about 10 times a second when the window is unfocused. Input and record-related updates still wake the window when needed.
+- MIDI notes and mapped controls wake the window without constant redraws while the controller is idle. A periodic poll checks for disconnected and returning ports. Visible spectrum and tuner displays keep updating fast enough to read their audio while unfocused.
 
 ## 27 December 2026 · Guided mastering
 
+- Guided mastering checks for pending edits and sample rate changes before applying a chain. A take in progress blocks the change without adding an undo step.
 - Scan an Arrangement offline, compare its measurements with an optional local reference, and check a suggested chain before applying it as one undoable edit.
 - Compare verified settings with the original passage at matched loudness. The comparison stays out of project files and exports. Starting a library preview ends the comparison and preserves the library loop setting.
 - Guided checks support built-in Arrangement playback. Rusty explains when an external plug-in, hardware instrument, or unsupported spatial device prevents a check.
 
+## 27 December 2026 · Less work between audio buffers
+
+- Render workers stop spinning when the audio callback finishes. They still wake when the next block needs them.
+- EQ3 clears inaudible filter tails after its input falls silent.
+- When the system gives real-time priority to only some of Rusty's audio threads, Rusty now uses those instead of none.
+
+## 27 December 2026 · Rusty JUNE-6
+
+- Play eight new patches on a six-voice polysynth with a resonant filter and stereo chorus. Use the sunset knobs in the channel strip or expand to see all 29 controls and the keyboard.
+- Loading a built-in instrument bypasses the previous instrument plug-in and keeps the track effects. Song export includes the JUNE-6 release, including changes written to automation.
+
+## 27 December 2026 · Your work survives closing
+
+- Closing Rusty, opening another song and recovering an autosave ask first when there is unsaved work. If the desktop closes Rusty anyway, the next start offers the work.
+- Each unsaved song has its own autosaves. Later work no longer replaces those of a session that crashed.
+- A project that is open in another Rusty window opens read-only. Rusty asks before it replaces a project file that something else has changed.
+- Saving keeps a plug-in knob you turned while the plug-in was not running. Before, Rusty asked you to play and save again, and closing lost the value.
+- When a save changes the format of a project file, the original is kept in the project's `backups` folder.
+
 ## 27 December 2026 · Exports stay out of playback's way
 
 - Exporting a song with VST3 plug-ins no longer runs them ahead of playback. Before, an export could compete with the music you were playing at the same time.
+
+## 27 December 2026 · Large plug-in settings are saved
+
+- A plug-in can keep up to 16 MiB of settings in a project. Before, Rusty could not save more than 256 KiB.
+- When a plug-in stops answering, saving names it and keeps the project marked unsaved. Before, the project counted as saved without the plug-in's latest settings.
+- Undo counts the settings of plug-ins inside racks towards its memory limit.
 
 ## 26 December 2026 · Afterburn piano and timing
 

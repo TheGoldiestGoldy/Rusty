@@ -21,6 +21,7 @@ pub(super) struct PluginWindows {
     pub(super) pending_insert: Option<PluginInsertTarget>,
     /// Track that needs the user to choose one of several fitting classes.
     pub(super) class_choice: Option<PluginInsertTarget>,
+    class_query: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +393,7 @@ impl Studio {
             }
             [class] => self.insert_plugin_class(target, bundle, class),
             _ => {
+                self.plugin_windows.class_query.clear();
                 self.plugin_windows.class_choice = Some(target);
                 self.status = "choose which part of the plug-in to insert".into();
             }
@@ -632,25 +634,49 @@ impl Studio {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.label("this plug-in has several parts. which one goes on the track?");
-                    for class in self
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.plugin_windows.class_query)
+                            .text_color(EG_BONE)
+                            .hint_text("search parts")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .help("SEARCH", "type part of a name or kind to narrow the list.")
+                    .request_focus();
+                    let query = self.plugin_windows.class_query.trim().to_lowercase();
+                    let mut matches = self
                         .plugin_catalog
                         .classes()
                         .iter()
-                        .filter(|class| target.fits(track, class))
-                    {
-                        let detail = [class.vendor.as_str(), class.category.as_str()]
-                            .into_iter()
-                            .filter(|field| !field.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        if ui
-                            .selectable_label(false, &class.name)
-                            .help("CLASS", detail)
-                            .clicked()
-                        {
-                            chosen = Some(class.clone());
-                        }
+                        .filter(|class| {
+                            target.fits(track, class)
+                                && (class.name.to_lowercase().contains(&query)
+                                    || class.category.to_lowercase().contains(&query))
+                        })
+                        .peekable();
+                    if matches.peek().is_none() {
+                        ui.weak("no part matches. try a shorter search.");
                     }
+                    // Seven rows, and a long name is cut short, never wrapped.
+                    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                    egui::ScrollArea::vertical()
+                        .max_height(7.0 * row)
+                        .show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            for class in matches {
+                                let detail = [class.vendor.as_str(), class.category.as_str()]
+                                    .into_iter()
+                                    .filter(|field| !field.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                if ui
+                                    .selectable_label(false, &class.name)
+                                    .help("CLASS", detail)
+                                    .clicked()
+                                {
+                                    chosen = Some(class.clone());
+                                }
+                            }
+                        });
                 });
             if let Some(class) = chosen
                 && let Some(bundle) = self.plugin_catalog.selected().cloned()

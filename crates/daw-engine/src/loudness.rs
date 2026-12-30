@@ -11,7 +11,7 @@
 //! [`LiveLoudness`] and [`LiveTruePeak`], inside the realtime callback with
 //! buffers allocated up front.
 
-use crate::graph::StereoFrame;
+use crate::graph::{MAX_BLOCK, StereoFrame};
 use rubato::Resampler;
 
 /// One biquad section in transposed-direct-form-2-free state (keep the
@@ -231,6 +231,7 @@ pub struct TruePeakMeter {
     position: usize,
     sample_peak: f32,
     true_peak: f32,
+    emitted: u64,
 }
 
 impl TruePeakMeter {
@@ -248,10 +249,21 @@ impl TruePeakMeter {
             position: 0,
             sample_peak: 0.0,
             true_peak: 0.0,
+            emitted: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[StereoFrame]) {
+        self.push_observed(chunk, &mut |_, _| {});
+    }
+
+    /// `push`, also reporting each oversampled peak against the input frame
+    /// it belongs to, with the resampler delay removed.
+    pub(super) fn push_observed(
+        &mut self,
+        chunk: &[StereoFrame],
+        observe: &mut impl FnMut(u64, f32),
+    ) {
         for &StereoFrame { left, right } in chunk {
             self.sample_peak = self.sample_peak.max(left.abs()).max(right.abs());
             let index = self.position;
@@ -259,37 +271,45 @@ impl TruePeakMeter {
             self.input[1][index] = right;
             self.position += 1;
             if self.position == self.resampler.input_frames_next() {
-                self.flush();
+                self.flush(observe);
             }
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, observe: &mut impl FnMut(u64, f32)) {
         self.position = 0;
         self.resampler
             .process_into_buffer(&self.input, &mut self.output, None)
             .expect("buffers match the fixed resampler dimensions");
-        for channel in &self.output {
-            for &sample in channel {
-                self.true_peak = self.true_peak.max(sample.abs());
-            }
+        let delay = self.resampler.output_delay() as u64;
+        for (&left, &right) in self.output[0].iter().zip(&self.output[1]) {
+            let peak = left.abs().max(right.abs());
+            self.true_peak = self.true_peak.max(peak);
+            observe(self.emitted.saturating_sub(delay) / 4, peak);
+            self.emitted += 1;
         }
     }
 
     /// Finish the signal and return (true peak, sample peak).
-    pub fn peaks(mut self) -> (f32, f32) {
+    pub fn peaks(self) -> (f32, f32) {
+        self.peaks_observed(&mut |_, _| {})
+    }
+
+    /// `peaks`, reporting the flushed tail as `push_observed` does. Tail
+    /// frames can lie past the end of the signal.
+    pub(super) fn peaks_observed(mut self, observe: &mut impl FnMut(u64, f32)) -> (f32, f32) {
         if self.position > 0 {
             for channel in &mut self.input {
                 channel[self.position..].fill(0.0);
             }
-            self.flush();
+            self.flush(observe);
         }
         // FftFixedInOut retains an overlap from its last input block, even
         // when the signal ended exactly at a block boundary.
         for channel in &mut self.input {
             channel.fill(0.0);
         }
-        self.flush();
+        self.flush(observe);
         (self.true_peak.max(self.sample_peak), self.sample_peak)
     }
 
@@ -306,8 +326,8 @@ pub struct LiveLoudnessSnapshot {
     pub integrated: Option<f32>,
 }
 
-/// Realtime EBU R128 meter fed one master frame at a time from the audio
-/// callback. It keeps the same K-weighting, 400 ms blocks and 75 % overlap
+/// Realtime EBU R128 meter fed from the audio callback. It keeps the same
+/// K-weighting, 400 ms blocks and 75 % overlap
 /// as [`LoudnessMeter`], but every buffer is allocated up front, so the
 /// callback never allocates. Momentary and short-term values update every
 /// 100 ms hop; integrated is recomputed when a block closes.
@@ -378,12 +398,61 @@ impl LiveLoudness {
     /// Feed one master frame. Realtime-safe: no allocation, locks or I/O.
     #[inline]
     pub fn push_frame(&mut self, left: f32, right: f32) {
+        if !(left == 0.0 && right == 0.0 && self.settle_weighting()) {
+            self.accumulate(left, right);
+        }
+        self.advance_hop(1);
+    }
+
+    /// Keep the per-channel sum order, but check for a completed hop once
+    /// per contiguous run instead of once per sample.
+    pub(crate) fn push_block(&mut self, mut frames: &[StereoFrame]) {
+        let resting =
+            frames.iter().all(|&frame| frame == StereoFrame::ZERO) && self.settle_weighting();
+        while !frames.is_empty() {
+            let count = frames.len().min(self.hop - self.filled);
+            let (run, rest) = frames.split_at(count);
+            if !resting {
+                for &frame in run {
+                    self.accumulate(finite_sample(frame.left), finite_sample(frame.right));
+                }
+            }
+            self.advance_hop(count);
+            frames = rest;
+        }
+    }
+
+    /// Only call on exact silence. Stop the K-weighting well below any
+    /// meaningful reading and before squaring its tail creates subnormals.
+    fn settle_weighting(&mut self) -> bool {
+        const FLOOR: f64 = 1e-100;
+        if !self
+            .shelf
+            .iter()
+            .chain(&self.high_pass)
+            .all(|b| b.z1.abs() < FLOOR && b.z2.abs() < FLOOR)
+        {
+            return false;
+        }
+        for b in self.shelf.iter_mut().chain(&mut self.high_pass) {
+            b.z1 = 0.0;
+            b.z2 = 0.0;
+        }
+        true
+    }
+
+    #[inline]
+    fn accumulate(&mut self, left: f32, right: f32) {
         for (channel, sample) in [left, right].into_iter().enumerate() {
             let weighted = self.shelf[channel].process(f64::from(sample));
             let weighted = self.high_pass[channel].process(weighted);
             self.hop_squares[channel] += weighted * weighted;
         }
-        self.filled += 1;
+    }
+
+    #[inline]
+    fn advance_hop(&mut self, count: usize) {
+        self.filled += count;
         if self.filled == self.hop {
             let energy = self.hop_squares;
             self.hops[self.hop_pos] = energy;
@@ -490,6 +559,14 @@ fn loudness_of(mean_square: f64) -> Option<f32> {
     (mean_square > 0.0).then(|| (-0.691 + 10.0 * mean_square.log10()) as f32)
 }
 
+#[inline]
+fn finite_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+const PEAK_TAPS: usize = 12;
+const PEAK_HISTORY: usize = PEAK_TAPS - 1;
+
 /// Realtime 4x true-peak estimator: a 12-tap-per-phase windowed-sinc
 /// interpolator over the last samples. Cheap enough for the callback and
 /// accurate enough to show inter-sample overs on the master meter; the
@@ -497,15 +574,15 @@ fn loudness_of(mean_square: f64) -> Option<f32> {
 /// number.
 pub struct LiveTruePeak {
     /// Phase coefficients, `[phase][tap]`.
-    coefficients: [[f32; 12]; 4],
-    delay: [[f32; 12]; 2],
+    coefficients: [[f32; PEAK_TAPS]; 4],
+    delay: [StereoFrame; PEAK_HISTORY],
     block_peak: f32,
 }
 
 impl LiveTruePeak {
     pub fn new() -> Self {
         let center = 5.5_f32;
-        let mut coefficients = [[0.0_f32; 12]; 4];
+        let mut coefficients = [[0.0_f32; PEAK_TAPS]; 4];
         for (phase, row) in coefficients.iter_mut().enumerate() {
             let fraction = phase as f32 / 4.0;
             let mut sum = 0.0;
@@ -529,24 +606,55 @@ impl LiveTruePeak {
         }
         Self {
             coefficients,
-            delay: [[0.0; 12]; 2],
+            delay: [StereoFrame::ZERO; PEAK_HISTORY],
             block_peak: 0.0,
         }
     }
 
     #[inline]
     pub fn push_frame(&mut self, left: f32, right: f32) {
-        self.delay[0].copy_within(0..11, 1);
-        self.delay[1].copy_within(0..11, 1);
-        self.delay[0][0] = left;
-        self.delay[1][0] = right;
-        self.block_peak = self.block_peak.max(left.abs()).max(right.abs());
+        let mut window = [StereoFrame::ZERO; PEAK_TAPS];
+        window[..PEAK_HISTORY].copy_from_slice(&self.delay);
+        window[PEAK_HISTORY] = StereoFrame { left, right };
+        self.measure_window(&window);
+        self.delay.copy_from_slice(&window[1..]);
+    }
+
+    /// Move the FIR history once per chunk, using the same sample and
+    /// coefficient order as the frame path.
+    pub(crate) fn push_block(&mut self, frames: &[StereoFrame]) {
+        let mut work = [StereoFrame::ZERO; MAX_BLOCK + PEAK_HISTORY];
+        for chunk in frames.chunks(MAX_BLOCK) {
+            let work = &mut work[..chunk.len() + PEAK_HISTORY];
+            work[..PEAK_HISTORY].copy_from_slice(&self.delay);
+            for (out, frame) in work[PEAK_HISTORY..].iter_mut().zip(chunk) {
+                *out = StereoFrame {
+                    left: finite_sample(frame.left),
+                    right: finite_sample(frame.right),
+                };
+            }
+            if work.iter().any(|&frame| frame != StereoFrame::ZERO) {
+                for window in work.windows(PEAK_TAPS) {
+                    self.measure_window(window);
+                }
+            }
+            self.delay.copy_from_slice(&work[chunk.len()..]);
+        }
+    }
+
+    #[inline]
+    fn measure_window(&mut self, window: &[StereoFrame]) {
+        let current = window[PEAK_HISTORY];
+        self.block_peak = self
+            .block_peak
+            .max(current.left.abs())
+            .max(current.right.abs());
         for phase in &self.coefficients {
             let mut l = 0.0_f32;
             let mut r = 0.0_f32;
-            for (tap, coefficient) in phase.iter().enumerate() {
-                l += coefficient * self.delay[0][tap];
-                r += coefficient * self.delay[1][tap];
+            for (coefficient, frame) in phase.iter().zip(window.iter().rev()) {
+                l += coefficient * frame.left;
+                r += coefficient * frame.right;
             }
             self.block_peak = self.block_peak.max(l.abs()).max(r.abs());
         }
@@ -762,6 +870,28 @@ mod loudness_tests {
     }
 
     #[test]
+    fn live_loudness_weighting_rests_after_a_quiet_tail() {
+        let mut meter = LiveLoudness::new(RATE);
+        meter.push_frame(0.5, -0.5);
+        for _ in 1..2 * RATE {
+            meter.push_frame(0.0, 0.0);
+        }
+        // An inaudible tail must not sustain subnormal products throughout
+        // a stopped session, or carry old filter memory into a new take.
+        assert!(
+            meter
+                .shelf
+                .iter()
+                .chain(&meter.high_pass)
+                .all(|b| b.z1 == 0.0 && b.z2 == 0.0)
+        );
+        let mut fresh = LiveLoudness::new(RATE);
+        meter.push_frame(0.2, 0.1);
+        fresh.push_frame(0.2, 0.1);
+        assert_eq!(meter.hop_squares, fresh.hop_squares);
+    }
+
+    #[test]
     fn live_integrated_applies_the_minus_70_absolute_gate() {
         let mut live = LiveLoudness::new(RATE);
         // A 1 kHz sine at 1e-4 amplitude is about -80 dBFS: audible to the
@@ -814,6 +944,49 @@ mod loudness_tests {
             (measured - expected).abs() < 0.2,
             "live histogram {measured:.3} vs offline {expected:.3}"
         );
+    }
+
+    #[test]
+    fn live_meter_blocks_keep_the_frame_peaks_and_loudness_hops() {
+        let standard = |frame| {
+            let angle = std::f32::consts::TAU * frame as f32 * (0.25 + 1.0 / 1000.0);
+            let value = 0.8 * (angle + std::f32::consts::FRAC_PI_4).sin();
+            StereoFrame {
+                left: value,
+                right: -0.5 * value,
+            }
+        };
+        let mut peak = LiveTruePeak::new();
+        let mut peak_block = LiveTruePeak::new();
+        let mut loud = LiveLoudness::new(RATE);
+        let mut loud_block = LiveLoudness::new(RATE);
+        let mut at = 0;
+        for span in (0..1450).map(|i| [1, 37, 113, 127, 263][i % 5]) {
+            let mut source = [StereoFrame::ZERO; 263];
+            for sample in &mut source[..span] {
+                let active = !(29 * RATE / 10..=32 * RATE / 10).contains(&at);
+                if active {
+                    *sample = standard(at);
+                }
+                if at == 113 {
+                    sample.left = f32::NAN;
+                    sample.right = f32::INFINITY;
+                }
+                let left = if at == 113 { 0.0 } else { sample.left };
+                let right = if at == 113 { 0.0 } else { sample.right };
+                peak.push_frame(left, right);
+                loud.push_frame(left, right);
+                at += 1;
+            }
+            peak_block.push_block(&source[..span]);
+            loud_block.push_block(&source[..span]);
+            assert_eq!(
+                peak_block.take_block_peak().to_bits(),
+                peak.take_block_peak().to_bits()
+            );
+            assert_eq!(loud_block.snapshot(), loud.snapshot());
+        }
+        assert!(loud_block.snapshot().short_term.is_some());
     }
 
     #[test]

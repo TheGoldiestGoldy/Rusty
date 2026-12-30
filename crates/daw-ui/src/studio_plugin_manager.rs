@@ -234,6 +234,13 @@ impl PluginManager {
         })
     }
 
+    pub(super) fn check_replay(&self, bundle: &Path) -> Result<(), String> {
+        match self.blocked_reason(bundle) {
+            Some(reason) => Err(reason.to_owned()),
+            None => Ok(()),
+        }
+    }
+
     /// Report once per failed worker, not once per missed audio block.
     /// `limited` says whether that worker ran with limits.
     pub(super) fn record_crash(
@@ -484,7 +491,7 @@ impl Studio {
             self.restart_for_edit();
         }
         if !self.live_plugin_runtimes.is_empty() || self.plugin_catalog.scanning() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            repaint::poll(ctx, Duration::from_millis(250));
         }
     }
 
@@ -580,10 +587,15 @@ impl Studio {
                     let bundle = bundles.get(selected).unwrap_or(selected);
                     ui.label(bundle.display().to_string());
                     if let Some(classes) = self.plugin_manager.scanned_classes.get(selected) {
-                        for class in classes {
-                            ui.label([class.name.as_str(), &class.vendor, &class.version].into_iter()
-                                .filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · "));
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("plugin_manager_classes")
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for class in classes {
+                                    ui.label([class.name.as_str(), &class.vendor, &class.version].into_iter()
+                                        .filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · "));
+                                }
+                            });
                     }
                     if let Some(error) = self.plugin_manager.scan_errors.get(selected) {
                         ui.colored_label(SUNSET, format!("scan error: {error}"));

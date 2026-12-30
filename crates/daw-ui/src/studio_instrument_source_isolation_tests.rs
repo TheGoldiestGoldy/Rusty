@@ -124,24 +124,27 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
         rack_params::{DrumField, MultiSamplerParam},
         sampler_params::SamplerParam,
     };
-    use daw_engine::multisample::ZoneSample;
     let sample_ref = SampleRef::File {
         path: "native-automation-fixture.wav".into(),
     };
+    let folder = std::env::temp_dir().join(format!("rusty-automation-sfz-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
     let sfz = SampleRef::File {
-        path: "native-automation-fixture.sfz".into(),
+        path: folder.join("fixture.sfz"),
     };
     let mut drum = daw_core::DrumRackState::default();
     drum.pads[0].sample = Some(sample_ref.clone());
     let mut fixtures: Vec<_> = daw_engine::NativeKind::ALL
         .into_iter()
         .map(|kind| {
+            let mut values = kind.default_values();
+            // The test renders only 100 ticks. Hear rate automation from
+            // the start instead of waiting for Soft Brass's delayed vibrato.
+            if kind == daw_engine::NativeKind::June {
+                values[daw_core::native_params::june::DELAY] = 0.0;
+            }
             (
-                BuiltinInstrument::native(
-                    kind.bank(),
-                    kind.presets()[0].name,
-                    kind.default_values(),
-                ),
+                BuiltinInstrument::native(kind.bank(), kind.presets()[0].name, values),
                 0,
                 60,
             )
@@ -178,7 +181,7 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
     let pcm: Vec<i16> = (0..24_000)
         .map(|i| (8_000.0 * (i as f32 * 0.057).sin()) as i16)
         .collect();
-    let stereo: Arc<[StereoFrame]> = pcm
+    let stereo: Vec<StereoFrame> = pcm
         .iter()
         .map(|&sample| {
             let value = f32::from(sample) / 32_768.0;
@@ -187,24 +190,35 @@ fn native_instrument_families_render_automation_identically_live_and_offline() {
                 right: value,
             }
         })
-        .collect::<Vec<_>>()
-        .into();
-    let regions =
-        daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
-            .unwrap()
-            .regions
-            .into_iter()
-            .map(|region| (region, 0))
-            .collect();
-    let zone = ZoneSample {
-        path: "a.wav".into(),
-        frames: pcm.len(),
-        data: pcm.into(),
-        channels: 1,
-        rate: 48_000,
-        file_loop: None,
-    };
-    let multisample = Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]));
+        .collect();
+    // As the loader does.
+    let stereo: Arc<[StereoFrame]> = daw_engine::process::shared(|| stereo.into());
+    let mut writer = hound::WavWriter::create(
+        folder.join("a.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    pcm.iter().for_each(|&s| writer.write_sample(s).unwrap());
+    writer.finalize().unwrap();
+    // Every list a region can have. The callback reads them all.
+    std::fs::write(
+        folder.join("fixture.sfz"),
+        "<control> set_cc20=127 <region> sample=a.wav lokey=0 hikey=127 locc1=0 hicc1=127 amp_velcurve_64=0.8 \
+         amplitude_oncc20=50 pan_oncc21=20 amp_veltrack_oncc22=10 ampeg_release_oncc23=1",
+    )
+    .unwrap();
+    // The loader itself, so that the check sees where it builds things.
+    let multisample = MultiSampleCache::default().get(&sfz, true).unwrap();
+    assert!(
+        multisample.unsupported.is_empty(),
+        "{:?}",
+        multisample.unsupported
+    );
     let shaped = AutomationSegment::Curve {
         bend: 0.75.try_into().unwrap(),
     };

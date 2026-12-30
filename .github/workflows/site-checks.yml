@@ -1,7 +1,22 @@
 name: Website and manual checks
 on:
   pull_request:
-    paths: ["site/**", "docs/explainer/**", "scripts/test-site-*", "scripts/site-checks/**", "scripts/fixtures/site-fx-reference.json", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+    paths:
+      - "site/**"
+      - "docs/explainer/**"
+      - "crates/daw-web-instruments/**"
+      - "crates/daw-engine/assets/**"
+      - "crates/daw-engine/src/native/**"
+      - "crates/daw-engine/src/native_samples.rs"
+      - "crates/daw-engine/tests/site_instruments_reference.rs"
+      - "crates/daw-core/src/native_params/**"
+      - "crates/daw-tines-pcm/**"
+      - "scripts/build-site-instruments.py"
+      - "scripts/test-site-*"
+      - "scripts/site-checks/**"
+      - "scripts/fixtures/site-*-reference.json"
+      - ".github/workflows/site-checks.yml"
+      - ".github/workflows/pages.yml"
 
 concurrency:
   group: site-checks-${{ github.ref }}
@@ -18,11 +33,28 @@ jobs:
         run: |
           for script in site/*.js site/manual/*.js; do node --check "$script"; done
           node scripts/test-site-fx.mjs
+          node scripts/test-site-fx-routing.mjs
+          node scripts/test-site-studio.mjs
+          python scripts/build-site-instruments.py --check
+          node scripts/test-site-instruments.mjs
           python -m pip install playwright==1.56.0
           export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
-          python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
+          loopback="$(python -c 'from ipaddress import IPv4Address; from socket import INADDR_LOOPBACK; print(IPv4Address(INADDR_LOOPBACK))')"
+          server_log="$(mktemp)"
+          python -u -m http.server 0 --bind "$loopback" --directory site >"$server_log" 2>&1 &
+          server="$!"
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..100}; do
+            site_url="$(sed -nE '1s/.*\((http:[^)]+)\).*/\1/p' "$server_log")"
+            if [[ -n "$site_url" ]]; then break; fi
+            sleep .05
+          done
+          test -n "$site_url"
+          export RUSTY_SITE_URL="${site_url%/}"
           python scripts/test-site-mobile.py
           python scripts/test-site-effects.py
+          python scripts/test-site-studio-browser.py
+          python scripts/test-site-instruments.py
       - name: Check homepage and manual accessibility
         run: |
           deps="$RUNNER_TEMP/rusty-site-checks"
@@ -47,7 +79,7 @@ jobs:
           grep -iq 'What landed since Edition 02' /tmp/manual.txt
           grep -iq 'From implementation to acceptance' /tmp/manual.txt
           pdftoppm -f 49 -l 50 -r 120 -png /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/rusty-site-checks/supplement
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: website-and-manual-verification

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check the homepage and manual for new axe WCAG A/AA violations."""
+"""Check the homepage and manual for axe WCAG A/AA violations."""
 
 import argparse
 from functools import partial
@@ -17,14 +17,6 @@ from playwright.sync_api import expect, sync_playwright
 SITE = Path(__file__).resolve().parents[1] / "site"
 VIEWPORTS = [(1280, 900), (390, 844)]
 WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]
-# The drum rack puts the printed keyboard shortcut and the pad name inside the
-# button, while its accessible name contains only the pad name. Keep the known
-# name mismatches scoped to these buttons until the rack's labels are updated.
-KNOWN_PAD_NAMES = {
-    "Kick", "Rim", "Snare", "Snare B", "Low Tom", "Closed Hat",
-    "Pedal Hat", "High Tom", "Open Hat",
-}
-KNOWN_PAD_TARGETS = [[f'button[aria-label="{name} pad"]'] for name in KNOWN_PAD_NAMES]
 
 
 class SiteHandler(SimpleHTTPRequestHandler):
@@ -43,36 +35,35 @@ def check_site(address, axe_script):
                 has_touch=width < 900,
                 reduced_motion="reduce",
             )
-            for path in ("/", "/manual/"):
+            for path in ("/", "/manual/", "/#studio"):
                 response = page.goto(address + path)
                 assert response is not None and response.ok, f"Could not load {path}"
                 expect(page.locator("[data-fx] canvas")).to_have_count(6)
                 if path == "/":
                     expect(page.locator("#pads button")).to_have_count(16)
+                if path == "/#studio":
+                    page.locator('.studio-cell[data-track="chords"][data-section="intro"]').click()
+                    if width < 900:
+                        page.locator('[data-studio-view="notes"]').click()
+                    expect(page.locator("#studioChordBank")).to_be_visible()
+                    page.locator("#studioScaleRoot").select_option("5")
+                    page.locator("#studioScaleMode").select_option("NaturalMinor")
                 page.evaluate("document.fonts.ready.then(() => undefined)")
                 page.add_script_tag(path=axe_script)
                 result = page.evaluate(
-                    "(tags) => axe.run({runOnly: {type: 'tag', values: tags}})",
-                    WCAG_TAGS,
+                    "([target, tags]) => axe.run(target ? document.querySelector(target) : document, {runOnly: {type: 'tag', values: tags}})",
+                    ["#studioNotes" if path == "/#studio" else None, WCAG_TAGS],
                 )
-                known = 0
                 before = len(failures)
                 for violation in result["violations"]:
                     rule = violation["id"]
                     for node in violation["nodes"]:
                         target = node["target"]
-                        if (
-                            path == "/"
-                            and rule == "label-content-name-mismatch"
-                            and target in KNOWN_PAD_TARGETS
-                        ):
-                            known += 1
-                            continue
                         failures.append(
                             f"{path} at {width}×{height} {rule}: {target!r}\n"
                             f"{node['failureSummary']}\n{violation['helpUrl']}"
                         )
-                print(f"{path} at {width}×{height}: {len(failures) - before} new, {known} known violations")
+                print(f"{path} at {width}×{height}: {len(failures) - before} violations")
             page.close()
         browser.close()
     if failures:

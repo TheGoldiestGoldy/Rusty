@@ -23,6 +23,8 @@ flowchart LR
 
 ## Render engine
 
+The device streams and live renderer normally run in a [separate audio engine process](ENGINE_PROCESS.md). The editor owns the project and the take writers. The engine is not a security sandbox.
+
 `daw-engine` compiles a graph off the audio callback, schedules events against engine/project timing and applies bounded commands. The graph includes audio/MIDI sources, routing, native effects and instrument paths. Sidechain keys are separate graph edges (`GraphBuilder::sidechain_slot`): they carry a node's post-effects, pre-fader signal into a per-node key accumulator read by a keyed COMP, count in the topological order and cycle check, and never reach the mix. Realtime allocation guards cover selected render operations, not every instruction inside the operating system, audio backend or external plug-in.
 
 Audio decoding currently loads files into RAM and uses basic offline resampling. Native drivers expose PulseAudio, ALSA and JACK paths; availability and routing depend on the host. Requested buffer sizes and callback timestamps are not analogue round-trip latency measurements.

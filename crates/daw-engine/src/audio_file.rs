@@ -194,7 +194,7 @@ fn decode_media(
         resample_band_limited(&frames, input_sample_rate, project_sample_rate)?
     };
     Ok(Source::Samples {
-        frames: frames.into(),
+        frames: crate::process::shared(|| frames.into()),
         start_frame,
     })
 }

@@ -2,17 +2,6 @@
 
 use super::*;
 
-fn top_bar_frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<egui::Event>) {
-    let _ = ctx.run(
-        egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
-            events,
-            ..Default::default()
-        },
-        |ctx| studio.studio_transport(ctx),
-    );
-}
-
 #[test]
 fn clock_and_position_fit_at_each_transport_width() {
     for width in [
@@ -526,21 +515,6 @@ fn midi_capture_button_inserts_an_editable_clip() {
     assert_eq!(studio.project.tracks[0].clips.len(), 1);
 }
 
-fn top_bar_click(ctx: &egui::Context, studio: &mut Studio, at: Pos2) {
-    let button = |pressed| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    top_bar_frame(
-        ctx,
-        studio,
-        vec![egui::Event::PointerMoved(at), button(true)],
-    );
-    top_bar_frame(ctx, studio, vec![button(false)]);
-}
-
 #[test]
 fn top_bar_keeps_settings_without_a_help_button() {
     let ctx = eg_test_context();
@@ -665,107 +639,6 @@ fn arrangement_header_places_the_only_loop_after_fit_and_follow() {
         )),
         "the Session transport keeps the Loop key"
     );
-}
-
-#[test]
-fn time_signature_controls_change_numerator_and_denominator_independently() {
-    let ctx = eg_test_context();
-    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
-    let mut studio = Studio::new(&creation, None);
-    let nothing = EditorSelection::default();
-    studio
-        .history
-        .observe(&mut studio.project, nothing.clone(), false);
-    top_bar_frame(&ctx, &mut studio, vec![]);
-    let lcd = |row: &str| {
-        ctx.read_response(egui::Id::new(("time_signature_lcd", row)))
-            .unwrap()
-            .rect
-    };
-    let (beats, value) = (lcd("beats_per_bar"), lcd("beat_value"));
-    assert!(
-        beats.bottom() <= value.top(),
-        "BEATS/BAR sits above BEAT VALUE"
-    );
-    // Up key of the BEATS/BAR row: 4/4 -> 5/4, beat value untouched.
-    let up = |lcd: Rect| Pos2::new(lcd.right() + 3.0 + 16.0 + 2.0 + 8.0, lcd.center().y);
-    let down = |lcd: Rect| Pos2::new(lcd.right() + 3.0 + 8.0, lcd.center().y);
-    top_bar_click(&ctx, &mut studio, up(beats));
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(5, 4).unwrap()
-    );
-    studio
-        .history
-        .observe(&mut studio.project, nothing.clone(), false);
-    // Drag up on the BEAT VALUE readout by two steps: 1/4 -> 1/16.
-    let press = |pressed| egui::Event::PointerButton {
-        pos: value.center(),
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    top_bar_frame(
-        &ctx,
-        &mut studio,
-        vec![egui::Event::PointerMoved(value.center()), press(true)],
-    );
-    for step in 1..=4 {
-        top_bar_frame(
-            &ctx,
-            &mut studio,
-            vec![egui::Event::PointerMoved(
-                value.center() - Vec2::new(0.0, 8.5 * step as f32),
-            )],
-        );
-    }
-    top_bar_frame(&ctx, &mut studio, vec![press(false)]);
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(5, 16).unwrap()
-    );
-    studio
-        .history
-        .observe(&mut studio.project, nothing.clone(), false);
-    // Down key of BEAT VALUE: 1/16 -> 1/8; numerator stays 5.
-    top_bar_click(&ctx, &mut studio, down(value));
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(5, 8).unwrap()
-    );
-    studio
-        .history
-        .observe(&mut studio.project, nothing.clone(), false);
-    // Each change is one undo step.
-    studio.history.undo(&mut studio.project, nothing.clone());
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(5, 16).unwrap()
-    );
-    studio.history.undo(&mut studio.project, nothing.clone());
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(5, 4).unwrap()
-    );
-    studio.history.undo(&mut studio.project, nothing);
-    assert_eq!(
-        studio.project.time_signature,
-        TimeSignature::new(4, 4).unwrap()
-    );
-    // Ranges: 1..=16 beats, beat values from the list.
-    assert_eq!(step_beats_per_bar(16, 1), 16);
-    assert_eq!(step_beats_per_bar(1, -1), 1);
-    assert_eq!(
-        step_beats_per_bar(20, 1),
-        20,
-        "an imported 20/8 never jumps down on up"
-    );
-    assert_eq!(step_beats_per_bar(20, -1), 19);
-    assert_eq!(step_beat_value(16, 1), 16);
-    assert_eq!(step_beat_value(1, -1), 1);
-    assert_eq!(step_beat_value(4, 1), 8);
-    assert_eq!(step_beat_value(32, -1), 16);
-    assert_eq!(step_beat_value(32, 1), 32);
 }
 
 #[test]

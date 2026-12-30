@@ -662,6 +662,47 @@ fn i3_successful_missing_input_retires_idle_probe_but_failed_discovery_does_not(
     }
 }
 
+/// A selected audio track opens its input. After the audio engine was lost, that
+/// would start the next engine without being asked, and again if the input is
+/// what ended it.
+#[test]
+fn a_lost_engine_keeps_inputs_closed_until_the_user_goes_on() {
+    let (mut studio, dir, discovery) = studio("engine-lost");
+    studio.selected_track = Some(1);
+    discovery.send(Ok(vec![air()])).unwrap();
+    let ctx = egui::Context::default();
+    let poll = |studio: &mut Studio| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            studio.poll_track_input(ctx)
+        });
+    };
+    studio.audio_health.test_engine_lost = true;
+    poll(&mut studio);
+    poll(&mut studio);
+    assert!(studio.input_probes.is_empty(), "an input opened by itself");
+    studio.output_warm_attempted = false;
+    studio.warm_output_once();
+    studio.start_monitor_driver();
+    assert!(!studio.output_warm_attempted && studio.driver.is_none());
+    studio.toggle_arm(1);
+    assert!(!studio.engine_is_lost());
+    poll(&mut studio);
+    assert!(matches!(
+        studio.track_input_status(1),
+        TrackInputStatus::Opening
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !studio.input_probes.contains_key(&1) {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never returned a result"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        poll(&mut studio);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Writes the owner's Queue 02 test song through the app's own save code.
 #[test]
 #[ignore = "writes a test project; set RUSTY_Q02_PROJECT_DIR"]

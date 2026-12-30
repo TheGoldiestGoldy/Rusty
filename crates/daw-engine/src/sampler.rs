@@ -261,11 +261,14 @@ impl SamplerZoneSet {
         round_robin: daw_core::RoundRobinMode,
         seed: u32,
     ) -> Self {
+        let _shared = crate::process::shared_scope();
         // Defence in depth for states built in memory: a zone whose inclusive
         // bounds are reversed can never answer a note, and a round-robin
         // position of zero is not reachable, so both are dropped here as well
         // as refused by `SamplerState::validate` on load and save.
-        let zones: Vec<SamplerZoneSample> = zones.into_iter().filter(Self::usable).collect();
+        let mut kept = Vec::with_capacity(zones.len());
+        kept.extend(zones.into_iter().filter(Self::usable));
+        let zones = kept;
         let mut present = [false; 256];
         for zone in &zones {
             present[usize::from(zone.group)] = true;
@@ -316,9 +319,11 @@ pub type SamplerHandle = Arc<SamplerShared>;
 
 impl SamplerShared {
     pub fn new(params: SamplerParams) -> SamplerHandle {
-        Arc::new(Self {
-            params: ParamCells::new(params.to_cells()),
-            playhead: AtomicU32::new((-1.0_f32).to_bits()),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                params: ParamCells::new(params.to_cells()),
+                playhead: AtomicU32::new((-1.0_f32).to_bits()),
+            })
         })
     }
 
@@ -494,6 +499,8 @@ pub struct SamplerInstrument {
     pan_target: f32,
     smooth: f32,
     steal_step: f32,
+    /// False proves there are no active voices to scan.
+    sounding: bool,
 }
 
 impl std::fmt::Debug for SamplerInstrument {
@@ -545,6 +552,7 @@ impl SamplerInstrument {
             pan_target: 0.0,
             smooth: smoothing(rate, 0.005),
             steal_step: 1.0 / (STEAL_FADE_S * rate).max(1.0),
+            sounding: false,
         };
         sampler.derive();
         sampler
@@ -761,6 +769,7 @@ impl SamplerInstrument {
             mod_tick: 0,
             coeffs: self.derived.coeffs,
         };
+        self.sounding = true;
     }
 
     /// Start every zone matching `note`/`velocity`. Returns false when the
@@ -914,6 +923,7 @@ impl SamplerInstrument {
         };
         voice.step = Self::voice_step_for(&p, &voice, self.bend_st);
         self.voices[slot] = voice;
+        self.sounding = true;
     }
 
     fn legato_voice(&mut self) -> Option<&mut Voice> {
@@ -1001,6 +1011,9 @@ impl Instrument for SamplerInstrument {
     }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
+        if left.is_empty() {
+            return;
+        }
         let smooth = self.smooth;
         if self.sample.is_none() && self.zones.is_none() {
             left.fill(0.0);
@@ -1021,6 +1034,7 @@ impl Instrument for SamplerInstrument {
         let filter_modulated = filter_env_on || lfo_target == daw_core::LfoTarget::Filter;
         let mut newest: Option<(u64, f64, f32)> = None;
         for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
+            newest = None;
             self.volume += (self.volume_target - self.volume) * smooth;
             self.expression += (self.expression_target - self.expression) * smooth;
             self.pan += (self.pan_target - self.pan) * smooth;
@@ -1030,11 +1044,19 @@ impl Instrument for SamplerInstrument {
             }
             let depth_target = self.mod_wheel.max(self.pressure);
             self.vibrato_depth += (depth_target - self.vibrato_depth) * smooth;
-            let vibrato = if self.vibrato_depth > 1.0e-4 {
+            let wobbling = self.vibrato_depth > 1.0e-4;
+            if wobbling {
                 self.vibrato_phase += VIBRATO_HZ * std::f32::consts::TAU / self.sample_rate;
                 if self.vibrato_phase >= std::f32::consts::TAU {
                     self.vibrato_phase -= std::f32::consts::TAU;
                 }
+            }
+            if !self.sounding {
+                *out_l = 0.0;
+                *out_r = 0.0;
+                continue;
+            }
+            let vibrato = if wobbling {
                 let semitones = self.vibrato_phase.sin() * self.vibrato_depth * VIBRATO_ST;
                 2.0_f64.powf(f64::from(semitones) / 12.0)
             } else {
@@ -1193,6 +1215,7 @@ impl Instrument for SamplerInstrument {
             *out_l = l * level * pan_l;
             *out_r = r * level * pan_r;
         }
+        self.sounding = newest.is_some();
         let playhead = newest.map_or(-1.0, |(_, pos, len)| (pos as f32 / len).clamp(0.0, 1.0));
         self.shared
             .playhead
@@ -1344,6 +1367,7 @@ impl Instrument for SamplerInstrument {
 
     fn reset(&mut self) {
         self.voices = [Voice::default(); SLOTS];
+        self.sounding = false;
         self.seq = [0; 128];
         self.rng = self.zone_seed();
         self.held_len = 0;

@@ -104,6 +104,8 @@ fn read_live_block<R: Read + AsRawFd>(output: &mut R, bytes: &mut [u8], timeout:
     true
 }
 
+use daw_engine::plugin_state_parts::IncomingState;
+
 use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
     OPCODE_REFRESH, STATUS_PARAMS, decode_param_list, decode_param_report, encode_param_events,
@@ -168,14 +170,110 @@ fn read_sized_message<R: Read + AsRawFd>(
     read_live_block(output, &mut payload, timeout).then_some(payload)
 }
 
-/// Only one capture can be in flight on a worker. Keep the ID even if the
-/// UI caller times out, so the eventual reply cannot complete a later save.
-fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -> bool {
+/// The save under way on one worker. Only one can be. Its ID outlives a
+/// caller that timed out, so a late reply cannot complete a later save.
+struct PendingState {
+    id: u64,
+    claimed_at: std::time::Instant,
+    state: IncomingState,
+}
+
+impl PendingState {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            claimed_at: std::time::Instant::now(),
+            state: IncomingState::default(),
+        }
+    }
+
+    fn poll_after(&self) -> Duration {
+        // A slow plug-in may still be saving on its main thread. Let it
+        // finish, but poll less often once a project save has likely given up.
+        if self.claimed_at.elapsed() >= STATE_TIMEOUT {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(5)
+        }
+    }
+}
+
+fn claim_state_request(control: &LivePluginControl, pending: &mut Option<PendingState>) -> bool {
     if pending.is_some() {
         return false;
     }
-    *pending = control.take_state_request();
+    *pending = control.take_state_request().map(PendingState::new);
     pending.is_some()
+}
+
+/// Whether an idle worker is due a control packet for a save: at once for a
+/// new request and between parts, now and then while the plug-in is saving.
+fn state_due(
+    pending: &Option<PendingState>,
+    control: &LivePluginControl,
+    last_exchange: std::time::Instant,
+) -> bool {
+    match pending {
+        Some(save) => save.state.started() || last_exchange.elapsed() >= save.poll_after(),
+        None => control.state_request_pending(),
+    }
+}
+
+fn answer_state(
+    control: &LivePluginControl,
+    pending: &mut Option<PendingState>,
+    answer: Result<Vec<u8>, String>,
+) {
+    if let Some(save) = pending.take() {
+        control.deliver_state(save.id, answer);
+    }
+}
+
+/// After the first part, the worker sends the next part with every reply.
+fn state_reply_follows(
+    control: &LivePluginControl,
+    pending: &mut Option<PendingState>,
+    has_state: bool,
+) -> bool {
+    if !has_state && pending.as_ref().is_some_and(|save| save.state.started()) {
+        answer_state(
+            control,
+            pending,
+            Err("plugin state continuation is missing".into()),
+        );
+        return false;
+    }
+    true
+}
+
+/// Read one part of a state. False when the frame is broken: later messages
+/// cannot be told from the rest of it, so the stream ends.
+fn read_state_part<R: Read + AsRawFd>(
+    output: &mut R,
+    control: &LivePluginControl,
+    pending: &mut Option<PendingState>,
+    timeout: Duration,
+) -> bool {
+    let Some(save) = pending.as_mut() else {
+        return false;
+    };
+    let mut left = [0_u8; 4];
+    let part = if !read_live_block(output, &mut left, timeout) {
+        Err("plugin state length was truncated".to_owned())
+    } else {
+        match save.state.part_len(u32::from_le_bytes(left)) {
+            Ok(len) if read_live_block(output, save.state.room(len), timeout) => {
+                Ok(save.state.take_whole())
+            }
+            Ok(_) => Err("plugin state payload was truncated".to_owned()),
+            Err(error) => Err(error),
+        }
+    };
+    let whole_frame = part.is_ok();
+    if let Some(answer) = part.transpose() {
+        answer_state(control, pending, answer);
+    }
+    whole_frame
 }
 
 fn read_param_replacement<R: Read + AsRawFd>(
@@ -192,47 +290,31 @@ fn read_param_replacement<R: Read + AsRawFd>(
     true
 }
 
-/// Read what follows a reply's status (and audio): a state answer, a value
-/// report and notices, in that order. False when the worker broke framing.
 fn read_reply_trailers<R: Read + AsRawFd>(
     output: &mut R,
     status: u8,
     control: &LivePluginControl,
     timeout: Duration,
-    pending_state: &mut Option<u64>,
+    pending_state: &mut Option<PendingState>,
 ) -> bool {
+    if !state_reply_follows(control, pending_state, status & 0x03 != 0) {
+        return false;
+    }
     if status & daw_engine::plugin_params::STATUS_PARAM_LIST != 0
         && !read_param_replacement(output, control, timeout)
     {
         return false;
     }
-    let mut deliver_state = |answer| {
-        if let Some(id) = pending_state.take() {
-            control.deliver_state(id, answer);
-        }
-    };
     if status & 0x01 != 0 {
-        let mut length = [0_u8; 4];
-        if !read_live_block(output, &mut length, Duration::from_millis(1_000)) {
-            deliver_state(Err("plugin state length was truncated".into()));
+        if !read_state_part(output, control, pending_state, Duration::from_millis(1_000)) {
             return false;
         }
-        let length = u32::from_le_bytes(length) as usize;
-        if length > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
-            deliver_state(Err(format!(
-                "plugin state is {length} bytes; limit is {}",
-                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES
-            )));
-            return false;
-        }
-        let mut state = vec![0_u8; length];
-        if !read_live_block(output, &mut state, Duration::from_millis(1_000)) {
-            deliver_state(Err("plugin state payload was truncated".into()));
-            return false;
-        }
-        deliver_state(Ok(state));
     } else if status & 0x02 != 0 {
-        deliver_state(Err("plugin worker could not save native state".into()));
+        answer_state(
+            control,
+            pending_state,
+            Err("plugin worker could not save native state".into()),
+        );
     }
     let report = if status & STATUS_PARAMS != 0 {
         let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
@@ -476,38 +558,54 @@ pub(super) fn prepare_offline_plugin(
 }
 
 /// With Session automation the state needs a second worker, which can take
-/// seconds to start. Without `second_worker` that is an error instead.
+/// seconds to start. Without a current policy that is an error instead.
 pub(super) fn capture_running_insert(
     insert: &mut ClapLiveInsert,
     rate: u32,
     runtime: &LivePluginRuntime,
-    second_worker: bool,
+    replay: Option<&PluginManager>,
 ) -> Result<(), String> {
     if runtime.bridge.is_finished() {
         return Err("worker stopped".into());
     }
+    let control = &runtime.control;
+    control.take_params_dirty();
+    let bytes = control.capture_state(STATE_TIMEOUT)?;
+    store_plugin_snapshot(
+        insert,
+        rate,
+        control,
+        &runtime.class_id,
+        runtime.instrument,
+        bytes,
+        |bundle| {
+            replay
+                .ok_or("a session clip moves the plug-in")?
+                .check_replay(bundle)
+        },
+    )
+}
+
+pub(super) fn store_plugin_snapshot(
+    insert: &mut ClapLiveInsert,
+    rate: u32,
+    control: &LivePluginControl,
+    class_id: &str,
+    instrument: bool,
+    bytes: Vec<u8>,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
         Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
         Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
         _ => daw_core::plugin_state::FORMAT_CLAP,
     };
-    let control = &runtime.control;
-    control.take_params_dirty();
-    let bytes = if second_worker {
-        capture_project_insert_state(
-            insert,
-            rate,
-            control,
-            format,
-            &runtime.class_id,
-            runtime.instrument,
-        )?
+    // Only the Session path can start another worker. Check after the
+    // opaque state arrived: permission may have changed during the wait.
+    let bytes = if control.has_session_automation() {
+        check(&insert.bundle)?;
+        capture_project_insert_state(insert, rate, control, format, class_id, instrument, bytes)?
     } else {
-        let bytes = control.capture_state(STATE_TIMEOUT)?;
-        // Asked last: the audio thread can start the automation at any time.
-        if control.has_session_automation() {
-            return Err("a session clip moves the plug-in".into());
-        }
         bytes
     };
     let state = if bytes.is_empty() {
@@ -515,17 +613,20 @@ pub(super) fn capture_running_insert(
     } else {
         Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
             format,
-            runtime.class_id.clone(),
+            class_id.to_owned(),
             rate,
             &bytes,
         )?)
     };
-    insert.class_id.clone_from(&runtime.class_id);
-    insert.state = state;
+    class_id.clone_into(&mut insert.class_id);
+    // The same state again keeps sharing the text undo and saves hold.
+    if insert.state != state {
+        insert.state = state;
+    }
     Ok(())
 }
 
-const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
+pub(super) const STATE_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
@@ -538,12 +639,9 @@ fn capture_project_insert_state(
     format: &str,
     class_id: &str,
     instrument: bool,
+    opaque: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let timeout = STATE_TIMEOUT;
-    let opaque = live.capture_state(timeout)?;
-    if !live.has_session_automation() {
-        return Ok(opaque);
-    }
 
     let values = live.manual_parameter_values()?;
     if values.is_empty() {
@@ -622,46 +720,33 @@ fn decode_state_for_insert(
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
-/// Deliver a state reply. A broken frame ends the stream, since later
-/// messages cannot be safely distinguished from the rest of that frame.
+/// Read a state reply that follows shared-memory audio. A broken frame ends
+/// the stream.
 fn deliver_shm_state<R: Read + AsRawFd>(
     output: &mut R,
     control: &LivePluginControl,
-    pending_state: &mut Option<u64>,
+    pending_state: &mut Option<PendingState>,
 ) -> bool {
     use daw_engine::live_shm::{STATE_FAILED_MARKER, STATE_SAVED_MARKER};
 
+    if pending_state.is_none() {
+        return false;
+    }
     let timeout = Duration::from_secs(1);
     let mut marker = [0];
-    let (result, complete) = if !read_live_block(output, &mut marker, timeout) {
-        (Err("plugin state marker was truncated".into()), false)
+    let (error, whole_frame) = if !read_live_block(output, &mut marker, timeout) {
+        ("plugin state marker was truncated", false)
     } else {
         match marker[0] {
-            STATE_FAILED_MARKER => (
-                Err("plugin worker could not save native state".into()),
-                true,
-            ),
-            STATE_SAVED_MARKER => match read_sized_message(
-                output,
-                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES,
-                timeout,
-            ) {
-                Some(bytes) => (Ok(bytes), true),
-                None => (
-                    Err("plugin state reply was truncated or oversized".into()),
-                    false,
-                ),
-            },
-            _ => (
-                Err("plugin worker sent an invalid state marker".into()),
-                false,
-            ),
+            STATE_SAVED_MARKER => {
+                return read_state_part(output, control, pending_state, timeout);
+            }
+            STATE_FAILED_MARKER => ("plugin worker could not save native state", true),
+            _ => ("plugin worker sent an invalid state marker", false),
         }
     };
-    if let Some(id) = pending_state.take() {
-        control.deliver_state(id, result);
-    }
-    complete
+    answer_state(control, pending_state, Err(error.into()));
+    whole_frame
 }
 
 pub(super) fn prepare_live_plugin(
@@ -968,7 +1053,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                 }
             }
             if let Some(mut shm) = shm {
-                while !worker.stopped() {
+                while !worker.stopped() || control.finishing_state() {
                     // Editor commands must reach the worker even with a full audio queue.
                     let block = if control.editor_command_pending() { None } else { worker.recv() };
                     let Some(block) = block else {
@@ -983,8 +1068,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                             EditorState::Open | EditorState::Opening
                         );
                         let due = control.editor_command_pending()
-                            || (pending_state.is_none() && control.state_request_pending())
-                            || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
+                            || state_due(&pending_state, &control, last_exchange)
                             || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
                         if due {
                             let want_state = claim_state_request(&control, &mut pending_state);
@@ -1060,7 +1144,9 @@ pub(super) fn prepare_live_plugin_with_transport(
                     } else {
                         Vec::new()
                     };
-                    if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
+                    let has_state = output_flags & FLAG_STATE_REPLY != 0;
+                    if !state_reply_follows(&control, &mut pending_state, has_state)
+                        || (has_state && !deliver_shm_state(&mut output, &control, &mut pending_state)) {
                         break;
                     }
                     if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout, &report) {
@@ -1069,7 +1155,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                     }
                 }
             } else {
-                while !worker.stopped() {
+                while !worker.stopped() || control.finishing_state() {
                 let Some(block) = worker.recv() else {
                     if last_child_check.elapsed() >= Duration::from_millis(20) {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -1085,8 +1171,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                         EditorState::Open | EditorState::Opening
                     );
                     let due = control.editor_command_pending()
-                        || (pending_state.is_none() && control.state_request_pending())
-                        || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
+                        || state_due(&pending_state, &control, last_exchange)
                         || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
                     if !due {
                         std::thread::sleep(Duration::from_micros(350));
@@ -1236,9 +1321,11 @@ pub(super) fn prepare_live_plugin_with_transport(
                 }
             }
             }
-            if let Some(id) = pending_state {
-                control.deliver_state(id, Err("plugin worker stopped before returning state".into()));
-            }
+            answer_state(
+                &control,
+                &mut pending_state,
+                Err("plugin worker stopped before returning state".into()),
+            );
             // A normal graph retirement stops the worker explicitly. Report
             // unexpected process death or bridge termination to the UI only.
             if !worker.stopped() {

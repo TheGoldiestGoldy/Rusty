@@ -342,6 +342,7 @@ impl SessionVoice {
         }
     }
     pub fn new(clip: &Clip) -> Self {
+        let _shared = crate::process::shared_scope();
         Self::new_grooved(clip, None, None, &TempoMap::default())
     }
 
@@ -503,6 +504,7 @@ impl SessionVoice {
         transport: &MediaTransport,
         placement: LaneClipPlacement,
     ) -> std::io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         self.audio = Some(SessionAudio::Streamed(Box::new(StreamedLoop::new(
             asset, transport, placement,
         )?)));
@@ -579,6 +581,13 @@ impl SessionLane {
         self.voices.iter().any(|voice| {
             matches!(&voice.audio, Some(SessionAudio::Resident(source)) if source.has_blocking_media())
         })
+    }
+
+    pub(crate) fn app_work(&self, work: &mut Vec<crate::graph::shared::AppWorkItem>) {
+        work.extend(self.voices.iter().filter_map(|voice| match &voice.audio {
+            Some(SessionAudio::Streamed(audio)) => Some(audio.app_work()),
+            _ => None,
+        }));
     }
 
     /// `active` names the clip already playing (by id) and the frame it
@@ -1489,6 +1498,23 @@ impl SessionLane {
     }
 
     pub(crate) fn envelope_boundary(&self) -> u64 {
+        self.transition_boundary().min(self.curve_next)
+    }
+
+    pub(crate) fn next_event_frame(&self) -> u64 {
+        let note = if self.active.is_some() {
+            self.next_frame
+        } else {
+            u64::MAX
+        };
+        self.transition_boundary().min(note)
+    }
+
+    pub(crate) fn has_replay(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    fn transition_boundary(&self) -> u64 {
         let tick_frame = |tick| {
             if tick == i64::MAX {
                 u64::MAX
@@ -1498,8 +1524,7 @@ impl SessionLane {
         };
         let active = self.active.is_some();
         let cycle = if active { self.cycle_end } else { u64::MAX };
-        self.curve_next
-            .min(cycle)
+        cycle
             .min(self.pending.map_or(u64::MAX, |(frame, _, _)| frame))
             .min(tick_frame(self.follow_at))
             .min(tick_frame(self.repeat_next))
@@ -1565,6 +1590,17 @@ impl SessionLane {
         } else {
             self.prepare_events(frame, rate, source, effects, midi_fx, false);
         }
+        self.advance_audio(frame, rate, source)
+    }
+
+    /// Sample the lane and its gate after event dispatch. Between event
+    /// boundaries no update here changes the instrument or the effect rack.
+    pub(crate) fn advance_audio(
+        &mut self,
+        frame: u64,
+        rate: u32,
+        source: &Source,
+    ) -> (f32, StereoFrame) {
         let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);

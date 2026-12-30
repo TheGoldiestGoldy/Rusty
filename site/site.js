@@ -22,10 +22,12 @@
       if (player !== active && !player.paused) player.pause();
     }
   }
-  function register(media) {
+  function register(media, button) {
     players.push(media);
     media.addEventListener("play", () => {
       if (media.paused) return;
+      // A late preview must not cancel a recording that has since started.
+      if (button?.disabled) { media.pause(); return; }
       pauseOthers(media);
       document.dispatchEvent(new Event("rusty-preview-start"));
     });
@@ -78,7 +80,7 @@
     bar.innerHTML = "<i></i>";
     card.appendChild(bar);
     const audio = new Audio();
-    register(audio);
+    register(audio, btn);
     audio.preload = "none";
     audio.src = card.dataset.src;
     const fill = bar.firstChild;
@@ -93,12 +95,24 @@
       btn.setAttribute("aria-label", (playing ? "Pause " : "Play ") + name);
     }
     showPlaying(false);
-    audio.addEventListener("play", () => showPlaying(true));
+    audio.addEventListener("play", () => showPlaying(!audio.paused));
     audio.addEventListener("pause", () => showPlaying(false));
-    audio.addEventListener("error", () => showPlaying(false));
+    const feedback = document.createElement("p");
+    feedback.setAttribute("role", "status");
+    card.append(feedback);
+    function failed() {
+      showPlaying(false);
+      fill.style.width = "0";
+      feedback.textContent = "preview unavailable. press play to retry.";
+    }
+    audio.addEventListener("error", failed);
     btn.addEventListener("click", () => {
-      if (audio.paused) audio.play().catch(() => showPlaying(false));
-      else audio.pause();
+      if (!audio.paused) { audio.pause(); return; }
+      feedback.textContent = "";
+      if (audio.error) audio.load();
+      audio.play().catch(error => {
+        if (error.name !== "AbortError" && audio.paused) failed();
+      });
     });
   });
   // Donation links are filled in from one place.

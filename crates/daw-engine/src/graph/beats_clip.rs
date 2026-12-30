@@ -69,6 +69,14 @@ pub struct BeatsLaneClip {
     crossfade: u64,
 }
 
+impl BeatsLaneClip {
+    pub(super) fn is_shared(&self) -> bool {
+        crate::process::is_shared(self)
+            && crate::process::is_shared(Arc::as_ptr(&self.source))
+            && super::shared::shared_slice(&self.slices)
+    }
+}
+
 impl std::fmt::Debug for BeatsLaneClip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BeatsLaneClip")

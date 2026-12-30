@@ -3,6 +3,7 @@
 //! input fingerprints, cancellation and stale-result refusal. Nothing here is
 //! saved in the project, and no reference path or audio is retained.
 
+use super::studio_mastering_scan::{ScanPassage, assist_fingerprint, project_bar_edges};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,45 +14,10 @@ pub(super) enum AssistPhase {
     Stale,
 }
 
-/// Hash of the serialized project bytes plus analysis settings. Equal input
-/// gives an equal fingerprint, so any edit, range or rate change differs.
-fn assist_fingerprint(project_bytes: &[u8], region: Option<(u64, u64)>, sample_rate: u32) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    project_bytes.hash(&mut hasher);
-    region.hash(&mut hasher);
-    sample_rate.hash(&mut hasher);
-    hasher.finish()
-}
-
 pub(super) struct AssistJob {
     pub(super) generation: u64,
     pub(super) fingerprint: u64,
     pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ScanPassage {
-    generation: u64,
-    start: u64,
-    frames: u64,
-    rate: u32,
-    region: bool,
-    song_frames: u64,
-}
-
-impl ScanPassage {
-    fn matches(
-        self,
-        generation: u64,
-        measurement: &daw_core::mastering_assist::Measurements,
-    ) -> bool {
-        self.generation == generation
-            && measurement.analysed_frames == self.frames
-            && measurement.sample_rate == self.rate
-            && measurement.region == self.region
-            && measurement.song_frames == self.song_frames.max(self.frames)
-    }
 }
 
 /// Captured project and loaded sources for one native Arrangement scan.
@@ -182,6 +148,11 @@ impl Studio {
 struct ValidatedScanInputs(CapturedScanInputs);
 
 impl ValidatedScanInputs {
+    fn scan_edges(&self, passage: ScanPassage) -> Option<Vec<u64>> {
+        let project = &self.0.project;
+        project_bar_edges(project, passage.rate, passage.start, passage.frames)
+    }
+
     fn render(
         &self,
         passage: ScanPassage,
@@ -322,16 +293,78 @@ impl ValidatedScanInputs {
     }
 }
 
+/// The bar scan beside an assist pass; `None` when no scan was run.
+type BarScan = Option<Result<daw_engine::mix_scan::Report, daw_engine::mix_scan::Stopped>>;
+
+impl ValidatedScanInputs {
+    /// `render`, plus the bar scan from the same pass. A scan needs two edges.
+    fn render_with_scan(
+        &self,
+        passage: ScanPassage,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: impl FnMut(f32),
+        (edges, key): (&[u64], daw_core::mix_plan::ScanKey),
+    ) -> (
+        Result<daw_core::mastering_assist::Measurements, String>,
+        BarScan,
+    ) {
+        if edges.len() < 2 {
+            let result = self.render(passage, None, cancel, progress);
+            let stopped = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                daw_engine::mix_scan::Stopped::Cancelled
+            } else {
+                daw_engine::mix_scan::Stopped::Range
+            };
+            return (result, Some(Err(stopped)));
+        }
+        let (mut compiled, schedule, ids) = match self.build_render(passage, None, cancel) {
+            Ok(built) => built,
+            Err(why) => return (Err(why), None),
+        };
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(
+            passage.rate,
+            passage.song_frames,
+            passage.region,
+        );
+        pass.monitor_candidate(ids, &mut compiled.graph);
+        let (rendered, scan) = measure_render_with_scan(
+            compiled,
+            &schedule,
+            (passage.start, passage.frames),
+            cancel,
+            &mut pass,
+            progress,
+            (edges, key),
+        );
+        (rendered.map(|()| pass.finish()), Some(scan))
+    }
+}
+
 fn spawn_detached_assist_worker(
     captured: Arc<ValidatedScanInputs>,
     passage: ScanPassage,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    (edges, key): (Vec<u64>, daw_core::mix_plan::ScanKey),
 ) -> std::sync::mpsc::Receiver<AssistMessage> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = captured.render(passage, None, &cancel, |progress| {
-            let _ = sender.send(AssistMessage::Progress(progress));
-        });
+        let edges = if edges.len() < 2 {
+            captured.scan_edges(passage).unwrap_or_default()
+        } else {
+            edges
+        };
+        let (result, report) = captured.render_with_scan(
+            passage,
+            &cancel,
+            |progress| {
+                let _ = sender.send(AssistMessage::Progress(progress));
+            },
+            (edges.as_slice(), key),
+        );
+        // The scan goes first. It is published only when Done is accepted.
+        if let Some(report) = report {
+            let _ = sender.send(AssistMessage::Scan(report));
+        }
         let _ = sender.send(AssistMessage::Done(result));
     });
     receiver
@@ -374,6 +407,10 @@ type MeasurementJob = (
 type VerifiedValues = Result<Option<Vec<f32>>, String>;
 
 pub(super) struct AssistState {
+    /// Bar scan held until its `Done` is accepted.
+    pending_bar_scan: Option<Result<daw_engine::mix_scan::Report, daw_engine::mix_scan::Stopped>>,
+    /// Bar scan of the accepted result; cleared with it.
+    bar_scan: Option<Result<daw_engine::mix_scan::Report, daw_engine::mix_scan::Stopped>>,
     pub(super) generation: u64,
     pub(super) phase: AssistPhase,
     pub(super) job: Option<AssistJob>,
@@ -462,6 +499,8 @@ impl Default for AssistState {
             input: (None, 0),
             passage: None,
             captured_scan: None,
+            pending_bar_scan: None,
+            bar_scan: None,
             reference: None,
             reference_job: None,
             verify_cancel: None,
@@ -800,6 +839,8 @@ impl AssistState {
         self.audition = None;
         self.verification_notes.clear();
         self.captured_scan = None;
+        self.pending_bar_scan = None;
+        self.bar_scan = None;
         if self.passage.take().is_some() {
             self.result = None;
             self.phase = AssistPhase::Idle;
@@ -817,6 +858,15 @@ impl AssistState {
         }
     }
 
+    /// The ready line. A missing or partial bar scan is never shown as whole.
+    fn ready_status(&self) -> &'static str {
+        match &self.bar_scan {
+            Some(Ok(report)) if report.whole() => "ready · nothing applied",
+            Some(Ok(_)) => "ready · bar scan incomplete; rescan",
+            _ => "ready · no bar scan; rescan",
+        }
+    }
+
     /// Accept a worker result only for the live generation and an input that
     /// still matches the fingerprint taken at the start.
     fn accept(
@@ -831,12 +881,15 @@ impl AssistState {
         }
         let started = self.job.take().map(|job| job.fingerprint);
         if started != Some(current) {
+            self.pending_bar_scan = None;
+            self.bar_scan = None;
             self.captured_scan = None;
             self.passage = None;
             self.phase = AssistPhase::Stale;
             return false;
         }
         self.result = Some((current, measurements));
+        self.bar_scan = self.pending_bar_scan.take();
         self.progress = 1.0;
         self.phase = AssistPhase::Ready;
         true
@@ -853,6 +906,8 @@ impl AssistState {
             self.audition = None;
             self.verification_notes.clear();
             self.captured_scan = None;
+            self.pending_bar_scan = None;
+            self.bar_scan = None;
             self.passage = None;
             self.receiver = None;
             self.verify_run = None;
@@ -926,6 +981,8 @@ impl AssistState {
 /// Messages from the offline analysis worker. Progress is throttled.
 pub(super) enum AssistMessage {
     Progress(f32),
+    /// Bar scan from the same render; sent before `Done`, published only with it.
+    Scan(Result<daw_engine::mix_scan::Report, daw_engine::mix_scan::Stopped>),
     Done(Result<daw_core::mastering_assist::Measurements, String>),
 }
 
@@ -1057,6 +1114,60 @@ fn spawn_assist_worker(
     receiver
 }
 
+/// One offline render feeds both the assist pass and the bar scan. A tap error
+/// rejects only the scan report. A render error or cancel rejects both.
+fn measure_render_with_scan(
+    compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    range: (u64, u64),
+    cancel: &std::sync::atomic::AtomicBool,
+    pass: &mut daw_engine::mastering_analysis::MeasurePass,
+    progress: impl FnMut(f32),
+    (edges, key): (&[u64], daw_core::mix_plan::ScanKey),
+) -> (
+    Result<(), String>,
+    Result<daw_engine::mix_scan::Report, daw_engine::mix_scan::Stopped>,
+) {
+    // Edges that do not span exactly this render would put evidence on the wrong bars.
+    let (start, frames) = range;
+    let spans_render =
+        edges.first() == Some(&start) && edges.last().copied() == start.checked_add(frames);
+    let edges: &[u64] = if spans_render { edges } else { &[] };
+    let mut assist = Err(String::from("the render did not run"));
+    let mut unused = Some(compiled);
+    let mut progress = progress;
+    let scan = daw_engine::mix_scan::measure(edges, key, cancel, |sink| {
+        let Some(compiled) = unused.take() else {
+            return Err(String::from("the render already ran"));
+        };
+        let rendered = measure_render_observed(
+            compiled,
+            schedule,
+            range,
+            cancel,
+            pass,
+            &mut progress,
+            |samples, real| sink(samples, real),
+        );
+        match rendered {
+            Ok(tapped) => {
+                assist = Ok(());
+                tapped
+            }
+            Err(why) => {
+                assist = Err(why.clone());
+                Err(why)
+            }
+        }
+    });
+    // Bad bar edges stop the scan before it renders. The assist still runs.
+    if let Some(compiled) = unused {
+        let (start, frames) = range;
+        assist = measure_render(compiled, schedule, start, frames, cancel, pass, progress);
+    }
+    (assist, scan)
+}
+
 /// Stream one offline render into `pass`, on the calling worker thread.
 /// Analysis and candidate verification share this path, so both refuse a
 /// cancelled render, including one cancelled after its last block.
@@ -1067,12 +1178,35 @@ fn measure_render(
     frames: u64,
     cancel: &std::sync::atomic::AtomicBool,
     pass: &mut daw_engine::mastering_analysis::MeasurePass,
-    mut progress: impl FnMut(f32),
+    progress: impl FnMut(f32),
 ) -> Result<(), String> {
+    let range = (start, frames);
+    measure_render_observed(compiled, schedule, range, cancel, pass, progress, |_, _| {
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// The same single render, also handed to `tap` with whether a graph made
+/// each block. Synthetic gaps reach it as invalid audio.
+fn measure_render_observed(
+    compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    (start, frames): (u64, u64),
+    cancel: &std::sync::atomic::AtomicBool,
+    pass: &mut daw_engine::mastering_analysis::MeasurePass,
+    mut progress: impl FnMut(f32),
+    mut tap: impl FnMut(&[f32], bool) -> Result<(), String>,
+) -> Result<Result<(), String>, String> {
     let mut last_sent = 0.0_f32;
-    stream_export_observed(compiled, schedule, start, frames, true, |samples, graph| {
+    let mut tapped = Ok(());
+    stream_export_observed_raw(compiled, schedule, start, frames, true, |samples, graph| {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ASSIST_CANCELLED.into());
+        }
+        // A scan failure never aborts the assist. A failed tap gets no more blocks and keeps its first error.
+        if tapped.is_ok() {
+            tapped = tap(samples, graph.is_some());
         }
         pass.push_rendered(samples, graph)?;
         let fraction = if frames == 0 {
@@ -1089,11 +1223,11 @@ fn measure_render(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ASSIST_CANCELLED.to_string());
     }
-    Ok(())
+    Ok(tapped)
 }
 
 impl Studio {
-    /// Fingerprint of the current project and analysis input. Any edit,
+    /// Fingerprint of the current project and analysis input. A recorded edit,
     /// project switch, range or rate change produces a different value.
     fn mastering_assist_fingerprint(&self, region: Option<(u64, u64)>, rate: u32) -> u64 {
         // A maintained edit counter instead of serializing the whole project
@@ -1126,6 +1260,8 @@ impl Studio {
             return;
         }
         let region_key = region.then_some((start, frames));
+        // Show history any edit it has not seen yet before binding this scan to it.
+        self.history.sync(&mut self.project);
         let fingerprint = self.mastering_assist_fingerprint(region_key, rate);
         let captured = match self.capture_scan_inputs(rate) {
             Ok(captured) => Arc::new(captured),
@@ -1147,7 +1283,13 @@ impl Studio {
         self.mastering.assist.captured_scan = Some(Arc::clone(&captured));
         self.mastering.assist.passage = Some(passage);
         self.mastering.assist.input = (region_key, rate);
-        let receiver = spawn_detached_assist_worker(captured, passage, cancel);
+        let Ok(key) = super::studio_mix_bindings::master_scan_key(fingerprint, region_key, rate)
+        else {
+            self.mastering.assist.cancel();
+            self.status = "analysis unavailable: this passage has no scan key".into();
+            return;
+        };
+        let receiver = spawn_detached_assist_worker(captured, passage, cancel, (Vec::new(), key));
         self.mastering.assist.receiver = Some(receiver);
         self.status = if region {
             "analysing a region preview (incomplete coverage)…".into()
@@ -1178,6 +1320,9 @@ impl Studio {
         loop {
             match receiver.try_recv() {
                 Ok(AssistMessage::Progress(fraction)) => self.mastering.assist.progress = fraction,
+                Ok(AssistMessage::Scan(outcome)) => {
+                    self.mastering.assist.pending_bar_scan = Some(outcome);
+                }
                 Ok(AssistMessage::Done(outcome)) => {
                     done = Some(outcome);
                     break;
@@ -1278,7 +1423,7 @@ impl Studio {
             let label = match phase {
                 AssistPhase::Idle => "not analysed",
                 AssistPhase::Analyzing => "analysing offline…",
-                AssistPhase::Ready => "ready · nothing applied",
+                AssistPhase::Ready => self.mastering.assist.ready_status(),
                 AssistPhase::Stale => "stale: the mix changed; rescan",
             };
             ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_SMOKE));
@@ -1751,8 +1896,16 @@ impl Studio {
         &mut self,
         chain: &daw_core::mastering_assist::CandidateChain,
     ) -> bool {
+        // A take refuses first, so a refused apply leaves history alone.
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
+            return false;
+        }
         let (region, rate) = self.mastering.assist.input;
-        let now = self.mastering_assist_fingerprint(region, rate);
+        // Count any edit history has not seen yet, as scan start does, before comparing.
+        self.history.sync(&mut self.project);
+        // The scanned key keeps the scan's rate; the current one uses the engine rate.
+        let now = self.mastering_assist_fingerprint(region, self.sample_rate);
         if !self.mastering.assist.can_apply(now) {
             self.mastering.assist.observe(now);
             self.status =
@@ -1778,18 +1931,34 @@ impl Studio {
             self.status = "the mix sources changed. analyse again before applying.".into();
             return false;
         }
-        if let Some(reason) = self.insert_lock_reason() {
-            self.status = reason.into();
+        let key =
+            |content, rate| super::studio_mix_bindings::master_scan_key(content, region, rate).ok();
+        let scanned = self
+            .mastering
+            .assist
+            .result
+            .as_ref()
+            .map(|(scanned, _)| *scanned);
+        let Some(keys) = scanned
+            .and_then(|content| key(content, rate))
+            .zip(key(now, self.sample_rate))
+        else {
+            self.status = ASSIST_STALE.into();
             return false;
-        }
-        let mut candidate = self.project.clone();
-        let applied = match insert_assist_recipe(&mut candidate, chain.recipe, &chain.values) {
-            Ok(applied) => applied,
-            Err(reason) => {
-                self.status = format!("{reason}; nothing was applied and the analysis is kept");
-                return false;
-            }
         };
+        let mut candidate = self.project.clone();
+        let applied =
+            match insert_scanned_recipe(&mut candidate, chain.recipe, &chain.values, Some(keys)) {
+                Ok(applied) => applied,
+                Err(reason) if reason == ASSIST_STALE => {
+                    self.status = reason;
+                    return false;
+                }
+                Err(reason) => {
+                    self.status = format!("{reason}; nothing was applied and the analysis is kept");
+                    return false;
+                }
+            };
         let before = self
             .mastering
             .assist
@@ -1920,10 +2089,23 @@ impl Studio {
     }
 }
 
+const ASSIST_STALE: &str = "analysis is stale; rescan before applying. the project is unchanged";
+
 fn insert_assist_recipe(
     project: &mut Project,
     recipe: MasteringRecipe,
     values: &[f32],
+) -> Result<daw_core::AppliedRecipe, String> {
+    insert_scanned_recipe(project, recipe, values, None)
+}
+
+/// `keys` holds the scanned key, then the current one. A candidate render works
+/// on captured inputs and passes `None`.
+fn insert_scanned_recipe(
+    project: &mut Project,
+    recipe: MasteringRecipe,
+    values: &[f32],
+    keys: Option<(daw_core::mix_plan::ScanKey, daw_core::mix_plan::ScanKey)>,
 ) -> Result<daw_core::AppliedRecipe, String> {
     let controls = recipe.def().controls;
     if values.len() != controls.len()
@@ -1934,9 +2116,28 @@ fn insert_assist_recipe(
     {
         return Err("suggested settings are incomplete or out of range".into());
     }
-    let previous_count = project.master.effects.len();
-    let applied = daw_core::apply_recipe(project, RecipeTarget::Master, recipe, false)?;
-    let modules = &mut project.master.effects[previous_count..];
+    // Work on a copy so a refused setting leaves the caller's project as it was.
+    let mut staged = project.clone();
+    let previous_count = staged.master.effects.len();
+    use daw_core::mix_plan::{self, Edit, Outcome, Plan, Refusal};
+    let edit = Edit::Recipe {
+        target: RecipeTarget::Master,
+        recipe,
+        replace_limiters: false,
+    };
+    let outcome = match keys {
+        None => mix_plan::apply(&mut staged, edit),
+        Some((planned, current)) => {
+            Plan::new(&staged, planned, edit).and_then(|plan| plan.apply(&mut staged, current))
+        }
+    };
+    let applied = match outcome {
+        Ok(Outcome::Recipe(applied)) => applied,
+        Err(Refusal::Planner(reason)) => return Err(reason),
+        Err(Refusal::Stale) => return Err(ASSIST_STALE.into()),
+        Err(_) => return Err("the recipe could not be applied".into()),
+    };
+    let modules = &mut staged.master.effects[previous_count..];
     for (control, value) in values.iter().enumerate() {
         daw_core::apply_recipe_control(modules, recipe, control, *value);
     }
@@ -1948,6 +2149,7 @@ fn insert_assist_recipe(
             return Err("a suggested setting could not be written".into());
         }
     }
+    *project = staged;
     Ok(applied)
 }
 

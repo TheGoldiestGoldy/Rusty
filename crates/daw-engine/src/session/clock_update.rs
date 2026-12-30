@@ -52,6 +52,7 @@ impl SessionSceneClockUpdate {
         meter: TimeSignature,
         changes: &[(u32, TimeSignature)],
     ) -> Result<Self, &'static str> {
+        let _shared = crate::process::shared_scope();
         Ok(Self {
             ticket,
             frame,
@@ -76,7 +77,7 @@ impl SessionSceneClockUpdate {
     /// the graph or replacing its take. Old state rides back in this packet.
     pub fn external(mut self, sequencer: Option<crate::ArrangementSequencer>) -> Self {
         self.external = true;
-        self.sequencer = sequencer.map(Box::new);
+        self.sequencer = crate::process::shared(|| sequencer.map(Box::new));
         self
     }
     /// Rebase an active Arrangement loop onto the incoming tempo map. The

@@ -609,6 +609,46 @@ fn vst3_workers_have_real_time_priority_for_playback_only() {
     });
 }
 
+/// The VST3 fixture's second class is half as loud as its first, so loading
+/// the wrong one is heard.
+#[test]
+#[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+fn a_saved_vst3_insert_plays_its_own_class_live_and_in_export() {
+    super::plugin_param_tests::with_required_fixture(|_| {
+        let bundle = std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle");
+        let mut chosen = super::plugin_param_tests::fixture_insert(bundle.into());
+        chosen.uid = 7;
+        chosen.class_id = "5C1D2E304B6F4A119D0E7A521F3B8C44".into();
+        let mut track = Track::new(1, "audio", TrackKind::Audio);
+        track.live_inserts.push(chosen);
+        let mut project = Project::new("vst3 class", Tempo::default());
+        project.tracks = vec![track];
+        let saved = daw_core::project_to_json(&project, false).unwrap();
+        let loaded = daw_core::load_project_bytes(&saved).unwrap().project;
+        let insert = &loaded.tracks[0].live_inserts[0];
+
+        let quiet = |out: StereoFrame| out.left == DRY * 0.25 && out.right == DRY * 0.25;
+        // Shared playback, pipe playback, and the offline export worker.
+        for (offline, force_pipe) in [(false, false), (false, true), (true, true)] {
+            let (mut effect, _control, _runtime) =
+                prepare_live_plugin_with_transport(insert, RATE, false, offline, force_pipe, false)
+                    .unwrap();
+            effect.enable_offline_wait();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut in_a_row = 0;
+            while in_a_row < 8 {
+                let heard = play_block(&mut effect, quiet);
+                in_a_row = if heard.wet == 1 { in_a_row + 1 } else { 0 };
+                assert!(
+                    Instant::now() < deadline,
+                    "offline={offline} pipe={force_pipe}: {heard:?}"
+                );
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+    });
+}
+
 /// Playback waits for the bridge and the worker alike. Without real-time
 /// priority on both, other programs make LV2 effects drop to the dry input.
 #[test]

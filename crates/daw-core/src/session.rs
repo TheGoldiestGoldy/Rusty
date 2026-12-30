@@ -510,6 +510,9 @@ impl Project {
             *id = id.checked_add(offset).ok_or("ID space exhausted")?;
             Ok(())
         }
+        for entry in &mut self.pending_plugin_values {
+            bump(&mut entry.track, offset)?;
+        }
         for track in &mut self.tracks {
             bump(&mut track.id, offset)?;
             if let Some(group) = &mut track.group_id {
@@ -1334,7 +1337,17 @@ mod tests {
         launch.follow = Some(crate::session::FollowAction::default());
         let offset = p.next_object_id().unwrap();
         let before = p.clone();
+        p.pending_plugin_values
+            .push(crate::plugin_state::PendingPluginValues {
+                track: 9,
+                insert: 77,
+                bundle: "x.clap".into(),
+                class_id: String::new(),
+                values: vec![(7, 0.9)],
+            });
         p.offset_object_ids(offset).unwrap();
+        assert_eq!(p.pending_plugin_values[0].track, 9 + offset);
+        assert_eq!(p.pending_plugin_values[0].insert, 77);
         assert_eq!(
             p.next_object_id(),
             before.next_object_id().map(|id| id + offset)

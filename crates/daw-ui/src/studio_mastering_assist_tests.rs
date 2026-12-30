@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::studio::studio_mix_bindings::master_scan_key;
 
 #[cfg(test)]
 mod assist_output_verdict_tests {
@@ -133,11 +134,15 @@ mod assist_reference_tests {
 }
 
 #[cfg(test)]
+#[path = "studio_mastering_assist_mix_tests.rs"]
+mod mix_contract_tests;
+
+#[cfg(test)]
 mod assist_chain_tests {
     use super::*;
     use daw_core::mastering_assist::{CandidateChain, Measurements, candidate_values};
 
-    fn ready(studio: &mut Studio) {
+    pub(super) fn ready(studio: &mut Studio) {
         let rate = 48_000;
         let fp = studio.mastering_assist_fingerprint(None, rate);
         let (generation, _) = studio.mastering.assist.begin(fp);
@@ -152,7 +157,7 @@ mod assist_chain_tests {
             .record_verification(fp, chain.recipe, &chain.values, &verdict);
     }
 
-    fn audible() -> Measurements {
+    pub(super) fn audible() -> Measurements {
         Measurements {
             integrated_lufs: Some(-14.0),
             analysed_frames: 48_000,
@@ -161,7 +166,7 @@ mod assist_chain_tests {
         }
     }
 
-    fn chain() -> CandidateChain {
+    pub(super) fn chain() -> CandidateChain {
         let recipe = MasteringRecipe::CleanFinish;
         CandidateChain {
             recipe,
@@ -268,13 +273,53 @@ mod assist_state_tests {
         }
     }
 
-    fn scan_audible(studio: &mut Studio) -> u64 {
+    pub(super) fn scan_audible(studio: &mut Studio) -> u64 {
         let rate = 48_000;
         let fp = studio.mastering_assist_fingerprint(None, rate);
         let (generation, _) = studio.mastering.assist.begin(fp);
         studio.mastering.assist.input = (None, rate);
         assert!(studio.mastering.assist.accept(generation, fp, audible()));
         fp
+    }
+
+    #[test]
+    fn mix_mf01_scan_start_observes_pending_edit() {
+        let mut donor = Studio::with_sample_rate(48_000);
+        let recipe = MasteringRecipe::CleanFinish;
+        let values = daw_core::mastering_assist::candidate_values(recipe, &[], 0.0, 0.5, &[]);
+        let fp = scan_audible(&mut donor);
+        let passed =
+            daw_core::mastering_assist::verify_candidate(0.0, &audible(), &audible(), -1.0);
+        donor
+            .mastering
+            .assist
+            .record_verification(fp, recipe, &values, &passed);
+        assert!(donor.apply_mastering_assist_candidate(recipe, &values));
+        let mut effect = donor.project.master.effects[0].clone();
+        effect.uid = 10_000;
+        for second_edit in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.history.sync(&mut studio.project);
+            studio.project.master.effects.push(effect.clone());
+            studio.start_mastering_assist_range(0, 48_000, 48_000, false, 48_000);
+            let generation = studio.mastering.assist.generation;
+            studio.history.sync(&mut studio.project);
+            let fp = studio.mastering_assist_fingerprint(None, 48_000);
+            assert!(studio.mastering.assist.accept(generation, fp, audible()));
+            let chain = super::assist_chain_tests::chain();
+            studio
+                .mastering
+                .assist
+                .record_verification(fp, chain.recipe, &chain.values, &passed);
+            if second_edit {
+                studio.project.master.effects.pop();
+                studio.history.sync(&mut studio.project);
+            }
+            let before = studio.project.clone();
+            assert_eq!(studio.apply_mastering_assist_chain(&chain), !second_edit);
+            assert_eq!(studio.project == before, second_edit);
+            studio.cancel_mastering_assist();
+        }
     }
 
     #[test]
@@ -2221,6 +2266,53 @@ fn adv_q39_non_finite_settings_never_reach_the_verify_render() {
     assert_eq!(renders(f32::INFINITY), 0);
 }
 
+mod studio_mastering_assist_scan_tests;
+
+#[test]
+fn mix_mf02_project_replacement_drops_finished_scan() {
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    studio.view = super::View::Arrangement;
+    studio.start_mastering_assist_range(0, 192_000, 48_000, true, 192_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while studio.mastering.assist.receiver.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "analysis did not finish"
+        );
+        studio.poll_mastering_assist();
+        std::thread::yield_now();
+    }
+    let region = Some((0, 192_000));
+    let current = studio.mastering_assist_fingerprint(region, 48_000);
+    studio.mastering.assist.observe(current);
+    assert!(matches!(studio.mastering.assist.bar_scan, Some(Ok(_))));
+    // A new or reopened project can repeat the history revision.
+    studio.project_generation += 1;
+    let replaced = studio.mastering_assist_fingerprint(region, 48_000);
+    studio.mastering.assist.observe(replaced);
+    assert!(studio.mastering.assist.bar_scan.is_none());
+}
+
+#[test]
+fn mix_mf02_scan_waits_for_accepted_done() {
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    studio.view = super::View::Arrangement;
+    // Two bars of 4/4 at the default tempo, through the production entry point.
+    studio.start_mastering_assist_range(0, 192_000, 48_000, true, 192_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while studio.mastering.assist.receiver.is_some() {
+        assert!(studio.mastering.assist.bar_scan.is_none());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "analysis did not finish"
+        );
+        studio.poll_mastering_assist();
+        std::thread::yield_now();
+    }
+    // A stopped scan is also `Some`; only a finished report counts.
+    assert!(matches!(studio.mastering.assist.bar_scan, Some(Ok(_))));
+}
+
 #[test]
 fn adv_q39_cancelled_worker_never_yields_measurements() {
     let mut studio = super::Studio::with_sample_rate(48_000);
@@ -2294,6 +2386,146 @@ fn adv_q39_verified_vector_is_returned_bit_for_bit() {
     assert_eq!(state.verified_values(8, recipe), None);
     state.forget_verdicts();
     assert_eq!(state.verified_values(7, recipe), None);
+}
+
+#[test]
+fn mix_mf02_assist_keeps_scan_from_single_render() {
+    use std::sync::atomic::AtomicBool;
+    let key = |content| {
+        crate::studio::studio_mix_bindings::master_scan_key(content, None, 48_000).expect("key")
+    };
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+    let render = |compiled, edges: &[u64], cancelled: bool| {
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(48_000, 48_000, true);
+        let (assist, scan) = super::measure_render_with_scan(
+            compiled,
+            &schedule,
+            (4_800, 9_600),
+            &AtomicBool::new(cancelled),
+            &mut pass,
+            |_| {},
+            (edges, key(1)),
+        );
+        (assist, scan, pass.frames())
+    };
+    let compiled = studio.compiled_plugin_export_graph().expect("export graph");
+    // The render starts at frame 4_800, so the bar edges do too.
+    let (assist, scan, frames) = render(compiled, &[4_800, 9_600, 14_400], false);
+    assert_eq!(assist, Ok(()));
+    assert_eq!(frames, 9_600);
+    let report = scan.expect("report");
+    assert!(report.windows(&key(1)).is_some());
+    assert!(report.windows(&key(2)).is_none());
+    // Bad bar edges lose the scan and keep the assist render.
+    let compiled = studio.compiled_plugin_export_graph().expect("export graph");
+    let (assist, scan, frames) = render(compiled, &[4_800, 0], false);
+    assert_eq!(assist, Ok(()));
+    assert_eq!(frames, 9_600);
+    assert!(scan.is_err());
+    // Cancel rejects both results.
+    let compiled = studio.compiled_plugin_export_graph().expect("export graph");
+    let (assist, scan, _) = render(compiled, &[4_800, 9_600, 14_400], true);
+    assert!(assist.is_err());
+    assert!(scan.is_err());
+}
+
+#[test]
+fn mix_mf02_region_start_delivers_a_bar_scan() {
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    studio.start_mastering_assist_range(48_000, 192_000, 48_000, true, 240_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while studio.mastering.assist.receiver.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "analysis did not finish"
+        );
+        studio.poll_mastering_assist();
+        std::thread::yield_now();
+    }
+    assert!(matches!(studio.mastering.assist.bar_scan, Some(Ok(_))));
+}
+
+#[test]
+fn mix_mf02_tap_error_keeps_the_assist_render() {
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+    let compiled = studio.compiled_plugin_export_graph().expect("export graph");
+    let mut pass = daw_engine::mastering_analysis::MeasurePass::new(48_000, 48_000, true);
+    let outcome = super::measure_render_observed(
+        compiled,
+        &schedule,
+        (4_800, 9_600),
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut pass,
+        |_| {},
+        |_, _| Err(String::from("tap full")),
+    );
+    assert!(matches!(outcome, Ok(Err(_))));
+    assert_eq!(pass.frames(), 9_600);
+}
+
+#[test]
+fn mix_mf02_production_worker_call_delivers_bar_windows() {
+    let captured = {
+        let studio = &mut super::Studio::with_sample_rate(48_000);
+        let Ok(captured) = studio.capture_scan_inputs(48_000) else {
+            panic!("the default project must capture");
+        };
+        std::sync::Arc::new(captured)
+    };
+    let passage = super::ScanPassage {
+        generation: 1,
+        start: 91_200,
+        frames: 9_600,
+        rate: 48_000,
+        region: true,
+        song_frames: 100_800,
+    };
+    let key = |content| master_scan_key(content, None, 48_000).expect("key");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Same empty edge list as the Studio start path: the worker has to fill it.
+    let receiver =
+        super::spawn_detached_assist_worker(captured, passage, cancel, (Vec::new(), key(1)));
+    let report = loop {
+        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(super::AssistMessage::Scan(report)) => break report,
+            Ok(super::AssistMessage::Done(_)) | Err(_) => panic!("no bar scan arrived"),
+            Ok(_) => {}
+        }
+    };
+    let report = report.expect("the bar scan must have edges");
+    let windows = report.windows(&key(1)).expect("current report");
+    // 91_200..100_800 crosses the 96_000 bar line at the default tempo.
+    assert_eq!(windows.len(), 2);
+    assert!(report.windows(&key(2)).is_none());
+}
+
+#[test]
+fn mix_mf02_edges_off_the_render_range_reject_only_the_scan() {
+    let mut studio = super::Studio::with_sample_rate(48_000);
+    let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for edges in [[0_u64, 4_800, 14_400], [4_800, 9_600, 19_200]] {
+        let compiled = studio
+            .compiled_plugin_export_graph()
+            .unwrap_or_else(|_| panic!("failed to compile the plugin export graph"));
+        let mut pass = daw_engine::mastering_analysis::MeasurePass::new(48_000, 48_000, true);
+        let key =
+            crate::studio::studio_mix_bindings::master_scan_key(1, None, 48_000).expect("key");
+        let (assist, scan) = super::measure_render_with_scan(
+            compiled,
+            &schedule,
+            (4_800, 9_600),
+            &cancel,
+            &mut pass,
+            |_| {},
+            (&edges[..], key),
+        );
+        assert!(assist.is_ok());
+        assert!(scan.is_err());
+        assert_eq!(pass.frames(), 9_600);
+    }
 }
 
 #[test]

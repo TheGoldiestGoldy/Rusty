@@ -3,7 +3,10 @@
 
 pub mod dx10;
 pub mod epiano;
+pub mod june;
 pub mod jx10;
+pub mod ladder;
+mod ladder_presets;
 pub mod piano;
 pub mod presets;
 pub mod tines;
@@ -40,7 +43,9 @@ pub fn for_bank(bank: &str) -> Option<(&'static [NativeParamSpec], &'static [f32
         crate::TINES73_BANK => Some((tines::SPECS, tines::DEFAULT_VALUES)),
         crate::PNO1_BANK => Some((piano::SPECS, piano::DEFAULT_VALUES)),
         crate::EPN1_BANK => Some((epiano::SPECS, epiano::DEFAULT_VALUES)),
+        crate::JUNE6_BANK => Some((june::SPECS, june::DEFAULT_VALUES)),
         crate::SYN1_BANK => Some((jx10::SPECS, jx10::DEFAULT_VALUES)),
+        crate::LDR3_BANK => Some((ladder::SPECS, ladder::PRESETS[0].values)),
         crate::FM1_BANK => Some((dx10::SPECS, dx10::DEFAULT_VALUES)),
         _ => None,
     }
@@ -52,7 +57,9 @@ pub fn presets_for_bank(bank: &str) -> Option<&'static [NativePreset]> {
         crate::TINES73_BANK => Some(tines::PRESETS),
         crate::PNO1_BANK => Some(piano::PRESETS),
         crate::EPN1_BANK => Some(epiano::PRESETS),
+        crate::JUNE6_BANK => Some(june::PRESETS),
         crate::SYN1_BANK => Some(presets::JX10_PRESETS),
+        crate::LDR3_BANK => Some(ladder::PRESETS),
         crate::FM1_BANK => Some(presets::DX10_PRESETS),
         _ => None,
     }
@@ -124,6 +131,8 @@ mod tests {
             (crate::PNO1_BANK, 12, "Envelope decay", "Stretch tuning"),
             (crate::EPN1_BANK, 12, "Envelope decay", "Overdrive"),
             (crate::SYN1_BANK, 24, "Oscillator mix", "Tuning"),
+            (crate::LDR3_BANK, 46, "Cutoff", "Delay feedback"),
+            ("rusty-june-6", 29, "LFO rate", "Filter polarity"),
             (crate::FM1_BANK, 16, "Attack", "LFO rate"),
         ] {
             let (specs, defaults) = for_bank(bank).unwrap();

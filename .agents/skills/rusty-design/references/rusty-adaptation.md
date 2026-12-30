@@ -122,7 +122,7 @@ How a device uses it:
 4. Call `paint` with the device's own `draw_actor` and `readout`.
 5. Pass `signal_moving = true` only while engine telemetry for this device is actually changing, for example a gain-reduction value that moved by more than 0.1 dB since the last frame.
 
-**Idle detail.** Drive it from the transport's musical position when playing (one beat or one bar per cycle) and from `ui.input(|i| i.time)` when stopped (2–4 s per cycle). Request repaints for it at about 30 fps with `request_repaint_after(Duration::from_millis(33))`. Skip it entirely when reduced motion is on (`ctx.style().animation_time <= 0.0`), when the face is hidden, collapsed or bypassed, or after 60 s without input.
+**Small detail.** Drive it from the transport's musical position (one beat or one bar per cycle), or from `ui.input(|i| i.time)` (2–4 s per cycle). Ask `repaint::lively(ui.ctx())` first: it is true only while the playhead or a meter moves, and Rusty has the focus or a plug-in window is open. The owner decided on 28 December 2026 that nothing moves by itself while Rusty is idle, so a stopped face shows one still pose and requests no frame. Also skip the detail when reduced motion is on (`ctx.style().animation_time <= 0.0`), when the face is hidden, collapsed or bypassed, or after 60 s without input.
 
 **Measuring paint time.** Wrap the stage painter in `std::time::Instant` inside a test that renders a frame with `eg_test_context()` (`ember_grid.rs:746`), or time it in a debug build. Report the number with the machine it was measured on. The budget is 1 ms per face, 2 ms in the worst case.
 
@@ -149,7 +149,8 @@ This is the book's browser rule (7.3, "control 1 picks the category, control 2 p
 | Two-letter codes such as `dl-1` (10.2) | Rusty already ships uppercase codes with two or three letters (LNF-1, PNO-1, EPN-1, SYN-1, FM-1). Keep that form and avoid TE's prefixes. |
 | No modal dialogs for destruction (7.5) | Existing confirmations stay until their surface is redesigned. New designs use undo or hold-to-confirm. |
 | Shift for the second layer (7.2) | Rusty already uses Shift + drag for fine adjustment. The shift layer uses page 2 or an on-screen shift key. |
-| OLED pixel shift, dimming and brightness (6.6) | Rusty runs on desktop monitors. Keep the small lit area and stop idle loops after 60 s, but do not shift pixels or dim the whole screen. |
+| One idle animation on every screen (P5, R6, 12.3) | The owner decided on 28 December 2026 that nothing moves by itself while Rusty is idle. One small detail may move with the music. |
+| OLED pixel shift, dimming and brightness (6.6) | Rusty runs on desktop monitors. Keep the small lit area and a still picture while nothing plays, but do not shift pixels or dim the whole screen. |
 | Canvas 2D, DOM/CSS and WebGL guidance (9.2) | egui painter for the app. CSS rules (5.6, 9.2) apply to `site/`. No GPU post-processing glow. |
 | A hidden toy per release (P14) | Propose it in the spec card. Building it is scope, so it needs the brief or the owner. |
 
@@ -177,6 +178,8 @@ Reuse these before drawing anything new. To add a glyph, character or painter, p
 | `device_box`, selected | ember edge of 2 px on an ember-low header band. It means that Delete removes this device, so use it for nothing else. |
 | `EgGlyph::Grip` and `EgGlyph::Lock` | Mastering and mixing rows use a six-dot grip when draggable and a padlock while recording or read-only. |
 | `paint_fx_stage` in `studio_effect_faces.rs` | EQ3 elevator cars show band gains. The COMP press shows threshold, ratio and timing. The LIMITER ball, bar and runout show gain, sample ceiling and release. |
+| `studio_ladder.rs` | LDR-3 only, approved 27 Dec 2026. A square climber rides the resonant peak. Cutoff positions the green ladder, contour moves the white arrow and tracking raises the amber steps. Walnut sides, silver caps and the green/orange colour order belong to this device. |
+| `Panel::sunset` in `studio_june.rs` | On JUNE-6 drift changes the saw ridges, drive lifts the sun, air raises the clouds and width opens the waves. The sun blinks while the song plays and opens its mouth for held audition keys. |
 | `paint_bitcrusher`, `paint_utility`, `paint_chorus` in `studio_effect_stages.rs` | BITCRUSH creature: block size shows bits, step length shows downsampling, the arrow shows wet. UTILITY seesaw: lift, tilt, distance and foot show gain, pan, width and bass mono; the square twin is the left channel and the round one the right, and a swap exchanges them. CHORUS choir: singers, height, steps and bow ties show voices, depth, delay and ensemble; the wave shows rate and feedback; the lamps show spread and mix. The owner asked for these on 26 Dec 2026. |
 | `paint_tines` in `studio_tines.rs` | Rusty Tines 73 shows a piano action, damper, amp cabinet and two speakers with a spring. The hammer and damper rise with a key press. The other shapes show the four control values on each page. |
 | `eg_gain_reduction_vu` (`studio_devices.rs:1097`) | gain-reduction needle from real telemetry |

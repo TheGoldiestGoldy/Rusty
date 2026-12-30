@@ -323,6 +323,7 @@ fn measure_input_latency(
     }
     // A private graph on the same backend/device selection path as normal
     // playback. It contains neither project audio nor any monitor node.
+    let _shared = daw_engine::process::shared_scope();
     let mut graph = GraphBuilder::new(rate);
     graph.add_node(NodeSpec::master(MASTER_ID));
     graph.add_node(NodeSpec::audio(
@@ -359,7 +360,7 @@ fn measure_input_latency(
         channels,
         rate,
         config.buffer_frames,
-        Arc::new(RecordingMonitor::new()),
+        RecordingMonitor::shared(),
     )?;
     input.stream.restore_jack_route(recovery.1.as_ref())?;
     loop {
@@ -588,7 +589,12 @@ impl Studio {
         if self.backend != Backend::Jack && self.follows_stream_rate() {
             config.sample_rate = self.play_sample_rate();
         }
-        self.input_probes.clear();
+        if self.audio_health.input_opening.is_some() {
+            self.settings.calibration_status =
+                Some("wait for the input to finish opening, then measure again".into());
+            return;
+        }
+        self.clear_input_probes();
         self.drop_all_drivers();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -624,7 +630,7 @@ impl Studio {
                 Err("measurement ended unexpectedly".into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::poll(ctx, Duration::from_millis(50));
                 return;
             }
         };
@@ -802,7 +808,7 @@ impl Studio {
             }
         } else if let Err(error) = selected {
             ui.label(error);
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ui.ctx(), Duration::from_millis(100));
         }
     }
 }

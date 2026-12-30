@@ -145,6 +145,19 @@ fn adv_q39_hot_float_sine_is_not_flat_topped() {
 }
 
 #[test]
+fn adv_q60_raw_scan_keeps_nonfinite_samples_out_of_meters() {
+    let mut pass = MeasurePass::new(RATE, 4, false);
+    pass.push_rendered(&[0.25, 0.25, f32::NAN, f32::INFINITY], None)
+        .expect("raw scan block accepted");
+    let measurements = pass.finish();
+    assert!(
+        measurements.integrated_lufs.is_none() || measurements.integrated_lufs.unwrap().is_finite()
+    );
+    assert!(measurements.sample_peak_dbfs.is_finite());
+    assert!(measurements.true_peak_dbfs.is_finite());
+}
+
+#[test]
 fn adv_q39_offline_meter_isolates_candidate_from_existing_master_processors() {
     use crate::graph::{GraphBuilder, NodeSpec, Source};
     use daw_core::model::{BuiltinEffect, BuiltinEffectKind};

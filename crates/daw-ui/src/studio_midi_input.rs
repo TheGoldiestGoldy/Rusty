@@ -541,6 +541,8 @@ pub(super) struct LiveMidiShared {
     /// Default destination table, used by test routers and as the fallback
     /// for a selected track on every channel.
     pub(super) targets: PortTargets,
+    /// Wakes the window when a message came in.
+    wake: repaint::UiWake,
     /// Test-only deterministic interleaving hook. Production builds do not
     /// compile this field or its call sites into work.
     #[cfg(test)]
@@ -570,6 +572,7 @@ impl Default for LiveMidiShared {
             failed_engine_destinations: Arc::new(Mutex::new(std::collections::HashSet::new())),
             delivery_rejections: Arc::new(Mutex::new(None)),
             targets: Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])),
+            wake: repaint::UiWake::default(),
             #[cfg(test)]
             route_hook: Arc::new(Mutex::new(None)),
         }
@@ -3420,6 +3423,9 @@ impl Studio {
         // Pair every held performance note on the node that received its
         // note-on before the routing tables forget it.
         self.computer_keyboard_release_all();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.auditions.clear();
+        }
         let rack = std::mem::take(&mut self.keyboard_held);
         for (node, note) in rack.values() {
             let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
@@ -3695,6 +3701,9 @@ impl Studio {
             self.midi_close_recording_after_reset();
         }
         self.computer_keyboard_release_all();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.auditions.clear();
+        }
         let rack = std::mem::take(&mut self.keyboard_held);
         for (node, note) in rack.values() {
             let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
@@ -3780,6 +3789,7 @@ impl Studio {
                 .find(|port| input.port_name(port).ok().as_deref() == Some(live))
                 .ok_or_else(|| format!("midi port no longer available: {live}"))?;
             let overflow = Arc::clone(&self.midi_overflow);
+            let wake = self.midi_live.wake.clone();
             input
                 .connect(
                     &port,
@@ -3792,15 +3802,23 @@ impl Studio {
                             && let Some(message) =
                                 daw_engine::midi_clock::ClockMessage::from_bytes(bytes)
                         {
-                            if clock_tx.try_send((message, time_ns)).is_err() {
+                            // Pulses carry their own time and never stop on
+                            // many controllers. They wait for the next frame.
+                            let pulse = message == daw_engine::midi_clock::ClockMessage::Pulse;
+                            let lost = clock_tx.try_send((message, time_ns)).is_err();
+                            if lost {
                                 overflow.store(true, Ordering::Release);
+                            }
+                            if lost || !pulse {
+                                wake.ring();
                             }
                             return;
                         }
-                        if let Some(message) = decode_midi_message(bytes)
-                            && !router.route_ordered(message, time_ns)
-                        {
-                            overflow.store(true, Ordering::Release);
+                        if let Some(message) = decode_midi_message(bytes) {
+                            if !router.route_ordered(message, time_ns) {
+                                overflow.store(true, Ordering::Release);
+                            }
+                            wake.ring();
                         }
                     },
                     (),
@@ -4228,6 +4246,42 @@ impl Studio {
                 PolledMidi::Restore(restore) => self.apply_synthetic_restore(restore),
             }
         }
+    }
+
+    /// What MIDI needs from later frames. A message wakes the window itself;
+    /// this covers the work that no message announces.
+    pub(super) fn schedule_midi_polls(&self, ctx: &egui::Context) {
+        // The audio thread has to confirm each panic, and a refused one is
+        // sent again.
+        let unsettled = !self.midi_pending_panics.is_empty()
+            || !self.midi_panics_sent.is_empty()
+            || self.midi_pending_barrier.is_some()
+            || self.midi_overflow.load(Ordering::Acquire)
+            || self
+                .midi_live
+                .ordered_notices
+                .lock()
+                .is_ok_and(|notices| !notices.is_empty());
+        if unsettled {
+            repaint::after(ctx, repaint::MOTION);
+        }
+        if let Some(at) = self.midi_output_panic_retry_at {
+            repaint::after(ctx, at.saturating_duration_since(Instant::now()));
+        }
+        let held = !self.midi_held.is_empty()
+            || !self.midi_sustain_node.is_empty()
+            || !self.computer_keyboard_held.is_empty()
+            || !self.keyboard_held.is_empty()
+            || self.keyboard_mouse_note.is_some();
+        if held && self.driver.is_some() {
+            // A slow sound can start after the meters came to rest.
+            repaint::poll(ctx, Duration::from_millis(100));
+        }
+        if !self.midi_connections.is_empty() && self.midi_live.wake.attach(ctx) {
+            repaint::after(ctx, Duration::ZERO);
+        }
+        // An unplugged port sends nothing, and clock pulses do not wake.
+        repaint::after(ctx, Duration::from_secs(1));
     }
 
     fn computer_keyboard_prefs(&self) -> ComputerKeyboardPrefs {
@@ -4784,7 +4838,7 @@ impl Studio {
                             .font(eg_mono(9.5))
                             .color(EG_EMBER),
                     );
-                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                    repaint::after(ui.ctx(), Duration::from_millis(120));
                 } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
                     ui.label(egui::RichText::new(reason).font(eg_mono(9.5)).color(EG_ASH));
                 } else if let Some(track) = self
@@ -4811,6 +4865,22 @@ impl Studio {
         }
     }
 
+    pub(super) fn play_monitor_notes(&mut self, ctx: &egui::Context, notes: MonitorNotes) {
+        let target = self.midi_selected_node();
+        for (key, (note, velocity, node)) in notes.keys {
+            if target == Some(node) && ctx.input(|input| input.focused && input.key_down(key)) {
+                self.computer_keyboard_note(node, note, velocity, true);
+                self.computer_keyboard_held
+                    .insert(key, (note, velocity, node));
+            }
+        }
+        for (node, note, velocity) in notes.auditions {
+            if target == Some(node) {
+                self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity));
+            }
+        }
+    }
+
     /// The computer keyboard as a virtual MIDI port (K). The A-K row plays
     /// the selected MIDI track, Z/X shift the octave and C/V set velocity.
     /// Notes travel the same router, recording and hardware-throw path as a
@@ -4824,7 +4894,7 @@ impl Studio {
                 && !self.settings.open
                 && self.computer_key_remap.is_none()
                 && self.piano_tool_dialog.is_none()
-                && self.new_project_prompt.is_none()
+                && !self.asks_about_unsaved_work()
                 && ctx.input(|input| input.key_pressed(egui::Key::K))
                 && !ctx.input(|input| input.modifiers.any())
             {
@@ -4842,7 +4912,7 @@ impl Studio {
             || self.settings.open
             || self.computer_key_remap.is_some()
             || self.piano_tool_dialog.is_some()
-            || self.new_project_prompt.is_some();
+            || self.asks_about_unsaved_work();
         if blocked {
             self.computer_keyboard_release_all();
             return;
@@ -4850,6 +4920,12 @@ impl Studio {
         // A track change moves the destination. Release the notes that went
         // to the previous node before any new note can use the new one.
         let target = self.midi_selected_node();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.keys.retain(|key, held| {
+                Some(held.2) == target && ctx.input(|input| input.key_down(*key))
+            });
+            notes.auditions.retain(|held| Some(held.0) == target);
+        }
         if self
             .computer_keyboard_held
             .values()
@@ -4883,6 +4959,15 @@ impl Studio {
             if pressed && held.is_none() && down && performance {
                 let velocity = self.computer_velocity;
                 if let Some(node) = target {
+                    self.go_on_after_engine_loss();
+                    self.start_monitor_driver();
+                    if self.driver.is_none()
+                        && let Some(notes) = self.plugin_starts.monitor_notes()
+                    {
+                        // Route and record once, only if still down when monitoring starts.
+                        notes.keys.entry(key).or_insert((note, velocity, node));
+                        continue;
+                    }
                     self.computer_keyboard_note(node, note, velocity, true);
                     self.computer_keyboard_held
                         .insert(key, (note, velocity, node));
@@ -4895,11 +4980,6 @@ impl Studio {
     }
 
     fn computer_keyboard_note(&mut self, node: u32, note: u8, velocity: u8, on: bool) {
-        if on {
-            // Auditioning while stopped must open the monitoring stream before
-            // the first note, or the first chord stays silent until Play.
-            self.start_monitor_driver();
-        }
         let time_ns = live_clock_ns();
         let event = if on {
             MidiInputEvent::NoteOn {
@@ -4931,6 +5011,9 @@ impl Studio {
     /// path, so hardware throw, MIDI take recording and held-node ownership
     /// all see the release. After the notes, lift sustain once per node.
     pub(super) fn computer_keyboard_release_all(&mut self) {
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.keys.clear();
+        }
         let held = std::mem::take(&mut self.computer_keyboard_held);
         let mut nodes: Vec<u32> = Vec::new();
         for &(note, _, node) in held.values() {
@@ -6052,7 +6135,7 @@ impl Studio {
                     line.push_str(" · ");
                 }
                 line.push_str(&format!("last {last}"));
-                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                repaint::after(ui.ctx(), Duration::from_millis(120));
             } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
                 if !line.is_empty() {
                     line.push_str(" · ");
@@ -6432,6 +6515,12 @@ impl Studio {
     }
 }
 
+/// Intent belongs to one monitor request, not the next driver or project.
+#[derive(Default)]
+pub(super) struct MonitorNotes {
+    keys: HashMap<egui::Key, (u8, u8, u32)>,
+    pub(super) auditions: Vec<(u32, u8, u8)>,
+}
 #[cfg(test)]
 #[path = "studio_midi_input_tests.rs"]
 mod midi_input_tests;

@@ -80,7 +80,12 @@ fn write_stereo<W: std::io::Write + std::io::Seek>(
     Ok(peak)
 }
 
-fn render_midi(plugin_path: &Path, request_path: &Path, out: &Path) -> Result<(), String> {
+fn render_midi(
+    plugin_path: &Path,
+    request_path: &Path,
+    out: &Path,
+    class_id: Option<&str>,
+) -> Result<(), String> {
     let bytes = fs::read(request_path).map_err(|e| e.to_string())?;
     let mut request: MidiRenderRequest =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid note-event JSON: {e}"))?;
@@ -100,9 +105,7 @@ fn render_midi(plugin_path: &Path, request_path: &Path, out: &Path) -> Result<()
         .tempo(request.bpm)
         .build()
         .map_err(|e| e.to_string())?;
-    let mut plugin = host
-        .load_plugin(plugin_path)
-        .map_err(|e| format!("Load VST3: {e}"))?;
+    let mut plugin = vst3_stream::load_live_plugin(&mut host, plugin_path, class_id)?;
     plugin
         .start_processing()
         .map_err(|e| format!("Start VST3: {e}"))?;
@@ -166,7 +169,12 @@ fn render_midi(plugin_path: &Path, request_path: &Path, out: &Path) -> Result<()
     Ok(())
 }
 
-fn render_effect(plugin_path: &Path, input: &Path, out: &Path) -> Result<(), String> {
+fn render_effect(
+    plugin_path: &Path,
+    input: &Path,
+    out: &Path,
+    class_id: Option<&str>,
+) -> Result<(), String> {
     let source = daw_engine::decode_to_source(input, RATE, 0)
         .map_err(|e| format!("Decode audio input: {e}"))?;
     let daw_engine::Source::Samples { frames, .. } = source else {
@@ -182,9 +190,7 @@ fn render_effect(plugin_path: &Path, input: &Path, out: &Path) -> Result<(), Str
         .output_channels(2)
         .build()
         .map_err(|e| e.to_string())?;
-    let mut plugin = host
-        .load_plugin(plugin_path)
-        .map_err(|e| format!("Load VST3: {e}"))?;
+    let mut plugin = vst3_stream::load_live_plugin(&mut host, plugin_path, class_id)?;
     plugin
         .start_processing()
         .map_err(|e| format!("Start VST3: {e}"))?;
@@ -496,16 +502,18 @@ fn main() -> ExitCode {
                 Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri),
             None => Err("LV2 URI is not UTF-8".to_string()),
         },
-        Some("render-midi") if args.len() == 5 => render_midi(
-            Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
-        Some("render-effect") if args.len() == 5 => render_effect(
-            Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
+        Some("render-midi") if args.len() == 5 || args.len() == 6 => render_midi(
+            Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+            args.get(5).and_then(|id| id.to_str()).filter(|id| !id.is_empty())),
+        Some("render-effect") if args.len() == 5 || args.len() == 6 => render_effect(
+            Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+            args.get(5).and_then(|id| id.to_str()).filter(|id| !id.is_empty())),
         Some("render-vst2-effect") if args.len() == 5 => vst2::render_effect(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         Some("render-vst2-midi") if args.len() == 5 => vst2::render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         _ => Err(
-            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-lv2-effect BUNDLE.lv2 AUDIO.wav OUT.wav URI [BPM] | render-lv2-midi BUNDLE.lv2 EVENTS.json OUT.wav URI | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
+            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-lv2-effect BUNDLE.lv2 AUDIO.wav OUT.wav URI [BPM] | render-lv2-midi BUNDLE.lv2 EVENTS.json OUT.wav URI | render-midi PLUGIN.vst3 EVENTS.json OUT.wav [CLASS] | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav [CLASS]"
                 .into(),
         ),
     };

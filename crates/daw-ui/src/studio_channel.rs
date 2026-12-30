@@ -108,7 +108,9 @@ fn fallback_open_id(track: u64) -> egui::Id {
 /// A face is as wide as it needs to be to show its controls side by side.
 fn instrument_box_width(bank: &str) -> f32 {
     match bank {
+        daw_core::LDR3_BANK => 816.0,
         DRUM_RACK_BANK => 1096.0,
+        daw_core::JUNE6_BANK => 864.0,
         SAMPLER_BANK => 1072.0,
         daw_core::TINES73_BANK => 816.0,
         // Its header holds the preset and automation keys.

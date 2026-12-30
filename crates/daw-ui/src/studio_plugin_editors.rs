@@ -95,6 +95,7 @@ impl Studio {
         if self.plugin_control(track_id, index).is_none() && !self.playing {
             // The editor lives in the running plug-in: start the idle engine
             // the way a MIDI keyboard would.
+            self.go_on_after_engine_loss();
             self.start_monitor_driver();
         }
         self.sync_plugin_editors();
@@ -266,7 +267,7 @@ impl Studio {
             }
         });
         if wanted {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            repaint::poll(ui.ctx(), Duration::from_millis(100));
         }
     }
 
@@ -282,6 +283,7 @@ impl Studio {
             self.restart_stream();
         } else {
             let _ = self.park_driver();
+            self.go_on_after_engine_loss();
             self.start_monitor_driver();
         }
         self.status = "plug-in reloaded".into();

@@ -130,9 +130,13 @@ pub type Lnf1ParamHandle = Arc<Lnf1ParamStore>;
 
 impl Lnf1ParamStore {
     pub fn new(params: Lnf1Params) -> Lnf1ParamHandle {
-        Arc::new(Self {
-            values: core::array::from_fn(|index| AtomicU32::new(params.values[index].to_bits())),
-            generation: AtomicU32::new(1),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                values: core::array::from_fn(|index| {
+                    AtomicU32::new(params.values[index].to_bits())
+                }),
+                generation: AtomicU32::new(1),
+            })
         })
     }
 
@@ -457,7 +461,7 @@ impl Instrument for Lnf1Instrument {
         let size = self.params.get(Lnf1ParamId::ReverbSize);
         let damp = self.params.get(Lnf1ParamId::ReverbDamp);
         let output_target = self.target_output_gain();
-        let output_step = (output_target - self.output_gain) / (self.sample_rate * 0.020).max(1.0);
+        let output_glide = (self.sample_rate * 0.020).max(1.0);
         for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
             let mut l = 0.0;
             let mut r = 0.0;
@@ -491,7 +495,7 @@ impl Instrument for Lnf1Instrument {
                 self.lfo_phase = (self.lfo_phase + TAU * lfo_hz / self.sample_rate).rem_euclid(TAU);
             }
             let wet = self.ambience.process((l + r) * 0.5, size, damp);
-            self.output_gain += output_step;
+            self.output_gain += (output_target - self.output_gain) / output_glide;
             *out_l = (l * (1.0 - mix * mix) + wet * mix * 0.8) * self.output_gain;
             *out_r = (r * (1.0 - mix * mix) + wet * mix * 0.8) * self.output_gain;
         }

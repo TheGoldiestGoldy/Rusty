@@ -273,6 +273,8 @@ pub(super) struct LoadedProject {
     pub(super) read_only: Option<String>,
     /// Non-fatal repairs made while opening (dropped dead SAMPLER layers).
     pub(super) warnings: Vec<String>,
+    /// The file as it was before it was read.
+    pub(super) stamp: Option<FileStamp>,
 }
 
 /// Decoded-file counter shared with the project worker for the detail line.
@@ -437,6 +439,7 @@ impl Boot {
                     );
                     config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
+                    let _shared = daw_engine::process::shared_scope();
                     let mut builder = GraphBuilder::new(rate);
                     builder.add_node(NodeSpec::master(MASTER_ID));
                     let driver = builder
@@ -778,23 +781,10 @@ impl Boot {
                 self.seq.fail(stage, error);
                 return;
             }
-            if let Some(reason) = loaded.read_only {
-                let mut shown = reason.clone();
-                for warning in &loaded.warnings {
-                    shown.push(' ');
-                    shown.push_str(warning);
-                }
-                self.studio.error = Some(shown);
-                self.studio.read_only = Some(reason);
-            } else if !loaded.warnings.is_empty() {
-                self.studio.error = Some(loaded.warnings.join(" "));
-            }
-            if (self.studio.read_only.is_some() || !loaded.warnings.is_empty())
-                && let Some(notice) = self.studio.plugin_permission_notice()
-            {
-                let shown = self.studio.error.take().unwrap_or_default();
-                self.studio.error = Some(format!("{shown} {notice}"));
-            }
+            self.studio
+                .settle_opened_file(loaded.stamp, loaded.read_only, &loaded.warnings);
+            // Now, not at handoff: a second window may open the song meanwhile.
+            self.studio.write_own_lock();
             self.detail(
                 stage,
                 if missing == 0 {
@@ -1072,10 +1062,10 @@ impl Boot {
                 return true;
             }
             self.ready_painted = true;
-            ctx.request_repaint_after(BOOT_MIN_VISIBLE.saturating_sub(visible_for));
+            repaint::after(ctx, BOOT_MIN_VISIBLE.saturating_sub(visible_for));
         } else {
             // Workers report through channels; poll at a calm 30 Hz.
-            ctx.request_repaint_after(Duration::from_millis(33));
+            repaint::after(ctx, Duration::from_millis(33));
         }
         false
     }
@@ -1126,7 +1116,7 @@ impl BootCatalogJob {
         let result = match job.receiver.try_recv() {
             Ok(paths) => Ok(Some(paths)),
             Err(TryRecvError::Empty) if job.started.elapsed() < stage.timeout() => {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                repaint::poll(ctx, Duration::from_millis(100));
                 return Ok(None);
             }
             Err(_) => Err(()),
@@ -1176,6 +1166,7 @@ pub(super) fn load_project_for_boot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
+    let stamp = FileStamp::of(&path);
     let (project, read_only, warnings) = Studio::read_project_file(&path)
         .map_err(|error| format!("could not open {name}: {error}"))?;
     // A damaged manifest must never stop a project from opening. Without a
@@ -1204,6 +1195,7 @@ pub(super) fn load_project_for_boot(
         counter.done.fetch_add(1, Ordering::Relaxed);
     }
     Ok(LoadedProject {
+        stamp,
         read_only,
         warnings,
         path,
@@ -1631,6 +1623,10 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let AppPhase::Loading(boot) = &mut self.phase {
+            // Nothing was edited yet, so there is nothing to offer next time.
+            boot.studio.recovery.release_own_lock();
+        }
         // A Save still running on its thread finishes before the app quits.
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.computer_keyboard_release_all();

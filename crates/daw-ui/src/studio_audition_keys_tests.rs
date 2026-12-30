@@ -23,7 +23,10 @@ fn piano(studio: &mut Studio) {
 
 /// One of each keyboard: the LNF strip under a built-in and under LNF-1, the
 /// SoundFont mini keyboard and the Tines 73 keyboard.
-const INSTRUMENTS: [Instrument; 4] = [
+const INSTRUMENTS: [Instrument; 5] = [
+    ("LDR-3", |studio| {
+        studio.assign_native_device(BuiltinKind::Ladder, 37);
+    }),
     ("PNO-1", piano),
     ("LNF-1", |studio| {
         studio.project.tracks[0].instrument = Some(daw_core::BuiltinInstrument::new(
@@ -178,6 +181,55 @@ fn a_held_key_is_released_when_nothing_holds_it_any_more() {
         keys.frame(vec![]);
         keys.frame(vec![]);
         assert_eq!(keys.held(), None);
+    }
+}
+
+#[test]
+fn switching_from_june_keeps_the_piano_keyboard_visible_without_scrolling() {
+    for size in [Vec2::new(1024., 640.), Vec2::new(1600., 1000.)] {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut studio = Studio::with_sample_rate(48_000);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        for kind in [
+            BuiltinKind::June,
+            BuiltinKind::Piano,
+            BuiltinKind::Ladder,
+            BuiltinKind::Piano,
+        ] {
+            studio.assign_native_device(kind, 0);
+            let mut draw = || {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        studio
+                            .device_window(screen)
+                            .show(ctx, |ui| studio.device_editor_compact(ui));
+                    },
+                )
+            };
+            let _ = draw();
+            let output = draw();
+            if kind == BuiltinKind::Piano {
+                assert!(
+                    output.shapes.iter().any(|clipped| {
+                        let Shape::Text(label) = &clipped.shape else {
+                            return false;
+                        };
+                        label.galley.text() == "C4"
+                            && clipped
+                                .clip_rect
+                                .intersect(screen)
+                                .contains_rect(Rect::from_min_size(label.pos, label.galley.size()))
+                    }),
+                    "C4 clipped at {size:?}"
+                );
+            }
+        }
     }
 }
 

@@ -54,6 +54,8 @@ pub(super) struct SaveJob {
     pub(super) revision: u64,
     pub(super) started: Instant,
     pub(super) rx: autosave_mpsc::Receiver<Result<SaveResult, String>>,
+    /// Plug-ins whose latest state the file lacks, and why.
+    pub(super) uncaptured: Vec<String>,
 }
 
 pub(super) struct SaveResult {
@@ -68,6 +70,12 @@ pub(super) struct SaveResult {
     /// their recorded identity and reported them like a missing file.
     skipped_media: Vec<String>,
     impulse_rewrites: Vec<(PathBuf, PathBuf)>,
+    /// The file as this save left it.
+    stamp: Option<FileStamp>,
+    /// The copy kept because the save changed the file's format version.
+    kept_original: Option<PathBuf>,
+    /// Plug-in values the file carries beside the saved states.
+    values: Vec<daw_core::plugin_state::PendingPluginValues>,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -128,6 +136,19 @@ pub(super) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Folder name of a saved project's autosaves. `key` is its path.
+pub(super) fn autosave_folder(name: &str, key: &str) -> String {
+    let name = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(28)
+        .collect::<String>();
+    let name = if name.is_empty() { "untitled" } else { &name };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.to_owned().hash(&mut hasher);
+    format!("{name}-{:016x}", hasher.finish())
 }
 
 /// "just now", "4 min ago", "3 h ago", "2 days ago".
@@ -229,7 +250,11 @@ fn autosave_order_key(entry: &AutosaveEntry) -> u64 {
 /// and is kept; it never hides a valid candidate from Recover.
 /// `protect` (the file just written) is never deleted and takes the first of
 /// the `keep` places.
+/// A folder that holds another session's unresolved lock is left alone.
 pub(super) fn rotate_autosaves_protecting(dir: &Path, keep: usize, protect: Option<&Path>) {
+    if lock_is_foreign(dir) {
+        return;
+    }
     let mut candidates = list_autosave_files(dir);
     candidates.sort_by_key(|entry| std::cmp::Reverse(autosave_order_key(entry)));
     let mut kept = 0usize;
@@ -691,10 +716,14 @@ impl StaleSession {
 
 /// Field 22 of `/proc/<pid>/stat` (start time in clock ticks). The command
 /// name is in parentheses and may contain spaces, so parse after the last `)`.
+/// None for a process that has ended but was not collected by its parent yet.
 pub(super) fn process_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 1..)?;
-    rest.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
 }
 
 /// Best effort: a lock is written for crash detection, never for correctness.
@@ -712,7 +741,8 @@ pub(super) fn write_session_lock(
         pid: std::process::id(),
         start_time,
         project: project.to_string(),
-        path: path.map(Path::to_path_buf),
+        // Another window compares it from its own working directory.
+        path: path.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
         written: unix_now(),
     };
     let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
@@ -726,7 +756,7 @@ pub(super) fn read_session_lock(dir: &Path) -> Option<SessionLock> {
 
 /// A lock is live only when its exact process (PID and start time) still
 /// runs, so a recycled PID is correctly treated as a dead owner.
-fn lock_is_live(lock: &SessionLock) -> bool {
+pub(super) fn lock_is_live(lock: &SessionLock) -> bool {
     process_start_time(lock.pid) == Some(lock.start_time)
 }
 
@@ -778,14 +808,14 @@ pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
 }
 
 impl Studio {
-    /// Publish this window's ownership of the current project. Called after a
-    /// project is installed, saved or autosaved; a failed lock never blocks
-    /// the project write.
     pub(super) fn write_own_lock(&mut self) {
         let dir = self.autosave_dir();
-        let claimed =
-            self.recovery
-                .claim_lock(dir, &self.project.name, self.project_path.as_deref());
+        // A read-only window does not hold the file: another one may write it.
+        let held = self
+            .project_path
+            .as_deref()
+            .filter(|_| self.read_only.is_none());
+        let claimed = self.recovery.claim_lock(dir, &self.project.name, held);
         if let Err(error) = claimed {
             self.status = format!("Session lock not written: {error}");
         }
@@ -799,8 +829,16 @@ impl Studio {
             && read_session_lock(&session.dir).as_ref() == Some(&session.lock)
         {
             let _ = std::fs::remove_file(session.dir.join("session.lock"));
+            remove_empty_session_folder(&session.dir);
         }
         self.write_own_lock();
+    }
+
+    /// The recovered song is on disk again, so its crashed session is settled.
+    fn settle_recovered_session(&mut self) {
+        if let Some(session) = self.recovery.take_recovered_from() {
+            self.release_stale_lock(&session);
+        }
     }
 
     /// Whether this save collects media into the project. A project made
@@ -841,13 +879,13 @@ impl Studio {
         }
         self.pending_empty_lane_seek = None;
         if self.audio_take_active() {
-            self.error = Some("finish the active take before starting a new project.".into());
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if self.project_save_in_progress() {
             return;
         }
-        if self.dirty {
+        if self.has_unsaved_work() {
             self.new_project_prompt = Some(target);
         } else {
             self.perform_new_project(target);
@@ -860,10 +898,9 @@ impl Studio {
         let Some(target) = self.pending_after_save.take() else {
             return;
         };
-        if self.dirty {
-            self.error = Some(
-                "new project cancelled: edits arrived while saving and are still unsaved.".into(),
-            );
+        if self.has_unsaved_work() {
+            self.error =
+                Some("not opened: edits arrived while saving and are still unsaved.".into());
             return;
         }
         self.perform_new_project(target);
@@ -872,7 +909,7 @@ impl Studio {
     pub(super) fn perform_new_project(&mut self, target: NewProjectTarget) {
         // A mapped record control can start a take while the modal is open.
         if self.audio_take_active() {
-            self.error = Some("finish the active take before starting a new project.".into());
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if self.project_save_in_progress() {
@@ -894,6 +931,12 @@ impl Studio {
                     self.error = Some(error);
                 }
             }
+            NewProjectTarget::File(path) => {
+                self.load_project_path(path);
+            }
+            NewProjectTarget::Autosave(path) => {
+                self.recover_from(path);
+            }
         }
     }
 
@@ -908,81 +951,52 @@ impl Studio {
         true
     }
 
-    /// The unsaved-work prompt for New Project. Save waits for the real save
-    /// result, so a failed or cancelled save keeps every edit and autosave.
+    pub(super) fn save_before_new_project(&mut self) {
+        self.pending_after_save = self.new_project_prompt.take();
+        self.save_project(false);
+        if self.save_job.is_none() && self.file_window.is_none() {
+            // The save was refused.
+            self.pending_after_save = None;
+        }
+    }
+
     pub(super) fn new_project_window(&mut self, ctx: &egui::Context) {
         let Some(target) = self.new_project_prompt.as_ref() else {
             return;
         };
-        let mut choice = None;
-        egui::Modal::new(egui::Id::new("new_project_prompt")).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.label(
-                egui::RichText::new("unsaved changes")
-                    .font(eg_display(15.0))
-                    .color(EG_BONE),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "save \"{}\" before opening {}?",
-                    self.project.name,
-                    match target {
-                        NewProjectTarget::Blank => "a new project",
-                        NewProjectTarget::Demo => "the demo song",
-                        NewProjectTarget::Template(template) => &template.name,
-                    }
-                ))
-                .font(eg_mono(10.5))
-                .color(EG_ASH),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new("save"))
-                    .help("SAVE", "save this project, then start the new one.")
-                    .clicked()
-                {
-                    choice = Some("save");
-                }
-                if ui
-                    .add(egui::Button::new("discard"))
-                    .help(
-                        "DISCARD",
-                        "leave these edits unsaved. the recovery autosave stays on disk.",
-                    )
-                    .clicked()
-                {
-                    choice = Some("discard");
-                }
-                if ui
-                    .add(egui::Button::new("cancel"))
-                    .help("CANCEL", "keep this project and every edit.")
-                    .clicked()
-                {
-                    choice = Some("cancel");
-                }
-            });
-        });
-        if choice.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            choice = Some("cancel");
+        // Keep the entire request, including the target, until Save can
+        // include the retiring plug-ins. Audio health polls their replies.
+        if self.plugin_starts.closing.is_some() {
+            repaint::after(ctx, repaint::MOTION);
+            return;
         }
-        match choice {
-            Some("save") => {
-                self.pending_after_save = self.new_project_prompt.take();
-                self.save_project(false);
-                if self.save_job.is_none() && self.file_window.is_none() {
-                    // The save was refused.
-                    self.pending_after_save = None;
+        let question = format!(
+            "save \"{}\" before opening {}?",
+            self.project.name,
+            match target {
+                NewProjectTarget::Blank => "a new project".into(),
+                NewProjectTarget::Demo => "the demo song".into(),
+                NewProjectTarget::Template(template) => template.name.clone(),
+                NewProjectTarget::File(path) => {
+                    let name = path.file_stem().unwrap_or_default();
+                    format!("\"{}\"", name.to_string_lossy())
                 }
+                NewProjectTarget::Autosave(_) => "the autosave".into(),
             }
-            Some("discard") => {
+        );
+        let help = [
+            "save this project, then open the other one.",
+            "leave these edits unsaved. the recovery autosave stays on disk.",
+        ];
+        match ask_about_unsaved(ctx, "new_project_prompt", &question, help) {
+            Some(UnsavedChoice::Save) => self.save_before_new_project(),
+            Some(UnsavedChoice::Discard) => {
                 if let Some(target) = self.new_project_prompt.take() {
                     self.perform_new_project(target);
                 }
             }
-            Some("cancel") => self.new_project_prompt = None,
-            _ => {}
+            Some(UnsavedChoice::Cancel) => self.new_project_prompt = None,
+            None => {}
         }
     }
 
@@ -1028,7 +1042,11 @@ impl Studio {
             .map_err(|error| format!("Create template folder: {error}"))?;
         let project_file = dir.join(format!("{slug}.rusty"));
         let result = (|| -> Result<(), String> {
-            let mut project = self.history.snapshot(&mut self.project).to_project();
+            let mut project = self
+                .history
+                .snapshot(&mut self.project)
+                .with_pending_plugin_values(self.pending_plugin_values())
+                .to_project();
             let mut rewrites = HashMap::new();
             for source in crate::project_media::referenced_paths(&project) {
                 if !source.is_file() {
@@ -1202,24 +1220,23 @@ impl Studio {
             .flush_deferred_instance_cleanup(self.save_job.is_some());
     }
 
-    /// Folder holding this project's rotating autosaves.
+    /// Folder holding this session's rotating autosaves. A saved project has
+    /// one that later sessions share. Unsaved work, a read-only view, and a
+    /// project whose folder holds another session's lock use a folder of their
+    /// own, so rotation never reaches that session's autosaves.
     pub(super) fn autosave_dir(&self) -> PathBuf {
-        let base = self.recovery.autosaves_root();
-        let name = self
-            .project
-            .name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(28)
-            .collect::<String>();
-        let name = if name.is_empty() { "untitled" } else { &name };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.project_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.project.name.clone())
-            .hash(&mut hasher);
-        base.join(format!("{name}-{:016x}", hasher.finish()))
+        if self.read_only.is_none()
+            && let Some(path) = &self.project_path
+        {
+            let shared = self
+                .recovery
+                .autosaves_root()
+                .join(autosave_folder(&self.project.name, &path.to_string_lossy()));
+            if !lock_is_foreign(&shared) {
+                return shared;
+            }
+        }
+        self.recovery.session_dir()
     }
 
     #[cfg(test)]
@@ -1230,16 +1247,17 @@ impl Studio {
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
     pub(super) fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
-        if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
-            && (path == *original
-                || fs::canonicalize(original).is_ok_and(|original| {
-                    fs::canonicalize(&path).is_ok_and(|destination| destination == original)
-                }))
-        {
+        let current = self.is_current_file(&path);
+        if let Some(reason) = self.read_only.as_ref().filter(|_| current) {
             self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
-        let snapshot = self.history.snapshot(&mut self.project);
+        let expected = self.recovery.seen_file().filter(|_| current);
+        let values = self.pending_plugin_values();
+        let snapshot = self
+            .history
+            .snapshot(&mut self.project)
+            .with_pending_plugin_values(values.clone());
         // Save As may move to a folder without a manifest. Carry the current
         // project's identity so a still-missing file keeps its checksum.
         let carried = self
@@ -1358,6 +1376,13 @@ impl Studio {
                     let bytes = portable_snapshot
                         .to_json(true)
                         .map_err(|error| format!("serialize project: {error}"))?;
+                    // Someone may have written the file since it was checked.
+                    if let (Some(seen), Some(now)) = (expected, FileStamp::of(&target))
+                        && seen != now
+                    {
+                        return Err(CHANGED_DURING_SAVE.into());
+                    }
+                    let kept_original = keep_other_format(&target)?;
                     // The manifest is a safe superset of the old one; the
                     // atomically replaced project remains the commit point.
                     if manifest_ok {
@@ -1374,6 +1399,9 @@ impl Studio {
                         manifest_warning,
                         skipped_media,
                         impulse_rewrites,
+                        stamp: FileStamp::of(&target),
+                        kept_original,
+                        values,
                     })
                 });
             let _ = tx.send(result);
@@ -1384,6 +1412,7 @@ impl Studio {
             revision: self.history.revision(),
             started: Instant::now(),
             rx,
+            uncaptured: Vec::new(),
         });
     }
 
@@ -1394,6 +1423,8 @@ impl Studio {
                     self.read_only = None;
                 }
                 self.project_path = Some(job.path.clone());
+                self.recovery.file_seen(result.stamp);
+                self.recovery.set_values_in_file(result.values);
                 // A user edit may arrive between starting the save and this
                 // frame's history observation. Record it before relocation.
                 self.history.sync(&mut self.project);
@@ -1417,6 +1448,12 @@ impl Studio {
                         job.started.elapsed().as_millis()
                     )
                 };
+                if let Some(kept) = result.kept_original.as_deref().and_then(Path::file_name) {
+                    self.status.push_str(&format!(
+                        " · the earlier format is kept as backups/{}",
+                        kept.to_string_lossy()
+                    ));
+                }
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
@@ -1430,6 +1467,12 @@ impl Studio {
                         result.skipped_media.join("; ")
                     ));
                 }
+                if !job.uncaptured.is_empty() {
+                    save_warnings.push(format!(
+                        "project saved without the latest settings of a plug-in, so it stays marked unsaved. {}",
+                        job.uncaptured.join("; ")
+                    ));
+                }
                 if !save_warnings.is_empty() {
                     self.error = Some(save_warnings.join(" "));
                 }
@@ -1437,17 +1480,22 @@ impl Studio {
                 if self.history.revision() == job.revision {
                     self.dirty = false;
                 }
-                if self.has_unsaved_plugin_values() {
+                if self.has_unsaved_work() || !job.uncaptured.is_empty() {
+                    // Also a knob turned while the thread wrote, and a state
+                    // the plug-in did not give.
                     self.dirty = true;
-                    self.status = format!(
-                        "saved {} · not saved yet: plug-in values you just set. play, then save again.",
-                        job.path.display()
-                    );
                 }
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
-                self.complete_pending_new_project();
+                if job.uncaptured.is_empty() {
+                    self.settle_recovered_session();
+                    self.complete_pending_new_project();
+                } else {
+                    // Keep the recovery copy and the specific plug-in error.
+                    self.pending_after_save = None;
+                }
+                self.close_after_save();
             }
             Err(error) => {
                 self.pending_after_save = None;
@@ -1466,7 +1514,7 @@ impl Studio {
                 self.finish_save(job, result);
             }
             Err(autosave_mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(30))
+                repaint::poll(ctx, Duration::from_millis(30))
             }
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
@@ -1492,52 +1540,95 @@ impl Studio {
     pub(super) fn poll_autosave(&mut self, ctx: &egui::Context) {
         match self.recovery.poll_autosave_job() {
             AutosavePoll::Running => {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::poll(ctx, Duration::from_millis(50));
                 return;
             }
-            AutosavePoll::Saved => self.write_own_lock(),
+            AutosavePoll::Saved => {
+                self.write_own_lock();
+                self.settle_recovered_session();
+            }
             AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
             AutosavePoll::Idle => {}
         }
-        if !self.dirty || self.audio_take_present() {
+        // The question is about one of these files; rotation must not take it.
+        let choosing = |target: &Option<NewProjectTarget>| {
+            matches!(target, Some(NewProjectTarget::Autosave(_)))
+        };
+        if self.audio_take_present()
+            || choosing(&self.new_project_prompt)
+            || choosing(&self.pending_after_save)
+        {
             return;
         }
-        match self.recovery.autosave_due(self.history.revision()) {
+        // Values can change without an edit: a knob in a plug-in's own window.
+        let values_changed = self.recovery.compare_values_now()
+            && self.pending_plugin_values() != self.recovery.values_in_autosave();
+        if !self.dirty && !values_changed {
+            return;
+        }
+        let due = match self.recovery.autosave_due(self.history.revision()) {
+            AutosaveDue::Saved if values_changed && self.recovery.autosave_interval_over() => {
+                AutosaveDue::Now
+            }
+            AutosaveDue::Saved if values_changed => AutosaveDue::Wait,
+            due => due,
+        };
+        match due {
             AutosaveDue::Saved => return,
             AutosaveDue::Wait => {
-                ctx.request_repaint_after(Duration::from_secs(5));
+                repaint::after(ctx, Duration::from_secs(5));
                 return;
             }
             AutosaveDue::Now => {}
         }
         self.start_autosave();
-        ctx.request_repaint_after(Duration::from_millis(50));
+        repaint::poll(ctx, Duration::from_millis(50));
     }
 
-    /// Quitting ends a running take. Its file is safe, but its place in the
-    /// song is not saved yet, so leave an autosave that Recover can open.
-    /// Returns whether it was written.
-    pub(super) fn autosave_take_before_exit(&mut self) -> bool {
-        if !self.dirty {
+    /// Quitting with unsaved work, or during a take whose place in the song is
+    /// not saved yet: leave an autosave that Recover can open. Returns whether
+    /// there is one.
+    pub(super) fn autosave_before_exit(&mut self) -> bool {
+        if !self.has_unsaved_work() {
             return false;
         }
         let limit = Duration::from_secs(10);
         let _ = self.recovery.wait_for_autosave(limit);
+        // First without asking the plug-ins: one that hangs could take longer
+        // than the desktop gives Rusty to close.
         self.start_autosave();
-        let Some(path) = self.recovery.wait_for_autosave(limit) else {
+        let mut written = self.recovery.wait_for_autosave(limit);
+        let (revision, values) = (self.history.revision(), self.pending_plugin_values());
+        self.capture_plugin_states_for_save();
+        self.history.sync(&mut self.project);
+        if self.history.revision() != revision || self.pending_plugin_values() != values {
+            self.start_autosave();
+            written = self.recovery.wait_for_autosave(limit).or(written);
+        }
+        if written.is_none() {
             eprintln!("Rusty could not autosave the song before quitting");
+        }
+        // An earlier one is better than none.
+        let Some(path) = written.or_else(|| self.recovery.last_autosave_file()) else {
             return false;
         };
+        self.settle_recovered_session();
         // The autosave may still play audio copied for a template.
         self.recovery.keep_instance_used_by(&path);
         true
     }
 
-    /// Last step of quitting. `recording` says a take was running, so its place
-    /// in the song exists only in an autosave: the session lock then stays, and
-    /// the next start offers to recover it whatever song is open.
+    /// Last step of quitting. Unsaved work that nobody chose to discard is
+    /// still here when the desktop closed the window, the last save failed or a
+    /// take (`recording`) ended just now. The session lock then stays, and the
+    /// next start offers the autosave whatever song is open.
     pub(super) fn close_session(&mut self, recording: bool) {
-        let recoverable = recording && self.autosave_take_before_exit();
+        // A take that ended just now is newer than any answer.
+        let discarded = !recording && self.edits_discarded();
+        let recoverable = !discarded && self.autosave_before_exit();
+        if discarded {
+            self.recovery.forget_autosaves(Duration::from_secs(10));
+        }
         // A clean exit releases this window's lock and its template media
         // copies; a crash leaves both for the next start to sweep.
         self.discard_template_instance();
@@ -1550,7 +1641,12 @@ impl Studio {
     }
 
     fn start_autosave(&mut self) {
-        let snapshot = self.history.snapshot(&mut self.project);
+        let values = self.pending_plugin_values();
+        let snapshot = self
+            .history
+            .snapshot(&mut self.project)
+            .with_pending_plugin_values(values.clone());
+        self.recovery.set_values_being_written(values);
         let dir = self.autosave_dir();
         let keep = self.settings.autosave_keep;
         self.recovery
@@ -1559,12 +1655,59 @@ impl Studio {
 
     /// File → Recover: list this project's autosaves to choose from.
     pub(super) fn recover_autosave(&mut self) {
-        let list = list_autosaves(&self.autosave_dir());
+        let list = self.recoverable_autosaves();
         if list.is_empty() {
             self.error = Some("no autosave found for the current project".into());
             return;
         }
         self.recovery.offer_autosaves(list);
+    }
+
+    /// This session's autosaves and those earlier sessions left for the same
+    /// project path. Unsaved work has no path, so it lists every unsaved
+    /// session, and the folder by project name that older versions used. A
+    /// folder another running window owns is left out.
+    fn recoverable_autosaves(&self) -> Vec<AutosaveEntry> {
+        /// Each one is read completely for its preview.
+        const LISTED: usize = 10;
+        let unsaved = self.project_path.is_none();
+        let key = self.project_path.as_ref().map_or_else(
+            || self.project.name.clone(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        let folder = autosave_folder("", &key);
+        let suffix = folder.trim_start_matches("untitled");
+        let own = self.recovery.session_dir();
+        let mut list: Vec<_> = std::fs::read_dir(self.recovery.autosaves_root())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|item| {
+                let name = item.file_name().to_string_lossy().into_owned();
+                item.path() == own
+                    || name.ends_with(suffix)
+                    || unsaved && name.starts_with(SESSION_FOLDER)
+            })
+            .map(|item| item.path())
+            .filter(|dir| {
+                !read_session_lock(dir)
+                    .is_some_and(|lock| lock.pid != std::process::id() && lock_is_live(&lock))
+            })
+            .flat_map(|dir| {
+                let mut files = list_autosave_files(&dir);
+                files.sort_by_key(|entry| std::cmp::Reverse(entry.written));
+                files.into_iter().enumerate()
+            })
+            .collect();
+        // The newest of every session first, so that none is pushed out.
+        list.sort_by_key(|(age, entry)| (*age > 0, std::cmp::Reverse(entry.written)));
+        list.truncate(LISTED);
+        let mut list: Vec<_> = list.into_iter().map(|(_, entry)| entry).collect();
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.written));
+        for entry in &mut list {
+            entry.preview = read_autosave_preview(&entry.path);
+        }
+        list
     }
 
     pub(super) fn recover_from(&mut self, path: PathBuf) -> bool {
@@ -1577,6 +1720,10 @@ impl Studio {
         self.project_path = None; // Save As, don't overwrite recovery file accidentally.
         self.dirty = true;
         self.write_own_lock();
+        // At once, so that a crash before the first edit loses nothing, and
+        // again in a minute if that fails.
+        self.recovery.forget_autosaved_revision();
+        self.start_autosave();
         self.status = format!("recovered {}; use save as to keep it", path.display());
         true
     }
@@ -1630,7 +1777,7 @@ impl Studio {
             });
         if let Some(path) = chosen {
             self.recovery.close_recover_list();
-            self.recover_from(path);
+            self.new_project_request(NewProjectTarget::Autosave(path));
         } else if !open {
             self.recovery.close_recover_list();
         }
@@ -1656,7 +1803,7 @@ impl Studio {
             return false;
         }
         if self.read_only.is_none() {
-            self.release_stale_lock(session);
+            self.recovery.set_recovered_from(session.clone());
         }
         true
     }
@@ -1665,23 +1812,21 @@ impl Studio {
         let Some(path) = session.lock.path.clone() else {
             return false;
         };
-        if self.open_project_for_viewing(path) {
-            if self.read_only.is_some() {
-                return true; // Keep the newer-version warning and session lock.
-            }
-            self.read_only = Some(if session.live {
-                "This project is still open in another Rusty window. This window is read-only."
-                    .into()
-            } else {
-                "Opened the last saved file; newer autosave work was not applied. This window is read-only."
-                    .into()
-            });
-            self.status =
-                "opened read-only · to keep changes, use file → save as to make a new copy".into();
-            self.release_stale_lock(session);
+        if !self.open_project_for_viewing(path) {
+            return false;
+        }
+        if self.read_only.is_some() {
+            // From a newer Rusty, or open in another window. Both keep the
+            // session lock and have said why.
             return true;
         }
-        false
+        self.read_only = Some(
+            "Opened the last saved file; newer autosave work was not applied. This window is read-only."
+                .into(),
+        );
+        self.status = READ_ONLY_HINT.into();
+        self.release_stale_lock(session);
+        true
     }
 
     fn recover_session_and_save_as(&mut self, session: StaleSession) {
@@ -1718,7 +1863,7 @@ impl Studio {
         if self.read_only.is_some() {
             return true;
         }
-        self.release_stale_lock(session);
+        self.recovery.set_recovered_from(session.clone());
         self.start_save_with_media(target, true);
         true
     }
@@ -2102,14 +2247,7 @@ impl Studio {
         if !crate::is_native_project_path(path) {
             return Err("save rusty projects with the .rusty extension.".into());
         }
-        let same_current = self.project_path.as_ref().is_some_and(|current| {
-            current == path
-                || std::fs::canonicalize(current)
-                    .ok()
-                    .zip(std::fs::canonicalize(path).ok())
-                    .is_some_and(|(current, target)| current == target)
-        });
-        if path.exists() && !same_current {
+        if path.exists() && !self.is_current_file(path) {
             return Err(format!(
                 "destination already contains a project: {}. choose a new project folder.",
                 path.display()

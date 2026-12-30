@@ -643,6 +643,26 @@ pub struct WarpedLaneClip {
     loop_target: Option<u64>,
 }
 
+impl WarpedLaneClip {
+    pub(super) fn is_shared(&self) -> bool {
+        use crate::process::is_shared;
+        // `work` stays on the app's stretch workers. The engine reads the
+        // published rings, map and counters, never the source file or DSP.
+        let output = &self.job.shared;
+        is_shared(self)
+            && is_shared(Arc::as_ptr(&self.job))
+            && is_shared(Arc::as_ptr(output))
+            && super::shared::shared_slice(&output.ring)
+            && super::shared::shared_slice(&output.seam_ring)
+            && is_shared(Arc::as_ptr(&output.underruns))
+            && self.map_points.as_ref().is_none_or(|map| {
+                is_shared(Arc::as_ptr(map))
+                    && is_shared(Arc::as_ptr(&map.points))
+                    && is_shared(Arc::as_ptr(&map.anchors))
+            })
+    }
+}
+
 impl std::fmt::Debug for WarpedLaneClip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WarpedLaneClip")
@@ -766,6 +786,7 @@ impl WarpedLaneClip {
         playhead: u64,
         map: Option<Arc<WarpPlaybackMap>>,
     ) -> io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         if placement.play.reversed || placement.play.rate != 1.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -896,6 +917,11 @@ impl WarpedLaneClip {
             seam_use: seek::SeamUse::Loop,
             loop_target: None,
         })
+    }
+
+    pub(super) fn app_work(&self) -> super::shared::AppWorkItem {
+        let job: std::sync::Weak<Job> = Arc::downgrade(&self.job);
+        job
     }
 
     /// Callback frames that had to play silence because the worker was behind
@@ -1076,8 +1102,14 @@ impl WarpedLaneClip {
 
 impl Drop for WarpedLaneClip {
     fn drop(&mut self) {
-        self.job.shared.stop.store(true, Ordering::Release);
-        lock(&LIVE).retain(|job| !Arc::ptr_eq(job, &self.job));
+        super::shared::AppWork::end(&*self.job);
+    }
+}
+
+impl super::shared::AppWork for Job {
+    fn end(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        lock(&LIVE).retain(|job| !std::ptr::eq(&raw const **job, self));
     }
 }
 
@@ -1094,6 +1126,8 @@ fn ensure_threads() -> io::Result<()> {
 }
 
 fn pool_worker() {
+    // What it adds to a voice stays next to what the callback reads of it.
+    let _shared = crate::process::shared_scope();
     loop {
         let jobs: Vec<Arc<Job>> = lock(&LIVE).clone();
         let mut progressed = false;
@@ -2045,6 +2079,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(heard > 0, "audio never arrived after the jump");
+    }
+
+    /// A lost engine process keeps its graph for good. The app's threads and
+    /// plug-ins must not go on for it, or later songs run out of voices.
+    #[test]
+    fn a_graph_that_is_never_dropped_gives_back_its_voices_and_plugins() {
+        use crate::graph::{GraphBuilder, LaneClipSource, NodeSpec, Source, shared::AppWorkList};
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let voice = || voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 0, 0);
+        let (plugin, worker) = crate::live_plugin::live_plugin_pair();
+        let mut node = NodeSpec::master(1);
+        let clips = (0..MAX_WARPED_VOICES).map(|_| LaneClipSource::Warped(Box::new(voice())));
+        node.source = Source::prepared_clip_lane(clips.collect());
+        node.effects.add_live(plugin);
+        let mut builder = GraphBuilder::new(RATE);
+        builder.add_node(node);
+        let graph = builder.build().unwrap();
+
+        let work = AppWorkList::default();
+        work.add(graph.app_work());
+        std::mem::forget(graph);
+        assert!(!worker.stopped());
+        work.end_awaited();
+        assert!(!worker.stopped(), "its unsaved sound is lost");
+        assert_eq!(lock(&LIVE).len(), MAX_WARPED_VOICES);
+        work.end();
+        assert!(worker.stopped(), "the plug-in runs on");
+        assert_eq!(lock(&LIVE).len(), 0, "the voices stay taken");
+        drop(voice());
     }
 
     /// Voice cap and idle cost. Past [`MAX_WARPED_VOICES`] construction fails;

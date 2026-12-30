@@ -129,11 +129,13 @@ struct VoiceShared {
 
 impl VoiceShared {
     fn new(position: i64, direction: Direction) -> Arc<Self> {
-        Arc::new(Self {
-            position: AtomicI64::new(position),
-            sequence: AtomicU64::new(0),
-            direction: AtomicU32::new(direction.discriminant()),
-            active: AtomicBool::new(true),
+        crate::process::shared(|| {
+            Arc::new(Self {
+                position: AtomicI64::new(position),
+                sequence: AtomicU64::new(0),
+                direction: AtomicU32::new(direction.discriminant()),
+                active: AtomicBool::new(true),
+            })
         })
     }
 
@@ -148,6 +150,10 @@ impl VoiceShared {
         self.direction
             .store(direction.discriminant(), Ordering::SeqCst);
         self.sequence.store(sequence, Ordering::SeqCst);
+    }
+
+    fn retire(&self) {
+        self.active.store(false, Ordering::Release);
     }
 
     fn request(&self) -> Option<(u32, i64, bool)> {
@@ -175,7 +181,18 @@ impl VoiceControl {
     /// Retire the voice. The reader thread stops servicing it and reclaims
     /// its ring and file handles off the audio path. Idempotent.
     pub fn retire(&self) {
-        self.shared.active.store(false, Ordering::Release);
+        self.shared.retire();
+    }
+
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        let shared: std::sync::Weak<VoiceShared> = Arc::downgrade(&self.shared);
+        shared
+    }
+}
+
+impl crate::graph::shared::AppWork for VoiceShared {
+    fn end(&self) {
+        self.retire();
     }
 }
 
@@ -270,7 +287,7 @@ fn ring_bytes(consumer: &mut Consumer<u8>, offset: usize, out: &mut [u8]) -> boo
 pub struct VoiceReader {
     consumer: Consumer<u8>,
     shared: Arc<VoiceShared>,
-    asset: Arc<StreamedAsset>,
+    asset_id: super::AssetId,
     windows: Vec<(i64, Arc<SampleWindow>)>,
     frames: u64,
     ring_bytes: usize,
@@ -330,6 +347,15 @@ impl Recovery {
 }
 
 impl VoiceReader {
+    pub(crate) fn is_shared(&self) -> bool {
+        use crate::process::is_shared;
+        // `create_voice` allocates the ring and VoiceShared in one scope.
+        is_shared(Arc::as_ptr(&self.shared))
+            && is_shared(Arc::as_ptr(&self.transport_underruns))
+            && (self.windows.capacity() == 0 || is_shared(self.windows.as_ptr()))
+            && self.windows.iter().all(|(_, window)| shared_window(window))
+    }
+
     pub(crate) fn account_windows(&self, memory: &mut super::MediaMemory) {
         for (_, window) in &self.windows {
             memory.include(window);
@@ -385,15 +411,24 @@ impl VoiceReader {
     /// handing the voice to the callback. Its full PCM is available to seeks
     /// in either direction, with the requested direction determining which
     /// side of the starting position the window covers.
-    pub fn prepare_position(&mut self, position: u64, direction: Direction) -> io::Result<()> {
+    pub fn prepare_position(
+        &mut self,
+        asset: &StreamedAsset,
+        position: u64,
+        direction: Direction,
+    ) -> io::Result<()> {
+        if asset.id != self.asset_id {
+            return Err(io::Error::other("window belongs to another audio asset"));
+        }
         if position >= self.frames {
             return Ok(());
         }
+        let _shared = crate::process::shared_scope();
         let low = position.saturating_sub(BRACKET_BEHIND as u64);
         let high = (position + BRACKET_AHEAD as u64).min(self.frames - 1);
         let base = match direction {
             Direction::Forward => low,
-            Direction::Reverse => (high + 1).saturating_sub(self.asset.head().len() as u64),
+            Direction::Reverse => (high + 1).saturating_sub(asset.head().len() as u64),
         };
         let index = self
             .windows
@@ -405,7 +440,7 @@ impl VoiceReader {
         {
             return Ok(());
         }
-        if let Some(window) = self.asset.prepare_window(base)? {
+        if let Some(window) = asset.prepare_window(base)? {
             self.windows.insert(index, (base as i64, window));
         }
         Ok(())
@@ -899,7 +934,7 @@ impl MediaTransport {
         Ok(Self {
             inner,
             handle: Some(handle),
-            underruns: Arc::new(AtomicU64::new(0)),
+            underruns: crate::process::shared(|| Arc::new(AtomicU64::new(0))),
         })
     }
 
@@ -934,6 +969,7 @@ impl MediaTransport {
         start: u64,
         direction: Direction,
     ) -> io::Result<(VoiceControl, VoiceReader)> {
+        let _shared = crate::process::shared_scope();
         let (control, mut voice, producer) = self.voice_parts(asset, start, direction);
         voice.windows.push((0, Arc::clone(asset.head())));
         let head_frames = asset.head().len() as u64;
@@ -942,7 +978,7 @@ impl MediaTransport {
             Direction::Reverse => start.saturating_add(BRACKET_AHEAD as u64) >= head_frames,
         };
         if needs_offset {
-            voice.prepare_position(start, direction)?;
+            voice.prepare_position(asset, start, direction)?;
         }
         let frames = voice.frames;
         let shared = Arc::clone(&voice.shared);
@@ -981,6 +1017,7 @@ impl MediaTransport {
         start: u64,
         direction: Direction,
     ) -> (VoiceControl, VoiceReader, VoiceProducer) {
+        let _shared = crate::process::shared_scope();
         let frames = asset.source_frame_count();
         let (producer, consumer) = RingBuffer::<u8>::new(self.inner.ring_bytes);
         let cursor = start.min(frames) as i64;
@@ -989,7 +1026,7 @@ impl MediaTransport {
         let voice = VoiceReader {
             consumer,
             shared: Arc::clone(&shared),
-            asset: Arc::clone(asset),
+            asset_id: asset.id,
             windows: Vec::new(),
             frames,
             ring_bytes: self.inner.ring_bytes,
@@ -1154,7 +1191,16 @@ pub struct SeamReader {
     frames: u64,
 }
 
+fn shared_window(window: &Arc<SampleWindow>) -> bool {
+    crate::process::is_shared(Arc::as_ptr(window))
+        && crate::process::is_shared(window.frames().as_ptr())
+}
+
 impl SeamReader {
+    pub(crate) fn is_shared(&self) -> bool {
+        shared_window(&self.window)
+    }
+
     pub(crate) fn account_window(&self, memory: &mut super::MediaMemory) {
         memory.include(&self.window);
     }
@@ -1169,6 +1215,7 @@ impl SeamReader {
         lookback_frames: u64,
         direction: Direction,
     ) -> io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         let frames = asset.source_frame_count();
         if loop_start >= frames {
             return Err(io::Error::other(

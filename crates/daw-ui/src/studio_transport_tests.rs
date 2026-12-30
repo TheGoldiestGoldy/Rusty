@@ -397,6 +397,7 @@ fn assert_toolbar_bounds(
     harness: &TransportHarness,
     output: &egui::FullOutput,
     layout: &TransportBlockLayout,
+    show_split: bool,
     context: &str,
 ) {
     assert_eq!(
@@ -467,7 +468,25 @@ fn assert_toolbar_bounds(
             "{context}: subpixel {text} pitch"
         );
     }
-    // The labels are painted with the time-signature row as their clip rect.
+    let picker = harness
+        .ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .expect("time signature picker");
+    let picker_face = painted(metrics.signature_block, 38.0, picker.rect.center());
+    assert_eq!(
+        picker.interact_rect, picker_face,
+        "{context}: picker hit area"
+    );
+    assert!(
+        harness.ctx.content_rect().contains_rect(picker_face),
+        "{context}: picker outside viewport"
+    );
+    let (_, picker_label) = text_shapes(output)
+        .into_iter()
+        .find(|(text, _)| text.replace('\u{2009}', "") == "TIME SIGNATURE")
+        .unwrap_or_else(|| panic!("{context}: missing time signature label"));
+    assert!(picker_face.contains_rect(picker_label));
+    // The optional labels are painted with their split row as their clip rect.
     let signature_row = |label: &str| {
         output
             .shapes
@@ -478,9 +497,26 @@ fn assert_toolbar_bounds(
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("{context}: missing signature row {label}"))
     };
-    let signature = signature_row("BEATS/BAR").union(signature_row("BEAT VALUE"));
+    let signature = match (
+        show_split,
+        signature_row("BEATS/BAR"),
+        signature_row("BEAT VALUE"),
+    ) {
+        (true, Some(beats), Some(value)) => {
+            assert!(
+                beats.bottom() <= value.top() && value.bottom() <= picker_face.top(),
+                "{context}: split rows must be above the picker"
+            );
+            assert!(
+                close(value.left(), picker_face.left())
+                    && close(value.right(), picker_face.right())
+            );
+            beats.union(value).union(picker_face)
+        }
+        (false, None, None) => picker_face,
+        (_, beats, value) => panic!("{context}: unexpected split rows {beats:?} {value:?}"),
+    };
     let studio = &harness.studio;
     let mut regions = vec![
         ("transport", layout.outer),
@@ -517,15 +553,25 @@ fn assert_toolbar_bounds(
 
 #[test]
 fn transport_block_is_contiguous_and_padded_across_views_widths_and_scales() {
-    for view in [View::Arrangement, View::Session] {
+    for (view, show_split) in [
+        (View::Arrangement, false),
+        (View::Arrangement, true),
+        (View::Session, false),
+        (View::Session, true),
+    ] {
         for ppp in SCALES {
             for width in WIDTHS {
                 let mut harness = TransportHarness::new(view, width, ppp);
                 harness.studio.project.count_in_bars = 4;
+                if show_split {
+                    harness.ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::new("show_split_time_signature"), true);
+                    });
+                }
                 let output = harness.settle();
                 let layout = harness.layout();
                 let context = format!(
-                    "{} width={width} ppp={ppp}",
+                    "{} width={width} ppp={ppp} split signature={show_split}",
                     if matches!(view, View::Arrangement) {
                         "Arrangement"
                     } else {
@@ -649,7 +695,7 @@ fn transport_block_is_contiguous_and_padded_across_views_widths_and_scales() {
                     assert_label_fits(loop_key, label_rect(&output, "⟲"), "Loop", &context);
                 }
                 assert_dividers(&output, &layout, &context);
-                assert_toolbar_bounds(&harness, &output, &layout, &context);
+                assert_toolbar_bounds(&harness, &output, &layout, show_split, &context);
                 // No other top-row label or key overlaps the block.
                 let labels = text_shapes(&output);
                 for (text, rect) in &labels {

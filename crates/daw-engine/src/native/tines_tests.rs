@@ -22,10 +22,13 @@ fn peak(samples: &[f32]) -> f32 {
 fn tines_all_zones_have_full_pcm_and_reuse_high_notes() {
     for zone in 0..15 {
         for layer in 0..5 {
-            assert!(sample(zone, layer).len() > 44100);
+            assert!(native_samples::tines(zone, layer).len() > 44100);
         }
     }
-    assert!(std::ptr::eq(sample(14, 3), sample(14, 4)));
+    assert!(std::ptr::eq(
+        native_samples::tines(14, 3),
+        native_samples::tines(14, 4)
+    ));
     for key in 21..=108 {
         for velocity in [1, 25, 60, 61, 84, 85, 103, 104, 119, 127] {
             let mut t = instrument(0);

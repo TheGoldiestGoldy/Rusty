@@ -32,6 +32,9 @@ pub(super) fn install_midnight_ember_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = ACCENT_DARK;
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
     visuals.hyperlink_color = EG_COBALT;
+    // Owner, 28 Dec 2026: nothing moves by itself while Rusty is idle. The
+    // cursor in a text field stays lit instead of blinking.
+    visuals.text_cursor.blink = false;
     // Owner, 13 Dec 2026: black keys with slightly stronger edges, orange for
     // live, cobalt under the pointer. `bg_fill` of the inactive state is the
     // slider and checkbox rail, so it stays a visible line colour; buttons and

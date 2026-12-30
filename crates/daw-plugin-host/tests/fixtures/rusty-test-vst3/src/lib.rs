@@ -21,6 +21,13 @@ static OWNER: OnceLock<std::thread::ThreadId> = OnceLock::new();
 // class this stands in for the component/controller message connection.
 static REQUESTED_LATENCY: AtomicU32 = AtomicU32::new(0);
 
+// The editor harness exercises a state bigger than one worker reply.
+static STATE_PADDING: [u8; 256 * 1024 + 37] = [0x61; 256 * 1024 + 37];
+
+fn large_state_enabled() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_LARGE_STATE").is_some()
+}
+
 fn fixture_observe_enabled() -> bool {
     std::env::var_os("RUSTY_VST3_TEST_OBSERVE").is_some()
 }
@@ -442,9 +449,15 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 }
 
 const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
+// A second processor in the same bundle, half as loud as the first, so a host
+// that loads the wrong class is heard.
+const QUIET_PLUGIN_NAME: &'static str = "Quiet gain";
+const QUIET_CID: TUID = uid(0x5C1D2E30, 0x4B6F4A11, 0x9D0E7A52, 0x1F3B8C44);
 
 struct GainProcessor {
     gain: AtomicU64,
+    /// What the dry signal is multiplied by at full gain.
+    level: f32,
     instrument: bool,
     // Repeated NoteOns are distinct voices in the capacity-boundary fixture.
     note_count: AtomicUsize,
@@ -475,9 +488,10 @@ impl Class for GainProcessor {
 impl GainProcessor {
     const CID: TUID = uid(0x6E332252, 0x54224A00, 0xAA69301A, 0xF318797D);
 
-    fn new() -> GainProcessor {
+    fn new(level: f32) -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            level,
             instrument: std::env::var_os("RUSTY_VST3_TEST_INSTRUMENT").is_some(),
             note_count: AtomicUsize::new(0),
             latency: AtomicU32::new(0),
@@ -716,6 +730,21 @@ impl IComponentTrait for GainProcessor {
         let Some(gain) = read_gain(state) else {
             return kResultFalse;
         };
+        if large_state_enabled() {
+            // SAFETY: read_gain already checked the same live stream pointer.
+            let stream = unsafe { ComRef::from_raw(state) }.unwrap();
+            let mut buffer = [0u8; 1024];
+            for chunk in STATE_PADDING.chunks(buffer.len()) {
+                let mut count = 0;
+                // SAFETY: the buffer has room for all requested bytes.
+                let result = unsafe {
+                    stream.read(buffer.as_mut_ptr().cast(), chunk.len() as i32, &mut count)
+                };
+                if result != kResultOk || count as usize != chunk.len() || &buffer[..chunk.len()] != chunk {
+                    return kResultFalse;
+                }
+            }
+        }
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
         #[cfg(feature = "single-component")]
         self.controller.gain.set(gain);
@@ -739,6 +768,10 @@ impl IComponentTrait for GainProcessor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let bytes = observed.encode();
             return unsafe { write_bytes(state, &bytes) };
+        }
+        if large_state_enabled() {
+            // SAFETY: write_gain used the same live state stream above.
+            return unsafe { write_bytes(state, &STATE_PADDING) };
         }
         kResultOk
     }
@@ -915,11 +948,13 @@ impl IAudioProcessorTrait for GainProcessor {
 
         // Bus 1 is the activated sidechain/aux input. Its samples are summed
         // separately so a test can distinguish key from main audio.
+        // A host may leave the aux bus switched off, with no buffers behind it.
         let key_channels = if input_buses.len() == 2 && input_buses[1].numChannels >= 2 {
             Some(slice::from_raw_parts(
                 input_buses[1].__field0.channelBuffers32,
                 input_buses[1].numChannels as usize,
             ))
+            .filter(|key| !key[0].is_null() && !key[1].is_null())
         } else {
             None
         };
@@ -977,16 +1012,13 @@ impl IAudioProcessorTrait for GainProcessor {
         }
 
         if let Some(key) = key_channels {
-            if key[0].is_null() || key[1].is_null() {
-                return kResultOk;
-            }
             let key_l = slice::from_raw_parts(key[0], num_samples);
             let key_r = slice::from_raw_parts(key[1], num_samples);
             for i in 0..num_samples {
                 // Keep the dry path's wet gain so the editor playback test
                 // (no key) still sees the same level; add the key separately.
-                let left = 0.5 * gain * input_l[i] + 2.0 * key_l[i];
-                let right = 0.5 * gain * input_r[i] + 2.0 * key_r[i];
+                let left = self.level * gain * input_l[i] + 2.0 * key_l[i];
+                let right = self.level * gain * input_r[i] + 2.0 * key_r[i];
                 output_l[i] = if left.is_finite() { left } else { 0.0 };
                 output_r[i] = if right.is_finite() { right } else { 0.0 };
             }
@@ -994,8 +1026,8 @@ impl IAudioProcessorTrait for GainProcessor {
         }
 
         for i in 0..num_samples {
-            output_l[i] = 0.5 * gain * input_l[i];
-            output_r[i] = 0.5 * gain * input_r[i];
+            output_l[i] = self.level * gain * input_l[i];
+            output_r[i] = self.level * gain * input_r[i];
         }
 
         kResultOk
@@ -1579,7 +1611,7 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> i32 {
-        2
+        3
     }
 
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
@@ -1602,6 +1634,15 @@ impl IPluginFactoryTrait for Factory {
 
                 kResultOk
             }
+            2 => {
+                let info = &mut *info;
+                info.cid = QUIET_CID;
+                info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+                copy_cstring("Audio Module Class", &mut info.category);
+                copy_cstring(QUIET_PLUGIN_NAME, &mut info.name);
+
+                kResultOk
+            }
             _ => kInvalidArgument,
         }
     }
@@ -1614,7 +1655,12 @@ impl IPluginFactoryTrait for Factory {
     ) -> tresult {
         let instance = match *(cid as *const TUID) {
             GainProcessor::CID => Some(
-                ComWrapper::new(GainProcessor::new())
+                ComWrapper::new(GainProcessor::new(0.5))
+                    .to_com_ptr::<FUnknown>()
+                    .unwrap(),
+            ),
+            QUIET_CID => Some(
+                ComWrapper::new(GainProcessor::new(0.25))
                     .to_com_ptr::<FUnknown>()
                     .unwrap(),
             ),

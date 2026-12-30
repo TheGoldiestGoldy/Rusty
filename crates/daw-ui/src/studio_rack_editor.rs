@@ -115,6 +115,7 @@ impl Studio {
                 return Ok(());
             }
             RackEdit::LoadPluginParameters => {
+                self.go_on_after_engine_loss();
                 self.start_monitor_driver();
                 return Ok(());
             }

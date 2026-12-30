@@ -582,7 +582,7 @@ impl Studio {
         if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return None;
         }
-        if self.new_project_prompt.is_some()
+        if self.asks_about_unsaved_work()
             || self.settings.open
             || self.show_devices
             || self.piano_tool_dialog.is_some()

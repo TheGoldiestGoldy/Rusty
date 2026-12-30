@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Automatic meters and monitors. Only the worker waits for the audio helper,
+//! device and JACK connections. The window adopts a stream on a later frame.
+
+use super::*;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+
+pub(super) struct OpeningInput {
+    project: u64,
+    track: u64,
+    source: cpal::DeviceId,
+    physical_channels: usize,
+    channels: InputChannelMap,
+    rate: u32,
+    buffer_frames: u32,
+    monitor: Arc<RecordingMonitor>,
+    result: Option<Receiver<Result<CaptureInput, String>>>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl OpeningInput {
+    fn current(&self, studio: &Studio) -> bool {
+        self.project == studio.project_generation
+            && self.rate == studio.sample_rate
+            && self.buffer_frames == studio.buffer_frames
+            && studio
+                .track_monitors
+                .get(&self.track)
+                .is_some_and(|ring| Arc::ptr_eq(ring, &self.monitor))
+            && !(self.source.host() == cpal::HostId::Jack
+                && studio.audio_health.missing_jack_capture.is_some())
+            && studio
+                .track_capture_settings(Some(self.track))
+                .is_ok_and(|(source, channels)| {
+                    self.source == source.id
+                        && self.physical_channels == source.channels
+                        && self.channels == channels
+                })
+    }
+}
+
+fn input_sources_may_alias(first: &cpal::DeviceId, second: &cpal::DeviceId) -> bool {
+    if first == second {
+        return true;
+    }
+    // ALSA direct IDs and PulseAudio source IDs can name the same physical
+    // card, but discovery does not expose a stable cross-backend card key.
+    // Reject the overlap conservatively while either exclusive ALSA open is
+    // still being established.
+    matches!(
+        (first.host(), second.host()),
+        (cpal::HostId::Alsa, cpal::HostId::Alsa)
+            | (cpal::HostId::Alsa, cpal::HostId::PulseAudio)
+            | (cpal::HostId::PulseAudio, cpal::HostId::Alsa)
+    )
+}
+
+impl Studio {
+    pub(super) fn opening_input_for(&self, id: u64) -> bool {
+        self.audio_health
+            .input_opening
+            .as_ref()
+            .is_some_and(|job| job.track == id && job.result.is_some())
+    }
+
+    pub(super) fn cancel_input_open(&mut self, track: u64) {
+        if let Some(job) = &mut self.audio_health.input_opening
+            && job.track == track
+            && job.result.take().is_some()
+        {
+            // No other input may write into the ring the worker still owns.
+            self.isolate_idle_monitor_ring(track);
+        }
+    }
+
+    pub(super) fn clear_input_probes(&mut self) {
+        if let Some(job) = &self.audio_health.input_opening {
+            self.cancel_input_open(job.track);
+        }
+        self.input_probes.clear();
+    }
+
+    /// Never race an exclusive open, or start a take late on a different
+    /// route. A cancelled worker still owns its device until it has exited.
+    pub(super) fn input_open_conflicts(&mut self, source: &CaptureSource, targets: &[u64]) -> bool {
+        if self.audio_health.input_opening.as_ref().is_some_and(|job| {
+            input_sources_may_alias(&job.source, &source.id) || targets.contains(&job.track)
+        }) {
+            self.error =
+                Some("the input is still opening. press record again when it is ready.".into());
+            self.status = "recording not started".into();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn begin_input_open(
+        &mut self,
+        track: u64,
+        source: &CaptureSource,
+        channels: InputChannelMap,
+    ) -> Result<(), String> {
+        let saved = self
+            .audio_health
+            .jack_capture_to_restore
+            .get(&track)
+            .cloned();
+        let rate = self.sample_rate;
+        let frames = self.buffer_frames;
+        let device = source.clone();
+        self.spawn_input_open(track, source, channels, move |monitor| {
+            let input = CaptureInput::open_with(
+                &device,
+                channels,
+                rate,
+                frames,
+                monitor,
+                daw_engine::process::engine_for_probe,
+            )?;
+            input.stream.restore_jack_route(saved.as_ref())?;
+            Ok(input)
+        })
+    }
+
+    fn spawn_input_open(
+        &mut self,
+        track: u64,
+        source: &CaptureSource,
+        channels: InputChannelMap,
+        open: impl FnOnce(Arc<RecordingMonitor>) -> Result<CaptureInput, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let monitor = Arc::clone(
+            self.track_monitors
+                .entry(track)
+                .or_insert_with(RecordingMonitor::shared),
+        );
+        let ring = Arc::clone(&monitor);
+        // Rendezvous: if the window cancels, even an already completed
+        // stream is dropped by the worker, not by a receiver on the window.
+        let (sender, receiver) = sync_channel(0);
+        let worker = std::thread::Builder::new()
+            .name("rusty-input-open".into())
+            .spawn(move || {
+                let _ = sender.send(open(ring));
+            })
+            .map_err(|error| format!("could not open the input: {error}"))?;
+        self.audio_health.input_opening = Some(OpeningInput {
+            project: self.project_generation,
+            track,
+            source: source.id.clone(),
+            physical_channels: source.channels,
+            channels,
+            rate: self.sample_rate,
+            buffer_frames: self.buffer_frames,
+            monitor,
+            result: Some(receiver),
+            worker,
+        });
+        Ok(())
+    }
+
+    pub(super) fn poll_input_open(
+        &mut self,
+        ctx: &egui::Context,
+        wanted: &[u64],
+        recording: &[u64],
+    ) {
+        let Some(mut job) = self.audio_health.input_opening.take() else {
+            return;
+        };
+        let track = job.track;
+        if job.result.is_some()
+            && (!wanted.contains(&track)
+                || recording.contains(&track)
+                || self.engine_is_lost()
+                || !job.current(self))
+        {
+            job.result = None;
+            self.isolate_idle_monitor_ring(track);
+        }
+        let Some(result) = &job.result else {
+            if !job.worker.is_finished() {
+                self.audio_health.input_opening = Some(job);
+                repaint::after(ctx, repaint::MOTION);
+            }
+            return;
+        };
+        let input = match result.try_recv() {
+            Ok(input) => input,
+            Err(TryRecvError::Empty) => {
+                self.audio_health.input_opening = Some(job);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("the input stopped while opening".into()),
+        };
+        if let Ok(input) = &input
+            && let Some(route) = input.stream.jack_route()
+        {
+            self.audio_health
+                .jack_capture_to_restore
+                .insert(track, route);
+        }
+        self.input_probes.insert(
+            track,
+            InputProbe {
+                source_id: job.source,
+                channels: job.channels,
+                rate: job.rate,
+                input,
+                attempted_at: Instant::now(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "studio_input_open_tests.rs"]
+mod input_open_tests;

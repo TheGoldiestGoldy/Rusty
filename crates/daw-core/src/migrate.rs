@@ -47,6 +47,19 @@ pub fn schema_version_of(value: &Value) -> Result<u32, String> {
     }
 }
 
+/// The version a project file carries, read without building the project (0
+/// when it has none).
+pub fn file_schema_version(bytes: &[u8]) -> Result<u32, String> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default)]
+        schema_version: Option<u32>,
+    }
+    serde_json::from_slice::<Header>(bytes)
+        .map(|header| header.schema_version.unwrap_or(0))
+        .map_err(|error| format!("Invalid project JSON: {error}"))
+}
+
 /// Bring a project document from `from` up to the current version.
 pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
     if from > CURRENT_SCHEMA_VERSION {
@@ -640,5 +653,14 @@ mod tests {
         let mut value = serde_json::to_value(project()).unwrap();
         value[VERSION_KEY] = Value::from("one");
         assert!(load_project_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_files_version_is_read_without_loading_the_project() {
+        let bytes = project_to_json(&project(), false).unwrap();
+        assert_eq!(file_schema_version(&bytes), Ok(CURRENT_SCHEMA_VERSION));
+        assert_eq!(file_schema_version(b"{\"name\":\"old\"}"), Ok(0));
+        assert!(file_schema_version(b"{\"schema_version\":\"one\"}").is_err());
+        assert!(file_schema_version(b"{").is_err());
     }
 }

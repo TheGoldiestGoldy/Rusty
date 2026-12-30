@@ -29,6 +29,11 @@ pub struct RackMidiSource {
 }
 
 impl RackMidiSource {
+    pub(super) fn is_shared(&self) -> bool {
+        crate::process::is_shared(self)
+            && (self.messages.capacity() == 0 || crate::process::is_shared(self.messages.as_ptr()))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             messages: Vec::with_capacity(PENDING_EVENTS),
@@ -146,6 +151,24 @@ pub(super) struct MidiRackLink {
 }
 
 impl MidiRackLink {
+    pub(super) fn next_event(self, block: &MidiRackBlock, first: usize, end: usize) -> usize {
+        if let MidiRackRoute::Instrument(_) = self.route {
+            for frame in first..end {
+                if block.starts[frame] != block.starts[frame + 1] {
+                    return frame;
+                }
+            }
+        }
+        end
+    }
+
+    pub(super) fn gate_at(self, block: &MidiRackBlock, frame: usize) -> f32 {
+        match self.route {
+            MidiRackRoute::Instrument(_) => 1.0,
+            MidiRackRoute::Gate => block.gates[frame],
+        }
+    }
+
     pub(super) fn deliver(
         self,
         block: &MidiRackBlock,

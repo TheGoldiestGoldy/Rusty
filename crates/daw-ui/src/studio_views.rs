@@ -297,38 +297,9 @@ impl TopBarMetrics {
     }
 }
 
-/// Beat values offered by the BEAT VALUE control, in stepping order.
-const BEAT_VALUES: [u8; 5] = [1, 2, 4, 8, 16];
-/// Largest BEATS/BAR the top-bar control steps to.
-const MAX_BEATS_PER_BAR: u8 = 16;
-
-/// BEATS/BAR after `steps` (+ up, - down), within 1..=16. A larger imported
-/// value only ever steps down.
-fn step_beats_per_bar(current: u8, steps: i32) -> u8 {
-    let next = i32::from(current) + steps;
-    if steps > 0 {
-        next.min(i32::from(MAX_BEATS_PER_BAR))
-            .max(i32::from(current)) as u8
-    } else {
-        next.max(1) as u8
-    }
-}
-
-/// BEAT VALUE after `steps` through `BEAT_VALUES`, clamped at either end.
-/// A value outside the list (1/32 from a MIDI file) only steps back in.
-fn step_beat_value(current: u8, steps: i32) -> u8 {
-    let last = BEAT_VALUES.len() as i32 - 1;
-    let index = match BEAT_VALUES.iter().position(|value| *value == current) {
-        Some(index) => index as i32,
-        None if steps < 0 => last + 1,
-        None => return current,
-    };
-    BEAT_VALUES[(index + steps).clamp(0, last) as usize]
-}
-
 /// Whole steps from a vertical drag (16 px each) or the scroll wheel (40 px
 /// each) on `response`; up is positive. Partial movement carries over.
-fn eg_step_gesture(ui: &egui::Ui, response: &egui::Response) -> i32 {
+pub(super) fn eg_step_gesture(ui: &egui::Ui, response: &egui::Response) -> i32 {
     let id = response.id.with("step_carry");
     if !response.hovered() && !response.dragged() {
         ui.data_mut(|data| data.remove::<f32>(id));
@@ -556,7 +527,7 @@ pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Conte
         || studio.show_devices
         || studio.piano_tool_dialog.is_some()
         || studio.templates.dialog_open()
-        || studio.new_project_prompt.is_some()
+        || studio.asks_about_unsaved_work()
         || studio.recovery.sessions_open()
         || studio.recovery.recover_list().is_some()
         || studio.missing_media.is_open()
@@ -597,6 +568,7 @@ impl Studio {
         }
         let (label, color, peak, error) = match self.track_input_status(track_id) {
             TrackInputStatus::Selected => ("input selected", STUDIO_DIM, 0.0, None),
+            TrackInputStatus::Opening => ("opening input", STUDIO_DIM, 0.0, None),
             TrackInputStatus::Ready { peak } if peak > 0.001 => {
                 ("input signal", ACCENT_BRIGHT, peak, None)
             }
@@ -990,7 +962,7 @@ impl Studio {
                         self.set_computer_keyboard(!self.computer_keyboard);
                     }
                     }
-                    // Time signature: BEATS/BAR over BEAT VALUE.
+                    // Opening meter, with optional split controls.
                     if self.time_signature_block(ui, &metrics, recording) {
                         self.live_meter_pending = true;
                         self.flush_live_meter();
@@ -1009,12 +981,12 @@ impl Studio {
                     // Right side: output meter, scope, then the hover readout,
                     // which takes whatever width is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dt = ui.input(|i| i.stable_dt);
+                        let dt = repaint::frame_time(ui.ctx());
                         let (peak_left, peak_right) = self.update_master_meters(dt);
                         // Motion rule FX-09: no repaints while stopped and silent.
                         let live = self.playing || !self.meters.master_idle();
                         if live {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                            repaint::motion(ui.ctx());
                         }
                         self.top_bar_meter_rect = Rect::NOTHING;
                         if ui.available_width() < metrics.meter {
@@ -1174,6 +1146,7 @@ impl Studio {
                                 ui.close();
                             }
                         }
+                        time_signature_view_toggle(ui);
                         if ui.add(egui::Button::new("audio and midi…").shortcut_text("F3"))
                             .help("AUDIO / MIDI", "open settings on DEVICES: audio inputs and the midi keyboard.")
                             .clicked() {
@@ -1186,7 +1159,7 @@ impl Studio {
                             .changed() { ui.close(); }
                         ui.separator();
                         self.hover_help_mode_menu(ui);
-                    }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
+                    }).response.help("VIEW", "tempo lane, time signature controls, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
                     // Boxed like the menu titles; lit while settings are open.
                     if ui.add(egui::Button::new(eg_toolbar_legend("SETTINGS")).selected(self.settings.open))
@@ -1276,9 +1249,10 @@ impl Studio {
                 }
             } else {
                 ctx.data_mut(|data| data.insert_temp(wheel_id, pending));
-                ctx.request_repaint_after(Duration::from_secs_f64(
-                    (pending.deadline - now).max(0.016),
-                ));
+                repaint::after(
+                    ctx,
+                    Duration::from_secs_f64((pending.deadline - now).max(0.016)),
+                );
             }
         }
         if action == Some("delete_selection") {
@@ -1438,183 +1412,6 @@ impl Studio {
         self.dirty = true;
         self.note_recording_plan_changed();
         true
-    }
-
-    /// BEATS/BAR over BEAT VALUE, after the tempo LCD. Drag, scroll or click
-    /// a value (click opens a list); the small keys step down and up. Locked
-    /// while recording. Returns true when the signature changed.
-    fn time_signature_block(
-        &mut self,
-        ui: &mut egui::Ui,
-        metrics: &TopBarMetrics,
-        recording: bool,
-    ) -> bool {
-        let (block, _) =
-            ui.allocate_exact_size(Vec2::new(metrics.signature_block, 46.0), Sense::hover());
-        let key = 16.0;
-        let lcd_w = (eg_dot_matrix_width("1/16", metrics.signature_pitch) + 8.0).ceil();
-        let mut changed = false;
-        for (row, beats) in [(0.0, true), (1.0, false)] {
-            let top = block.top() + 2.0 + row * 22.0;
-            let row_rect = Rect::from_min_max(
-                Pos2::new(block.left(), top),
-                Pos2::new(block.right(), top + 20.0),
-            );
-            let up_rect = Rect::from_center_size(
-                Pos2::new(row_rect.right() - key * 0.5, row_rect.center().y),
-                Vec2::splat(key),
-            );
-            let down_rect = up_rect.translate(Vec2::new(-(key + 2.0), 0.0));
-            let lcd = Rect::from_min_max(
-                Pos2::new(down_rect.left() - 3.0 - lcd_w, row_rect.top()),
-                Pos2::new(down_rect.left() - 3.0, row_rect.bottom()),
-            );
-            let (title, [help, decrease_help, increase_help]) =
-                TIME_SIGNATURE_HELP[usize::from(!beats)];
-            let (label, id) = if beats {
-                ("BEATS/BAR", "beats_per_bar")
-            } else {
-                ("BEAT VALUE", "beat_value")
-            };
-            let painter = ui.painter_at(row_rect);
-            painter.text(
-                Pos2::new(row_rect.left(), row_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                eg_mono(8.0),
-                EG_ASH,
-            );
-            let signature = self.opening_time_signature();
-            let text = if beats {
-                signature.numerator.to_string()
-            } else {
-                format!("1/{}", signature.denominator)
-            };
-            let response = ui
-                .interact(
-                    lcd,
-                    egui::Id::new(("time_signature_lcd", id)),
-                    if recording {
-                        Sense::hover()
-                    } else {
-                        Sense::click_and_drag()
-                    },
-                )
-                .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                .help(title, help);
-            let open =
-                egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-            eg_lcd_backdrop(&painter, lcd);
-            if response.hovered() || open {
-                painter.rect_stroke(
-                    lcd.shrink(1.5),
-                    3.0,
-                    Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.35)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            let width = eg_dot_matrix_width(&text, metrics.signature_pitch);
-            eg_dot_matrix(
-                &painter,
-                Pos2::new(
-                    lcd.right() - 4.0 - width,
-                    lcd.center().y - metrics.signature_pitch * 3.5,
-                ),
-                &text,
-                metrics.signature_pitch,
-                EG_EMBER_HI,
-                true,
-            );
-            eg_scanlines(&painter, lcd);
-            let mut steps = if recording {
-                0
-            } else {
-                eg_step_gesture(ui, &response)
-            };
-            let mut pick = None;
-            egui::Popup::from_toggle_button_response(&response)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    ui.set_max_width(if beats { 236.0 } else { 200.0 });
-                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                    ui.label(egui::RichText::new(title).font(eg_mono(9.5)).color(EG_ASH));
-                    ui.horizontal_wrapped(|ui| {
-                        if beats {
-                            for value in 1..=MAX_BEATS_PER_BAR {
-                                if ui
-                                    .selectable_label(
-                                        signature.numerator == value,
-                                        format!("{value:>2}"),
-                                    )
-                                    .help("BEATS PER BAR", format!("{value} beats in every bar."))
-                                    .clicked()
-                                {
-                                    pick = Some(value);
-                                }
-                            }
-                        } else {
-                            for value in BEAT_VALUES {
-                                if ui
-                                    .selectable_label(
-                                        signature.denominator == value,
-                                        format!("1/{value}"),
-                                    )
-                                    .help("BEAT VALUE", format!("each beat is a 1/{value} note."))
-                                    .clicked()
-                                {
-                                    pick = Some(value);
-                                }
-                            }
-                        }
-                    });
-                    if pick.is_some() {
-                        ui.close();
-                    }
-                });
-            for (rect, glyph, step, key_help) in [
-                (down_rect, "‹", -1, decrease_help),
-                (up_rect, "›", 1, increase_help),
-            ] {
-                let clicked = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        if recording {
-                            ui.disable();
-                        }
-                        eg_key(
-                            ui,
-                            (id, step),
-                            Vec2::splat(key),
-                            glyph,
-                            false,
-                            EgKeyStyle::Toggle,
-                        )
-                        .help(title, key_help)
-                        .clicked()
-                    })
-                    .inner;
-                if clicked {
-                    steps += step;
-                }
-            }
-            if recording {
-                continue;
-            }
-            let signature = self.opening_time_signature();
-            let (numerator, denominator) = if beats {
-                (
-                    pick.unwrap_or_else(|| step_beats_per_bar(signature.numerator, steps)),
-                    signature.denominator,
-                )
-            } else {
-                // Up means a shorter beat: 1/4 to 1/8.
-                (
-                    signature.numerator,
-                    pick.unwrap_or_else(|| step_beat_value(signature.denominator, steps)),
-                )
-            };
-            changed |= self.set_time_signature(numerator, denominator);
-        }
-        changed
     }
 
     /// Row-2 GRID selector: dot-matrix readout (click for the list, scroll to
@@ -2816,28 +2613,40 @@ impl Studio {
 }
 
 #[cfg(test)]
+pub(super) fn top_bar_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| studio.studio_transport(ctx),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn top_bar_click(ctx: &egui::Context, studio: &mut Studio, at: Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    top_bar_frame(
+        ctx,
+        studio,
+        vec![egui::Event::PointerMoved(at), button(true)],
+    );
+    top_bar_frame(ctx, studio, vec![button(false)]);
+}
+
+#[cfg(test)]
 #[path = "studio_track_lane_context_tests.rs"]
 mod track_lane_context_tests;
-// Title plus the LCD, decrement and increment explanations, in UI order.
-pub(super) const TIME_SIGNATURE_HELP: [(&str, [&str; 3]); 2] = [
-    (
-        "BEATS PER BAR",
-        [
-            "How many beats in each bar (1-16). Drag, scroll or click.",
-            "One beat fewer in each bar.",
-            "One beat more in each bar.",
-        ],
-    ),
-    (
-        "BEAT VALUE",
-        [
-            "Which note gets one beat: 1/4 for 4/4, 1/8 for 6/8. Drag, scroll or click.",
-            "Longer beat: 1/8 to 1/4.",
-            "Shorter beat: 1/4 to 1/8.",
-        ],
-    ),
-];
-
 #[cfg(test)]
 mod marker_navigation_tests {
     use super::*;

@@ -39,6 +39,10 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 `crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is linked into shipped binaries through `daw-engine`; libstdc++ is linked statically (`cpp_link_stdlib_static(true)`), so release binaries need no system libstdc++ at run time. The GCC Runtime Library Exception applies to the linked runtime.
 
+## LDR-3 ladder synthesizer (MIT)
+
+Adapted from [rusted-moog](https://github.com/gpasquero/rusted-moog/tree/4eb89e60de6804ee7bc3c2e434cf7140ed9e9493) by gpasquero, copyright 2026. See the [complete MIT notice](THIRD_PARTY_LICENSES.txt). Rusty adapts the DSP for host sample rates, single-frame processing, bounded note storage and native automation. The 37 normalized factory patches retain their upstream order. Walnut bass is an additional variation. The panel is original to Rusty.
+
 ## Built-in instruments: mda plug-ins (MIT)
 
 Four built-in instruments are Rust ports of the mda plug-ins by **Paul Kellett**, from the JUCE edition maintained by **Matthijs Hollemans** (https://github.com/hollance/mda-plugins-juce, commit `5527024`, February 2026). Many thanks to both for releasing them under the MIT licence.
@@ -69,11 +73,15 @@ The five drum kits (Boom, Punch, Tight, Dust, Steel) are synthesised in code by 
 
 ## MPL-2.0 components
 
-Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
+Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. Eight of these crates are built from modified copies, which cope better with damaged files. The [patch notes](third_party/symphonia/RUSTY-PATCH.md) list every change, and the modified source is at https://github.com/TheGoldiestGoldy/Rusty/tree/main/third_party/symphonia under the same licence. The others are used unmodified from crates.io. The original source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
 
 ## Patched VST3 host
 
 Rusty builds the `vst3-host` 0.11.1 MIT-licensed source with a local scoped processor/controller patch. Upstream provenance and the original licence are recorded in [the vendored copy](third_party/vst3-host/RUSTY-PATCH.md).
+
+## Patched PulseAudio client
+
+Rusty builds the `pulseaudio` 0.3.2 MIT-licensed source with a local change to its read buffer. Upstream provenance and the original licence are recorded in [the vendored copy](third_party/pulseaudio/RUSTY-PATCH.md).
 
 ## Public-domain components
 

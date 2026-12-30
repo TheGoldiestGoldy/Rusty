@@ -226,6 +226,39 @@ impl Studio {
         }
     }
 
+    pub(super) fn device_window(&self, screen: Rect) -> egui::Window<'static> {
+        let window = eg_window("devices & plug-ins").resizable(true);
+        let id = egui::Id::new("studio_devices_window");
+        if !matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1) {
+            return window.id(id).default_size(Vec2::new(720., 450.));
+        }
+        let kind = self
+            .selected_track
+            .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
+            .and_then(|t| t.instrument.as_ref())
+            .and_then(|device| BuiltinKind::from_bank(&device.bank));
+        let preferred = match (self.device_tab, kind) {
+            (DeviceTab::Native, Some(BuiltinKind::June)) => Vec2::new(864., 400.),
+            (DeviceTab::Native, Some(BuiltinKind::Ladder)) => Vec2::new(820., 400.),
+            (DeviceTab::Native, Some(BuiltinKind::Tines)) => Vec2::new(820., 400.),
+            (DeviceTab::Native, Some(_)) if screen.width() < 1080. => Vec2::new(660., 556.),
+            (DeviceTab::Native, Some(_)) => Vec2::new(1040., 400.),
+            (DeviceTab::Lnf1, _) => Vec2::new(956., 480.),
+            _ => Vec2::new(720., 450.),
+        };
+        let size = preferred.min((screen.size() - Vec2::new(36., 84.)).max(Vec2::ZERO));
+        // Reopening restores this instrument's resize, never another face's.
+        let face = if self.device_tab == DeviceTab::Lnf1 {
+            id.with("lnf1")
+        } else {
+            id.with(kind)
+        };
+        window
+            .id(face)
+            .default_size(size)
+            .default_pos(screen.center() - size * 0.5 - Vec2::new(8., 24.))
+    }
+
     pub(super) fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
@@ -236,7 +269,7 @@ impl Studio {
             eg_tab(ui, &mut self.device_tab, DeviceTab::Lnf1, eg_legend("LNF-1"))
                 .help("LNF-1", "native two-mode piano. original engine, no bundled samples.");
             eg_tab(ui, &mut self.device_tab, DeviceTab::Native, "built-in")
-                .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, Rusty Tines 73, SYN-1 poly synth and FM-1 synth.");
+                .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, Rusty Tines 73, SYN-1 poly synth, FM-1 synth and LDR-3 ladder synth.");
             eg_tab(ui, &mut self.device_tab, DeviceTab::Hardware, "audio / midi")
                 .help("AUDIO / MIDI", "choose the microphone and the midi interface.");
         });
@@ -249,14 +282,33 @@ impl Studio {
         {
             self.native_instrument_automation_menu(ui, track);
         }
-        egui::ScrollArea::vertical()
+        let native = matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1);
+        let ladder = self.device_tab == DeviceTab::Native
+            && self
+                .selected_track
+                .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
+                .and_then(|t| t.instrument.as_ref())
+                .is_some_and(|device| device.bank == daw_core::LDR3_BANK);
+        let room = ui.available_size();
+        egui::ScrollArea::new([native, true])
             .id_salt("slate_device_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.device_tab {
-                DeviceTab::Instrument => self.instrument_device_editor(ui),
-                DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
-                DeviceTab::Native => self.draw_native_device(ui),
-                DeviceTab::Hardware => self.draw_hardware_controls(ui),
+            .show(ui, |ui| {
+                if native {
+                    ui.set_width(ui.available_width().max(540.));
+                }
+                match self.device_tab {
+                    DeviceTab::Instrument => self.instrument_device_editor(ui),
+                    DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
+                    DeviceTab::Native if ladder => {
+                        let design = Vec2::new(800., 270.);
+                        let zoom = (room.x / design.x).min(room.y / design.y).max(0.75);
+                        let (rect, _) = ui.allocate_exact_size(design * zoom, Sense::hover());
+                        scaled_device(ui, rect, zoom, |face| self.draw_native_device(face));
+                    }
+                    DeviceTab::Native => self.draw_native_device(ui),
+                    DeviceTab::Hardware => self.draw_hardware_controls(ui),
+                }
             });
     }
 
@@ -314,7 +366,7 @@ impl Studio {
 
         if !recording_active {
             self.capture_device_cache();
-            ui.ctx().request_repaint_after(Duration::from_secs(2));
+            repaint::poll(ui.ctx(), Duration::from_secs(2));
         }
         let (devices, discovery_error) =
             match self.capture_devices.as_ref().map(|(_, result)| result) {
@@ -1655,7 +1707,7 @@ impl Studio {
 /// Needle ballistics: rises in about 30 ms, falls in about 300 ms, like the
 /// segment meters. Keeps repainting only while the needle is moving.
 pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32) -> f32 {
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let dt = repaint::frame_time(ctx);
     let previous: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
     let tau = if target_db > previous { 0.03 } else { 0.3 };
     let next = previous + (target_db - previous) * (1.0 - (-dt / tau).exp());
@@ -1665,8 +1717,8 @@ pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32
         next
     };
     ctx.data_mut(|d| d.insert_temp(id, next));
-    if (next - target_db).abs() > 0.0 || target_db > 0.0 {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    if next != target_db {
+        repaint::motion(ctx);
     }
     next
 }

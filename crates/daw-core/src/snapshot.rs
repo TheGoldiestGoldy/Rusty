@@ -361,6 +361,17 @@ impl ProjectSnapshot {
         }
     }
 
+    /// This snapshot with the values that only a file carries.
+    pub fn with_pending_plugin_values(
+        mut self,
+        values: Vec<crate::plugin_state::PendingPluginValues>,
+    ) -> Self {
+        if self.meta.pending_plugin_values != values {
+            Arc::make_mut(&mut self.meta).pending_plugin_values = values;
+        }
+        self
+    }
+
     /// Snapshot `project`, reusing every part of `self` that is unchanged.
     /// Returns `None` when nothing changed. Compares by value but allocates
     /// only for tracks (and project settings) that differ.
@@ -609,11 +620,16 @@ impl ProjectSnapshot {
                     })
                     .sum::<usize>()
         };
+        // A changed track still shares the plug-in states that did not change.
+        let mut states = std::collections::HashSet::new();
+        for track in other.iter().flat_map(|other| &other.tracks) {
+            new_state_bytes(track, &mut states);
+        }
         meta + self
             .tracks
             .iter()
             .filter(|track| !shared(track))
-            .map(|track| track_bytes(track))
+            .map(|track| track_bytes(track) + new_state_bytes(track, &mut states))
             .sum::<usize>()
     }
 
@@ -1004,7 +1020,53 @@ impl serde::Serialize for TrackList<'_> {
     }
 }
 
-/// Rough heap size of one track: enough to bound memory, not exact.
+/// Every plug-in of a track, in its chain and in its racks.
+fn each_plugin<'a>(track: &'a Track, mut visit: impl FnMut(&'a crate::model::ClapLiveInsert)) {
+    track.live_inserts.iter().for_each(&mut visit);
+    for rack in &track.racks {
+        rack.visit_plugins(&mut |insert, _instrument| visit(insert));
+    }
+}
+
+/// Bytes of the plug-in states in `track` that are not in `seen` yet.
+fn new_state_bytes(track: &Track, seen: &mut std::collections::HashSet<*const u8>) -> usize {
+    let mut bytes = 0;
+    each_plugin(track, |insert| {
+        if let Some(state) = &insert.state
+            && seen.insert(state.data_hex.as_ptr())
+        {
+            bytes += state.data_hex.len();
+        }
+    });
+    bytes
+}
+
+/// Rough heap size of a rack and the racks inside it, without plug-in states.
+fn rack_bytes(rack: &crate::device_rack::DeviceRack) -> usize {
+    use crate::device_rack::{DeviceRack, MacroMapping, RackChain, RackInstrument};
+    use std::mem::size_of;
+    size_of::<DeviceRack>()
+        + rack
+            .macros
+            .iter()
+            .map(|control| control.mappings.len() * size_of::<MacroMapping>())
+            .sum::<usize>()
+        + rack
+            .chains
+            .iter()
+            .map(|chain| {
+                let instrument = match &chain.instrument {
+                    Some(RackInstrument::Native(_)) => 4096,
+                    _ => 0,
+                };
+                size_of::<RackChain>() + chain.name.len() + chain.devices.len() * 256 + instrument
+            })
+            .sum::<usize>()
+        + rack.nested_racks().map(rack_bytes).sum::<usize>()
+}
+
+/// Rough heap size of one track: enough to bound memory, not exact. Plug-in
+/// states are left out, because copies of a track share them.
 pub fn track_bytes(track: &Track) -> usize {
     use std::mem::size_of;
     let clip_bytes = |clip: &crate::Clip| {
@@ -1057,12 +1119,8 @@ pub fn track_bytes(track: &Track) -> usize {
         + track.effects.len() * 256
         + track.sends.len() * size_of::<crate::TrackSend>()
         + track.instrument.as_ref().map_or(0, |_| 4096)
-        + track
-            .live_inserts
-            .iter()
-            .filter_map(|insert| insert.state.as_ref())
-            .map(|state| state.data_hex.len() + 128)
-            .sum::<usize>()
+        + track.live_inserts.len() * size_of::<crate::model::ClapLiveInsert>()
+        + track.racks.iter().map(rack_bytes).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -1417,5 +1475,44 @@ mod tests {
                 >= without_expression
                     + 4 * std::mem::size_of::<crate::model::NoteExpressionPoint>()
         );
+    }
+
+    #[test]
+    fn undo_memory_counts_each_plugin_state_once_and_finds_it_in_racks() {
+        use crate::device_rack::{DeviceRack, RackChain, RackDevice, RackKind};
+        let insert = |uid| crate::model::ClapLiveInsert {
+            uid,
+            bundle: "fixture.clap".into(),
+            class_id: "fixture".into(),
+            enabled: true,
+            state: Some(
+                crate::plugin_state::PluginStateBlob::from_bytes(
+                    "clap",
+                    "fixture",
+                    48_000,
+                    &[7; 50_000],
+                )
+                .unwrap(),
+            ),
+            last_touched: None,
+            sidechain: None,
+        };
+        let mut live = project();
+        live.tracks[0].live_inserts.push(insert(11));
+        let mut chain = RackChain::new(21);
+        chain.devices.push(RackDevice::Plugin(Box::new(insert(22))));
+        live.tracks[0].racks.push(DeviceRack {
+            uid: 20,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![chain],
+            macros: Default::default(),
+        });
+        let first = ProjectSnapshot::new(&live);
+        assert!(first.unshared_bytes(None) > 200_000, "both states count");
+        live.tracks[0].volume = 0.5;
+        let second = first.next(&mut live).unwrap();
+        let added = second.unshared_bytes(Some(&first));
+        assert!(added < 50_000, "an edit shares both states, not {added}");
     }
 }

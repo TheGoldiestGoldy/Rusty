@@ -17,7 +17,8 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=grooves-1">
+<link rel="stylesheet" href="style.css?v=studio-2">
+<link rel="stylesheet" href="studio.css?v=studio-3">
 <link rel="stylesheet" href="fx.css?v=faces-1">
 </head>
 <body>
@@ -27,6 +28,7 @@
   <button class="key menu" aria-expanded="false" aria-controls="primary" hidden>menu</button>
   <nav id="primary">
     <a href="#effects">effects</a>
+    <a href="#studio">studio</a>
     <a href="#play">drums</a>
     <a href="#listen">listen</a>
     <a href="#look">look</a>
@@ -57,7 +59,7 @@
       <p class="lede">Write a beat, record a take, then hand it to a creature made of blocks. Rusty is a music studio built like a piece of hardware, with effects that show you what they do.</p>
       <div class="cta">
         <a class="btn ember" href="#effects">meet the effects</a>
-        <a class="btn" href="#play">play the drums</a>
+        <a class="btn" href="#studio">open the studio</a>
         <a class="btn" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">build it</a>
       </div>
       <p class="preview">This is a development preview, not a finished release. <a href="#open">See what is still open</a>.</p>
@@ -106,8 +108,120 @@
 
 <!-- PLAY -->
 <section class="play">
-  <h2>write a beat.</h2>
-  <p class="section-lede">Eleven kits, sixteen pads, and the same drums as the app: nine kits synthesized from scratch and two recorded from real drums. Each kit loads with a starting mix. Tap the pads or paint steps, then send the beat through the effects above.</p>
+  <h2 id="studio">write a beat.</h2>
+  <div class="studio" id="studioPanel" hidden>
+    <div class="studio-head">
+      <h3>arrange</h3>
+      <button type="button" class="key ember" id="studioPlay" aria-label="Play arrangement">▶ play</button>
+      <div id="studioTime"><output id="studioTempo">80 bpm</output><output id="studioSwing">63% swing</output><output id="studioMeter">4/4</output></div>
+      <output id="studioLength">16 bars / 0:48</output>
+    </div>
+    <div class="studio-grid" id="studioGrid" role="group" aria-label="Four-track arrangement"></div>
+    <div class="studio-transport-status">
+      <output id="studioPosition">stopped</output>
+      <output id="studioCue" aria-live="polite"></output>
+      <button type="button" class="key" id="studioCancelCue" hidden>cancel launch</button>
+      <button type="button" class="key" id="studioSong" hidden>continue song</button>
+      <a class="studio-standalone" href="#play">standalone drums</a>
+    </div>
+    <div class="studio-editor" id="studioEditor" hidden>
+      <div class="studio-edit-head">
+        <h3 id="studioTarget" tabindex="-1"></h3>
+        <div class="studio-view-keys" role="group" aria-label="Editor view">
+          <button type="button" class="key" data-studio-view="drums">drums</button>
+          <button type="button" class="key" data-studio-view="keys">keys</button>
+          <button type="button" class="key" data-studio-view="notes">notes</button>
+          <button type="button" class="key" data-studio-view="sound">sound</button>
+          <button type="button" class="key" data-studio-view="fx">track fx</button>
+        </div>
+      </div>
+      <div class="studio-bars-head">
+        <div class="studio-bars" id="studioBars" role="group" aria-label="Clip bars"></div>
+        <button type="button" class="key" id="studioLink">link bars</button>
+        <button type="button" class="key" id="studioUnlink">unlink bar</button>
+        <button type="button" class="key" id="studioClear">clear bar</button>
+        <button type="button" class="key" id="studioUndo">undo</button>
+      </div>
+      <div class="studio-pitched" id="studioPitched" hidden>
+        <div class="studio-sound" id="studioSound">
+          <label>instrument <select id="studioInstrument"></select></label>
+          <label>preset <select id="studioPreset"></select></label>
+          <div class="studio-params" id="studioParams"></div>
+          <button type="button" class="key" id="studioRetry" hidden>reload instruments</button>
+        </div>
+        <div class="studio-notes" id="studioNotes">
+          <div class="studio-note-tools">
+            <label>root <select id="studioScaleRoot" title="Choose the tonic for the scale guide"></select></label>
+            <label>scale <select id="studioScaleMode" title="Highlight pitches in the chosen mode"></select></label>
+            <label class="studio-grid-tool">grid <select id="studioNoteGrid" title="Set the note grid without moving existing notes">
+              <option value="sixteenth" selected>1/16 note</option>
+              <option value="1">1 / bar</option><option value="2">2 / bar</option>
+              <option value="4">4 / bar</option><option value="8">8 / bar</option>
+              <option value="16">16 / bar</option>
+            </select></label>
+          </div>
+          <div class="studio-chord-tools" id="studioHarmony">
+            <div class="studio-chord-heading">
+              <span>chords</span>
+              <button type="button" class="key small" id="studioSevenths" aria-pressed="false"
+                aria-controls="studioChordBank" title="Show available seventh chords">sevenths</button>
+            </div>
+            <div class="studio-chord-bank" id="studioChordBank" role="group" aria-label="In-key chords"
+              aria-describedby="studioChordHelp"></div>
+            <p class="studio-chord-help" id="studioChordHelp">drag to a step, or choose and tap. use arrows to move, enter to place and esc to cancel.</p>
+            <output class="studio-chord-help" id="studioChordStatus" aria-live="polite"></output>
+          </div>
+          <p class="studio-scale-key" id="studioScaleLegend">◆ root <span>• in scale</span></p>
+          <div class="studio-roll-scroll" id="studioRollScroll" role="region" aria-label="Note timeline">
+            <div class="studio-roll" id="studioRoll" role="group" aria-label="Piano roll"></div>
+          </div>
+          <div class="studio-note-octaves">
+            <button type="button" class="key" id="studioNoteOctaveDown" aria-description="Lower note editor octave">oct −</button>
+            <output id="studioNoteOctave">octave 4</output>
+            <button type="button" class="key" id="studioNoteOctaveUp" aria-description="Raise note editor octave">oct +</button>
+          </div>
+          <div class="studio-note-fields" id="studioNoteFields" hidden>
+            <label>pitch <input type="number" id="studioNotePitch" min="0" max="127"></label>
+            <label>start (beats) <input type="number" id="studioNoteStart" min="0" step="any"></label>
+            <label>length (beats) <input type="number" id="studioNoteLength" min="0.015625" step="any"></label>
+            <label>velocity <input type="number" id="studioNoteVelocity" min="1" max="127"></label>
+            <button type="button" class="key" id="studioNoteDelete">delete note</button>
+          </div>
+          <button type="button" class="key" id="studioSnap" title="Move note starts in this bar to the selected swung grid">snap bar to grid</button>
+        </div>
+        <div class="studio-performance" id="studioPerformance">
+          <div class="studio-performance-controls">
+            <button type="button" class="key" id="studioOctaveDown" aria-label="Lower octave">oct −</button>
+            <output id="studioOctave">octave 4</output>
+            <button type="button" class="key" id="studioOctaveUp" aria-label="Raise octave">oct +</button>
+            <button type="button" class="key" id="studioHold" aria-pressed="false">hold</button>
+          </div>
+          <div id="studioKeys" class="studio-keys" role="group" aria-label="Play notes" tabindex="0"></div>
+        </div>
+        <div class="studio-take">
+          <button type="button" class="key" id="studioRecord">record</button>
+          <button type="button" class="key" id="studioAudition">audition take</button>
+          <button type="button" class="key" id="studioExport">export loop</button>
+          <button type="button" class="key" id="studioRetarget" hidden>use selected cell</button>
+          <button type="button" class="key" id="studioDiscard">discard take</button>
+          <output id="studioTake" aria-live="polite"></output>
+        </div>
+      </div>
+      <div class="studio-fx" id="studioFx" hidden>
+        <div class="studio-fx-tracks" id="studioFxTracks" role="group" aria-label="Track effects"></div>
+        <div id="studioFxEditor"></div>
+      </div>
+      <div class="studio-confirm" id="studioConfirm" hidden>
+        <output id="studioQuestion"></output>
+        <button type="button" class="key" id="studioApply">apply</button>
+        <button type="button" class="key" id="studioDismiss">cancel</button>
+      </div>
+    </div>
+    <p class="studio-message" id="studioStatus" role="status"></p>
+    <div id="studioClockSlot"></div>
+  </div>
+  <noscript><p class="section-lede">Enable JavaScript to play the browser studio.</p></noscript>
+  <p class="section-lede" id="studioDrumHelp">Eleven kits and sixteen pads. Paint steps or play the pads, then send the standalone beat through the effects above.</p>
 
   <div id="play" class="device" tabindex="-1" role="group" aria-label="Drum rack">
     <div class="device-head">
@@ -133,9 +247,9 @@
       </div>
       <label class="rack-kit">kit <select id="kitSelect" aria-label="Drum kit"></select></label>
       <div class="rack-scope"><span class="rack-scope-label" aria-hidden="true">out · scope</span><canvas id="outScope" role="img" aria-label="Live output waveform"></canvas></div>
-      <div class="rack-timing">
-        <label class="knob-label"><span>tempo</span><input type="range" id="bpm" aria-label="Tempo" min="50" max="240" value="112"><output id="bpmOut">112 bpm</output></label>
-        <label class="knob-label"><span>swing</span><input type="range" id="swing" aria-label="Swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
+      <div class="rack-timing" id="rackTiming">
+        <label class="knob-label"><span>tempo</span><input type="range" id="bpm" aria-label="Tempo" min="50" max="240" value="80"><output id="bpmOut">80 bpm</output></label>
+        <label class="knob-label"><span>swing</span><input type="range" id="swing" aria-label="Swing" min="50" max="75" value="63"><output id="swingOut">63%</output></label>
         <label class="rack-meter">meter
           <select id="meter" aria-label="Time signature">
             <option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>7/4</option>
@@ -146,7 +260,6 @@
     </div>
     <div class="device-body">
       <div class="rack-panel">
-        <div class="pads" id="pads" aria-label="Drum pads" role="group"></div>
         <div class="pad-tools">
           <button type="button" class="key pad-editor-toggle" id="padEditorToggle" aria-expanded="false" aria-controls="padEditor">pad controls</button>
           <span id="kitStatus" role="status"></span>
@@ -159,8 +272,8 @@
           </div>
           <div class="pad-controls" aria-label="Selected pad controls" role="group">
             <label class="knob-label"><span>level</span><output id="padLevelOut">100%</output><input type="range" id="padLevel" aria-label="Pad level" min="0" max="100" value="100"></label>
-            <label class="knob-label"><span>pan</span><output id="padPanOut">center</output><input type="range" id="padPan" aria-label="Pad pan" min="-100" max="100" value="0"></label>
             <label class="knob-label"><span>tune</span><output id="padTuneOut">0 st</output><input type="range" id="padTune" aria-label="Pad tune" min="-12" max="12" value="0"></label>
+            <label class="knob-label"><span>pan</span><output id="padPanOut">center</output><input type="range" id="padPan" aria-label="Pad pan" min="-100" max="100" value="0"></label>
             <label class="knob-label"><span>repeat</span><output id="padRepeatOut">1×</output><input type="range" id="padRepeat" aria-label="Hits per active step" min="1" max="4" value="1" title="Hits per active step for this pad"></label>
           </div>
           <div class="pad-actions" role="group" aria-label="Selected pad actions">
@@ -169,6 +282,7 @@
             <button type="button" class="key" id="padResetLevel">reset level</button>
           </div>
         </div>
+        <div class="pads" id="pads" aria-label="Drum pads" role="group"></div>
       </div>
       <div class="seq-wrap">
         <div class="seq-controls">
@@ -201,7 +315,7 @@
       </div>
     </div>
   </div>
-  <p class="device-foot">Play pads with numpad <kbd>1</kbd>–<kbd>9</kbd> or <kbd>Q W E</kbd> <kbd>A S D</kbd> <kbd>Z X C</kbd>. All 16 pads work with a click, tap or keyboard focus.<br>
+  <p class="device-foot" id="drumFoot">Play all 16 pads with the numeric keypad or <kbd>1 2 3 4</kbd> <kbd>Q W E R</kbd> <kbd>A S D F</kbd> <kbd>Z X C V</kbd>. You can also tap the pads or use keyboard focus.<br>
       <kbd>Space</kbd> starts or stops the sequencer in the rack. <kbd>Enter</kbd> edits a focused step.<br>
       Recorded kits (CC0) · <a href="https://shop.karoryfer.com/pages/free-big-rusty-drums">Big Rusty Drums by Karoryfer Samples</a> · <a href="https://versilian-studios.com/virtuosity-drums/">Virtuosity Drums by Versilian Studios and Karoryfer Samples, played by Austin McMahon</a>.</p>
 </section>
@@ -240,31 +354,54 @@
       <a href="media/afterburn.m4a" download>audio only · original mix</a>
     </div>
   </article>
-  <h3>Four instruments, built in</h3>
-  <p class="section-lede">No sample packs to hunt for, no licence keys, no account. Press play to hear each one.</p>
+  <h3>seven instruments in the browser</h3>
+  <p class="section-lede">Press play to hear the first eight bars of <em>Afterburn</em> on each instrument. Open the studio to try all 62 presets and record a loop.</p>
   <div class="cards">
     <article class="card" data-src="media/instruments/pno-1.mp3">
       <img src="media/app/pno-1.webp" width="2160" height="520" loading="lazy" alt="The PNO-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
       <header><button class="key small play">▶</button><span class="code">PNO-1</span><h3>acoustic piano</h3></header>
       <p>Sampled piano with hardness, muffling and stretch tuning. 32 voices.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="piano" aria-label="Open in studio: PNO-1">open in studio</a>
     </article>
     <article class="card" data-src="media/instruments/epn-1.mp3">
       <img src="media/app/epn-1.webp" width="2256" height="544" loading="lazy" alt="The EPN-1 panel with its dot-matrix preset display, seven knobs and a keyboard">
       <header><button class="key small play">▶</button><span class="code">EPN-1</span><h3>electric piano</h3></header>
       <p>Tine piano with tremolo, auto-pan and drive.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="epiano" aria-label="Open in studio: EPN-1">open in studio</a>
     </article>
     <article class="card" data-src="media/instruments/syn-1.mp3">
       <img src="media/app/syn-1.webp" width="2256" height="544" loading="lazy" alt="The SYN-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
       <header><button class="key small play">▶</button><span class="code">SYN-1</span><h3>analog poly synth</h3></header>
       <p>Two oscillators and 52 presets, from pads to basses.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="syn" aria-label="Open in studio: SYN-1">open in studio</a>
     </article>
     <article class="card" data-src="media/instruments/fm-1.mp3">
       <img src="media/app/fm-1.webp" width="2256" height="544" loading="lazy" alt="The FM-1 panel with its dot-matrix preset display, eight knobs and a keyboard">
       <header><button class="key small play">▶</button><span class="code">FM-1</span><h3>FM synth</h3></header>
       <p>Two-operator FM for bells, keys and basses. 32 presets.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="fm" aria-label="Open in studio: FM-1">open in studio</a>
+    </article>
+    <article class="card" data-src="media/instruments/june-6.mp3">
+      <img src="media/app/june-6.webp" width="910" height="344" loading="lazy" alt="The JUNE-6 synth rack with its waveform controls">
+      <header><button class="key small play">▶</button><span class="code">JUNE-6</span><h3>analogue poly synth</h3></header>
+      <p>Round pads, brass and eight factory sounds.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="june" aria-label="Open in studio: JUNE-6">open in studio</a>
+    </article>
+    <article class="card" data-src="media/instruments/ldr-3.mp3">
+      <img src="media/app/ldr-3.webp" width="1200" height="416" loading="lazy" alt="The LDR-3 synth with the walnut bass preset">
+      <header><button class="key small play">▶</button><span class="code">LDR-3</span><h3>ladder synth</h3></header>
+      <p>Three oscillators and a resonant ladder filter, with all 38 factory sounds.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="ladder" aria-label="Open in studio: LDR-3">open in studio</a>
+    </article>
+    <article class="card" data-src="media/instruments/tines-73.mp3">
+      <img src="media/app/tines-73.webp" width="855" height="342" loading="lazy" alt="The Tines 73 electric piano panel and its strike display">
+      <header><button class="key small play">▶</button><span class="code">Tines 73</span><h3>stage piano</h3></header>
+      <p>Recorded tines with four presets, from 1977 Original to Funk Bark.</p>
+      <a class="key small card-studio" href="#studio" data-open-instrument="tines" aria-label="Open in studio: Tines 73">open in studio</a>
     </article>
   </div>
-  <p class="fine">PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by Paul Kellett, via Matthijs Hollemans’ JUCE edition.</p>
+  <p class="fine">PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by Paul Kellett, via Matthijs Hollemans’ JUCE edition. Tines 73 uses jRhodes3d recordings by Jeffrey Learman, licensed
+    <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. See the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/TINES_73.md">Tines 73 guide</a> for sample credits.</p>
 </section>
 
 <!-- LOOK -->
@@ -378,8 +515,9 @@
 
 <script src="drum-levels.js?v=drum-rack-2"></script>
 <script src="drum-grooves.js?v=grooves-1"></script>
-<script src="drums.js?v=grooves-1"></script>
-<script src="fx.js?v=faces-1"></script>
-<script src="site.js?v=faces-1"></script>
+<script src="drums.js?v=studio-2"></script>
+<script src="fx.js?v=studio-1"></script>
+<script src="site.js?v=afterburn-1"></script>
+<script type="module" src="studio.js?v=studio-3"></script>
 </body>
 </html>

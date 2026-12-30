@@ -15,7 +15,7 @@ cpal = { version = "0.18.2", features = ["jack", "pulseaudio"] }
 rtrb = "0.4.1"
 symphonia = { version = "0.5.5", features = ["all"] }
 libc = "0.2"
-zbus = "5.12"
+zbus = "6.9.0"
 rustysynth = "1.3.8"
 hound = "3.5.1"
 
@@ -44,3 +44,8 @@ test-gates = []
 # Without `disable_release`, so rt_no_alloc also runs in release builds.
 assert_no_alloc = { version = "1.1.2", default-features = false }
 serde_json = "1"
+
+# Has to fork before any thread starts, so it brings its own `main`.
+[[test]]
+name = "engine_process"
+harness = false

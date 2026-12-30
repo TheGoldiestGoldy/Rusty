@@ -44,6 +44,28 @@ impl LaneClipPlacement {
         }
     }
 
+    /// Add the placement to the key that decides whether a live edit keeps the
+    /// playing lane. An edit of a field the key leaves out is not heard, so
+    /// the fields are named: a new one does not compile until it is handled.
+    pub(super) fn hash_into(self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            start_frame,
+            end_frame,
+            source_offset_frames,
+            gain,
+            fade_in_frames,
+            fade_out_frames,
+            crossfade_frames,
+            crossfade_curve,
+            play: ClipPlayback { reversed, rate },
+        } = self;
+        (start_frame, end_frame, source_offset_frames).hash(hasher);
+        (gain.to_bits(), fade_in_frames, fade_out_frames).hash(hasher);
+        (crossfade_frames, crossfade_curve as u8).hash(hasher);
+        (reversed, rate.to_bits()).hash(hasher);
+    }
+
     fn length(self) -> u64 {
         self.end_frame.saturating_sub(self.start_frame)
     }
@@ -89,6 +111,16 @@ pub struct StreamedLaneClip {
 }
 
 impl StreamedLaneClip {
+    pub(super) fn is_shared(&self) -> bool {
+        crate::process::is_shared(self)
+            && self.voice.is_shared()
+            && self.seam.as_ref().is_none_or(SeamReader::is_shared)
+    }
+
+    pub(super) fn app_work(&self) -> super::shared::AppWorkItem {
+        self._control.app_work()
+    }
+
     pub fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
         self.voice.account_windows(memory);
         if let Some(seam) = &self.seam {
@@ -114,13 +146,13 @@ impl StreamedLaneClip {
             .unwrap_or((placement.start_frame, frames));
         let (control, mut voice) = transport.create_voice(asset, position, direction)?;
         if let Some(clip_start) = placement.source_position(frames, placement.start_frame) {
-            voice.prepare_position(clip_start as u64, direction)?;
+            voice.prepare_position(asset, clip_start as u64, direction)?;
         }
 
         let mut seam = None;
         if let Some(wrap) = loop_start {
             if let Some(position) = placement.source_position(frames, wrap) {
-                voice.prepare_position(position as u64, direction)?;
+                voice.prepare_position(asset, position as u64, direction)?;
             }
             // Only clips audible before the wrap can contribute to the seam.
             // Prepare from the nearest clip position when the clip ends just

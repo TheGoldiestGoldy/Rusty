@@ -1713,6 +1713,23 @@ fn write_take_from(
             None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
+    // The callback counts a frame before it hands it over, and the engine
+    // process can end in between. Silence takes the place of that one frame, so
+    // that the take and all its tracks have the length that was counted.
+    if passes.is_none()
+        && let Some(clock) = &capture_clock
+        && clock.failed.load(Ordering::Acquire)
+    {
+        let expected = clock.expected_wav_frames();
+        if pass.frames == 0 && clock.committed_frames() == 1 {
+            // No frame reached this lane, so it lacks the timed lead-in too.
+            for _ in 0..expected {
+                pass.push(StereoFrame::ZERO)?;
+            }
+        } else if pass.frames + 1 == expected {
+            pass.push(StereoFrame::ZERO)?;
+        }
+    }
     pass.finish()
 }
 
@@ -1750,6 +1767,7 @@ pub(super) enum PinnedCaptureStream {
         _stream: cpal::Stream,
         route: Option<daw_engine::driver::JackRoute>,
     },
+    EngineProcess(studio_capture_process::ProcessCapture),
     #[cfg(test)]
     Test,
     #[cfg(test)]
@@ -1793,9 +1811,19 @@ impl PinnedCaptureStream {
         }
     }
 
+    /// Whether this input has an ALSA card open itself.
+    pub(super) fn holds_alsa(&self) -> bool {
+        match self {
+            Self::Alsa { .. } => true,
+            Self::EngineProcess(capture) => capture.alsa,
+            _ => false,
+        }
+    }
+
     pub(super) fn jack_route(&self) -> Option<daw_engine::driver::JackRoute> {
         match self {
             Self::Jack { route, .. } => route.clone(),
+            Self::EngineProcess(capture) => capture.route.clone(),
             #[cfg(test)]
             Self::TestJack { route } => route
                 .lock()
@@ -1994,6 +2022,9 @@ pub(super) struct CaptureClock {
     pub(super) xruns: AtomicU64,
     pub(super) failed: AtomicBool,
     pub(super) last_buffer_ns: AtomicU64,
+    /// Before the first buffer, measure a stall from readiness, not from
+    /// the beginning of a potentially slow sound-server handoff.
+    pub(super) ready_at: std::sync::OnceLock<Instant>,
     pub(super) meter_peak: AtomicU32,
     /// Single atomic linearization word: low 63 bits are frames committed to
     /// every lane, high bit freezes the take at Stop or a capture fault.
@@ -2031,6 +2062,7 @@ impl Default for CaptureClock {
             xruns: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             last_buffer_ns: AtomicU64::new(u64::MAX),
+            ready_at: std::sync::OnceLock::new(),
             meter_peak: AtomicU32::new(0),
             accepted_frames: AtomicU64::new(0),
             sample_rate: 48_000,
@@ -2052,7 +2084,7 @@ fn next_capture_generation() -> u64 {
 }
 
 impl CaptureClock {
-    fn elapsed_ns(&self) -> u64 {
+    pub(super) fn elapsed_ns(&self) -> u64 {
         self.origin.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64
     }
 
@@ -2205,9 +2237,14 @@ impl CaptureClock {
     /// stream teardown are ignored; a genuine pre-teardown failure latches
     /// the committed common prefix independently of UI polling order.
     pub(super) fn note_device_failure(&self) {
-        if self.teardown.load(Ordering::Acquire) {
-            return;
+        if !self.teardown.load(Ordering::Acquire) {
+            self.note_engine_loss();
         }
+    }
+
+    /// Unlike a backend disconnect on close, losing the process can interrupt
+    /// the delivery of a committed frame even after Stop froze the endpoint.
+    pub(super) fn note_engine_loss(&self) {
         // Latch the prefix first: any observer that sees `failed` (or the
         // device fault kind) must already see the authoritative fault state
         // even if Stop/finalization races this callback.
@@ -2710,7 +2747,7 @@ fn pulse_cookie_path() -> Option<PathBuf> {
     )
 }
 
-fn open_pinned_capture<S>(
+pub(super) fn open_pinned_capture<S>(
     source_id: &cpal::DeviceId,
     rate: u32,
     sink: S,
@@ -2811,7 +2848,13 @@ where
             }
         })
         .map_err(|e| format!("start recording clock: {e}"))?;
-    Ok((handle, ready_rx))
+    Ok((
+        handle,
+        CaptureReady {
+            channel: ready_rx,
+            deadline: Instant::now() + CAPTURE_OPEN_TIMEOUT,
+        },
+    ))
 }
 
 /// Give a direct ALSA input the priority the output has. Its hardware buffer
@@ -2845,7 +2888,7 @@ fn promote_capture_thread(thread_id: Arc<std::sync::atomic::AtomicI32>) {
 
 // The ALSA default PCM can be pinned to a hardware device in the user's
 // ALSA configuration. CPAL negotiates this stream without a sound server.
-fn open_cpal_capture<S>(
+pub(super) fn open_cpal_capture<S>(
     id: &cpal::DeviceId,
     mut sink: S,
     rate: u32,
@@ -2858,7 +2901,9 @@ where
 
     let jack = id.host() == cpal::HostId::Jack;
     let graph = jack.then(daw_engine::driver::JackGraph::open).flatten();
-    let before = graph.as_ref().map(|graph| graph.stream_clients(true));
+    let before = graph
+        .as_ref()
+        .map(|graph| graph.stream_clients(std::process::id(), true));
     let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
     // Before the width queries below, which open the PCM.
     let card = daw_engine::alsa_reserve::reserve(id)
@@ -2981,7 +3026,40 @@ where
     })
 }
 
-pub(super) type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
+pub(super) struct CaptureReady {
+    pub(super) channel: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub(super) deadline: Instant,
+}
+
+/// Open an input where the sound card is: in the audio engine process if there
+/// is one. `sink` and all it holds must have been built in shared memory.
+fn open_capture<S>(
+    source: &CaptureSource,
+    rate: u32,
+    buffer_frames: u32,
+    sink: S,
+    callback_done: std::sync::mpsc::Receiver<()>,
+    process: Option<Arc<daw_engine::process::EngineProcess>>,
+) -> Result<(PinnedCaptureStream, Option<CaptureReady>), String>
+where
+    S: CaptureSinkCore + pulseaudio::RecordSink,
+{
+    if let Some(process) = process {
+        let (capture, ready) =
+            studio_capture_process::open(&process, &source.id, rate, buffer_frames, sink)?;
+        return Ok((PinnedCaptureStream::EngineProcess(capture), ready));
+    }
+    match source.id.host() {
+        cpal::HostId::Alsa | cpal::HostId::Jack => {
+            let stream = open_cpal_capture(&source.id, sink, rate, buffer_frames)?;
+            Ok((stream, None))
+        }
+        _ => {
+            let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
+            Ok((stream, Some(ready)))
+        }
+    }
+}
 
 pub(super) struct CaptureInput {
     pub(super) stream: PinnedCaptureStream,
@@ -2999,6 +3077,24 @@ impl CaptureInput {
         buffer_frames: u32,
         monitor: Arc<RecordingMonitor>,
     ) -> Result<Self, String> {
+        Self::open_with(
+            source,
+            channels,
+            rate,
+            buffer_frames,
+            monitor,
+            daw_engine::process::engine,
+        )
+    }
+
+    pub(super) fn open_with(
+        source: &CaptureSource,
+        channels: InputChannelMap,
+        rate: u32,
+        buffer_frames: u32,
+        monitor: Arc<RecordingMonitor>,
+        engine: impl FnOnce() -> Result<Option<Arc<daw_engine::process::EngineProcess>>, String>,
+    ) -> Result<Self, String> {
         if !channels.supported_by(source.channels) {
             return Err(format!(
                 "{} is unavailable on {}",
@@ -3006,6 +3102,8 @@ impl CaptureInput {
                 source.label
             ));
         }
+        // The callback of the audio engine process fills this.
+        let _shared = daw_engine::process::shared_scope();
         let (producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(rate as usize * 3);
         let (done, callback_done) = std::sync::mpsc::sync_channel(1);
         let clock = Arc::new(CaptureClock {
@@ -3024,16 +3122,9 @@ impl CaptureInput {
             done,
             clock: Arc::clone(&clock),
         };
-        let (stream, ready) = match source.id.host() {
-            cpal::HostId::Alsa | cpal::HostId::Jack => (
-                open_cpal_capture(&source.id, sink, rate, buffer_frames)?,
-                None,
-            ),
-            _ => {
-                let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
-                (stream, Some(ready))
-            }
-        };
+        let (stream, ready) =
+            open_capture(source, rate, buffer_frames, sink, callback_done, engine()?)?;
+        clock.input_opened(ready.is_none());
         Ok(Self {
             stream,
             ready,
@@ -3101,18 +3192,56 @@ fn abort_capture_session(parts: CaptureSession, path: &Path) {
     let _ = fs::remove_file(partial_path(path));
 }
 
+impl CaptureClock {
+    fn input_opened(&self, synchronous: bool) {
+        if synchronous {
+            self.ready_at.get_or_init(Instant::now);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_slow_engine_handoff_is_not_a_stall_before_the_first_input_buffer() {
+    let slow = || CaptureClock {
+        origin: Instant::now() - CAPTURE_OPEN_TIMEOUT - Duration::from_secs(1),
+        ..Default::default()
+    };
+    let clock = slow();
+    let mut synchronous = None;
+    clock.input_opened(synchronous.is_none());
+    assert!(poll_capture_ready(&mut synchronous, &clock).unwrap());
+    wait_capture_ready(&mut synchronous, &clock).unwrap();
+    for wait in [true, false] {
+        let clock = slow();
+        let (sender, channel) = std::sync::mpsc::sync_channel(1);
+        let mut ready = Some(CaptureReady {
+            channel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        assert!(!poll_capture_ready(&mut ready, &clock).unwrap());
+        sender.send(Ok(())).unwrap();
+        if wait {
+            wait_capture_ready(&mut ready, &clock).unwrap();
+        }
+        assert!(poll_capture_ready(&mut ready, &clock).unwrap());
+        assert!(ready.is_none());
+    }
+}
+
 fn poll_capture_ready(
     ready: &mut Option<CaptureReady>,
     clock: &CaptureClock,
 ) -> Result<bool, String> {
-    if let Some(channel) = ready {
-        match channel.try_recv() {
+    if let Some(waiting) = ready {
+        match waiting.channel.try_recv() {
             Ok(result) => {
                 result?;
+                clock.ready_at.get_or_init(Instant::now);
                 *ready = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty)
-                if clock.origin.elapsed() < CAPTURE_OPEN_TIMEOUT =>
+                if Instant::now() < waiting.deadline && !clock.failed.load(Ordering::Acquire) =>
             {
                 return Ok(false);
             }
@@ -3124,7 +3253,12 @@ fn poll_capture_ready(
     }
     let last_buffer_ns = clock.last_buffer_ns.load(Ordering::Acquire);
     let elapsed = if last_buffer_ns == u64::MAX {
-        clock.elapsed_ns()
+        clock
+            .ready_at
+            .get()
+            .unwrap_or(&clock.origin)
+            .elapsed()
+            .as_nanos() as u64
     } else {
         clock.elapsed_ns().saturating_sub(last_buffer_ns)
     };
@@ -3138,10 +3272,12 @@ fn wait_capture_ready(
     ready: &mut Option<CaptureReady>,
     clock: &CaptureClock,
 ) -> Result<(), String> {
-    if let Some(channel) = ready.take() {
-        channel
-            .recv_timeout(CAPTURE_OPEN_TIMEOUT)
+    if let Some(waiting) = ready.take() {
+        waiting
+            .channel
+            .recv_timeout(waiting.deadline.saturating_duration_since(Instant::now()))
             .map_err(|error| format!("wait for recording input: {error}"))??;
+        clock.ready_at.get_or_init(Instant::now);
     }
     poll_capture_ready(ready, clock).map(|_| ())
 }
@@ -3207,6 +3343,8 @@ impl FanoutCaptureInput {
                 ));
             }
         }
+        // The callback of the audio engine process fills all lanes.
+        let _shared = daw_engine::process::shared_scope();
         let clock = Arc::new(CaptureClock {
             sample_rate: rate,
             generation: next_capture_generation(),
@@ -3279,16 +3417,15 @@ impl FanoutCaptureInput {
                 clock,
             });
         }
-        let (stream, ready) = match source.id.host() {
-            cpal::HostId::Alsa | cpal::HostId::Jack => (
-                open_cpal_capture(&source.id, sink, rate, buffer_frames)?,
-                None,
-            ),
-            _ => {
-                let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
-                (stream, Some(ready))
-            }
-        };
+        let (stream, ready) = open_capture(
+            source,
+            rate,
+            buffer_frames,
+            sink,
+            callback_done,
+            daw_engine::process::engine()?,
+        )?;
+        clock.input_opened(ready.is_none());
         Ok(Self {
             stream: Some(stream),
             ready,
@@ -3683,6 +3820,7 @@ pub(super) fn select_track_capture_source<'a>(
 
 pub(super) enum TrackInputStatus<'a> {
     Selected,
+    Opening,
     Ready { peak: f32 },
     Unavailable(&'a str),
 }
@@ -3990,6 +4128,9 @@ impl Studio {
             return TrackInputStatus::Unavailable("the selected input or channel is unavailable");
         }
         let Some(probe) = self.input_probes.get(&track_id) else {
+            if self.opening_input_for(track_id) {
+                return TrackInputStatus::Opening;
+            }
             if self.capture_devices.is_some()
                 && self.track_capture_settings(Some(track_id)).is_err()
             {
@@ -4112,7 +4253,9 @@ impl Studio {
             (id != track_id && probe.source_id == source.id && probe.input.is_ok()).then_some(id)
         });
         let recording_owner = self.recorder.as_ref().and_then(|rec| {
-            matches!(rec.input_stream, Some(PinnedCaptureStream::Alsa { .. }))
+            rec.input_stream
+                .as_ref()
+                .is_some_and(PinnedCaptureStream::holds_alsa)
                 .then_some(rec.track_id)
         });
         if let Some(owner) = recording_owner.or(monitor_owner) {
@@ -4163,7 +4306,9 @@ impl Studio {
         {
             self.audio_health.missing_jack_capture = None;
         }
+        self.cancel_input_open(track_id);
         self.input_probes.remove(&track_id);
+        self.isolate_idle_monitor_ring(track_id);
     }
 
     fn recording_jack_lane_ids(recording: &ActiveRecording) -> Vec<u64> {
@@ -4240,9 +4385,10 @@ impl Studio {
             .is_some()
         {
             self.retire_failed_input_monitors();
-            self.input_probes.clear();
+            self.clear_input_probes();
+            self.poll_input_open(ctx, &[], &[]);
             if !self.wanted_input_tracks().is_empty() {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                repaint::motion(ctx);
             }
             return;
         }
@@ -4253,7 +4399,14 @@ impl Studio {
         }
         self.retire_failed_input_monitors();
         let recording_tracks = self.recording_lane_track_ids();
-        let wanted = self.wanted_input_tracks();
+        // After the audio engine was lost, an input would start the next one.
+        // That is up to the user.
+        let wanted = if self.engine_is_lost() {
+            Vec::new()
+        } else {
+            self.wanted_input_tracks()
+        };
+        self.poll_input_open(ctx, &wanted, &recording_tracks);
         // Close inputs nobody needs any more (disarmed and deselected), and
         // retire any competing probe for a lane owned by the active take.
         // Keep each retired JACK probe's peer mapping for the next open.
@@ -4276,7 +4429,7 @@ impl Studio {
             self.refresh_monitor_input_graph();
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(50));
+        repaint::motion(ctx);
         self.note_auto_inputs();
         for track_id in wanted {
             // The recorder owns the single shared stream for every active lane.
@@ -4303,6 +4456,9 @@ impl Studio {
                 continue;
             };
             let source = source.clone();
+            if self.opening_input_for(track_id) {
+                continue;
+            }
             if source.id.host() == cpal::HostId::Jack
                 && self.audio_health.missing_jack_capture.is_some()
             {
@@ -4342,24 +4498,22 @@ impl Studio {
                 self.isolate_idle_monitor_ring(track_id);
             }
             drop(probe);
-            let monitor = Arc::clone(
-                self.track_monitors
-                    .entry(track_id)
-                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
-            );
-            let input = self
-                .check_capture_owner(&source, track_id)
-                .and_then(|()| self.open_track_capture(track_id, &source, channels, monitor));
-            self.input_probes.insert(
-                track_id,
-                InputProbe {
-                    source_id: source.id.clone(),
-                    channels,
-                    rate: self.sample_rate,
-                    input,
-                    attempted_at: Instant::now(),
-                },
-            );
+            if self.audio_health.input_opening.is_none()
+                && let Err(error) = self
+                    .check_capture_owner(&source, track_id)
+                    .and_then(|()| self.begin_input_open(track_id, &source, channels))
+            {
+                self.input_probes.insert(
+                    track_id,
+                    InputProbe {
+                        source_id: source.id,
+                        channels,
+                        rate: self.sample_rate,
+                        input: Err(error),
+                        attempted_at: Instant::now(),
+                    },
+                );
+            }
         }
         self.refresh_monitor_input_graph();
     }
@@ -4399,6 +4553,7 @@ impl Studio {
             return;
         }
         toggle_track_arm(&mut self.project.tracks, track_id);
+        self.go_on_after_engine_loss();
         self.dirty = true;
         self.volume_changed(track_id);
         self.ensure_input_monitoring();
@@ -4711,6 +4866,9 @@ impl Studio {
             }
         };
         let source = plans[0].source.clone();
+        if self.input_open_conflicts(&source, &track_ids) {
+            return;
+        }
         if source.id.host() == cpal::HostId::Jack
             && self.audio_health.missing_jack_capture.is_some()
         {
@@ -4813,7 +4971,7 @@ impl Studio {
             let monitor = Arc::clone(
                 self.track_monitors
                     .entry(plan.track_id)
-                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                    .or_insert_with(RecordingMonitor::shared),
             );
             configs.push((plan.track_id, plan.channels, monitor));
         }
@@ -5118,6 +5276,9 @@ impl Studio {
         }
         let input_name = &source.label;
         let track_id = target.unwrap_or(self.next_id);
+        if self.input_open_conflicts(&source, &[track_id]) {
+            return;
+        }
         if target.is_none() && self.project.tracks.len() >= MAX_TRACKS {
             self.error = Some("maximum 48 tracks and groups".into());
             return;
@@ -5153,7 +5314,7 @@ impl Studio {
         let monitor = Arc::clone(
             self.track_monitors
                 .entry(track_id)
-                .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                .or_insert_with(RecordingMonitor::shared),
         );
         if slot.is_none() {
             self.view = View::Arrangement;
@@ -8142,6 +8303,11 @@ impl Studio {
     }
 
     fn stop_after_capture_failure(&mut self, message: &str) {
+        if self.engine_is_lost() {
+            // The device is fine.
+            self.stop_after_engine_loss();
+            return;
+        }
         eprintln!("Rusty capture interrupted: {message}");
         self.audio_health.missing_jack_capture = self
             .recorder
@@ -8764,6 +8930,7 @@ mod recorder_tests;
 /// short silent stream so CPAL can report callback-to-playback delay; this is
 /// never used as an acoustic round-trip measurement.
 fn probe_output_delay_us(rate: u32) -> u64 {
+    let _shared = daw_engine::process::shared_scope();
     let mut builder = GraphBuilder::new(rate);
     builder.add_node(NodeSpec::master(MASTER_ID));
     let Ok(graph) = builder.build() else {
@@ -8815,7 +8982,7 @@ pub(crate) fn probe_live_capture() -> Result<(), String> {
     let partial = partial_path(&path);
     let result = (|| -> Result<(), String> {
         let open_at = std::time::Instant::now();
-        let monitor = Arc::new(RecordingMonitor::new());
+        let monitor = RecordingMonitor::shared();
         let channels = InputChannelMap::default().for_source(source.channels);
         let mut input = CaptureInput::open(
             source,

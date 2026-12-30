@@ -177,6 +177,10 @@ use studio_rack_plugins::*;
 mod test_cpu;
 
 #[cfg(test)]
+#[path = "studio_pulse_client_tests.rs"]
+mod pulse_client_tests;
+
+#[cfg(test)]
 #[path = "studio_durability_tests.rs"]
 mod durability_tests;
 
@@ -194,6 +198,8 @@ use studio_audio_health::*;
 #[path = "studio_buffer_change.rs"]
 mod studio_buffer_change;
 use studio_buffer_change::*;
+#[path = "studio_capture_process.rs"]
+mod studio_capture_process;
 
 #[path = "studio_persistence.rs"]
 mod studio_persistence;
@@ -202,6 +208,14 @@ use studio_persistence::*;
 #[path = "studio_recovery.rs"]
 mod studio_recovery;
 use studio_recovery::*;
+
+#[path = "studio_close.rs"]
+mod studio_close;
+use studio_close::*;
+
+#[path = "studio_project_file.rs"]
+mod studio_project_file;
+use studio_project_file::*;
 
 #[path = "studio_templates.rs"]
 mod studio_templates;
@@ -229,6 +243,10 @@ use studio_arrange_row::*;
 #[path = "studio_views.rs"]
 mod studio_views;
 use studio_views::*;
+
+#[path = "studio_time_signature.rs"]
+mod studio_time_signature;
+use studio_time_signature::*;
 
 #[path = "studio_oled.rs"]
 mod studio_oled;
@@ -280,6 +298,9 @@ use studio_session_mix::*;
 #[path = "studio_hover_help.rs"]
 mod studio_hover_help;
 use studio_hover_help::*;
+
+#[path = "studio_input_open.rs"]
+mod studio_input_open;
 
 #[path = "studio_recording.rs"]
 mod studio_recording;
@@ -375,7 +396,7 @@ use studio_plugin_hand_set::*;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_insert_with, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -421,15 +442,30 @@ mod studio_lnf1;
 mod studio_instrument_sources;
 use studio_instrument_sources::*;
 
+#[path = "studio_june.rs"]
+mod studio_june;
 #[path = "studio_native_devices.rs"]
 mod studio_native_devices;
 use studio_native_devices::*;
+#[path = "studio_native_window.rs"]
+mod studio_native_window;
+use studio_native_window::*;
+#[path = "studio_native_scope.rs"]
+mod studio_native_scope;
+use studio_native_scope::*;
 
 #[path = "studio_tines.rs"]
 mod studio_tines;
 
 #[path = "studio_audition_keys.rs"]
 mod studio_audition_keys;
+
+#[path = "studio_ladder.rs"]
+mod studio_ladder;
+
+#[cfg(test)]
+#[path = "studio_ladder_tests.rs"]
+mod studio_ladder_tests;
 
 #[path = "studio_drum_rack.rs"]
 mod studio_drum_rack;
@@ -581,6 +617,10 @@ use studio_mastering::*;
 #[path = "studio_mastering_assist.rs"]
 mod studio_mastering_assist;
 use studio_mastering_assist::*;
+#[path = "studio_mastering_scan.rs"]
+mod studio_mastering_scan;
+#[path = "studio_mix_bindings.rs"]
+mod studio_mix_bindings;
 
 #[path = "studio_take_lanes.rs"]
 mod studio_take_lanes;
@@ -621,6 +661,10 @@ use studio_effect_faces::*;
 #[path = "studio_effect_stages.rs"]
 mod studio_effect_stages;
 use studio_effect_stages::*;
+
+#[path = "studio_repaint.rs"]
+mod studio_repaint;
+use studio_repaint as repaint;
 
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
@@ -735,13 +779,16 @@ enum Detail {
     Mixer,
 }
 
-/// What File → New Project (or the demo entry) installs once unsaved work
-/// is protected.
+/// What replaces the open project once unsaved work is protected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NewProjectTarget {
     Blank,
     Demo,
     Template(TemplateEntry),
+    /// File → Open.
+    File(PathBuf),
+    /// File → Recover.
+    Autosave(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1513,6 +1560,9 @@ fn compile_warp_map_in_tempo(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Streamed voices also compile here on the media worker, before graph
+    // construction enters shared scope. The map and both Arc slices survive.
+    let _shared = daw_engine::process::shared_scope();
     let result = daw_engine::WarpPlaybackMap::new(points)
         .and_then(|map| map.with_authored_anchors(&authored))
         .map_err(|error| error.to_string())?;
@@ -2924,6 +2974,8 @@ impl Studio {
             .iter()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.session_capture.is_some());
+        // The audio engine process reads everything from here on.
+        let _shared = daw_engine::process::shared_scope();
         let clock = if session || has_performance {
             Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
@@ -3654,14 +3706,16 @@ impl Studio {
 
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
-    fn playback_upkeep(&mut self) {
+    /// Returns the time left until the next scene must be queued.
+    fn playback_upkeep(&mut self) -> Option<Duration> {
         self.flush_live_meter();
         self.automation_write_frame();
         self.flush_session_mixer();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
-            self.scene_follow_upkeep();
+            return self.scene_follow_upkeep();
         }
+        None
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
@@ -3978,7 +4032,18 @@ impl Studio {
         }
     }
 
-    fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) {
+    /// Returns what could not be captured. Its earlier state is kept.
+    fn capture_plugin_states_for_save(&mut self) -> Vec<String> {
+        // Stop parks the stream but leaves the plug-ins and their current
+        // settings alive. The bridge can capture them without audio packets.
+        if self.current_audio_driver().is_some() {
+            self.capture_running_plugin_states(None)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) -> Vec<String> {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
         let callback = self.running_callback();
@@ -3991,13 +4056,21 @@ impl Studio {
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
                 |insert, runtime| {
-                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                    capture_insert(
+                        &mut self.plugin_starts,
+                        insert,
+                        rate,
+                        runtime,
+                        callback,
+                        Some(&self.plugin_manager),
+                    )
                 },
             ));
         }
         if !warnings.is_empty() {
             self.error = Some(warnings.join("; "));
         }
+        warnings
     }
 
     fn save_project(&mut self, save_as: bool) {
@@ -4061,6 +4134,12 @@ impl Studio {
     /// when saving the current file again. A take or another save may have
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.plugin_starts.closing.is_some() {
+            self.error = Some(
+                "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
+            );
+            return;
+        }
         if self.recorder.is_some() {
             self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
             return;
@@ -4079,9 +4158,16 @@ impl Studio {
             self.error = Some(error);
             return;
         }
-        self.capture_live_plugin_states(None);
+        if let Some(now) = self.changed_on_disk(&path) {
+            self.ask_to_replace_changed_file(path, copy_media, now);
+            return;
+        }
+        let uncaptured = self.capture_plugin_states_for_save();
         let copy_media = copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
         self.start_save_with_media(path, copy_media);
+        if let Some(job) = &mut self.save_job {
+            job.uncaptured = uncaptured;
+        }
     }
 
     fn open_project(&mut self) {
@@ -4093,7 +4179,7 @@ impl Studio {
             return;
         }
         self.choose_project_to_open(|studio, path| {
-            studio.load_project_path(path);
+            studio.new_project_request(NewProjectTarget::File(path));
         });
     }
 
@@ -4116,6 +4202,7 @@ impl Studio {
             return false;
         }
         self.midi_close_outputs();
+        let stamp = FileStamp::of(&path);
         let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -4150,26 +4237,8 @@ impl Studio {
         if !self.install_project(path, project, media, missing) {
             return false;
         }
+        self.settle_opened_file(stamp, read_only, &warnings);
         self.write_own_lock();
-        if let Some(reason) = read_only {
-            let mut shown = reason.clone();
-            for warning in &warnings {
-                shown.push(' ');
-                shown.push_str(warning);
-            }
-            if let Some(notice) = self.plugin_permission_notice() {
-                shown.push(' ');
-                shown.push_str(&notice);
-            }
-            self.error = Some(shown);
-            self.read_only = Some(reason);
-        } else if !warnings.is_empty() {
-            let warnings = warnings.join(" ");
-            self.error = Some(match self.error.take() {
-                Some(error) => format!("{error} {warnings}"),
-                None => warnings,
-            });
-        }
         true
     }
 
@@ -4273,7 +4342,7 @@ impl Studio {
     fn install_project_at(
         &mut self,
         path: Option<PathBuf>,
-        project: Project,
+        mut project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
     ) -> bool {
@@ -4359,7 +4428,7 @@ impl Studio {
         self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.factory.previewer.clear();
         // Publish the replacement generation synchronously so an already-active
         // bounded multi-path classifier aborts stale tails before its next path
@@ -4368,6 +4437,7 @@ impl Studio {
         self.publish_os_drop_generation();
         self.library.pad_load.cancel_pending();
         self.library.hot_swap = None;
+        let pending = std::mem::take(&mut project.pending_plugin_values);
         self.history = ProjectHistory::new(&project);
         self.recovery.reset_for_project(self.history.revision());
         self.read_only = None;
@@ -4393,7 +4463,9 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_plugin_controls.clear();
-        self.plugin_starts.kept.clear();
+        self.plugin_starts.kept.restore(pending);
+        let pending = self.pending_plugin_values();
+        self.recovery.set_values_in_file(pending);
         self.pending_live_adoptions.clear();
         self.planned_live_adoptions.clear();
         self.media = media;
@@ -4815,11 +4887,15 @@ impl Studio {
                         driver.info().sample_rate,
                         driver.info().device
                     ));
-                    let telem = driver.telemetry();
-                    ui.small(format!(
-                        "audio callbacks: {}",
-                        telem.callbacks.load(Ordering::Relaxed)
-                    ));
+                    // The engine stays open after Stop for a MIDI keyboard or an
+                    // armed input, and this would count on by itself.
+                    if self.playing {
+                        let telem = driver.telemetry();
+                        ui.small(format!(
+                            "audio callbacks: {}",
+                            telem.callbacks.load(Ordering::Relaxed)
+                        ));
+                    }
                 } else {
                     ui.weak("audio engine idle");
                 }
@@ -4833,7 +4909,7 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.new_project_prompt.is_some() {
+        if self.asks_about_unsaved_work() {
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -4851,10 +4927,11 @@ impl Studio {
             }
             return;
         }
+        let choosing_time_signature = time_signature_popup_open(ctx);
         let shortcuts = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::Tab),
+                !choosing_time_signature && input.key_pressed(egui::Key::Space),
+                !choosing_time_signature && input.key_pressed(egui::Key::Tab),
                 input.modifiers.shift,
                 input.modifiers.command,
                 input.key_pressed(egui::Key::S),
@@ -5117,6 +5194,7 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
+        self.begin_paced_frame(ctx);
         self.midi_fx_editor.begin_frame(&self.project);
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5128,9 +5206,9 @@ impl Studio {
         self.settle_buffer_trial();
         self.settings_shortcuts(ctx);
         self.midi_map.learn_shortcut(ctx);
-        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
+        self.update_track_meters(repaint::frame_time(ctx));
         if self.meters.needs_repaint() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            repaint::motion(ctx);
         }
         self.push_master_monitor();
         // Apply queued hardware Record commands before any New/Discard guard.
@@ -5172,6 +5250,7 @@ impl Studio {
         self.sessions_window(ctx);
         self.template_window(ctx);
         self.new_project_window(ctx);
+        self.close_window(ctx);
         self.history_panel(ctx);
         self.mastering_windows(ctx);
         self.missing_media_window(ctx);
@@ -5199,7 +5278,7 @@ impl Studio {
         self.poll_impulse_load(ctx);
         self.instrument_handles.reclaim_retired();
         if self.soundfont_library.loading() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
         }
         self.poll_track_input(ctx);
         if self.recorder.is_some() {
@@ -5221,22 +5300,19 @@ impl Studio {
                 self.restart_for_edit();
             }
         }
-        if !self.midi_connections.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.recorder.is_some() || self.session_performance.is_some() {
+            repaint::after(ctx, Duration::from_millis(50));
         }
         if self.plugin_catalog.scanning()
             || self.plugin_catalog.rendering()
             || self.export_job.is_some()
             || self.track_print_job.is_some()
-            || self.recorder.is_some()
-            || self.session_performance.is_some()
-            || self.publication_rebuild_job.is_some()
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            repaint::poll(ctx, Duration::from_millis(50));
         }
         if self.recorder_is_finalizing() || self.publication_rebuild_job.is_some() {
             // Both finish within a moment, and a queued take waits for them.
-            ctx.request_repaint_after(Duration::from_millis(8));
+            repaint::after(ctx, Duration::from_millis(16));
         }
 
         if self.playing {
@@ -5360,10 +5436,10 @@ impl Studio {
                     ));
                     self.status = "audio device stopped delivering buffers".into();
                 }
-            } else {
-                self.playback_upkeep();
+            } else if let Some(due) = self.playback_upkeep() {
+                repaint::after(ctx, due);
             }
-            ctx.request_repaint_after(Duration::from_millis(32));
+            self.schedule_playback_frame(ctx);
         }
 
         self.poll_native_plugin_edits();
@@ -5379,7 +5455,7 @@ impl Studio {
         if self.session_mixer_pending && self.driver.is_some() {
             self.flush_session_mixer();
             if self.session_mixer_pending {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                repaint::after(ctx, Duration::from_millis(16));
             }
         }
         paint_library_drag_ghost(ctx);
@@ -5429,10 +5505,7 @@ impl Studio {
         });
         if self.show_devices {
             let mut open = true;
-            eg_window("devices & plug-ins")
-                .id(egui::Id::new("studio_devices_window"))
-                .default_width(720.0)
-                .default_height(450.0)
+            self.device_window(ctx.content_rect())
                 .open(&mut open)
                 .show(ctx, |ui| {
                     help_region(ui, ui.max_rect(), "DEVICES");
@@ -5442,6 +5515,7 @@ impl Studio {
                 self.show_devices = false;
             }
         }
+        self.june_window(ctx);
         self.plugin_windows_ui(ctx);
         self.plugin_manager_window(ctx);
         self.settings_window(ctx);
@@ -5456,7 +5530,7 @@ impl Studio {
         // A live TAP burst is one gesture: one undo step per burst.
         let tap_now = Instant::now();
         if let Some(left) = self.tap.burst_remaining(tap_now) {
-            ctx.request_repaint_after(left + Duration::from_millis(20));
+            repaint::after(ctx, left + Duration::from_millis(20));
         }
         // The pointer release ends a TOUCH automation write (LATCH continues
         // until stop or disarm); the write is one undo step either way.
@@ -5521,18 +5595,23 @@ impl Studio {
         // Apply save results after the visible project's input and history.
         // An edit or Record action delivered on this frame belongs to it.
         if self.pending_after_save.is_some() && gesture_active {
-            ctx.request_repaint_after(Duration::from_millis(30));
+            repaint::poll(ctx, Duration::from_millis(30));
         } else {
             self.poll_save(ctx);
         }
+        self.poll_close(ctx);
         // Clear cached pad drop geometry when no drum rack rendered this pass.
         self.finish_drum_rack_frame(ctx);
+        self.meters.native_scope.finish_frame();
+        // Last, so that it sees every note and panic of this frame.
+        self.schedule_midi_polls(ctx);
     }
 }
 
 /// Headless integration smoke test for the same MIDI synth and native PulseAudio
 /// backend used by the GUI's Play button. Deliberately short and low volume.
 pub fn smoke_audio() {
+    let _shared = daw_engine::process::shared_scope();
     let mut builder = GraphBuilder::new(48_000);
     let mut instrument = NodeSpec::midi(MIDI_OFFSET + 1);
     instrument.gain = 0.30;

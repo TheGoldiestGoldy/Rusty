@@ -39,6 +39,10 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 
 <br>
 
+## Rusty JUNE-6
+
+Pick [JUNE-6](docs/JUNE_6.md) in the synth library. Try **Velvet Dusk**, hold a chord and switch the stereo chorus between off, I and II. The six voices, eight original patches and full panel work without a plug-in or a sample download.
+
 ## What you can make with it
 
 <table>
@@ -72,7 +76,7 @@ They're cute, and they're also the readout. Each part of a picture shows one set
 </tr>
 </table>
 
-**In the box:** a piano, an electric piano, an analogue-style synth and an FM synth, a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
+**In the box:** a piano, an electric piano, an analogue-style synth, an FM synth, [JUNE-6](docs/JUNE_6.md) and [LDR-3](docs/LDR_3.md), a drum rack, two samplers, 24 effects and seven MIDI effects. Rusty also plays SoundFonts, and hosts CLAP, VST3 and LV2 plug-ins, each in its own process.
 
 **In and out:** record audio over a loop and combine the best takes. Map a hardware controller, sync to a MIDI clock, or play external gear. Export WAV, FLAC, stems, MIDI, or MP3 when LAME is installed.
 
@@ -183,7 +187,7 @@ Development is funded by people who choose to support it. Donations pay for deve
 Rusty is a free digital audio workstation for Linux, written in Rust and available as a development preview.
 
 - **Hear it.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the original project mix](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). The film brings the grand piano forward with extra hall reverb. Unzip the folder and open `Afterburn.rusty` to remix the original.
-- **Play it.** Build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play), then [send it through the effects](https://thegoldiestgoldy.github.io/Rusty/#effects).
+- **Play it.** Record a four-bar keyboard part in the [four-track browser studio](https://thegoldiestgoldy.github.io/Rusty/#studio), then export the notes to a clip and edit them. Or build a beat in the [standalone drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play), then [send it through the effects](https://thegoldiestgoldy.github.io/Rusty/#effects).
 - **Show it.** [Arrangement](site/media/app/arrangement.webp), [drum sequencer](site/media/app/beats.webp), [piano roll](site/media/app/notes.webp), [Session](site/media/app/session.webp), [mixer](site/media/app/mixer.webp), [master chain](site/media/app/master.webp) and [effect pictures](site/media/faces.gif), all captured from the running app on 26 December 2026. [Instrument and asset credits](THIRD_PARTY_NOTICES.md)
 - **Test a Linux audio trade-off.** On an AIR 192|6 at 44.1 kHz with 32 frames selected, raising the output request to 256 frames brought the first 100 ms of playback from zero exact matches in six starts to six in six. Median time from pressing Play to signal on the PulseAudio stream monitor rose from 16.95 to 22.27 ms. [Repeat the test on another interface](https://github.com/TheGoldiestGoldy/Rusty/pull/202). The measurement ends at the stream monitor. Physical output latency remains unmeasured.
 
@@ -248,6 +252,8 @@ Rusty is free software under the [GNU General Public License v3.0 or later](LICE
 For every binary release, the corresponding source is the repository tree at the same release tag on [TheGoldiestGoldy/Rusty](https://github.com/TheGoldiestGoldy/Rusty/tags). Release archives must keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` beside the binaries.
 
 [Rusty Tines 73](docs/TINES_73.md) uses [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) stereo samples by **Jeffrey Learman**, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The build converts the FLAC files to PCM without loss. Rusty adapts the CC0 key and velocity mapping and adds effects.
+
+LDR-3 adapts the MIT-licensed [rusted-moog](https://github.com/gpasquero/rusted-moog) by **gpasquero**. It includes the 37 original factory patches and one Rusty variation.
 
 PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. Nine of the factory drum kits are original synthesis. The other two are CC0 recordings: Big Rusty Drums and [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums), with their sources in [CONTENT_SOURCES.json](CONTENT_SOURCES.json). Interface fonts are Familjen Grotesk, Doto and Red Hat Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

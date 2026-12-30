@@ -16,6 +16,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | `daw-engine` | The audio graph, instruments, effects, devices, recording and export rendering | Block, allocate or log in the callback |
 | `daw-stretch` | Time stretching | |
 | `daw-tines-pcm` | The decoded Tines 73 recordings, built without optimisation; used by `daw-engine` | Hold code |
+| `daw-web-instruments` | The native instruments of `daw-engine`, compiled from the same files as WebAssembly for the website | Hold its own sound code |
 | `daw-plugin-host` | A separate program that runs CLAP, VST3 and LV2 plug-ins, so that their crashes stay outside Rusty | Trust what a plug-in sends |
 | `daw-ui` | The `daw-ui` program: interface, saving, recording control, plug-in management | Wait on the interface thread |
 
@@ -27,6 +28,8 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Opening old or damaged projects | `daw-core/src/migrate.rs`, `daw-core/tests/hostile_files.rs` |
 | Saving | `daw-core/src/snapshot.rs`, `daw-ui/src/studio_persistence.rs` |
 | Autosave, session lock, recovery offers | `daw-ui/src/studio_recovery.rs` |
+| Closing with unsaved work | `daw-ui/src/studio_close.rs` |
+| Project file held or changed by others, backup before a format change | `daw-ui/src/studio_project_file.rs` |
 | Templates and their dialog state | `daw-ui/src/studio_templates.rs` |
 | Changing the project and marking it unsaved | `daw-ui/src/studio_document.rs` |
 | Imported and recorded media | `daw-ui/src/project_media.rs`, `daw-engine/src/media/` |
@@ -34,6 +37,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Turning a project into a graph | `daw-ui/src/studio_graph_build.rs`; `compiled_export_routing` in `studio.rs` prepares and runs it |
 | Commands, transport and scheduling | `daw-engine/src/engine.rs`, `transport_tail.rs` |
 | Multi-core rendering | `daw-engine/src/parallel.rs` |
+| Audio engine process and recovery | [Engine process](ENGINE_PROCESS.md), `daw-engine/src/process/`, `studio_audio_health.rs` |
 | Sound devices | `daw-engine/src/driver.rs`, `driver_devices.rs` |
 | Session launching | `daw-engine/src/session.rs`, `daw-ui/src/studio_session.rs` |
 | Which plug-ins may start | `daw-ui/src/studio_plugin_manager.rs` (`blocked_reason`) |

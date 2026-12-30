@@ -1,4 +1,4 @@
-> Historical design/implementation notes. For current capabilities and gates, see [project status](PROJECT_STATUS.md) and [architecture](ARCHITECTURE.md).
+> Historical design/implementation notes. For current capabilities and gates, see [project status](PROJECT_STATUS.md), [architecture](ARCHITECTURE.md) and the [audio engine process](ENGINE_PROCESS.md).
 
 # Audio engine, native backends and timing notes
 
@@ -139,15 +139,17 @@ Measured on 1 December: a 16-track beat costs about 14% of one core; 128 tracks 
 
 Blocks render level by level. A node's level is one more than the deepest node it reads (audio routes and sidechain keys), so the nodes of a level are independent: typically every track is level 0, groups and returns level 1, and the master last. Block rendering pulls inputs (each node sums its incoming routes and keys from earlier nodes' output blocks), so two nodes of one level never write the same memory. Each route's delay line belongs to its destination.
 
-`parallel::RenderPool` runs worker threads at real-time priority (`SCHED_FIFO` or RTKit). For a level with at least two nodes, the audio thread publishes it with one atomic store and an unpark, renders nodes itself alongside the workers (each node is claimed by a compare-exchange on a generation-tagged counter), and spins until the level is done. Workers spin for 60 µs after a level so the next level of the same block finds them awake, then park. Nothing on the audio thread allocates or locks (`rt_no_alloc.rs`). Results are bit-identical to single-core rendering (`tests/parallel_render.rs`).
+`parallel::RenderPool` runs worker threads at real-time priority (`SCHED_FIFO` or RTKit). For a level with at least two nodes, the audio thread publishes it with one atomic store and an unpark, renders nodes itself alongside the workers (each node is claimed by a compare-exchange on a generation-tagged counter), and spins until the level is done. The callback counts as one renderer, so a level wakes at most one fewer worker than it has nodes. A worker granted priority after this scan can help on the next parallel level; no node waits for a new grant. After it, workers that a later level of the same block can still use spin for up to 60 µs, so that it finds them awake. The others park at once. This follows from the graph alone and never from how long blocks took, so a block that is suddenly heavy gets the same help as any other. In an export, workers also stay awake between blocks. Nothing on the audio thread allocates or locks (`rt_no_alloc.rs`). Results are bit-identical to single-core rendering (`tests/parallel_render.rs`).
 
-Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RENDER_THREADS=N` overrides it (0 = single-core). If any worker cannot get real-time priority, the pool is not used, because a preempted worker would stall the audio thread. `DriverInfo::render_workers` reports the count.
+By default Rusty starts one fewer worker than there are CPU cores, at most 7, none on dual-cores. Playback defaults to at most 3 workers when the account has no real-time permission of its own, because each has to ask RealtimeKit (see [Audio engine process](ENGINE_PROCESS.md)). `RUSTIE_RENDER_THREADS=N` overrides these defaults (0 = single-core, 7 maximum). Only workers with real-time priority render live audio, because a preempted worker would stall the audio thread. Refused workers sleep while the engine asks again. Without any grants the audio thread renders alone. `DriverInfo::render_workers` reports the count at stream open; `RenderEngine::render_workers()` reports the current count.
 
 ## Block rendering (maturity 1, third stage)
 
-`RenderEngine::process_interleaved` renders in blocks of up to `MAX_BLOCK` (128) frames. A block ends just before the next queued command and at the Arrangement loop end, so every command still lands on its exact frame. Inside a block, `AudioGraph::render_block` runs node by node: each node renders all its frames before the next node starts, which keeps that node's DSP state in cache. The output is bit-identical to rendering frame by frame (`block_rendering_is_bit_identical_to_frame_rendering`). While a live-swap crossfade runs, the engine falls back to one frame at a time; gain and pan ramps render inside blocks (see Ramps inside blocks).
+`RenderEngine::process_interleaved` renders blocks of up to `MAX_BLOCK` (128) frames, cut at queued commands, Arrangement loop boundaries and worker transport boundaries. Each render level finishes before the next reads it. Inside a node, clip and instrument spans, effects, faders and meters process batches separately. Session launches and MIDI events cut instrument spans at the affected samples; arpeggiator ticks, active MIDI ramps and MIDI sent to live inserts keep their per-frame order.
 
-The DSP inside each node is still per-sample. The point of this stage is the structure: each node's block is a unit of work that a later stage can hand to worker threads.
+Idle samplers keep their clocks without scanning silent voices. The mixer skips a route only if its gain, signal and delay history guarantee that it contributes no audio. Resting EQ8 and unkeyed COMP can skip exact silence; feedback tails, sidechains, automation and observations still run if they can change the result. Tiny recursive UTILITY and reverb states settle during exact silence without changing the thread's floating-point mode.
+
+During a native live-swap fade, the new graph finishes its span before the old graph reads the sources it lent, and the same frame-by-frame blend applies to master, dry and auxiliary signals. Fades while stopped or involving a live plug-in keep the frame path. `tests/block_render.rs` and `tests/live_swap.rs` compare block-sized and one-frame callbacks.
 
 ## Tracks as nodes (maturity 1, second stage)
 
@@ -505,8 +507,8 @@ feeds two preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-w
 absolute/relative-gated integrated pool (one 0.1 LU histogram, so a long
 session costs O(760) per 100 ms hop instead of walking every block);
 `loudness::LiveTruePeak` runs a 12-tap-per-phase windowed-sinc 4x
-interpolator. Both are constructed with the graph and never allocate in the
-callback. Integrated loudness resets when
+interpolator. Both process the callback's render spans without allocating.
+Integrated loudness resets when
 playback starts from stop; momentary and short-term keep reading the signal.
 The offline export path keeps its FFT-based analyser, so the live meter is a
 display and the export summary remains the final measurement. `rt_no_alloc`

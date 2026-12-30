@@ -133,9 +133,10 @@ pub(super) fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<Native
             }
         }
         SampleRef::Factory { kit, voice } => {
-            daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
-                .ok_or_else(|| format!("factory voice not found: {kit} / {voice}"))?
-                .into()
+            let frames = daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
+                .ok_or_else(|| format!("factory voice not found: {kit} / {voice}"))?;
+            // The audio callback plays it.
+            daw_engine::process::shared(|| frames.into())
         }
     };
     let peaks = native_sample_peaks(&frames);
@@ -1096,7 +1097,7 @@ impl Studio {
             self.soundfont_rebuild_pending = true;
         }
         if self.native_samples.is_loading() {
-            ctx.request_repaint_after(Duration::from_millis(30));
+            repaint::poll(ctx, Duration::from_millis(30));
         }
     }
 
@@ -1518,8 +1519,9 @@ impl Studio {
                 }
             }
         }
-        if self.driver.is_some() || self.drum_ui.lit_until.iter().any(|until| *until > now) {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        // Playing already draws, and the settle time covers a press.
+        if self.drum_ui.lit_until.iter().any(|until| *until > now) {
+            repaint::motion(ui.ctx());
         }
         let selected = self.drum_ui.selected_pad.min(DRUM_PADS - 1);
         let mut press: Option<usize> = None;
@@ -1575,7 +1577,7 @@ impl Studio {
                     egui::Align2::LEFT_TOP, "OUT · SCOPE", eg_mono(7.5), EG_ASH);
                 scope_response.on_hover_text("master output waveform, live. the step grid has no scope.");
                 if live {
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    repaint::motion(ui.ctx());
                 }
                 if self.native_samples.is_loading() {
                     ui.label(egui::RichText::new("LOADING…").font(eg_mono(9.0)).color(EG_EMBER));

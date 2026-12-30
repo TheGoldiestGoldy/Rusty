@@ -14,14 +14,12 @@
 use std::sync::OnceLock;
 
 use super::{NativeParamHandle, ParamFeed};
-use crate::instruments::Instrument;
+use crate::{instruments::Instrument, native_samples};
 use daw_core::native_params::piano::{PRESETS, polyphony};
 
 const NVOICES: usize = 32;
 const SILENCE: f32 = 0.0001;
 const SUSTAIN: i32 = 128;
-
-static PIANO_BYTES: &[u8] = include_bytes!("../../assets/mda/piano.i16");
 
 pub(super) fn decode_table(bytes: &[u8]) -> Box<[i16]> {
     bytes
@@ -34,7 +32,8 @@ pub(super) fn decode_table(bytes: &[u8]) -> Box<[i16]> {
 
 fn waves() -> &'static [i16] {
     static TABLE: OnceLock<Box<[i16]>> = OnceLock::new();
-    TABLE.get_or_init(|| decode_table(PIANO_BYTES))
+    // The engine process reads it.
+    TABLE.get_or_init(|| crate::process::shared(|| decode_table(native_samples::piano())))
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +279,12 @@ impl MdaPiano {
                 v += 1;
             }
         }
+    }
+}
+
+impl super::NativeDevice for MdaPiano {
+    fn steady_frames(&self) -> usize {
+        self.feed.frames_to_poll().min(self.cull_countdown as usize)
     }
 }
 

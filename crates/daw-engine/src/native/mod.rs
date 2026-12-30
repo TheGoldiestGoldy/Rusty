@@ -29,16 +29,18 @@ use std::sync::{
 use crate::instruments::Instrument;
 
 pub mod drums;
+mod june;
+mod ladder;
 mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
 mod mda_piano;
-mod tines;
+pub(crate) mod tines;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
-/// Upper bound on parameters per device; sized for the 24-parameter SYN-1.
-pub const MAX_NATIVE_PARAMS: usize = 24;
+/// Upper bound on parameters per device; sized for LDR-3, the largest bank.
+pub const MAX_NATIVE_PARAMS: usize = daw_core::native_params::ladder::SPECS.len();
 
 /// The built-in devices. The persisted `BuiltinInstrument::bank` marker is
 /// [`NativeKind::bank`]; it is not a file path and never triggers SoundFont
@@ -48,8 +50,10 @@ pub enum NativeKind {
     Piano,
     EPiano,
     Poly,
+    June,
     Fm,
     Tines,
+    Ladder,
 }
 
 /// Where a device came from, for the panel's credit line and the licence
@@ -64,15 +68,25 @@ pub struct NativeCredit {
 const MDA_AUTHORS: &str = "Paul Kellett (mda), JUCE edition by Matthijs Hollemans";
 
 impl NativeKind {
-    pub const ALL: [Self; 5] = [Self::Piano, Self::EPiano, Self::Poly, Self::Fm, Self::Tines];
+    pub const ALL: [Self; 7] = [
+        Self::Piano,
+        Self::EPiano,
+        Self::Poly,
+        Self::Fm,
+        Self::Tines,
+        Self::June,
+        Self::Ladder,
+    ];
 
     pub const fn bank(self) -> &'static str {
         match self {
             Self::Piano => daw_core::PNO1_BANK,
             Self::EPiano => daw_core::EPN1_BANK,
             Self::Tines => daw_core::TINES73_BANK,
+            Self::June => daw_core::JUNE6_BANK,
             Self::Poly => daw_core::SYN1_BANK,
             Self::Fm => daw_core::FM1_BANK,
+            Self::Ladder => daw_core::LDR3_BANK,
         }
     }
 
@@ -86,8 +100,10 @@ impl NativeKind {
             Self::Piano => "PNO-1",
             Self::EPiano => "EPN-1",
             Self::Tines => "Rusty Tines 73",
+            Self::June => "JUNE-6",
             Self::Poly => "SYN-1",
             Self::Fm => "FM-1",
+            Self::Ladder => "LDR-3",
         }
     }
 
@@ -97,15 +113,18 @@ impl NativeKind {
             Self::Piano => "Acoustic piano",
             Self::EPiano => "Electric piano",
             Self::Tines => "Stage piano",
+            Self::June => "Six-voice polysynth",
             Self::Poly => "Analog poly synth",
             Self::Fm => "FM synth",
+            Self::Ladder => "ladder synth",
         }
     }
 
     pub const fn voices(self) -> usize {
         match self {
             Self::Piano | Self::EPiano | Self::Tines => 32,
-            Self::Poly | Self::Fm => 8,
+            Self::June => 6,
+            Self::Poly | Self::Fm | Self::Ladder => 8,
         }
     }
 
@@ -126,9 +145,19 @@ impl NativeKind {
                 authors: MDA_AUTHORS,
                 licence: "MIT",
             },
+            Self::June => NativeCredit {
+                upstream: None,
+                authors: "Rusty contributors",
+                licence: "GPL-3.0-or-later",
+            },
             Self::Poly => NativeCredit {
                 upstream: Some("mda JX10"),
                 authors: MDA_AUTHORS,
+                licence: "MIT",
+            },
+            Self::Ladder => NativeCredit {
+                upstream: Some("rusted-moog"),
+                authors: "gpasquero",
                 licence: "MIT",
             },
             Self::Fm => NativeCredit {
@@ -144,8 +173,10 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::SPECS,
             Self::EPiano => daw_core::native_params::epiano::SPECS,
             Self::Tines => daw_core::native_params::tines::SPECS,
+            Self::June => daw_core::native_params::june::SPECS,
             Self::Poly => daw_core::native_params::jx10::SPECS,
             Self::Fm => daw_core::native_params::dx10::SPECS,
+            Self::Ladder => daw_core::native_params::ladder::SPECS,
         }
     }
 
@@ -154,8 +185,10 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::PRESETS,
             Self::EPiano => daw_core::native_params::epiano::PRESETS,
             Self::Tines => daw_core::native_params::tines::PRESETS,
+            Self::June => daw_core::native_params::june::PRESETS,
             Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
             Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
+            Self::Ladder => daw_core::native_params::ladder::PRESETS,
         }
     }
 
@@ -196,8 +229,10 @@ impl NativeKind {
             Self::Piano => daw_core::native_params::piano::PAGES,
             Self::EPiano => daw_core::native_params::epiano::PAGES,
             Self::Tines => daw_core::native_params::tines::PAGES,
+            Self::June => daw_core::native_params::june::PAGES,
             Self::Poly => daw_core::native_params::jx10::PAGES,
             Self::Fm => daw_core::native_params::dx10::PAGES,
+            Self::Ladder => daw_core::native_params::ladder::PAGES,
         }
     }
 }
@@ -208,20 +243,39 @@ pub use daw_core::native_params::{NativePage, NativeParamSpec, NativePreset, Par
 /// instances (a track's monitor and its Session clip voices).
 #[derive(Debug)]
 pub struct NativeParamStore {
+    scope_id: u32,
     values: [AtomicU32; MAX_NATIVE_PARAMS],
     changed: AtomicBool,
+    ladder_meter: AtomicU32,
 }
 
 pub type NativeParamHandle = Arc<NativeParamStore>;
 
 impl NativeParamStore {
     pub fn new(values: &[f32]) -> NativeParamHandle {
-        let store = Arc::new(Self {
-            values: core::array::from_fn(|_| AtomicU32::new(0)),
-            changed: AtomicBool::new(false),
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let store = crate::process::shared(|| {
+            Arc::new(Self {
+                values: core::array::from_fn(|_| AtomicU32::new(0)),
+                changed: AtomicBool::new(false),
+                ladder_meter: AtomicU32::new(0),
+                scope_id: NEXT.fetch_add(1, Ordering::Relaxed),
+            })
         });
         store.set_values(values);
         store
+    }
+
+    /// Process-local identity shared by the device's live render lanes.
+    pub fn scope_id(&self) -> u32 {
+        self.scope_id
+    }
+
+    /// Active voices and latest voice cutoff in Hz, from the most recent
+    /// LDR-3 renderer using this mailbox. This is not a sum over Session clips.
+    pub fn ladder_snapshot(&self) -> (usize, u32) {
+        let v = self.ladder_meter.load(Ordering::Relaxed);
+        ((v & 15) as usize, v >> 4)
     }
 
     pub fn set_values(&self, values: &[f32]) {
@@ -265,9 +319,8 @@ impl NativeParamStore {
     }
 }
 
-/// Parameter polling shared by every native device. Polling runs once every
-/// `POLL_INTERVAL` rendered samples because the graph renders one sample at a
-/// time.
+/// Parameter polling shared by the native devices. The renderer must split
+/// calls at poll boundaries so that polling lands on the same samples.
 #[derive(Debug)]
 pub(crate) struct ParamFeed {
     store: NativeParamHandle,
@@ -294,6 +347,11 @@ impl ParamFeed {
             manual: values,
             overrides: [None; MAX_NATIVE_PARAMS],
         }
+    }
+
+    /// Keep a pre-render poll on the same frame as in the one-sample path.
+    fn frames_to_poll(&self) -> usize {
+        (self.countdown as usize).saturating_sub(1).max(1)
     }
 
     /// Returns true when new values arrived and derived state must update.
@@ -342,6 +400,13 @@ impl ParamFeed {
     }
 }
 
+trait NativeDevice: Instrument {
+    /// Longest bit-identical slice before a poll or voice-cull boundary.
+    fn steady_frames(&self) -> usize {
+        usize::MAX
+    }
+}
+
 /// Build a device instance. Construction may allocate (sample tables are
 /// decoded on first use); call it from the UI or graph-build thread only.
 pub fn build_native_instrument(
@@ -350,11 +415,13 @@ pub fn build_native_instrument(
     store: NativeParamHandle,
 ) -> Box<dyn Instrument> {
     let sample_rate = sample_rate.max(8_000) as f32;
-    let inner: Box<dyn Instrument> = match kind {
+    let inner: Box<dyn NativeDevice> = match kind {
         NativeKind::Piano => Box::new(mda_piano::MdaPiano::new(sample_rate, store)),
         NativeKind::Tines => Box::new(tines::Tines::new(sample_rate, store)),
         NativeKind::EPiano => Box::new(mda_epiano::MdaEPiano::new(sample_rate, store)),
+        NativeKind::June => Box::new(june::June::new(sample_rate, store)),
         NativeKind::Poly => Box::new(mda_jx10::MdaJx10::new(sample_rate, store)),
+        NativeKind::Ladder => Box::new(ladder::Ladder::new(sample_rate, store)),
         NativeKind::Fm => Box::new(mda_dx10::MdaDx10::new(sample_rate, store)),
     };
     Box::new(Trimmed {
@@ -372,8 +439,10 @@ impl NativeKind {
             Self::Piano => 0.32,
             Self::EPiano => 0.6,
             Self::Tines => 0.51,
+            Self::June => 1.0,
             Self::Poly => 0.35,
             Self::Fm => 0.7,
+            Self::Ladder => 0.65,
         }
     }
 }
@@ -381,7 +450,7 @@ impl NativeKind {
 /// Applies a device's output trim.
 #[derive(Debug)]
 struct Trimmed {
-    inner: Box<dyn Instrument>,
+    inner: Box<dyn NativeDevice>,
     gain: f32,
 }
 
@@ -400,7 +469,13 @@ impl Instrument for Trimmed {
         self.inner.manual_native_parameter(param)
     }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.inner.render(left, right);
+        let mut done = 0;
+        while done < left.len() {
+            let end = done + self.inner.steady_frames().min(left.len() - done);
+            self.inner
+                .render(&mut left[done..end], &mut right[done..end]);
+            done = end;
+        }
         for sample in left.iter_mut().chain(right.iter_mut()) {
             *sample *= self.gain;
         }
@@ -538,6 +613,12 @@ mod tests {
     fn every_device_plays_a4_at_440_hz() {
         for kind in NativeKind::ALL {
             let mut values = kind.default_values();
+            if kind == NativeKind::June {
+                use daw_core::native_params::june::*;
+                for index in [PITCH, SUB, NOISE, DRIFT, CHORUS] {
+                    values[index] = 0.0;
+                }
+            }
             if kind == NativeKind::Poly {
                 values[0] = 0.0; // oscillator 1 only, so the period is unambiguous
                 values[20] = 0.5; // no vibrato or PWM

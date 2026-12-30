@@ -16,13 +16,19 @@ use std::sync::{
 };
 
 mod beats_clip;
+mod block;
+mod block_source;
+pub(crate) use block::BlockJob;
 mod device_rack;
 mod instrument_rack;
 pub use device_rack::{PreparedRack, RackInsertNode};
 use instrument_rack::{MidiRackBlock, MidiRackLink, MidiRackMessage};
+mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
+mod scope;
+pub(crate) mod shared;
 mod spatial;
 mod streamed_clip;
 mod warped_clip;
@@ -44,7 +50,6 @@ pub fn test_wait_warp_voices_ahead(frames: u64, timeout: std::time::Duration) ->
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };
-
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
 /// Maximum direct stereo pairs exposed by the supported desktop drivers.
@@ -1118,6 +1123,7 @@ const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
 
 #[derive(Debug)]
 pub struct NodeSpec {
+    native_scope: Option<Box<scope::Lane>>,
     pub id: u32,
     pub kind: NodeKind,
     pub gain: f32,
@@ -1270,15 +1276,7 @@ impl Source {
                             }
                         }
                     }
-                    let clip = clip.placement();
-                    clip.start_frame.hash(h);
-                    clip.end_frame.hash(h);
-                    clip.source_offset_frames.hash(h);
-                    clip.gain.to_bits().hash(h);
-                    clip.fade_in_frames.hash(h);
-                    clip.fade_out_frames.hash(h);
-                    clip.play.reversed.hash(h);
-                    clip.play.rate.to_bits().hash(h);
+                    clip.placement().hash_into(h);
                 }
             }),
             Self::MidiSine { bend_range, .. } => hash_key(|h| {
@@ -1299,6 +1297,7 @@ impl NodeSpec {
         Self {
             id,
             kind: NodeKind::AudioTrack,
+            native_scope: None,
             gain: 1.0,
             pan: 0.0,
             session_fader_audible: true,
@@ -1333,26 +1332,24 @@ impl NodeSpec {
         (gain, pan)
     }
 
-    #[inline]
+    /// Latch external sound that cannot be replayed by a recorded Session move.
     fn observe_live_monitor(
         &mut self,
-        input: StereoFrame,
-        pre_fx: StereoFrame,
-        post_fx: StereoFrame,
+        input: &[StereoFrame],
+        pre_fx: &[StereoFrame],
+        post_fx: &[StereoFrame],
         has_pre_fx_tap: bool,
     ) {
         if self.live_monitor_history {
             return;
         }
+        let heard = |frames: &[StereoFrame]| frames.iter().any(|frame| *frame != StereoFrame::ZERO);
         self.live_monitor_history = if matches!(self.source, Source::LiveInput { .. }) {
-            input != StereoFrame::ZERO
+            heard(input)
         } else if self.kind == NodeKind::MidiTrack && self.session.is_none() {
-            // A routed CC may also operate a mapped mixer control. Observe
-            // actual monitor-channel sound so its silent Track route alone
-            // does not invalidate the recorded Remote move.
-            // An armed track can hear a Pre FX tap before an insert produces
-            // any output on the monitor's own channel.
-            post_fx != StereoFrame::ZERO || has_pre_fx_tap && pre_fx != StereoFrame::ZERO
+            // Judge the track's sound, not MIDI CC routed to a mapped control.
+            // An armed track may be audible on a pre-insert tap only.
+            heard(post_fx) || has_pre_fx_tap && heard(pre_fx)
         } else {
             false
         };
@@ -1867,6 +1864,7 @@ pub struct AudioGraph {
     /// Per node: delay on its own source when a slower key arrives later
     /// than its audio inputs, so key and signal meet aligned.
     source_delays: Vec<DelayLine>,
+    native_scope: scope::Selection,
     /// Per-node key accumulators, cleared by the node that consumes them.
     keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
@@ -1884,10 +1882,15 @@ pub struct AudioGraph {
     /// earlier nodes, so nodes of one level never write shared memory.
     /// `MAX_BLOCK` post-fader output frames per node.
     node_out: Vec<StereoFrame>,
+    block_taps: Vec<block::BlockTaps>,
     /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
     key_out: Vec<StereoFrame>,
     pre_fx_out: Vec<StereoFrame>,
     pre_fx_out_index: Vec<usize>,
+    /// Offline scan tap for one node. Always `None` in live playback.
+    node_tap: Option<(usize, crate::mix_scan::node_spans::NodeSpans)>,
+    /// Set once the tap has been read, so the next render starts a fresh call.
+    node_tap_read: std::sync::atomic::AtomicBool,
     drum_outputs: Vec<StereoFrame>,
     drum_output_taps: Vec<Vec<(u8, usize)>>,
     /// Project-frame delay to each node's post-mixer output.
@@ -1951,6 +1954,9 @@ pub struct AudioGraph {
     lend_to: Vec<usize>,
     /// Per node: the source frame of the last `render_frame`.
     src_frame: Vec<StereoFrame>,
+    /// Prepared only for sources that may carry over into this replacement.
+    loan_slots: Vec<usize>,
+    loan_frames: Vec<StereoFrame>,
 }
 
 impl AudioGraph {
@@ -2443,7 +2449,7 @@ impl AudioGraph {
     /// dispatches them at their exact frames and chases on seek, loop wrap
     /// and adoption. Control thread only, before the graph is handed over.
     pub fn set_sequencer(&mut self, sequencer: crate::sequencer::ArrangementSequencer) {
-        self.sequencer = Some(Box::new(sequencer));
+        self.sequencer = Some(crate::process::shared(|| Box::new(sequencer)));
     }
 
     /// Project frame of the sequencer's next event, if any.
@@ -3147,25 +3153,68 @@ impl AudioGraph {
         self.render_block_scoped(project_frame, midi_frame, out, false);
     }
 
-    fn render_block_scoped(
+    /// Offline only. Reserves the node's PreFx and PostFx buffers and the tap
+    /// before the first block, so no render call allocates. `frames` is the
+    /// longest export call. False for a node this graph does not have.
+    pub(crate) fn install_node_tap(&mut self, node: usize, frames: usize) -> bool {
+        if node >= self.pre_fx_out_index.len() || node >= self.key_out_index.len() {
+            return false;
+        }
+        if self.pre_fx_out_index[node] == NO_KEY {
+            self.pre_fx_out_index[node] = self.pre_fx_out.len() / MAX_BLOCK;
+            let grown = self.pre_fx_out.len() + MAX_BLOCK;
+            self.pre_fx_out.resize(grown, StereoFrame::ZERO);
+        }
+        if self.key_out_index[node] == NO_KEY {
+            self.key_out_index[node] = self.key_out.len() / MAX_BLOCK;
+            let grown = self.key_out.len() + MAX_BLOCK;
+            self.key_out.resize(grown, StereoFrame::ZERO);
+        }
+        let spans = crate::mix_scan::node_spans::NodeSpans::new(frames);
+        self.node_tap = Some((node, spans));
+        true
+    }
+
+    /// Offline only. The tap's spans since it was last read. Call this after
+    /// every export call: the next render then starts afresh, so the export
+    /// loop needs no mutable graph. `None` without `install_node_tap`.
+    pub(crate) fn read_node_tap(&self) -> Option<&crate::mix_scan::node_spans::NodeSpans> {
+        let (_, spans) = self.node_tap.as_ref()?;
+        self.node_tap_read
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(spans)
+    }
+
+    fn render_block_scoped(&mut self, start: u64, midi: u64, out: &mut [StereoFrame], audio: bool) {
+        self.render_spans(start, midi, out, audio, |_, _, _| {});
+    }
+
+    pub(crate) fn render_spans(
         &mut self,
         start: u64,
         midi_start: u64,
         out: &mut [StereoFrame],
         with_audio: bool,
+        mut seen: impl FnMut(&Self, usize, usize),
     ) {
         let len = out.len().min(MAX_BLOCK);
         let mut done = 0;
+        if let Some((_, tap)) = &mut self.node_tap {
+            if std::mem::take(self.node_tap_read.get_mut()) {
+                tap.begin();
+            }
+            tap.rebase();
+        }
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job_at(
+            let (job, levels) = self.block_job_at(
                 start + done as u64,
                 midi_start + done as u64,
                 span,
                 with_audio,
                 done,
             );
-            for level in &self.levels {
+            for level in levels {
                 for &index in level {
                     // SAFETY: the graph is otherwise untouched, and a node only
                     // reads outputs of finished earlier levels.
@@ -3174,61 +3223,15 @@ impl AudioGraph {
             }
             let master = self.master * MAX_BLOCK;
             out[done..done + span].copy_from_slice(&self.node_out[master..master + span]);
+            if let Some((node, tap)) = &mut self.node_tap {
+                let pre = self.pre_fx_out_index[*node] * MAX_BLOCK;
+                let post = self.key_out_index[*node] * MAX_BLOCK;
+                let pre = &self.pre_fx_out[pre..pre + span];
+                tap.push_span(done, pre, &self.key_out[post..post + span]);
+            }
+            seen(self, done, span);
             done += span;
         }
-    }
-
-    /// Raw view of the per-node state one block touches. See [`BlockJob`].
-    pub(crate) fn block_job_at(
-        &mut self,
-        start: u64,
-        midi_start: u64,
-        len: usize,
-        with_audio: bool,
-        dry_base: usize,
-    ) -> BlockJob {
-        self.prepare_live_latency(len.min(MAX_BLOCK));
-        let dry_base = dry_base.min(MAX_BLOCK.saturating_sub(1));
-        BlockJob {
-            nodes: self.nodes.as_mut_ptr(),
-            midi_rack_blocks: self.midi_rack_blocks.as_mut_ptr(),
-            midi_rack_block_indices: self.midi_rack_block_indices.as_ptr(),
-            midi_rack_inputs: self.midi_rack_inputs.as_ptr(),
-            edges: self.edges.as_mut_ptr(),
-            incoming: self.incoming.as_ptr(),
-            key_incoming: self.key_incoming.as_ptr(),
-            key_delays: self.key_delays.as_mut_ptr(),
-            source_delays: self.source_delays.as_mut_ptr(),
-            keys: self.keys.as_ptr(),
-            key_out_index: self.key_out_index.as_ptr(),
-            node_out: self.node_out.as_mut_ptr(),
-            key_out: self.key_out.as_mut_ptr(),
-            pre_fx_out: self.pre_fx_out.as_mut_ptr(),
-            pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
-            drum_outputs: self.drum_outputs.as_mut_ptr(),
-            drum_output_taps: self.drum_output_taps.as_ptr(),
-            node_peaks: self.node_peaks.as_mut_ptr(),
-            node_energy: self.node_energy.as_mut_ptr(),
-            node_frames: self.node_frames.as_mut_ptr(),
-            node_clip_latched: self.node_clip_latched.as_mut_ptr(),
-            gain_curves: self.gain_curves.as_ptr(),
-            pan_curves: self.pan_curves.as_ptr(),
-            curve_flags: self.curve_flags.as_ptr(),
-            master_dry_delay: &mut self.master_dry_delay as *mut DelayLine,
-            // SAFETY: dry_base is clamped below MAX_BLOCK and the block buffer
-            // outlives the job; only the single master node writes this range.
-            master_dry_out: unsafe { self.master_dry_block.as_mut_ptr().add(dry_base) },
-            sample_rate: self.sample_rate,
-            start,
-            midi_start,
-            len: len.min(MAX_BLOCK),
-            with_audio,
-        }
-    }
-
-    /// Nodes grouped by dependency level (see the `levels` field).
-    pub(crate) fn levels(&self) -> &[Vec<usize>] {
-        &self.levels
     }
 
     pub(crate) fn trace_master_reduction(&mut self, uid: u64) {
@@ -3326,6 +3329,13 @@ impl AudioGraph {
         self.capture_node(id).map(|(_, latency)| latency)
     }
 
+    /// (PreFx, PostFx) delays in frames. PreFx excludes the node's own effects latency.
+    pub fn node_tap_delays(&self, index: usize) -> Option<(u64, u64)> {
+        let post = *self.output_latency.get(index)? as u64;
+        let own = self.nodes.get(index)?.effects.latency_samples() as u64;
+        Some((post.checked_sub(own)?, post))
+    }
+
     pub(crate) fn capture_node(&self, id: u32) -> Option<(usize, u64)> {
         let index = self.nodes.iter().position(|node| node.id == id)?;
         Some((index, self.output_latency[index] as u64))
@@ -3354,14 +3364,14 @@ impl AudioGraph {
         let mut done = 0;
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job_at(
+            let (job, levels) = self.block_job_at(
                 project_frame + done as u64,
                 project_frame + done as u64,
                 span,
                 true,
                 done,
             );
-            for level in &self.levels {
+            for level in levels {
                 for &index in level {
                     let started = std::time::Instant::now();
                     // SAFETY: as in `render_block_scoped`.
@@ -3432,6 +3442,7 @@ impl AudioGraph {
                 node.state_key != STATE_KEY_NEVER && previous[at].1 == node.state_key
             });
         }
+        self.prepare_loan_buffers();
     }
 
     /// Whether node `id`'s source was taken over from the previous graph at
@@ -3768,9 +3779,9 @@ impl AudioGraph {
             let keys = &mut self.keys[index];
             let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
             node.observe_live_monitor(
-                monitor_input,
-                pre_fx,
-                post_fx,
+                &[monitor_input],
+                &[pre_fx],
+                &[post_fx],
                 self.pre_fx_out_index[index] != NO_KEY,
             );
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
@@ -3844,229 +3855,6 @@ fn matching_midi_fx(current: &NodeSpec, previous: &NodeSpec) -> bool {
 /// `curve_flags` bits: the node's gain / pan come from its ramp curve.
 const CURVE_GAIN: u8 = 1;
 const CURVE_PAN: u8 = 2;
-
-/// Raw pointers to one graph's per-node state for rendering a block, so
-/// several threads can each render different nodes of the same level.
-///
-/// Ownership rule that makes this sound: while a job runs, a node index is
-/// rendered by exactly one thread. That thread alone touches the node, its
-/// incoming edges (each edge has one destination), its key and source delay
-/// lines (`key_delays[index]`, `source_delays[index]`), its
-/// Its output blocks, including the independent Drum Rack pad blocks, have
-/// one writer and are read only by downstream levels. Everything else it reads (`incoming`, `key_incoming`,
-/// `keys[..].connected`, MIDI links, other nodes' outputs) is either never written during
-/// the job or was written by an earlier level that finished before this
-/// level started (the caller orders levels with acquire/release).
-#[derive(Clone, Copy)]
-pub(crate) struct BlockJob {
-    nodes: *mut NodeSpec,
-    midi_rack_blocks: *mut MidiRackBlock,
-    midi_rack_block_indices: *const usize,
-    midi_rack_inputs: *const Option<MidiRackLink>,
-    edges: *mut Edge,
-    incoming: *const Vec<usize>,
-    key_incoming: *const Vec<(usize, usize)>,
-    key_delays: *mut Vec<DelayLine>,
-    source_delays: *mut DelayLine,
-    keys: *const KeyInputs,
-    key_out_index: *const usize,
-    node_out: *mut StereoFrame,
-    key_out: *mut StereoFrame,
-    pre_fx_out: *mut StereoFrame,
-    pre_fx_out_index: *const usize,
-    drum_outputs: *mut StereoFrame,
-    drum_output_taps: *const Vec<(u8, usize)>,
-    node_peaks: *mut f32,
-    node_energy: *mut f64,
-    node_frames: *mut u32,
-    node_clip_latched: *mut bool,
-    gain_curves: *const f32,
-    pan_curves: *const f32,
-    curve_flags: *const u8,
-    master_dry_delay: *mut DelayLine,
-    master_dry_out: *mut StereoFrame,
-    sample_rate: u32,
-    start: u64,
-    midi_start: u64,
-    len: usize,
-    with_audio: bool,
-}
-
-// SAFETY: see the ownership rule on `BlockJob`; the pointed-to graph outlives
-// every use because the render thread waits for all workers before it
-// touches or swaps the graph again.
-unsafe impl Send for BlockJob {}
-// SAFETY: as above; shared access is limited to the read-only parts.
-unsafe impl Sync for BlockJob {}
-
-impl BlockJob {
-    /// Render node `index` for this job's block.
-    ///
-    /// # Safety
-    /// `index` must be a node of the job's graph, rendered by no other thread
-    /// during this job, and every node it reads (its audio, key and MIDI sources)
-    /// must have finished this block before the call (an earlier level).
-    pub(crate) unsafe fn run_node(&self, index: usize) {
-        // SAFETY (whole body): exclusive per the caller contract and the
-        // ownership rule on `BlockJob`.
-        unsafe {
-            let node = &mut *self.nodes.add(index);
-            let midi_input = *self.midi_rack_inputs.add(index);
-            let midi_output = *self.midi_rack_block_indices.add(index);
-            let incoming = &*self.incoming.add(index);
-            let key_incoming = &*self.key_incoming.add(index);
-            let key_delays = &mut *self.key_delays.add(index);
-            let source_delay = &mut *self.source_delays.add(index);
-            let connected = (*self.keys.add(index)).connected;
-            let own_key = *self.key_out_index.add(index);
-            let own_pre_fx = *self.pre_fx_out_index.add(index);
-            let drum_taps = &*self.drum_output_taps.add(index);
-            let base = index * MAX_BLOCK;
-            let mut peak = *self.node_peaks.add(index);
-            let mut energy = 0.0_f64;
-            let flags = *self.curve_flags.add(index);
-            node.effects.begin_block_at(self.start);
-            node.source.begin_block();
-            if let Some(session) = &mut node.session {
-                session.begin_block();
-            }
-            if midi_output != NONE {
-                (*self.midi_rack_blocks.add(midi_output)).clear();
-            }
-            for i in 0..self.len {
-                let project_frame = self.start + i as u64;
-                // Pull inputs in the order the frame path pushes them.
-                let mut result = StereoFrame::ZERO;
-                for &edge_id in incoming {
-                    let edge = &mut *self.edges.add(edge_id);
-                    let input = match edge.tap {
-                        RouteTap::DrumPad(_) => {
-                            *self.drum_outputs.add(edge.drum_output * MAX_BLOCK + i)
-                        }
-                        RouteTap::PreFx => {
-                            let block = *self.pre_fx_out_index.add(edge.source);
-                            *self.pre_fx_out.add(block * MAX_BLOCK + i)
-                        }
-                        RouteTap::PostFx => {
-                            let block = *self.key_out_index.add(edge.source);
-                            *self.key_out.add(block * MAX_BLOCK + i)
-                        }
-                        RouteTap::PostMixer => *self.node_out.add(edge.source * MAX_BLOCK + i),
-                    };
-                    let gain = edge.gain_at(project_frame);
-                    let aligned = edge.delay.process_at(input.scaled(gain), i);
-                    result.add(edge.select_aligned_rack_branch(aligned));
-                }
-                let (gate, lane_audio) = if let Some(session) = &mut node.session {
-                    if self.with_audio {
-                        session.advance(
-                            project_frame,
-                            self.sample_rate,
-                            &mut node.source,
-                            &mut node.effects,
-                            &mut node.midi_fx,
-                        )
-                    } else {
-                        (0.0, StereoFrame::ZERO)
-                    }
-                } else {
-                    (1.0, StereoFrame::ZERO)
-                };
-                node.process_midi_frame(self.midi_start.saturating_add(i as u64), self.sample_rate);
-                let gate = if let Some(input) = midi_input {
-                    // This input is read only after its producer's level finished.
-                    input.deliver(
-                        &*self.midi_rack_blocks.add(input.block),
-                        node,
-                        i,
-                        self.sample_rate,
-                    ) * gate
-                } else {
-                    gate
-                };
-                if let Source::RackMidi(source) = &mut node.source {
-                    (*self.midi_rack_blocks.add(midi_output)).record(source, i, gate);
-                }
-                // As in the frame path: armed inputs are heard while stopped.
-                let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
-                    && node
-                        .session
-                        .as_ref()
-                        .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
-                let mut source = if (!suppress_arrangement && self.with_audio)
-                    || node.kind == NodeKind::MidiTrack
-                    || node.source.is_live_input()
-                {
-                    node.source.sample(project_frame, self.sample_rate)
-                } else {
-                    StereoFrame::ZERO
-                };
-                for &(pad, output) in drum_taps {
-                    *self.drum_outputs.add(output * MAX_BLOCK + i) =
-                        drum_pad_output(&node.source, pad).scaled(gate);
-                }
-                source.add(lane_audio);
-                result.add(source_delay.process_at(source, i));
-                let mut keys = KeyInputs {
-                    frames: [StereoFrame::ZERO; KEY_SLOTS],
-                    connected,
-                };
-                for (route, &(from, slot)) in key_incoming.iter().enumerate() {
-                    let block = *self.key_out_index.add(from);
-                    let key = *self.key_out.add(block * MAX_BLOCK + i);
-                    keys.frames[slot].add(key_delays[route].process_at(key, i));
-                }
-                let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
-                node.observe_live_monitor(source, pre_fx, post_fx, own_pre_fx != NO_KEY);
-                let dry_pre_fx = pre_fx.scaled(gate);
-                result = post_fx.scaled(gate);
-                if own_pre_fx != NO_KEY {
-                    *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = dry_pre_fx;
-                }
-                if own_key != NO_KEY {
-                    *self.key_out.add(own_key * MAX_BLOCK + i) = result;
-                }
-                // A running ramp gives this frame's gain and pan; the
-                // product is the frame path's, so output is bit-identical.
-                let gain = if flags & CURVE_GAIN != 0 {
-                    *self.gain_curves.add(base + i)
-                } else {
-                    node.gain
-                };
-                let pan = if flags & CURVE_PAN != 0 {
-                    *self.pan_curves.add(base + i)
-                } else {
-                    node.pan
-                };
-                let (gain, pan) = node.fader_at(project_frame, gain, pan);
-                let left_gain = gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
-                let right_gain = gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
-                result.left *= left_gain;
-                result.right *= right_gain;
-                if node.kind == NodeKind::Master {
-                    let dry = (*self.master_dry_delay).process_at(dry_pre_fx, i);
-                    *self.master_dry_out.add(i) = StereoFrame {
-                        left: dry.left * left_gain,
-                        right: dry.right * right_gain,
-                    };
-                }
-                *self.node_out.add(base + i) = result;
-                energy += f64::from(result.left) * f64::from(result.left)
-                    + f64::from(result.right) * f64::from(result.right);
-                let frame_peak = result.left.abs().max(result.right.abs());
-                if frame_peak.is_finite() && frame_peak > peak {
-                    peak = frame_peak;
-                }
-            }
-            *self.node_peaks.add(index) = peak;
-            if peak >= 1.0 {
-                *self.node_clip_latched.add(index) = true;
-            }
-            *self.node_energy.add(index) += energy;
-            *self.node_frames.add(index) += self.len as u32;
-        }
-    }
-}
 
 pub struct GraphBuilder {
     rack_macros: Vec<device_rack::CompiledMacro>,
@@ -4873,9 +4661,12 @@ impl GraphBuilder {
             plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
+            block_taps: vec![block::BlockTaps::default(); count],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
             pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
             pre_fx_out_index,
+            node_tap: None,
+            node_tap_read: Default::default(),
             drum_outputs: vec![StereoFrame::ZERO; drum_output_count * MAX_BLOCK],
             drum_output_taps,
             output_latency: arrival,
@@ -4905,6 +4696,7 @@ impl GraphBuilder {
             key_delays,
             source_delays,
             keys,
+            native_scope: scope::Selection::default(),
             topological_order: order,
             master,
             master_output_pair: self.master_output_pair,
@@ -4921,6 +4713,8 @@ impl GraphBuilder {
             inherited: vec![false; count],
             lend_to: vec![NONE; count],
             src_frame: vec![StereoFrame::ZERO; count],
+            loan_slots: Vec::new(),
+            loan_frames: Vec::new(),
         };
         graph.restore_rack_values();
         Ok(graph)

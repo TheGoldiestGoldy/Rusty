@@ -2,6 +2,16 @@
 
 Each report applies to its own source snapshot. Local QA artifacts are described but not distributed. See [current status](../PROJECT_STATUS.md), [verification](../VERIFICATION.md) and [screenshots](../SCREENSHOTS.md).
 
+- [2026-12-28-engine-process-report](2026-12-28-engine-process-report.md)
+- [2026-12-28-quiet-idle-report](2026-12-28-quiet-idle-report.md)
+- [2026-12-28-own-code-report](2026-12-28-own-code-report.md)
+- [2026-12-28-damaged-audio-report](2026-12-28-damaged-audio-report.md)
+- [2026-12-28-crossfade-live-edit-report](2026-12-28-crossfade-live-edit-report.md)
+- [2026-12-28-ladder-quiet-tails-report](2026-12-28-ladder-quiet-tails-report.md)
+- [2026-12-27-block-render-and-silence-report](2026-12-27-block-render-and-silence-report.md)
+- [2026-12-27-ldr-3-sandbox-report](2026-12-27-ldr-3-sandbox-report.md)
+- [2026-12-27-june-6-report](2026-12-27-june-6-report.md)
+- [2026-12-27-repaint-pacing-report](2026-12-27-repaint-pacing-report.md)
 - [2026-12-26-q07-piano-editing-report](2026-12-26-q07-piano-editing-report.md)
 - [2026-12-25-q07-pitch-zoom-merge-report](2026-12-25-q07-pitch-zoom-merge-report.md)
 - [2026-12-24-piano-zoom-test-assertions](2026-12-24-piano-zoom-test-assertions.md)
