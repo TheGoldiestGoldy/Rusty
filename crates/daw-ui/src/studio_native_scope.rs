@@ -11,6 +11,7 @@ pub(super) struct NativeScopeState {
     samples: Vec<f32>,
     node: Option<u32>,
     revision: u64,
+    graph_generation: u64,
     publication: u64,
     last_read: f64,
     last_signal: f64,
@@ -23,21 +24,24 @@ impl NativeScopeState {
         now: f64,
         telemetry: Option<&daw_engine::EngineTelemetry>,
         node: Option<u32>,
+        graph_generation: u64,
     ) {
-        let changed = self.node != node;
+        let changed = self.node != node || self.graph_generation != graph_generation;
         if changed {
             self.node = node;
             self.revision = self.revision.wrapping_add(1).max(1);
+            self.graph_generation = graph_generation;
             self.publication = 0;
             self.last_signal = now;
             self.samples.clear();
         }
         if let (Some(telemetry), Some(node)) = (telemetry, node) {
-            telemetry.request_native_scope(node, self.revision);
+            telemetry.request_native_scope(node, self.revision, graph_generation);
             if now - self.last_read >= NATIVE_SCOPE_REFRESH || changed {
                 self.last_read = now;
                 if let Some(publication) = telemetry.read_native_scope(&mut self.samples_mut())
                     && publication.revision == self.revision
+                    && publication.graph_generation == graph_generation
                     && publication.node_id == node
                 {
                     self.samples.truncate(publication.len);
@@ -88,7 +92,13 @@ impl Studio {
         let node = self.native_scope_node(track, expected);
         let telemetry = self.driver.as_ref().map(|driver| &**driver.telemetry());
         let now = ui.input(|input| input.time);
-        self.meters.native_scope.update(now, telemetry, node);
+        let graph_generation = telemetry.map_or(
+            0,
+            daw_engine::EngineTelemetry::native_scope_graph_generation,
+        );
+        self.meters
+            .native_scope
+            .update(now, telemetry, node, graph_generation);
         eg_scope(ui.painter(), rect, &self.meters.native_scope.samples);
         eg_label(
             ui.painter(),

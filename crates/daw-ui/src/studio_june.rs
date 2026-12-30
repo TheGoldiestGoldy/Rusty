@@ -986,7 +986,7 @@ impl Studio {
                     body.rect(1200.0, 40.0, 192.0, 88.0),
                     track,
                     BuiltinKind::June,
-                    "OUTPUT",
+                    "SOURCE",
                 );
             });
         if let Some(a) = action {

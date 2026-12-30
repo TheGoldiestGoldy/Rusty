@@ -584,7 +584,7 @@ impl Studio {
             stage_rect.right_top() - Vec2::new(192.0, 0.0),
             Vec2::new(192.0, stage_rect.height()),
         );
-        self.draw_native_scope(ui, scope_rect, track, BuiltinKind::Ladder, "OUTPUT");
+        self.draw_native_scope(ui, scope_rect, track, BuiltinKind::Ladder, "SOURCE");
         help_at(
             ui,
             stage_controls,

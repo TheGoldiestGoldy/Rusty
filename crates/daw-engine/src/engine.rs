@@ -506,9 +506,16 @@ pub struct MasterLoudness {
 }
 
 impl EngineTelemetry {
-    /// Select a graph node by its stable graph id and caller-owned revision.
-    pub fn request_native_scope(&self, node_id: u32, revision: u64) {
-        self.native_scope.request(node_id, revision);
+    /// Select a graph node by its stable graph id, caller-owned revision and
+    /// current graph generation.
+    pub fn request_native_scope(&self, node_id: u32, revision: u64, graph_generation: u64) {
+        self.native_scope
+            .request(node_id, revision, graph_generation);
+    }
+
+    /// Current callback graph generation used to reject pre-swap audio.
+    pub fn native_scope_graph_generation(&self) -> u64 {
+        self.graph_swaps.load(Ordering::Acquire)
     }
 
     /// Read the latest bounded raw-source publication.
@@ -3792,7 +3799,7 @@ mod tests {
     fn native_scope_publishes_requested_node_raw_source_with_revision() {
         let (mut ui, mut engine) = fixture();
         ui.immediate(EngineCommand::Play).unwrap();
-        ui.telemetry().request_native_scope(1, 7);
+        ui.telemetry().request_native_scope(1, 7, 0);
         let mut output = [0.0_f32; 16];
         engine.process_interleaved(&mut output, 2);
         let mut scope = [0.0_f32; 16];
@@ -3802,6 +3809,7 @@ mod tests {
             .expect("native scope");
         assert_eq!(publication.node_id, 1);
         assert_eq!(publication.revision, 7);
+        assert_eq!(publication.graph_generation, 0);
         assert_eq!(publication.len, 8);
         assert!(
             scope[..8]
