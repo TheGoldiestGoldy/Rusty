@@ -951,10 +951,25 @@ impl Studio {
         true
     }
 
+    pub(super) fn save_before_new_project(&mut self) {
+        self.pending_after_save = self.new_project_prompt.take();
+        self.save_project(false);
+        if self.save_job.is_none() && self.file_window.is_none() {
+            // The save was refused.
+            self.pending_after_save = None;
+        }
+    }
+
     pub(super) fn new_project_window(&mut self, ctx: &egui::Context) {
         let Some(target) = self.new_project_prompt.as_ref() else {
             return;
         };
+        // Keep the entire request, including the target, until Save can
+        // include the retiring plug-ins. Audio health polls their replies.
+        if self.plugin_starts.closing.is_some() {
+            repaint::after(ctx, repaint::MOTION);
+            return;
+        }
         let question = format!(
             "save \"{}\" before opening {}?",
             self.project.name,
@@ -974,14 +989,7 @@ impl Studio {
             "leave these edits unsaved. the recovery autosave stays on disk.",
         ];
         match ask_about_unsaved(ctx, "new_project_prompt", &question, help) {
-            Some(UnsavedChoice::Save) => {
-                self.pending_after_save = self.new_project_prompt.take();
-                self.save_project(false);
-                if self.save_job.is_none() && self.file_window.is_none() {
-                    // The save was refused.
-                    self.pending_after_save = None;
-                }
-            }
+            Some(UnsavedChoice::Save) => self.save_before_new_project(),
             Some(UnsavedChoice::Discard) => {
                 if let Some(target) = self.new_project_prompt.take() {
                     self.perform_new_project(target);

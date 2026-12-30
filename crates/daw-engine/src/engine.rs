@@ -7,6 +7,12 @@
 
 use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
+mod capture;
+#[cfg(test)]
+mod graph_order_tests;
+#[cfg(feature = "test-gates")]
+mod rehearsal;
+
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering},
@@ -614,11 +620,14 @@ pub struct Controller {
     /// Each command carries the graph epoch it was written for.
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
-    sessions: Producer<crate::session::SessionLaunch>,
+    sessions: Producer<(u64, crate::session::SessionLaunch)>,
     scene_clocks: Producer<QueuedSceneClock>,
     retired_scene_clocks: Consumer<QueuedSceneClock>,
     session_mix: Producer<SessionMixerUpdate>,
     retired_session_mix: Consumer<SessionMixerUpdate>,
+    /// The output lives across a process boundary, even when callers use
+    /// the controller directly rather than going through the driver.
+    pub(super) require_shared_graphs: bool,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
@@ -635,6 +644,7 @@ pub struct Controller {
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
     master_output_pair: usize,
+    app_work: crate::graph::shared::AppWorkList,
 }
 
 #[derive(Clone, Copy)]
@@ -665,6 +675,7 @@ const RECOVERY_BARRIER: u8 = 0;
 const RECOVERY_SILENCE: u8 = 1;
 
 struct PendingTrackCapture {
+    epoch: u64,
     capture: TrackCapture,
     begin: Option<(u32, u64, Option<CountIn>)>,
 }
@@ -771,6 +782,8 @@ impl Controller {
         update: crate::session::SessionSceneClockUpdate,
     ) -> Result<(), QueueError> {
         while self.retired_scene_clocks.pop().is_ok() {}
+        let update = crate::process::shared(|| Box::new(update));
+        crate::process::publish();
         self.scene_clocks
             .push(QueuedSceneClock {
                 generation: self
@@ -781,7 +794,7 @@ impl Controller {
                     .telemetry
                     .arrangement_seek_revision
                     .load(Ordering::Acquire),
-                update: Box::new(update),
+                update,
                 graph_swaps: self.telemetry.graph_swaps.load(Ordering::Acquire),
             })
             .map_err(|_| QueueError::Full)
@@ -799,6 +812,12 @@ impl Controller {
             return Err(QueueError::Full);
         }
         while self.retired_session_mix.pop().is_ok() {}
+        let commands = if crate::process::is_shared(commands.as_ptr()) {
+            commands
+        } else {
+            crate::process::shared(|| commands.clone())
+        };
+        crate::process::publish();
         self.session_mix
             .push(SessionMixerUpdate {
                 epoch: self.epoch,
@@ -809,6 +828,7 @@ impl Controller {
 
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
+            epoch: self.epoch,
             capture,
             begin: None,
         })
@@ -824,6 +844,7 @@ impl Controller {
         count_in: Option<CountIn>,
     ) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
+            epoch: self.epoch,
             capture,
             begin: Some((ticket, start_frame, count_in)),
         })
@@ -831,6 +852,8 @@ impl Controller {
 
     fn enqueue_track_capture(&mut self, pending: PendingTrackCapture) -> Result<(), QueueError> {
         while self.retired_captures.pop().is_ok() {}
+        crate::process::publish();
+        self.app_work.add(vec![pending.capture.app_work()]);
         self.captures.push(pending).map_err(|_| QueueError::Full)
     }
 
@@ -839,7 +862,8 @@ impl Controller {
         &mut self,
         launch: crate::session::SessionLaunch,
     ) -> Result<(), QueueError> {
-        self.sessions.push(launch).map_err(|_| {
+        crate::process::publish();
+        self.sessions.push((self.epoch, launch)).map_err(|_| {
             self.telemetry
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
@@ -885,24 +909,29 @@ impl Controller {
         })
     }
 
+    /// What the app runs for the graphs this engine got.
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkList {
+        self.app_work.clone()
+    }
+
+    fn can_replace(&self, graph: &AudioGraph) -> bool {
+        !self.graphs.is_full()
+            && !graph.has_blocking_media()
+            && (!self.require_shared_graphs || graph.is_shared())
+    }
+
     /// Hand a freshly compiled graph to the running callback without reopening
     /// the device. The callback swaps it in at the next block boundary, stops the
     /// transport and clears pending events; send Seek/Play afterwards. Opening a
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
-        if graph.has_blocking_media() {
+        if !self.can_replace(&graph) {
             return Err(Box::new(graph));
         }
         self.collect_retired();
-        let keys = graph.node_keys();
         let master_output_pair = graph.master_output_pair();
-        self.graphs
-            .push(Box::new(graph))
-            .map_err(|error| match error {
-                rtrb::PushError::Full(graph) => graph,
-            })?;
-        self.last_nodes = keys;
+        self.publish_graph(crate::process::shared(|| Box::new(graph)))?;
         self.master_output_pair = master_output_pair;
         self.epoch += 1;
         Ok(())
@@ -923,20 +952,29 @@ impl Controller {
     ) -> Result<(), Box<AudioGraph>> {
         // A live fade combines stereo masters before the physical write.
         // Changing the destination needs the ordinary graph replacement.
-        if graph.has_blocking_media() || graph.master_output_pair() != self.master_output_pair {
+        if !self.can_replace(&graph) || graph.master_output_pair() != self.master_output_pair {
             return Err(Box::new(graph));
         }
         self.collect_retired();
         graph.live_swap = Some(revision);
-        graph.set_previous(&self.last_nodes);
+        let graph = crate::process::shared(|| {
+            graph.set_previous(&self.last_nodes);
+            Box::new(graph)
+        });
+        self.publish_graph(graph)
+    }
+
+    fn publish_graph(&mut self, graph: Box<AudioGraph>) -> Result<(), Box<AudioGraph>> {
         let keys = graph.node_keys();
+        // Only this producer can occupy the slot checked by the caller.
+        // Register recovery before the renderer can take ownership.
+        self.app_work.add(graph.app_work());
+        crate::process::publish();
         self.graphs
-            .push(Box::new(graph))
-            .map_err(|error| match error {
-                rtrb::PushError::Full(mut graph) => {
-                    graph.live_swap = None;
-                    graph
-                }
+            .push(graph)
+            .map_err(|rtrb::PushError::Full(mut graph)| {
+                graph.live_swap = None;
+                graph
             })?;
         self.last_nodes = keys;
         Ok(())
@@ -953,8 +991,10 @@ impl Controller {
         sequencer: ArrangementSequencer,
     ) -> Result<(), Box<ArrangementSequencer>> {
         self.collect_retired();
+        let sequencer = crate::process::shared(|| Box::new(sequencer));
+        crate::process::publish();
         self.sequencers
-            .push(Box::new(sequencer))
+            .push(sequencer)
             .map_err(|rtrb::PushError::Full(sequencer)| sequencer)
     }
 
@@ -1239,7 +1279,7 @@ pub struct RenderEngine {
     callback_granularity: usize,
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
-    sessions: Consumer<crate::session::SessionLaunch>,
+    sessions: Consumer<(u64, crate::session::SessionLaunch)>,
     scene_clocks: Consumer<QueuedSceneClock>,
     retired_scene_clocks: Producer<QueuedSceneClock>,
     pending_scene_clock: Option<QueuedSceneClock>,
@@ -1316,6 +1356,8 @@ pub struct RenderEngine {
     /// Set for a device: carries the last played level down after a stop or a
     /// seek. `None` renders the exact program.
     transport_tail: Option<Box<crate::transport_tail::TransportTail>>,
+    #[cfg(feature = "test-gates")]
+    rehearsed: rehearsal::Rehearsed,
 }
 
 /// Default loop-wrap crossfade for audio clips.
@@ -1326,10 +1368,12 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         !graph.has_blocking_media(),
         "blocking media requires the offline renderer"
     );
-    create_render_engine(graph)
+    crate::process::shared(|| create_render_engine(graph))
 }
 
 pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    #[cfg(feature = "test-gates")]
+    let rehearsed = graph.is_shared().then(Default::default);
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
@@ -1358,7 +1402,11 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let live_clock = LiveClock::new(graph.sample_rate());
     let telemetry = Arc::new(EngineTelemetry::default());
     let last_nodes = graph.node_keys();
+    let app_work = crate::graph::shared::AppWorkList::default();
+    app_work.add(graph.app_work());
     let controller = Controller {
+        require_shared_graphs: false,
+        app_work,
         last_nodes,
         master_output_pair: graph.master_output_pair(),
         live_midi: LiveMidiSender::new(
@@ -1448,6 +1496,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         count_in: None,
         session_recording_ticket: 0,
         transport_tail: None,
+        #[cfg(feature = "test-gates")]
+        rehearsed,
     };
     (controller, engine)
 }
@@ -1515,13 +1565,21 @@ impl RenderEngine {
                 // reschedule from one known point, loops included.
                 self.timeline_frame = self.project_frame;
                 self.arrangement_origin = (self.engine_frame, self.project_frame);
-                self.arrangement_seek_revision = revision;
+                // A seek made after this graph may have gone first.
+                self.arrangement_seek_revision = self.arrangement_seek_revision.max(revision);
                 self.telemetry
                     .live_swap_frame
                     .store(self.project_frame, Ordering::Relaxed);
                 self.chase_pending = true;
                 self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            // A hard replacement changes the meaning of node IDs. Do not
+            // append audio from a different graph to an attached take.
+            if let Some(capture) = &self.capture
+                && !capture.stopped()
+            {
+                capture.interrupt();
             }
             // The queued Stop belongs to the old graph and is dropped below.
             self.mark_transport_cut();
@@ -1781,8 +1839,23 @@ impl RenderEngine {
         self.project_frame = held.project_frame;
         self.timeline_frame = held.project_frame;
         self.arrangement_origin = (self.engine_frame, held.project_frame);
-        self.arrangement_seek_revision = held.revision;
+        if held.revision < self.arrangement_seek_revision {
+            // A live graph that came after this seek was taken before it. The
+            // app waits for that graph's revision, which plays from here.
+            self.telemetry
+                .live_swap_frame
+                .store(held.project_frame, Ordering::Relaxed);
+        } else {
+            self.arrangement_seek_revision = held.revision;
+        }
         self.chase_pending = true;
+    }
+
+    /// Whether the graph that something was sent for is here. It may have come
+    /// just after this callback looked, or wait for room. The old graph would
+    /// use up a Play, and the new one would then stand still.
+    fn has_graph(&self, epoch: u64) -> bool {
+        epoch <= self.epoch
     }
 
     fn drain_inbox(&mut self, frames: u64) {
@@ -1794,7 +1867,12 @@ impl RenderEngine {
         self.adopt_replacement_sequencer();
         self.drain_recovery();
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
-        while let Ok((epoch, queued)) = self.commands.pop() {
+        while self
+            .commands
+            .peek()
+            .is_ok_and(|next| self.has_graph(next.0))
+            && let Ok((epoch, queued)) = self.commands.pop()
+        {
             if epoch < self.epoch {
                 // Written for a graph that has since been replaced.
                 continue;
@@ -1933,7 +2011,10 @@ impl RenderEngine {
     }
 
     fn apply_session_mixer_update(&mut self) {
-        if self.retired_session_mix.is_full() {
+        let ready = (self.session_mix.peek()).is_ok_and(|next| self.has_graph(next.epoch));
+        #[cfg(test)]
+        graph_order_tests::after_peek();
+        if !ready || self.retired_session_mix.is_full() {
             return;
         }
         let Ok(update) = self.session_mix.pop() else {
@@ -2918,14 +2999,18 @@ impl RenderEngine {
         )));
     }
 
+    pub(crate) fn telemetry(&self) -> &Arc<EngineTelemetry> {
+        &self.telemetry
+    }
+
     /// Worker threads rendering alongside the audio thread (0 = single-core).
     pub fn render_workers(&self) -> usize {
         self.pool.as_ref().map_or(0, |pool| pool.workers())
     }
 
-    /// Render one block of the current graph into `self.block[..len]`.
-    fn render_graph_block(&mut self, len: usize, with_audio: bool) {
-        self.graph.set_native_scope(&self.telemetry.native_scope);
+    /// Render one block of the current graph into `self.block[..len]`. With
+    /// `more`, workers stay awake for the next block.
+    fn render_graph_block(&mut self, len: usize, with_audio: bool, more: bool) {
         let start = self.project_frame;
         self.graph.prepare_plugin_transport(
             start,
@@ -2935,7 +3020,13 @@ impl RenderEngine {
             self.loop_range,
         );
         let midi_start = if with_audio { start } else { self.engine_frame };
-        let Some(pool) = self.pool.as_mut() else {
+        // Node taps need the serial span observer. Use the same fast serial
+        // path while every live worker is waiting for priority.
+        let pool = self
+            .pool
+            .as_mut()
+            .filter(|pool| pool.has_workers() && !self.graph.has_node_tap());
+        let Some(pool) = pool else {
             let out = &mut self.block[..len];
             if with_audio {
                 self.graph.render_block(start, out);
@@ -2944,27 +3035,16 @@ impl RenderEngine {
             }
             return;
         };
-        // Node-tap exports need the graph's serial span observer. The pooled
-        // path runs node jobs directly and would otherwise leave the tap
-        // empty even though the audible block is rendered correctly.
-        if self.graph.has_node_tap() {
-            let out = &mut self.block[..len];
-            if with_audio {
-                self.graph.render_block(start, out);
-            } else {
-                self.graph.render_midi_block_at(start, midi_start, out);
-            }
-            return;
-        }
         let (job, levels) = self
             .graph
             .block_job_at(start, midi_start, len, with_audio, 0);
         // SAFETY: both come from this graph, which nothing touches meanwhile.
-        unsafe { Self::run_graph_job(levels, Some(pool), &job) };
+        unsafe { Self::run_graph_job(levels, Some(pool), &job, more) };
         self.graph.master_block(&mut self.block[..len]);
     }
 
-    /// Run every node of `job`, level by level.
+    /// Run every node of `job`, level by level. With `more`, workers stay awake
+    /// for the job that follows.
     ///
     /// # Safety
     /// `job` and `levels` must come from the same graph, and nothing else may
@@ -2974,15 +3054,21 @@ impl RenderEngine {
         levels: &[Vec<usize>],
         mut pool: Option<&mut crate::parallel::RenderPool>,
         job: &crate::graph::BlockJob,
+        more: bool,
     ) {
-        for level in levels {
+        for (at, level) in levels.iter().enumerate() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES
                 && let Some(pool) = pool.as_deref_mut()
             {
+                let later = if more {
+                    usize::MAX
+                } else {
+                    levels[at + 1..].iter().map(Vec::len).max().unwrap_or(0)
+                };
                 // SAFETY: `job` is this graph's; level nodes are distinct and
                 // only read earlier levels, all finished; the graph is not
                 // touched otherwise until `run_level` returns.
-                unsafe { pool.run_level(job, level) };
+                unsafe { pool.run_level(job, level, later) };
             } else {
                 for &index in level {
                     // SAFETY: as above, on this thread alone.
@@ -2992,18 +3078,19 @@ impl RenderEngine {
         }
     }
 
-    fn render_fading_block(&mut self, len: usize, apply_monitor: bool) {
+    fn render_fading_block(&mut self, len: usize, apply_monitor: bool, more: bool) {
         let start = self.project_frame;
         let old = self.fading.as_mut().expect("a fading graph");
+        let mut pool = self.pool.as_mut().filter(|pool| pool.has_workers());
         let (next_job, next_levels) = self.graph.fade_block_job(start, len, None);
         // SAFETY: both come from the new graph, which nothing touches meanwhile.
-        unsafe { Self::run_graph_job(next_levels, self.pool.as_mut(), &next_job) };
+        unsafe { Self::run_graph_job(next_levels, pool.as_deref_mut(), &next_job, true) };
         self.graph.master_block(&mut self.block[..len]);
 
         let (old_job, old_levels) = old.fade_block_job(start, len, Some(&self.graph));
         // SAFETY: both come from the old graph. The new one, which lends to
         // it, finished above and is only read until this returns.
-        unsafe { Self::run_graph_job(old_levels, self.pool.as_mut(), &old_job) };
+        unsafe { Self::run_graph_job(old_levels, pool, &old_job, more) };
         let mut old_wet = [StereoFrame::ZERO; crate::graph::MAX_BLOCK];
         old.master_block(&mut old_wet[..len]);
         self.aux_pairs = self.graph.aux_output_pairs().max(old.aux_output_pairs());
@@ -3265,18 +3352,21 @@ impl RenderEngine {
             return (1, false);
         }
         self.fill_ramp_curves(len);
+        // An export keeps its workers awake for the next block. In playback that
+        // costs clearly more processor time and is hardly faster.
+        let more = len < limit && !apply_monitor;
         let fading = self.fading.is_some();
         if fading {
-            self.render_fading_block(len, apply_monitor);
+            self.render_fading_block(len, apply_monitor, more);
             self.advance_project_frames(len as u64);
         } else if self.playing {
-            self.render_graph_block(len, true);
+            self.render_graph_block(len, true, more);
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
             self.advance_project_frames(len as u64);
         } else if self.monitoring {
-            self.render_graph_block(len, false);
+            self.render_graph_block(len, false, more);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }
@@ -3301,30 +3391,6 @@ impl RenderEngine {
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         self.mix_count_in(len);
         (len, fading)
-    }
-
-    fn update_track_capture(&mut self) {
-        if self.capture.as_ref().is_some_and(TrackCapture::stopped)
-            && !self.retired_captures.is_full()
-            && let Some(capture) = self.capture.take()
-            && let Err(rtrb::PushError::Full(capture)) = self.retired_captures.push(capture)
-        {
-            // Retain ownership on the callback if publication fails.
-            self.capture = Some(capture);
-        }
-        if self.capture.is_none()
-            && let Ok(pending) = self.captures.pop()
-        {
-            // Takes and launches bypass the command queue a seek waits in.
-            self.finish_held_seek();
-            if !pending.capture.stopped()
-                && let Some((ticket, start_frame, count_in)) = pending.begin
-                && !self.begin_session_recording(ticket, start_frame, count_in, true)
-            {
-                pending.capture.cancel();
-            }
-            self.capture = Some(pending.capture);
-        }
     }
 
     fn begin_session_recording(
@@ -3391,6 +3457,8 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
+        #[cfg(feature = "test-gates")]
+        self.rehearse(data, channels, now_ns);
         self.process_interleaved_impl(
             data,
             channels,
@@ -3532,7 +3600,13 @@ impl RenderEngine {
         self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
-            let Ok(launch) = self.sessions.pop() else {
+            let ready = (self.sessions.peek()).is_ok_and(|next| self.has_graph(next.0));
+            #[cfg(test)]
+            graph_order_tests::after_peek();
+            if !ready {
+                break;
+            }
+            let Ok((_, launch)) = self.sessions.pop() else {
                 break;
             };
             self.finish_held_seek();

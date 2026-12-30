@@ -706,7 +706,6 @@ impl Studio {
         }
         self.dirty = true;
         // The open input (if any) reopens on the new source at the next poll.
-        self.input_probes.remove(&track_id);
         self.clear_input_monitor(track_id);
         self.clear_track_capture_recovery(track_id);
         #[cfg(feature = "native-pipewire")]

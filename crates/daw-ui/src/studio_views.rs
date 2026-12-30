@@ -597,6 +597,7 @@ impl Studio {
         }
         let (label, color, peak, error) = match self.track_input_status(track_id) {
             TrackInputStatus::Selected => ("input selected", STUDIO_DIM, 0.0, None),
+            TrackInputStatus::Opening => ("opening input", STUDIO_DIM, 0.0, None),
             TrackInputStatus::Ready { peak } if peak > 0.001 => {
                 ("input signal", ACCENT_BRIGHT, peak, None)
             }

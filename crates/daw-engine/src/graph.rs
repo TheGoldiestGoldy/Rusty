@@ -27,6 +27,7 @@ mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
+pub(crate) mod shared;
 mod spatial;
 mod streamed_clip;
 mod warped_clip;
@@ -2451,7 +2452,7 @@ impl AudioGraph {
     /// dispatches them at their exact frames and chases on seek, loop wrap
     /// and adoption. Control thread only, before the graph is handed over.
     pub fn set_sequencer(&mut self, sequencer: crate::sequencer::ArrangementSequencer) {
-        self.sequencer = Some(Box::new(sequencer));
+        self.sequencer = Some(crate::process::shared(|| Box::new(sequencer)));
     }
 
     /// Project frame of the sequencer's next event, if any.

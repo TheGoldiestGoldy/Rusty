@@ -11,28 +11,32 @@ pub(super) struct Tables([Vec<f32>; 4]);
 impl Tables {
     // Resolve the shared table on the graph builder, never inside render.
     pub(super) fn get() -> &'static Self {
-        static TABLES: OnceLock<Tables> = OnceLock::new();
-        TABLES.get_or_init(|| {
-            let mut waves = std::array::from_fn(|_| Vec::with_capacity(N));
-            for i in 0..N {
-                let phase = TAU * (i as f32 / N as f32);
-                let (mut saw, mut square, mut triangle) = (0., 0., 0.);
-                for k in 1..64 {
-                    let h = (phase * k as f32).sin() / k as f32;
-                    saw += if k % 2 == 1 { h } else { -h };
-                    if k % 2 == 1 {
-                        square += h;
-                        triangle += (if k % 4 == 1 { h } else { -h }) / k as f32;
-                    }
-                }
-                waves[0].push(phase.sin());
-                waves[1].push(saw * (2. / PI));
-                waves[2].push(square * (4. / PI));
-                waves[3].push(triangle * (8. / (PI * PI)));
-            }
-            Tables(waves)
-        })
+        // Shared, because the engine process has its own copy of the static.
+        static TABLES: OnceLock<Box<Tables>> = OnceLock::new();
+        TABLES.get_or_init(|| crate::process::shared(|| Box::new(Self::compute())))
     }
+
+    fn compute() -> Self {
+        let mut waves = std::array::from_fn(|_| Vec::with_capacity(N));
+        for i in 0..N {
+            let phase = TAU * (i as f32 / N as f32);
+            let (mut saw, mut square, mut triangle) = (0., 0., 0.);
+            for k in 1..64 {
+                let h = (phase * k as f32).sin() / k as f32;
+                saw += if k % 2 == 1 { h } else { -h };
+                if k % 2 == 1 {
+                    square += h;
+                    triangle += (if k % 4 == 1 { h } else { -h }) / k as f32;
+                }
+            }
+            waves[0].push(phase.sin());
+            waves[1].push(saw * (2. / PI));
+            waves[2].push(square * (4. / PI));
+            waves[3].push(triangle * (8. / (PI * PI)));
+        }
+        Tables(waves)
+    }
+
     fn read(&self, w: usize, phase: f32) -> f32 {
         let at = phase * N as f32;
         let i = at as usize % N;

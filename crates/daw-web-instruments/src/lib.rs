@@ -18,6 +18,7 @@ pub mod instruments;
 #[path = "../../daw-engine/src/native/mod.rs"]
 pub mod native;
 pub mod native_samples;
+mod process;
 pub mod rack;
 
 use native::NativeKind;

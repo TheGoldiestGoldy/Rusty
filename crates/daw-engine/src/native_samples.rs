@@ -35,6 +35,7 @@ pub(crate) fn tines_correlation(zone: usize, layer: usize) -> f32 {
 /// inside the audio callback.
 pub(crate) fn warm_tines() {
     static WARM: Once = Once::new();
+    crate::process::share_static(PCM);
     WARM.call_once(|| {
         // Without the thread, only the first strikes are slower.
         let _ = std::thread::Builder::new()

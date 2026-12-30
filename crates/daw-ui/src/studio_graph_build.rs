@@ -993,7 +993,7 @@ impl Studio {
             let monitor = Arc::clone(
                 self.track_monitors
                     .entry(track.id)
-                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                    .or_insert_with(RecordingMonitor::shared),
             );
             #[cfg(feature = "native-pipewire")]
             let source =

@@ -3423,6 +3423,9 @@ impl Studio {
         // Pair every held performance note on the node that received its
         // note-on before the routing tables forget it.
         self.computer_keyboard_release_all();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.auditions.clear();
+        }
         let rack = std::mem::take(&mut self.keyboard_held);
         for (node, note) in rack.values() {
             let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
@@ -3698,6 +3701,9 @@ impl Studio {
             self.midi_close_recording_after_reset();
         }
         self.computer_keyboard_release_all();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.auditions.clear();
+        }
         let rack = std::mem::take(&mut self.keyboard_held);
         for (node, note) in rack.values() {
             let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
@@ -4859,6 +4865,22 @@ impl Studio {
         }
     }
 
+    pub(super) fn play_monitor_notes(&mut self, ctx: &egui::Context, notes: MonitorNotes) {
+        let target = self.midi_selected_node();
+        for (key, (note, velocity, node)) in notes.keys {
+            if target == Some(node) && ctx.input(|input| input.focused && input.key_down(key)) {
+                self.computer_keyboard_note(node, note, velocity, true);
+                self.computer_keyboard_held
+                    .insert(key, (note, velocity, node));
+            }
+        }
+        for (node, note, velocity) in notes.auditions {
+            if target == Some(node) {
+                self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity));
+            }
+        }
+    }
+
     /// The computer keyboard as a virtual MIDI port (K). The A-K row plays
     /// the selected MIDI track, Z/X shift the octave and C/V set velocity.
     /// Notes travel the same router, recording and hardware-throw path as a
@@ -4898,6 +4920,12 @@ impl Studio {
         // A track change moves the destination. Release the notes that went
         // to the previous node before any new note can use the new one.
         let target = self.midi_selected_node();
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.keys.retain(|key, held| {
+                Some(held.2) == target && ctx.input(|input| input.key_down(*key))
+            });
+            notes.auditions.retain(|held| Some(held.0) == target);
+        }
         if self
             .computer_keyboard_held
             .values()
@@ -4931,6 +4959,15 @@ impl Studio {
             if pressed && held.is_none() && down && performance {
                 let velocity = self.computer_velocity;
                 if let Some(node) = target {
+                    self.go_on_after_engine_loss();
+                    self.start_monitor_driver();
+                    if self.driver.is_none()
+                        && let Some(notes) = self.plugin_starts.monitor_notes()
+                    {
+                        // Route and record once, only if still down when monitoring starts.
+                        notes.keys.entry(key).or_insert((note, velocity, node));
+                        continue;
+                    }
                     self.computer_keyboard_note(node, note, velocity, true);
                     self.computer_keyboard_held
                         .insert(key, (note, velocity, node));
@@ -4943,11 +4980,6 @@ impl Studio {
     }
 
     fn computer_keyboard_note(&mut self, node: u32, note: u8, velocity: u8, on: bool) {
-        if on {
-            // Auditioning while stopped must open the monitoring stream before
-            // the first note, or the first chord stays silent until Play.
-            self.start_monitor_driver();
-        }
         let time_ns = live_clock_ns();
         let event = if on {
             MidiInputEvent::NoteOn {
@@ -4979,6 +5011,9 @@ impl Studio {
     /// path, so hardware throw, MIDI take recording and held-node ownership
     /// all see the release. After the notes, lift sustain once per node.
     pub(super) fn computer_keyboard_release_all(&mut self) {
+        if let Some(notes) = self.plugin_starts.monitor_notes() {
+            notes.keys.clear();
+        }
         let held = std::mem::take(&mut self.computer_keyboard_held);
         let mut nodes: Vec<u32> = Vec::new();
         for &(note, _, node) in held.values() {
@@ -6480,6 +6515,12 @@ impl Studio {
     }
 }
 
+/// Intent belongs to one monitor request, not the next driver or project.
+#[derive(Default)]
+pub(super) struct MonitorNotes {
+    keys: HashMap<egui::Key, (u8, u8, u32)>,
+    pub(super) auditions: Vec<(u32, u8, u8)>,
+}
 #[cfg(test)]
 #[path = "studio_midi_input_tests.rs"]
 mod midi_input_tests;

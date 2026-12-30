@@ -128,7 +128,7 @@ fn check_punch_input_alignment(offset: Option<i64>, callback_ns: u64, input_age_
         selected_channels: InputChannelMap::Mono(0).byte_offsets(),
         producer,
         dropped: Arc::default(),
-        monitor: Arc::new(RecordingMonitor::new()),
+        monitor: RecordingMonitor::shared(),
         clock: Arc::clone(&clock),
         done,
     };

@@ -342,6 +342,7 @@ impl SessionVoice {
         }
     }
     pub fn new(clip: &Clip) -> Self {
+        let _shared = crate::process::shared_scope();
         Self::new_grooved(clip, None, None, &TempoMap::default())
     }
 
@@ -503,6 +504,7 @@ impl SessionVoice {
         transport: &MediaTransport,
         placement: LaneClipPlacement,
     ) -> std::io::Result<Self> {
+        let _shared = crate::process::shared_scope();
         self.audio = Some(SessionAudio::Streamed(Box::new(StreamedLoop::new(
             asset, transport, placement,
         )?)));
@@ -579,6 +581,13 @@ impl SessionLane {
         self.voices.iter().any(|voice| {
             matches!(&voice.audio, Some(SessionAudio::Resident(source)) if source.has_blocking_media())
         })
+    }
+
+    pub(crate) fn app_work(&self, work: &mut Vec<crate::graph::shared::AppWorkItem>) {
+        work.extend(self.voices.iter().filter_map(|voice| match &voice.audio {
+            Some(SessionAudio::Streamed(audio)) => Some(audio.app_work()),
+            _ => None,
+        }));
     }
 
     /// `active` names the clip already playing (by id) and the frame it

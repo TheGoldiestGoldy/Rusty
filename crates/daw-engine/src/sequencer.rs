@@ -115,6 +115,7 @@ fn note_off(node: u32, note: u8, channel: u8) -> EngineCommand {
 impl ArrangementSequencer {
     /// Build on the control thread (allocates).
     pub fn new(schedule: &ArrangementSchedule) -> Self {
+        let _shared = crate::process::shared_scope();
         let events: Box<[TimedArrangementAction]> = schedule.events().into();
         let mut keys: Vec<(u32, u16)> = events
             .iter()

@@ -6,9 +6,16 @@ mod midi_clock_out;
 mod project_media;
 mod studio;
 
+/// What the audio callback reads is built in memory that the app shares with
+/// the audio engine process (see `daw_engine::process`).
+#[cfg(not(feature = "rt-guard"))]
+#[global_allocator]
+static ALLOCATOR: daw_engine::process::SharedAllocator =
+    daw_engine::process::SharedAllocator(std::alloc::System);
 #[cfg(feature = "rt-guard")]
 #[global_allocator]
-static RT_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+static ALLOCATOR: daw_engine::process::SharedAllocator<assert_no_alloc::AllocDisabler> =
+    daw_engine::process::SharedAllocator(assert_no_alloc::AllocDisabler);
 
 /// This string is embedded at compile time, not inferred from a later source checkout.
 pub(crate) const RUSTY_DISPLAY_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-dev");
@@ -188,6 +195,11 @@ fn main() -> eframe::Result {
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("{}", rusty_full_version());
         return Ok(());
+    }
+    // Before anything below starts a thread. Without it, the app plays by
+    // itself.
+    if let Err(reason) = daw_engine::process::prepare() {
+        eprintln!("Rusty renders audio in the app itself: {reason}");
     }
     if let Some(index) = args.iter().position(|arg| arg == "--probe-live-clap") {
         let (Some(bundle), Some(class_id)) = (args.get(index + 1), args.get(index + 2)) else {
@@ -417,6 +429,7 @@ fn main() -> eframe::Result {
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(48_000);
+        let _shared = daw_engine::process::shared_scope();
         let mut builder = GraphBuilder::new(sample_rate);
         builder.add_node(NodeSpec::master(900_000));
         let graph = builder.build().expect("silent master graph");
@@ -643,6 +656,7 @@ fn main() -> eframe::Result {
     }
     if std::env::args().any(|arg| arg == "--probe-audio") {
         use daw_engine::{AudioDriver, DriverConfig, GraphBuilder, NodeSpec, driver::Backend};
+        let _shared = daw_engine::process::shared_scope();
         let mut builder = GraphBuilder::new(48_000);
         builder.add_node(NodeSpec::master(900_000));
         let graph = builder.build().expect("silent graph");
