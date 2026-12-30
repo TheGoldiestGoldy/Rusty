@@ -28,6 +28,10 @@ use crate::live_midi::{
 use crate::sequencer::ArrangementSequencer;
 use crate::track_capture::TrackCapture;
 
+#[path = "native_scope.rs"]
+mod native_scope;
+pub use native_scope::NativeScopeRequest;
+
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_GAIN_RAMPS: usize = 64;
@@ -413,6 +417,7 @@ pub struct EngineTelemetry {
     pub output_peak_right_bits: AtomicU32,
     /// Recent master output (mono sum, decimated) for the UI scope.
     pub scope: ScopeRing,
+    native_scope: native_scope::NativeScopeRing,
     #[cfg(feature = "test-gates")]
     #[doc(hidden)]
     pub test_output_capture: std::sync::Mutex<Option<Arc<crate::media::test_gates::OutputState>>>,
@@ -1548,7 +1553,7 @@ impl RenderEngine {
                     .live_swap_frame
                     .store(self.project_frame, Ordering::Relaxed);
                 self.chase_pending = true;
-                self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.graph_swaps.fetch_add(1, Ordering::Release);
                 continue;
             }
             // A hard replacement changes the meaning of node IDs. Do not
@@ -1575,7 +1580,7 @@ impl RenderEngine {
             self.playing = false;
             self.monitoring = false;
             self.chase_pending = true;
-            self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.graph_swaps.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -2349,6 +2354,7 @@ impl RenderEngine {
     /// The output is about to jump. Call before the transport state changes:
     /// a cut while nothing sounds must not restart a tail.
     fn mark_transport_cut(&mut self) {
+        self.telemetry.native_scope.discard_history();
         if (self.playing || self.monitoring)
             && let Some(tail) = &mut self.transport_tail
         {
@@ -2887,11 +2893,13 @@ impl RenderEngine {
                 old.prepare_plugin_transport(frame, 1, playing, recording, self.loop_range);
             }
             let fading = self.fading.is_some();
+            self.prepare_scope();
             let wet = if playing {
                 self.graph.render_frame(frame)
             } else {
                 self.graph.render_midi_frame_at(frame, self.engine_frame)
             };
+            self.publish_scope(1);
             let dry = self.graph.master_dry_frame();
             if playing
                 && !fading
@@ -3332,6 +3340,7 @@ impl RenderEngine {
         // An export keeps its workers awake for the next block. In playback that
         // costs clearly more processor time and is hardly faster.
         let more = len < limit && !apply_monitor;
+        self.prepare_scope();
         let fading = self.fading.is_some();
         if fading {
             self.render_fading_block(len, apply_monitor, more);
@@ -3346,6 +3355,9 @@ impl RenderEngine {
             self.render_graph_block(len, false, more);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
+        }
+        if fading || self.playing || self.monitoring {
+            self.publish_scope(len);
         }
         if !fading {
             self.meter_wet[..len].copy_from_slice(&self.block[..len]);

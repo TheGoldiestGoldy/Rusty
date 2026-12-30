@@ -330,7 +330,7 @@ impl Panel {
             self.pt(12.0, 28.0 * z),
             egui::Align2::LEFT_CENTER,
             "rusty",
-            eg_display((33.0 * z * self.scale).max(26.0)),
+            eg_display(33.0 * z * self.scale),
             INK,
         );
         self.value(153.0 * z, 29.0 * z, "voices", 11.0, EG_ASH);
@@ -400,16 +400,16 @@ impl Panel {
     }
     fn sunset(&self, ui: &egui::Ui, p: &[f32], small: bool, held: usize) {
         let (x, w) = if small {
-            (236.0, 597.0)
+            (236.0, 397.0)
         } else {
-            (307.0, 637.0)
+            (307.0, 413.0)
         };
         let r = self.rect(x, 5.0, w, if small { 128.0 } else { 137.0 });
         if !ui.is_rect_visible(r) {
             return;
         }
         let stage = Self {
-            origin: r.min,
+            origin: r.min + Vec2::new(0., (r.height() - r.width() * 137. / 640.) * 0.5),
             scale: r.width() / 640.0,
             painter: self.painter.with_clip_rect(r),
         };
@@ -814,6 +814,7 @@ impl Studio {
         let held = editor.as_ref().map_or(0, |e| e.sounding.len());
         card.logo(true, held);
         card.sunset(ui, p, true, held);
+        self.draw_native_scope(ui, card.rect(641., 5., 192., 128.), key);
         if card.action(
             ui,
             card.rect(685., 233., 148., 31.),
@@ -860,17 +861,18 @@ impl Studio {
         let reset = PRESETS[idx].values;
         let before = p.clone();
         let screen = ctx.content_rect();
-        let scale = ((screen.width() - 36.0) / 1432.0)
-            .min((screen.height() - 92.0) / 568.0)
-            .clamp(0.52, 1.0);
-        let size = Vec2::new(1432.0 * scale, 568.0 * scale + 48.0);
+        let geometry =
+            NativeWindowGeometry::new(Vec2::new(1432.0, 568.0), Vec2::new(0.0, 48.0), 0.52);
+        let scale = geometry.fit_scale(screen.size() - Vec2::new(36.0, 92.0));
+        let size = geometry.preferred_outer(scale);
         let mut close = false;
         let mut preset = None;
         let mut action = None;
         let editing = !self.audio_take_active();
         eg_window("june-6")
             .title_bar(false)
-            .resizable(false)
+            .resizable(true)
+            .scroll([true, true])
             .default_pos(screen.center() - size * 0.5)
             .default_size(size)
             .frame(
@@ -880,7 +882,10 @@ impl Studio {
                     .inner_margin(8),
             )
             .show(ctx, |ui| {
-                ui.set_width(size.x);
+                let width = ui
+                    .available_width()
+                    .max(geometry.design.x * geometry.min_scale);
+                ui.set_width(width);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
@@ -893,7 +898,7 @@ impl Studio {
                     {
                         action = preset_row_ui(ui, &info);
                     }
-                    if size.x < 1150.0 {
+                    if width < 1150.0 {
                         ui.end_row();
                     } else {
                         ui.add_space(12.);
@@ -957,6 +962,10 @@ impl Studio {
                     });
                 });
                 ui.separator();
+                let available = ui.available_size();
+                let scale = (available.x / geometry.design.x)
+                    .min(available.y / geometry.design.y)
+                    .max(geometry.min_scale);
                 let body = Panel::new(ui, 1432., 568., scale);
                 body.full(ui, &mut p, reset);
                 for (i, x, w, left, right) in [
@@ -978,6 +987,7 @@ impl Studio {
                 let held = e.sounding.len();
                 body.logo(false, held);
                 body.sunset(ui, &p, false, held);
+                self.draw_native_scope(ui, body.rect(728., 5., 216., 137.), e.key);
             });
         if let Some(a) = action {
             self.apply_preset_action(a);

@@ -574,10 +574,23 @@ impl Studio {
             }
         }
         controls(ui, row(135., 89.), state, v, PRESETS[index].values);
-        stage(&p, row(54., 78.), state.page, v, live.unwrap_or_default());
+        let stage_rect = row(54., 78.);
+        let scope_width = (stage_rect.width() * 0.26).min(192.);
+        let stage_controls = Rect::from_min_size(
+            stage_rect.min,
+            Vec2::new(stage_rect.width() - scope_width - 8., stage_rect.height()),
+        );
+        stage(&p, stage_controls, state.page, v, live.unwrap_or_default());
+        let scope_rect = Rect::from_min_size(
+            stage_rect.right_top() - Vec2::new(scope_width, 0.0),
+            Vec2::new(scope_width, stage_rect.height()),
+        );
+        if let Some(key) = self.instrument_key(track) {
+            self.draw_native_scope(ui, scope_rect, key);
+        }
         help_at(
             ui,
-            row(54., 78.),
+            stage_controls,
             "LADDER",
             "A control diagram. The ladder follows the latest active voice when playing.",
         );

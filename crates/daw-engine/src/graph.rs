@@ -27,6 +27,7 @@ mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
+mod scope;
 pub(crate) mod shared;
 mod spatial;
 mod streamed_clip;
@@ -49,7 +50,6 @@ pub fn test_wait_warp_voices_ahead(frames: u64, timeout: std::time::Duration) ->
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };
-
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
 /// Maximum direct stereo pairs exposed by the supported desktop drivers.
@@ -1123,6 +1123,7 @@ const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
 
 #[derive(Debug)]
 pub struct NodeSpec {
+    native_scope: Option<Box<scope::Lane>>,
     pub id: u32,
     pub kind: NodeKind,
     pub gain: f32,
@@ -1296,6 +1297,7 @@ impl NodeSpec {
         Self {
             id,
             kind: NodeKind::AudioTrack,
+            native_scope: None,
             gain: 1.0,
             pan: 0.0,
             session_fader_audible: true,
@@ -1862,6 +1864,7 @@ pub struct AudioGraph {
     /// Per node: delay on its own source when a slower key arrives later
     /// than its audio inputs, so key and signal meet aligned.
     source_delays: Vec<DelayLine>,
+    native_scope: scope::Selection,
     /// Per-node key accumulators, cleared by the node that consumes them.
     keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
@@ -4693,6 +4696,7 @@ impl GraphBuilder {
             key_delays,
             source_delays,
             keys,
+            native_scope: scope::Selection::default(),
             topological_order: order,
             master,
             master_output_pair: self.master_output_pair,

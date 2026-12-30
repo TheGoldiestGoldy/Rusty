@@ -757,6 +757,7 @@ impl Studio {
                 && let Some(instrument) = track.instrument.as_ref()
                 && let Some(source) = sources.build(track.id, instrument, id, enable_live)
             {
+                sources.attach_scope(&mut spec, track.id, instrument, enable_live);
                 spec.source = match source {
                     Source::SoundFont { instrument: voice }
                         if instrument.native_device().is_some() =>
