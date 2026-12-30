@@ -761,12 +761,14 @@ fn time_signature_picker_selects_opening_meter_and_preserves_later_changes() {
 #[test]
 fn time_signature_controls_change_numerator_and_denominator_independently() {
     let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
     let creation = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut studio = Studio::new(&creation, None);
     let nothing = EditorSelection::default();
     studio
         .history
         .observe(&mut studio.project, nothing.clone(), false);
+    top_bar_frame(&ctx, &mut studio, vec![]);
     let view = time_signature_control_position(&ctx, &mut studio, "VIEW");
     top_bar_click(&ctx, &mut studio, view);
     let split = time_signature_control_position(&ctx, &mut studio, "split time signature controls");
