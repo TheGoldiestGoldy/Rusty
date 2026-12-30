@@ -1,59 +1,47 @@
 # Rusty Agent Report: 2026-12-29 / native instrument editing
 
-> **Status:** Partial. The requested source changes and focused tests are present. Independent review, feature-specific visual qualification, installation and launch remain incomplete; release build and RT checks pass.
-> **Workspace:** `/home/johnny/checkouts/impl-20261229`
-> **Agent and date:** omp coding assistant / 2026-12-29
+Updated 30 December 2026. Local implementation tested; not a merge, install or owner acceptance record.
 
 ## 1. What I implemented
 
-| Area | Exact files | Change | Status |
-| --- | --- | --- | --- |
-| Piano paste | `crates/daw-ui/src/studio_piano.rs`, `studio_piano_tools.rs`, `studio_piano_tool_tests.rs` | Tracks whether copied content came from an explicit range; ordinary native Copy/Paste anchors notes at the insertion line without retaining a range. | Working in focused tests |
-| Native window geometry | `crates/daw-ui/src/studio_native_window.rs`, `studio.rs`, `studio_june.rs` | Shared logical-point design/chrome/minimum-scale policy; JUNE uses it for default sizing and resizable layout. | Working in focused tests; visual behavior not tested |
-| Native scopes | `crates/daw-engine/src/engine.rs`, `native_scope.rs`, `graph.rs`, `graph/block.rs`, `studio_native_scope.rs`, `studio.rs`, `studio_june.rs`, `studio_ladder.rs` | Bounded atomic raw-source telemetry mailbox with seqlock publication, graph-generation identity, native-node/revision matching, JUNE/LDR scope drawing, stale/quiet clearing, 30 Hz UI read cap. | Engine/UI focused tests and RT no-allocation tests pass; feature visual behavior not tested |
-| Documentation | `CHANGELOG.md` | Added user-visible changelog entry. | Done |
+- `studio_piano.rs`, `studio_piano_tools.rs`: a single-onset marquee selects notes. A band across successive onsets retains its musical span. Native copy and paste preserve offsets and clip ownership in one edit.
+- `studio_devices.rs`, `studio_native_window.rs`, `studio_june.rs`, `studio_ladder.rs`: size memory per instrument, compact scroll access, proportional JUNE-6 lettering, controls and keyboard. The source occupies a separate bay, not the LDR-3 oscillator preview or JUNE-6 knobs.
+- `graph/scope.rs`, `graph/block.rs`, `engine.rs`, `native_scope.rs`: graph-owned native lane scratch, one callback publisher after workers join, 256 most recent mono source samples before effects. The monitor and Session voices share a live device store. Only the current graph publishes. `studio_native_scope.rs` accepts fresh matching snapshots at most 30 times per second, clears on silence, switch or 150 ms without fresh data and cancels hidden requests. Rack selection follows the leaf, not the bus.
 
 ## 2. Current state and real screenshots
 
-Disposable Xvfb/private-PulseAudio smoke captures were taken at 1024×640 1×, 1024×640 2× and 1600×1000 1×: `/tmp/rusty-visual-1024-1.png`, `/tmp/rusty-visual-1024-2.png`, `/tmp/rusty-visual-1600.png`, `/tmp/rusty-visual-project2.png`. Feature-specific instrument interaction was not qualified.
+![Top: original and revised compact JUNE-6. Middle: resized JUNE-6 and LDR-3 playing. Bottom: same playing project, low branch selected then silent nested high branch selected.](2026-12-29-native-instruments.webp)
+
+Disposable profiles, Xvfb and private null sinks. Baseline `1d378ff`; candidate built from the working source committed as `c84a78c7d6`. At 1600×1000 1× and 1024×640 1× and 2×, opened JUNE-6, LDR-3, Tines, PNO-1, EPN-1, SYN-1 and FM-1. Switched from the short editor to piano and checked keyboard visibility. Dragged the JUNE corner smaller, closed and reopened at that size. Played and released both synth keyboards with transport stopped. During loop playback switched from a sounding JUNE leaf to an idle LDR leaf in a nested rack and back. Master stayed active. After Stop the trace cleared; two settled captures were pixel-identical.
+
+Design card: JUNE-6, shape a six-voice synth; landscape, cobalt drift → ridge, amber drive → sun, bone air → clouds, ember width → water. Drag macros, press keys. LDR-3 retains its ladder, pages and voice state. Both read source audio, idle trace blank, no new autonomous motion or additional synthesis. Tines keeps its existing strike display. Local visual assessment: existing identities and binding retained; no owner rubric or five-second acceptance claimed.
 
 ## 3. Verification
 
-| Check | Exact command or procedure | Observed result |
-| --- | --- | --- |
-| Rust format | `cargo fmt --all -- --check` | Passed after the latest edits |
-| Native window tests | `python3 scripts/test-local.py -p daw-ui -- studio_native_window` | 2 passed |
-| Piano regression | `python3 scripts/test-local.py -p daw-ui -- studio_piano` | 128 passed |
-| JUNE focused tests | `python3 scripts/test-local.py -p daw-ui -- studio_june` | 9 passed; wrapper later stopped on storage post-check |
-| LDR focused tests | `python3 scripts/test-local.py -p daw-ui -- studio_ladder` | 9 passed; wrapper later stopped on storage post-check |
-| Native scope engine tests | `python3 scripts/test-local.py -p daw-engine -- engine::tests::native_scope_publishes_requested_node_raw_source_with_revision native_scope` | 5 passed; wrapper later stopped on storage post-check |
-| Storage | `storage-guard.py --check` | Passed after authorized reproducible build-cache cleanup at 58.69 GB; requires final rerun |
-| Clippy, local suite, RT suite, release | Required repository commands | Targeted clippy remains blocked by pre-existing warnings (`chunks_exact` modernization and one `NonZero` accessor); full local matrix previously had 9 unrelated plugin-fixture failures (`librusty_test_clap.so` dev-dependency); `python3 scripts/test-local.py -p daw-engine --release --test rt_no_alloc` passed 100 tests; `cargo build --release -p daw-ui --locked` passed after the scope changes |
-| App launch/UI | Disposable profile / Xvfb / private PulseAudio | Smoke launch and screenshots verified at 1024×640 1×/2× and 1600×1000 1×; feature interactions not tested |
-| Audio output/listening | Hardware and listening | Not tested |
+Rust 1.97.0, shared target, three build jobs, two test threads. Results for the source in `c84a78c7d65c11c41107d476078c248b89e5c14d`:
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo build --locked --release -p daw-ui` | Passed |
+| `python3 scripts/check-source-layout.py`, `python3 scripts/check-license-compliance.py`, `python3 -m unittest discover -s scripts/tests` | Passed; 101 Python tests |
+| `python3 scripts/test-local.py -p daw-engine --lib -- native_scope` | 2 passed, including concurrent publication and live swap |
+| `python3 scripts/test-local.py -p daw-engine --test engine_process -- a_knob_reaches_the_engine_process render_workers_sound_the_same` | 2 passed |
+| `python3 scripts/test-local.py -p daw-engine --release --test rt_no_alloc --test live_swap` | 108 passed, including monitored JUNE and Ladder output equality with and without observation |
+| Focused UI tests including piano, window switching, scopes, rack Session/monitor, instrument families and repaint | 182 passed |
+| `cargo build --locked -p daw-plugin-host -p rusty-test-clap`, then `CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/test-local.py` | 3969 passed, 0 failed. One recording admission test passed on the harness's isolated retry. The earlier missing CLAP fixture did not recur. |
 
 ## 4. Known issues and limitations
 
-- Native scope telemetry currently identifies the flat built-in track node and intentionally rejects instrument racks; nested rack identity is not implemented.
-- The raw-source mailbox now has wrong-node, in-progress-seqlock, graph-generation and stale-request identity tests; UI feature stale-clearing and rack/session behavior remain unqualified in the running app.
-- Workspace clippy is blocked by 13 pre-existing warnings in unrelated files (mostly `chunks_exact` modernization and one `NonZero` accessor); no new-file warning was reported.
-- Commits through `ec7a00017d` contain the implementation. Independent review requests were blocked by the review service credit limit; no PR review or merge exists.
-- Visual sizing, waveform identity, stale clearing and quiet-idle behavior were not feature-qualified in the running app; only window-launch smoke captures were completed.
+The null-sink sessions logged callback timing gaps during startup. First key captures sometimes preceded active audio; traces appeared with active output, not on the key press alone. This is not a hardware latency or dropout qualification. Stable pixels are not proof of zero CPU use. No physical listening, hardware, owner feel or Beta acceptance.
 
-## 5. What remains: next priorities
+## 5. What remains
 
-- **P0:** Obtain independent Astra review of exact commit `ec7a00017d` when the review service is available, then fix/recheck every finding.
-- **P1:** Run disposable-profile feature visual qualification at required sizes and DPI, then install from clean `main` and launch once.
-- **P1:** Obtain merge authority and open the required draft PR after independent review and green CI.
+Independent exact-head review before a draft PR. Hosted checks, approval, merge and clean-main installation are separate gates.
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `main` at `ec7a00017d`.
-- Committed: Yes. Pushed: No.
-- Changed/untracked files: `crates/daw-engine/src/engine.rs`, `crates/daw-engine/src/native_scope.rs`, `crates/daw-engine/src/graph.rs`, `crates/daw-engine/src/graph/block.rs`, `crates/daw-ui/src/studio.rs`, `studio_meters.rs`, `studio_june.rs`, `studio_ladder.rs`, `studio_piano.rs`, `studio_piano_tool_tests.rs`, `studio_piano_tools.rs`, `studio_native_scope.rs`, `studio_native_window.rs`, `CHANGELOG.md`, this report.
-- New screenshots: Existing disposable smoke captures only; no feature-specific instrument interaction captures.
-- Secret/privacy checks: No secrets were added; no owner checkout changes were made.
+Branch `polish/native-editing`, target `1d37ec45251beb287b44e080abb37ee930fdaaf9`. Implementation, tests, changelog, report and compiled-app captures. Only disposable projects and profiles used for screenshots.
 
 ## 7. Next-agent handoff
 
-Read `AGENTS.md`, `crates/daw-ui/src/studio_native_scope.rs`, `studio_native_window.rs`, the engine telemetry diff and this report. First run `git diff --check`, `cargo fmt --all -- --check`, then the focused engine/UI tests after the latest edits. The latest scope hardening commit is `ec7a00017d`. Use the authorized build-cache reclaim only when the storage guard blocks a build; preserve source and unique work. Do not claim visual, audio, install, merge or owner acceptance without direct evidence.
+Review the complete branch against the target, including the earlier clipboard commits. Check callback ordering, store replacement, Session and nested branch isolation, phrase ranges and real window sizing. Do not treat the local matrix as hosted approval.
