@@ -4,7 +4,7 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     EngineCommand, GraphBuilder, NodeSpec, Source, create_engine, engine::LIVE_SWAP_FADE_FRAMES,
 };
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
@@ -197,6 +197,49 @@ fn commands_queued_before_a_live_swap_still_apply() {
         block.iter().all(|s| s.abs() < 1e-6),
         "gain command reached the new graph"
     );
+}
+
+/// Play and then an edit, before the sound card asks for the first block: the
+/// engine takes the new graph first and the older seek after it.
+#[test]
+fn an_older_seek_does_not_take_back_the_revision_of_a_live_swap() {
+    let (mut controller, mut engine) = create_engine(tone_graph(0.5));
+    controller.seek_arrangement(4_800, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    assert!(controller.replace_graph_live(tone_graph(0.25), 2).is_ok());
+    let mut block = [0.0_f32; 256];
+    engine.process_interleaved(&mut block, 2);
+    let telemetry = controller.telemetry();
+    // The app shows a standing playhead until this arrives.
+    let revision = telemetry.arrangement_seek_revision.load(Ordering::Acquire);
+    assert_eq!(revision, 2);
+    // And then goes on from here.
+    assert_eq!(telemetry.live_swap_frame.load(Ordering::Relaxed), 4_800);
+    assert_eq!(telemetry.project_frame.load(Ordering::Relaxed), 4_928);
+}
+
+/// The other way round: an edit during the crossfade of the one before it has to
+/// wait, and a seek made after it goes first.
+#[test]
+fn a_live_swap_that_waited_does_not_take_back_the_revision_of_a_newer_seek() {
+    let (mut controller, mut engine) = create_engine(tone_graph(0.5));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0_f32; 64];
+    engine.process_interleaved(&mut block, 2);
+    assert!(controller.replace_graph_live(tone_graph(0.25), 1).is_ok());
+    engine.process_interleaved(&mut block, 2);
+    assert!(controller.replace_graph_live(tone_graph(0.5), 2).is_ok());
+    controller.seek_arrangement(4_800, 3).unwrap();
+    let telemetry = Arc::clone(controller.telemetry());
+    let revision = || telemetry.arrangement_seek_revision.load(Ordering::Acquire);
+    engine.process_interleaved(&mut block, 2);
+    assert_eq!(telemetry.graph_swaps.load(Ordering::Relaxed), 1);
+    assert_eq!(revision(), 3);
+    for _ in 0..2 * LIVE_SWAP_FADE_FRAMES / 32 {
+        engine.process_interleaved(&mut block, 2);
+    }
+    assert_eq!(telemetry.graph_swaps.load(Ordering::Relaxed), 2);
+    assert_eq!(revision(), 3);
 }
 
 #[test]

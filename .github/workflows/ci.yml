@@ -160,6 +160,32 @@ jobs:
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
           RUSTY_TEST_VST3_BUNDLE="$fixture" RUSTY_VST3_TEST_FEEDBACK=1 RUSTY_VST3_TEST_GATE="$RUNNER_TEMP" RUSTY_EDITOR_TEST_USE_DISPLAY=1 xvfb-run -a -e /dev/stderr cargo test -p daw-ui --locked a_vst3_editors_edit_picks_its_parameter_for_automation -- --ignored --nocapture
 
+  # The app tests once more. Here they fail when the audio callback could reach
+  # memory that only the app has. See docs/ENGINE_PROCESS.md.
+  test-app-memory:
+    name: App tests with the engine process's view of memory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *native
+      - *rust
+      - name: Plug-in host and test plug-in
+        run: cargo build --locked -p daw-plugin-host -p rusty-test-clap
+      - name: App tests with the engine process's view of memory
+        # The check holds up the callback for a moment and slows every
+        # allocation. The skipped tests measure time: how fast a plug-in
+        # answers, or a search. They run in the job above.
+        env:
+          RUSTY_SHARED_AUDIT: "1"
+          RUSTY_REQUIRE_LV2_TEST: "1"
+          RUSTY_REQUIRE_RT_TEST: "1"
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        run: |
+          sudo prlimit --pid "$$" --rtprio=20:20
+          xvfb-run -a -e /dev/stderr cargo test --locked -p daw-ui -- --skip plugin_start_tests --skip knob_values_round_trip_through_the_real_worker --skip search_over_twenty_thousand_sounds_is_fast
+
   test-engine:
     name: Engine tests
     runs-on: ubuntu-24.04
@@ -208,7 +234,7 @@ jobs:
   # or was cancelled: GitHub counts a skipped required check as passed.
   check:
     if: always()
-    needs: [lint, clippy, test-app, test-engine, test-pipewire, release]
+    needs: [lint, clippy, test-app, test-app-memory, test-engine, test-pipewire, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

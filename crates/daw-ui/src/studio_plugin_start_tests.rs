@@ -2087,24 +2087,29 @@ fn saving_after_stop_captures_a_parked_plugins_latest_state() {
     assert!(ran);
 }
 
+fn state_gated_bundle(folder: &Folder, clap: &Path) -> (PathBuf, PathBuf) {
+    use_fake_worker();
+    let gate = folder.0.join("state-gate");
+    fs::create_dir(&gate).unwrap();
+    let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+    let bundle = folder.bundle(
+        "slow-state",
+        &format!(
+            "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' RUSTY_TEST_CLAP_STATE_ATTEMPTS='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+            gate.display(),
+            gate.join("attempts").display(),
+            clap.display()
+        ),
+    );
+    (bundle, gate)
+}
+
 #[test]
 fn a_slow_native_save_does_not_consume_the_next_capture() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
-        use_fake_worker();
         let folder = Folder::new();
-        let gate = folder.0.join("state-gate");
-        fs::create_dir(&gate).unwrap();
+        let (bundle, gate) = state_gated_bundle(&folder, &clap);
         let log = gate.join("attempts");
-        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
-        let bundle = folder.bundle(
-            "slow-state",
-            &format!(
-                "shift 2; RUSTY_TEST_CLAP_STATE_GATE='{}' RUSTY_TEST_CLAP_STATE_ATTEMPTS='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
-                gate.display(),
-                log.display(),
-                clap.display()
-            ),
-        );
         let mut studio = studio_with(vec![insert(bundle)]);
         studio.backend = Backend::Alsa;
         press_play(&mut studio);
@@ -2127,6 +2132,43 @@ fn a_slow_native_save_does_not_consume_the_next_capture() {
         let level = (f64::from_le_bytes(result[..8].try_into().unwrap()) + 1.0) / 2.0;
         assert_level(Some(level), 0.6, "follow-up capture");
         assert_eq!(fs::metadata(log).unwrap().len(), before + 2);
+
+        // The same worker now holds its reply while a Session take ends.
+        // The window must be able to finish the take before we release it.
+        let telemetry = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry,
+            graph_swaps: 0,
+            awaiting_fresh_graph: false,
+            interrupted_end: None,
+            tracks: Vec::new(),
+            mix: None,
+            ending: false,
+            return_to_arrangement: false,
+            failure: None,
+        });
+        fs::remove_file(gate.join("entered")).unwrap();
+        fs::write(gate.join("hold"), "").unwrap();
+        studio.drop_all_drivers();
+        let ctx = egui::Context::default();
+        assert!(studio.session_performance.is_none());
+        wait_until("the closing request never reached the plug-in", || {
+            gate.join("entered").is_file()
+        });
+        assert!(
+            !studio.poll_closing_plugins(&ctx),
+            "teardown must not wait for the state deadline"
+        );
+        fs::remove_file(gate.join("hold")).unwrap();
+        wait_until("the preset never reached the project", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert_level(
+            project_level(&studio.project),
+            0.6,
+            "unannounced preset on closing during a take",
+        );
         studio.stop_playback();
     });
     assert!(ran);
@@ -2192,4 +2234,317 @@ fn a_plugin_that_keeps_no_state_leaves_a_saved_song_saved_with_its_values() {
         studio.stop_playback();
     });
     assert!(ran);
+}
+
+/// End the engine as a crash does: the stream is dead, its plug-ins still run.
+fn lose_engine(studio: &mut Studio) {
+    let driver = studio.current_audio_driver().expect("an open stream");
+    let health = &driver.telemetry().health;
+    health.engine_lost.store(true, Ordering::Release);
+    let ctx = egui::Context::default();
+    studio.poll_audio_health(&ctx);
+    assert!(studio.current_audio_driver().is_none());
+    wait_until("the closing preset was not returned", || {
+        studio.poll_audio_health(&ctx);
+        studio.plugin_starts.closing.is_none()
+    });
+    let error = studio.error.as_deref().unwrap_or_default();
+    assert!(error.contains("the audio engine stopped"), "{error}");
+}
+
+/// Play, move a knob to 0.3, then load a preset in the plug-in's window that
+/// sets it to 0.9. Only the running plug-in knows about the preset.
+fn load_a_preset(studio: &mut Studio, folder: &Folder, announced: bool) {
+    press_play(studio);
+    folder.release();
+    wait_for_plugin_starts(studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    let control = &studio.live_plugin_runtimes.values().next().unwrap().control;
+    control.set_param(7, 0.9);
+    wait_until("the plug-in never took the value", || {
+        (worker_level(control) - 0.9).abs() < 0.01
+    });
+    control.mark_param_touched(
+        7,
+        &[daw_engine::plugin_params::PluginParamValue {
+            id: 7,
+            value: 0.3,
+            text: String::new(),
+        }],
+    );
+    if announced {
+        control.mark_state_dirty();
+    }
+    assert_level(project_level(&studio.project), 0.2, "before");
+    fs::write(folder.hold(), "").unwrap();
+}
+
+#[test]
+fn a_lost_engine_keeps_a_preset_that_only_the_plugin_knows() {
+    for (place, announced, stopped) in [
+        (Place::Channel, true, false),
+        (Place::Channel, false, false),
+        (Place::Channel, true, true),
+        (Place::Rack, true, false),
+        (Place::Rack, false, true),
+    ] {
+        with_stopped(place, |studio, folder| {
+            load_a_preset(studio, folder, announced);
+            if stopped {
+                studio.stop_playback();
+            }
+            studio.dirty = false;
+            lose_engine(studio);
+            assert_level(project_level(&studio.project), 0.9, "after the loss");
+            assert!(studio.dirty, "the file does not have the preset");
+            // Editing, undo and saving go on without an engine.
+            note_history(studio);
+            studio.project.tracks[0].name = "Renamed".into();
+            note_history(studio);
+            studio.history_step(false);
+            assert_ne!(studio.project.tracks[0].name, "Renamed");
+            let file = saved_file(studio, folder);
+            assert_level(project_level(&file), 0.9, "the file");
+            assert_file_keeps(&file, 0.9);
+            plays_at(studio, folder, 0.9);
+        });
+    }
+}
+
+#[test]
+fn restarting_audio_keeps_a_preset_that_only_the_plugin_knows() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, true);
+        studio.restart_audio();
+        let ctx = egui::Context::default();
+        wait_until("restart did not keep the preset", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert_level(project_level(&studio.project), 0.9, "after the restart");
+        folder.release();
+        wait_for_plugin_starts(studio);
+    });
+}
+
+#[test]
+fn bypass_while_closing_keeps_the_new_preset_without_reenabling_the_insert() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, false);
+        studio.drop_all_drivers();
+        studio.project.tracks[0].live_inserts[0].enabled = false;
+        let ctx = egui::Context::default();
+        wait_until("the closing preset never arrived", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert!(!studio.project.tracks[0].live_inserts[0].enabled);
+        let file = saved_file(studio, folder);
+        assert_level(
+            project_level(&file),
+            0.9,
+            "bypassed preset in the saved file",
+        );
+        folder.release();
+    });
+}
+
+#[test]
+fn session_replay_checks_permission_after_the_closing_reply() {
+    super::super::plugin_param_tests::with_required_fixture(|clap| {
+        for revoke in [true, false] {
+            let folder = Folder::new();
+            let (bundle, gate) = state_gated_bundle(&folder, &clap);
+            let mut studio = studio_with(Vec::new());
+            studio.backend = Backend::Alsa;
+            studio.start_monitor_driver();
+            assert!(studio.driver.is_some(), "{:?}", studio.error);
+            studio.plugin_manager.folders = Some(Vec::new());
+            let key = PluginManager::key(&bundle);
+            studio.plugin_manager.allowed.insert(key.clone());
+            assert!(studio.plugin_manager.blocked_reason(&bundle).is_none());
+            let mut plugin = insert(bundle);
+            plugin.uid = 42;
+            let (effect, control, mut runtime) = prepare_live_clap(&plugin, 48_000).unwrap();
+            effect.mark_session_automation();
+            runtime.track = 1;
+            runtime.state_announced();
+            studio.live_plugin_controls.insert((1, 42), 42);
+            studio.live_plugin_runtimes.insert(42, runtime);
+            studio.project.tracks[0].live_inserts.push(plugin);
+            assert!(control.set_param(7, 0.7));
+            fs::write(gate.join("hold"), "").unwrap();
+            studio.drop_all_drivers();
+            drop(effect);
+            wait_until("state not requested", || gate.join("entered").is_file());
+            if revoke {
+                studio.plugin_manager.allowed.remove(&key);
+            }
+            fs::remove_file(gate.join("hold")).unwrap();
+            let ctx = egui::Context::default();
+            wait_until("Session capture never finished", || {
+                studio.poll_closing_plugins(&ctx)
+            });
+            if revoke {
+                assert_eq!(folder.pids().len(), 1, "no new process after revocation");
+                let reason = studio.plugin_manager.blocked_reason(&key).unwrap();
+                assert!(
+                    studio
+                        .audio_health
+                        .unkept_plugins
+                        .iter()
+                        .any(|message| message.contains(reason)),
+                    "{:?}",
+                    studio.audio_health.unkept_plugins
+                );
+                assert!(project_level(&studio.project).is_none());
+            } else {
+                assert_eq!(
+                    folder.pids().len(),
+                    2,
+                    "{:?}",
+                    studio.audio_health.unkept_plugins
+                );
+                assert_level(
+                    project_level(&studio.project),
+                    0.7,
+                    "permitted Session replay",
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn the_first_held_chord_after_engine_loss_follows_the_pending_monitor() {
+    super::super::plugin_param_tests::with_required_fixture(|clap| {
+        for change_track in [false, true] {
+            let folder = Folder::new();
+            let (bundle, gate) = state_gated_bundle(&folder, &clap);
+            let mut studio = studio_with(vec![insert(bundle)]);
+            studio.backend = Backend::Alsa;
+            studio.computer_keyboard = true;
+            for id in [2, 3] {
+                studio
+                    .project
+                    .tracks
+                    .push(Track::new(id, "Keys", TrackKind::Midi));
+            }
+            studio.next_id = 4;
+            studio.selected_track = Some(2);
+            press_play(&mut studio);
+            wait_for_plugin_starts(&mut studio);
+            let old = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
+            fs::write(gate.join("hold"), "").unwrap();
+            old.health.engine_lost.store(true, Ordering::Release);
+            let ctx = eg_test_context();
+            let keys = [studio.computer_key_map[0], studio.computer_key_map[2]];
+            let event = |key, pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let frame = |studio: &mut Studio, events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+                studio.computer_keyboard_input(&ctx);
+            };
+            frame(&mut studio, keys.map(|key| event(key, true)).into());
+            wait_until("the lost stream never requested its preset", || {
+                gate.join("entered").is_file()
+            });
+            assert!(studio.computer_keyboard_held.is_empty());
+            if change_track {
+                studio.selected_track = Some(3);
+            }
+            frame(&mut studio, vec![event(keys[1], false)]);
+            fs::remove_file(gate.join("hold")).unwrap();
+            wait_until("monitor did not start", || {
+                studio.poll_plugin_starts(&ctx);
+                studio.driver.is_some()
+            });
+            assert!(!Arc::ptr_eq(
+                &old,
+                studio.driver.as_ref().unwrap().telemetry()
+            ));
+            assert_eq!(
+                studio.computer_keyboard_held.contains_key(&keys[0]),
+                !change_track
+            );
+            assert!(!studio.computer_keyboard_held.contains_key(&keys[1]));
+            assert_eq!(studio.midi_held.len(), usize::from(!change_track));
+            frame(&mut studio, vec![event(keys[0], false)]);
+            assert!(studio.midi_held.is_empty());
+        }
+    });
+}
+#[test]
+fn new_project_waits_for_the_retiring_preset_before_offering_save() {
+    with_stopped(Place::Channel, |studio, folder| {
+        let path = folder.0.join("song.rusty");
+        studio.start_save(path.clone());
+        studio.wait_for_save();
+        load_a_preset(studio, folder, true);
+        studio.drop_all_drivers();
+        studio.dirty = false;
+        assert!(studio.plugin_starts.closing.is_some());
+        studio.new_project_request(NewProjectTarget::Blank);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            studio.new_project_window(ctx)
+        });
+        assert_eq!(studio.new_project_prompt, Some(NewProjectTarget::Blank));
+        assert!(studio.save_job.is_none());
+        folder.release();
+        wait_until("the closing preset was not returned", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        studio.save_before_new_project();
+        studio.wait_for_save();
+        let file = daw_core::load_project_bytes(&fs::read(path).unwrap())
+            .unwrap()
+            .project;
+        assert_level(project_level(&file), 0.9, "the saved preset");
+        assert!(studio.project.tracks.is_empty(), "{:?}", studio.error);
+    });
+}
+
+#[test]
+fn closing_presets_do_not_overwrite_a_newer_edit() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, false);
+        studio.drop_all_drivers();
+        assert!(studio.plugin_starts.closing.is_some());
+        studio.project.tracks[0].live_inserts[0].state = None;
+        let ctx = egui::Context::default();
+        wait_until("the retired bridge did not finish", || {
+            studio.poll_closing_plugins(&ctx)
+        });
+        assert!(studio.project.tracks[0].live_inserts[0].state.is_none());
+        folder.release();
+    });
+}
+
+#[test]
+fn a_lost_engine_names_a_plugin_whose_sound_could_not_be_kept() {
+    with_stopped(Place::Channel, |studio, folder| {
+        load_a_preset(studio, folder, true);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(*folder.pids().last().unwrap() as i32, libc::SIGKILL) };
+        wait_until("the plug-in never ended", || {
+            let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+            runtime.bridge.is_finished()
+        });
+        lose_engine(studio);
+        assert_level(project_level(&studio.project), 0.2, "the state before");
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("kept previous plug-in state"), "{error}");
+        folder.release();
+    });
 }

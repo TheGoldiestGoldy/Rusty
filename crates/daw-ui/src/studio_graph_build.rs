@@ -757,6 +757,7 @@ impl Studio {
                 && let Some(instrument) = track.instrument.as_ref()
                 && let Some(source) = sources.build(track.id, instrument, id, enable_live)
             {
+                sources.attach_scope(&mut spec, track.id, instrument, enable_live);
                 spec.source = match source {
                     Source::SoundFont { instrument: voice }
                         if instrument.native_device().is_some() =>
@@ -993,7 +994,7 @@ impl Studio {
             let monitor = Arc::clone(
                 self.track_monitors
                     .entry(track.id)
-                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                    .or_insert_with(RecordingMonitor::shared),
             );
             #[cfg(feature = "native-pipewire")]
             let source =

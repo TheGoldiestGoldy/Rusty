@@ -234,6 +234,13 @@ impl PluginManager {
         })
     }
 
+    pub(super) fn check_replay(&self, bundle: &Path) -> Result<(), String> {
+        match self.blocked_reason(bundle) {
+            Some(reason) => Err(reason.to_owned()),
+            None => Ok(()),
+        }
+    }
+
     /// Report once per failed worker, not once per missed audio block.
     /// `limited` says whether that worker ran with limits.
     pub(super) fn record_crash(

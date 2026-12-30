@@ -190,6 +190,24 @@ pub(super) struct InstrumentSources<'a> {
 }
 
 impl InstrumentSources<'_> {
+    pub(super) fn attach_scope(
+        &self,
+        node: &mut NodeSpec,
+        track: u64,
+        device: &BuiltinInstrument,
+        live: bool,
+    ) {
+        if live
+            && matches!(
+                BuiltinKind::from_bank(&device.bank),
+                Some(BuiltinKind::June | BuiltinKind::Ladder)
+            )
+            && let Some(store) = self.keyed.native.get(&(track, device.uid))
+        {
+            node.set_native_scope(store);
+        }
+    }
+
     /// Reserve the longest reachable release through both track and clip
     /// automation. Arrangement MIDI has CC, pressure and bend, but no program
     /// changes. A live program change is handled by the running instrument.
@@ -310,6 +328,7 @@ impl InstrumentSources<'_> {
                     }
                 };
                 node.state_key = self.rack_source_state_key(track, device, enable_live);
+                self.attach_scope(&mut node, track.id, device, enable_live);
                 node.source = match source {
                     Source::SoundFont { instrument } if device.native_device().is_some() => {
                         Source::SoundFont {

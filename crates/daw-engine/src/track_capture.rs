@@ -52,6 +52,21 @@ impl TrackCaptureStatus {
     }
 }
 
+/// A block that a lost engine process was writing is never finished. Without
+/// this the writer of the take, and the window that waits for it, would wait on.
+impl crate::graph::shared::AppWork for TrackCaptureStatus {
+    fn end(&self) {
+        if !self.producer_stopped() {
+            self.interrupted.store(true, Ordering::Release);
+            self.state.store(STOPPED, Ordering::Release);
+        }
+    }
+
+    fn awaited(&self) -> bool {
+        true
+    }
+}
+
 pub struct TrackCapture {
     node: u32,
     master: bool,
@@ -76,6 +91,7 @@ impl TrackCapture {
         master: bool,
         capacity: usize,
     ) -> (Self, Consumer<StereoFrame>, Arc<TrackCaptureStatus>) {
+        let _shared = crate::process::shared_scope();
         let (queue, consumer) = RingBuffer::new(capacity);
         let status = Arc::new(TrackCaptureStatus::default());
         let capture = Self {
@@ -106,6 +122,11 @@ impl TrackCapture {
         self.wrap = (start < end).then_some((start, end));
     }
 
+    pub(crate) fn app_work(&self) -> crate::graph::shared::AppWorkItem {
+        let status: std::sync::Weak<TrackCaptureStatus> = Arc::downgrade(&self.status);
+        status
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.status.producer_stopped()
     }
@@ -114,7 +135,7 @@ impl TrackCapture {
         self.status.stop();
     }
 
-    fn interrupt(&self) {
+    pub(super) fn interrupt(&self) {
         self.status.interrupted.store(true, Ordering::Release);
         self.status.stop();
     }
@@ -237,6 +258,21 @@ impl TrackCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_take_can_finish_when_its_engine_was_lost_in_the_middle_of_a_block() {
+        let (capture, _consumer, status) = TrackCapture::new(1, false, 64);
+        let work = crate::graph::shared::AppWorkList::default();
+        work.add(vec![capture.app_work()]);
+        status.state.store(WRITING, Ordering::Release);
+        // What the engine process had is never dropped.
+        std::mem::forget(capture);
+        status.stop();
+        assert!(!status.producer_stopped());
+        work.end_awaited();
+        assert!(status.producer_stopped());
+    }
+
     use crate::effects::EffectRack;
     use crate::{EngineCommand, GraphBuilder, NodeSpec, Source, create_engine};
     use daw_core::{BuiltinEffect, BuiltinEffectKind};
@@ -296,6 +332,20 @@ mod tests {
         assert!(peak_pre > 0.1 && peak_post > 0.1);
     }
 
+    #[test]
+    fn engine_loss_marks_the_unfinished_take_before_releasing_the_writer() {
+        use crate::graph::shared::AppWork;
+        let status = TrackCaptureStatus::default();
+        status.state.store(WRITING, Ordering::Release);
+        status.stop();
+        assert!(!status.producer_stopped());
+        status.end();
+        assert!(status.producer_stopped() && status.interrupted());
+        let finished = TrackCaptureStatus::default();
+        finished.stop();
+        finished.end();
+        assert!(!finished.interrupted());
+    }
     #[test]
     fn tap_preserves_contiguous_samples_and_reports_latency_change() {
         let (mut capture, mut queue, status) = TrackCapture::new(1, false, 16);

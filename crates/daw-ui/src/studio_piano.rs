@@ -95,6 +95,8 @@ pub(super) struct PianoPhraseNote {
 pub(super) struct PianoPhrase {
     /// Span length in ticks, including rests inside the selection.
     pub(super) span: i64,
+    /// True only when the snapshot came from an explicitly armed range drag.
+    pub(super) range: bool,
     pub(super) notes: Vec<PianoPhraseNote>,
 }
 
@@ -1698,7 +1700,8 @@ impl Studio {
                     egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                  // Drag a box on empty grid to select notes (Ctrl/Shift adds).
-                 // A plain band fixes its phrase span, including rests.
+                 // A single onset selects notes, not the air around a chord.
+                 // A band across successive onsets keeps its phrase rests.
                  // An additive band preserves an existing span when it selects
                  // no new notes, and unions it with the new area when it does.
                  if canvas_response.drag_started()
@@ -1744,7 +1747,13 @@ impl Studio {
                         }
                         self.piano_selection.extend(hit.iter().copied());
                         self.piano_selected = self.piano_selection.iter().next().copied();
-                        if additive {
+                        let mut starts = roll.notes.iter()
+                            .filter(|(id, _)| self.piano_selection.contains(id))
+                            .map(|(_, note)| note.start.ticks());
+                        let first = starts.next();
+                        if (!additive || previous_span.is_none()) && starts.all(|tick| Some(tick) == first) {
+                            self.piano_span = None;
+                        } else if additive {
                             let added = hit.iter().any(|id| !previous_selection.contains(id));
                             self.piano_span = if added {
                                 Some(match previous_bounds {

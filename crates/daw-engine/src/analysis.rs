@@ -287,6 +287,7 @@ impl std::fmt::Debug for AnalysisReader {
 }
 
 pub fn analysis_tap(sample_rate: u32) -> (AnalysisTap, AnalysisReader) {
+    let _shared = crate::process::shared_scope();
     let (producer, consumer) = RingBuffer::new(2 * N);
     let active = Arc::new(AtomicBool::new(false));
     (

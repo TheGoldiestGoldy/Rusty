@@ -198,6 +198,8 @@ use studio_audio_health::*;
 #[path = "studio_buffer_change.rs"]
 mod studio_buffer_change;
 use studio_buffer_change::*;
+#[path = "studio_capture_process.rs"]
+mod studio_capture_process;
 
 #[path = "studio_persistence.rs"]
 mod studio_persistence;
@@ -293,6 +295,9 @@ use studio_session_mix::*;
 mod studio_hover_help;
 use studio_hover_help::*;
 
+#[path = "studio_input_open.rs"]
+mod studio_input_open;
+
 #[path = "studio_recording.rs"]
 mod studio_recording;
 pub(crate) use studio_recording::*;
@@ -387,7 +392,7 @@ use studio_plugin_hand_set::*;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_insert_with, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -438,6 +443,12 @@ mod studio_june;
 #[path = "studio_native_devices.rs"]
 mod studio_native_devices;
 use studio_native_devices::*;
+#[path = "studio_native_window.rs"]
+mod studio_native_window;
+use studio_native_window::*;
+#[path = "studio_native_scope.rs"]
+mod studio_native_scope;
+use studio_native_scope::*;
 
 #[path = "studio_tines.rs"]
 mod studio_tines;
@@ -1545,6 +1556,9 @@ fn compile_warp_map_in_tempo(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Streamed voices also compile here on the media worker, before graph
+    // construction enters shared scope. The map and both Arc slices survive.
+    let _shared = daw_engine::process::shared_scope();
     let result = daw_engine::WarpPlaybackMap::new(points)
         .and_then(|map| map.with_authored_anchors(&authored))
         .map_err(|error| error.to_string())?;
@@ -2956,6 +2970,8 @@ impl Studio {
             .iter()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.session_capture.is_some());
+        // The audio engine process reads everything from here on.
+        let _shared = daw_engine::process::shared_scope();
         let clock = if session || has_performance {
             Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
@@ -4036,7 +4052,14 @@ impl Studio {
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
                 |insert, runtime| {
-                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                    capture_insert(
+                        &mut self.plugin_starts,
+                        insert,
+                        rate,
+                        runtime,
+                        callback,
+                        Some(&self.plugin_manager),
+                    )
                 },
             ));
         }
@@ -4107,6 +4130,12 @@ impl Studio {
     /// when saving the current file again. A take or another save may have
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.plugin_starts.closing.is_some() {
+            self.error = Some(
+                "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
+            );
+            return;
+        }
         if self.recorder.is_some() {
             self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
             return;
@@ -4395,7 +4424,7 @@ impl Studio {
         self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.factory.previewer.clear();
         // Publish the replacement generation synchronously so an already-active
         // bounded multi-path classifier aborts stale tails before its next path
@@ -5471,10 +5500,7 @@ impl Studio {
         });
         if self.show_devices {
             let mut open = true;
-            eg_window("devices & plug-ins")
-                .id(egui::Id::new("studio_devices_window"))
-                .default_width(720.0)
-                .default_height(450.0)
+            self.device_window(ctx.content_rect())
                 .open(&mut open)
                 .show(ctx, |ui| {
                     help_region(ui, ui.max_rect(), "DEVICES");
@@ -5571,6 +5597,7 @@ impl Studio {
         self.poll_close(ctx);
         // Clear cached pad drop geometry when no drum rack rendered this pass.
         self.finish_drum_rack_frame(ctx);
+        self.meters.native_scope.finish_frame();
         // Last, so that it sees every note and panic of this frame.
         self.schedule_midi_polls(ctx);
     }
@@ -5579,6 +5606,7 @@ impl Studio {
 /// Headless integration smoke test for the same MIDI synth and native PulseAudio
 /// backend used by the GUI's Play button. Deliberately short and low volume.
 pub fn smoke_audio() {
+    let _shared = daw_engine::process::shared_scope();
     let mut builder = GraphBuilder::new(48_000);
     let mut instrument = NodeSpec::midi(MIDI_OFFSET + 1);
     instrument.gain = 0.30;

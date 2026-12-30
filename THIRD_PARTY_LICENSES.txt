@@ -138,7 +138,7 @@ GNU Compiler Collection runtime (libgcc_s)
   Source: https://gcc.gnu.org/
 
 
-PART 3. RUST CRATES (287)
+PART 3. RUST CRATES (288)
 ------------------------
 
 ab_glyph 0.2.32
@@ -1693,17 +1693,17 @@ yoke-derive 0.8.4
   Repository: https://github.com/unicode-org/icu4x
   LICENSE: [f367c1b8e1aa]
 
-zbus 6.9.0
+zbus 6.10.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
 
-zbus_macros 6.9.0
+zbus_macros 6.11.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
 
-zbus_utils 6.2.0
+zbus_utils 6.2.1
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
@@ -1767,15 +1767,20 @@ zocket 0.2.2
   Repository: https://github.com/z-galaxy/zocket
   LICENSE: [b4c00db7dba8]
 
+zocket 0.3.0
+  Licence: MIT
+  Repository: https://github.com/z-galaxy/zocket
+  LICENSE: [b4c00db7dba8]
+
 zoter 0.3.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zoter
   LICENSE: [a76d10f66235]
 
-zruntime 0.2.5
+zruntime 0.3.1
   Licence: MIT
   Repository: https://github.com/z-galaxy/zruntime
-  LICENSE: [ec2e030f7cd7]
+  LICENSE: [37b53ea2c31e]
 
 zune-core 0.5.3
   Licence: MIT OR Apache-2.0 OR Zlib
@@ -12804,7 +12809,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-[ec2e030f7cd7] first used by: zruntime LICENSE
+[37b53ea2c31e] first used by: zruntime LICENSE
 ========================================================================
 
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
@@ -12833,9 +12838,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 

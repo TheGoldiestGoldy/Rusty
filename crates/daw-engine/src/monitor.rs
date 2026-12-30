@@ -36,7 +36,13 @@ pub struct RecordingMonitor {
     input_buffer: AtomicU64,
 }
 impl RecordingMonitor {
+    /// A monitor that an input and the graph's callback can both hold.
+    pub fn shared() -> std::sync::Arc<Self> {
+        crate::process::shared(|| std::sync::Arc::new(Self::new()))
+    }
+
     pub fn new() -> Self {
+        let _shared = crate::process::shared_scope();
         Self {
             frames: (0..MONITOR_FRAMES)
                 .map(|_| AtomicU64::new(0))

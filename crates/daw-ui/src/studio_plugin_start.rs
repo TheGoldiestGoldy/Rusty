@@ -77,6 +77,7 @@ struct Waiting {
     request: StartRequest,
     project: u64,
     previous_status: String,
+    notes: MonitorNotes,
 }
 
 /// Track and insert uid. A uid is unique only within its track: a duplicated
@@ -161,18 +162,7 @@ pub(super) fn capture_insert(
     rate: u32,
     runtime: &LivePluginRuntime,
     callback: Option<Duration>,
-) -> Result<(), String> {
-    capture_insert_with(starts, insert, rate, runtime, callback, true)
-}
-
-/// As `capture_insert`; `second_worker` is that of `capture_running_insert`.
-pub(super) fn capture_insert_with(
-    starts: &mut PluginStarts,
-    insert: &mut ClapLiveInsert,
-    rate: u32,
-    runtime: &LivePluginRuntime,
-    callback: Option<Duration>,
-    second_worker: bool,
+    replay: Option<&PluginManager>,
 ) -> Result<(), String> {
     let at = (runtime.track, insert.uid);
     let unsaved = runtime.unsaved_values();
@@ -187,7 +177,7 @@ pub(super) fn capture_insert_with(
     let untaken =
         (starts.announced.get(&at) == Some(&true)).then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
-    capture_running_insert(insert, rate, runtime, second_worker)?;
+    capture_running_insert(insert, rate, runtime, replay)?;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
     if insert.state.is_none() {
@@ -224,11 +214,27 @@ pub(super) fn capture_track(
     controls: &HashMap<InsertAt, u64>,
     mut capture: impl FnMut(&mut ClapLiveInsert, &LivePluginRuntime) -> Result<(), String>,
 ) -> Vec<String> {
+    visit_worker_inserts(track, runtimes, controls, |insert, runtime| {
+        if insert.enabled {
+            capture(insert, runtime)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Receiving an already requested snapshot must also find a subsequently
+/// bypassed insert. Identity is still checked by `running_insert`.
+pub(super) fn visit_worker_inserts(
+    track: &mut Track,
+    runtimes: &HashMap<u64, LivePluginRuntime>,
+    controls: &HashMap<InsertAt, u64>,
+    mut capture: impl FnMut(&mut ClapLiveInsert, &LivePluginRuntime) -> Result<(), String>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let (id, name) = (track.id, &track.name);
     let mut each = |insert: &mut ClapLiveInsert| {
-        if insert.enabled
-            && let Some(runtime) = running_insert(runtimes, controls, id, insert)
+        if let Some(runtime) = running_insert(runtimes, controls, id, insert)
             && let Err(error) = capture(insert, runtime)
         {
             warnings.push(format!(
@@ -248,6 +254,7 @@ pub(super) fn capture_track(
 /// its worker from the bridge thread, never from the interface thread.
 #[derive(Default)]
 pub(super) struct PluginStarts {
+    pub(super) closing: Option<ClosingPlugins>,
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
     /// Inserts whose plug-in said its state changed; true until captured. This
@@ -292,6 +299,11 @@ pub(super) fn plugin_identity(
 #[cfg(test)]
 thread_local! {
     static TEST_HOST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn use_test_host(host: Option<PathBuf>) {
+    TEST_HOST.with(|slot| *slot.borrow_mut() = host);
 }
 
 /// The plug-in worker program. A test can swap in a fake one for its own
@@ -374,6 +386,13 @@ impl PluginStarts {
         }
     }
 
+    pub(super) fn begin_closing(&mut self, closing: ClosingPlugins) {
+        // Prestarted workers would replay the state before this capture.
+        self.clear_slots();
+        self.resumed = None;
+        self.closing = Some(closing);
+    }
+
     fn clear_slots(&mut self) {
         self.decode = PlayDecode::default();
         self.announced.clear();
@@ -384,6 +403,17 @@ impl PluginStarts {
 
     pub(super) fn pending(&self) -> Option<StartRequest> {
         self.waiting.as_ref().map(|waiting| waiting.request)
+    }
+
+    pub(super) fn monitor_notes(&mut self) -> Option<&mut MonitorNotes> {
+        self.waiting
+            .as_mut()
+            .filter(|waiting| waiting.request == StartRequest::Monitor)
+            .map(|waiting| &mut waiting.notes)
+    }
+
+    pub(super) fn resuming_monitor(&self) -> bool {
+        self.resumed == Some(StartRequest::Monitor)
     }
 
     /// Keep matching starts, begin the missing ones and stop the rest.
@@ -423,7 +453,7 @@ impl PluginStarts {
             .name("rusty-plugin-start".into())
             .spawn(move || {
                 #[cfg(test)]
-                TEST_HOST.with(|slot| *slot.borrow_mut() = host);
+                use_test_host(host);
                 let _permit = Permit::wait(running);
                 if !cancelled.load(Ordering::Acquire) {
                     // A cancelled result is dropped here, which stops it.
@@ -460,7 +490,7 @@ impl Studio {
     /// Call before a realtime compile. True: go on now. False: the missing
     /// plug-ins are starting, and `request` runs again when they have answered.
     pub(super) fn plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.in_place > 0 {
+        if self.plugin_starts.in_place > 0 && self.plugin_starts.closing.is_none() {
             return true;
         }
         // The sample rate may have moved since the request was found ready.
@@ -478,7 +508,7 @@ impl Studio {
             self.plugin_starts.refresh_owed = true;
             return false;
         }
-        if pending != Some(request) {
+        if pending != Some(request) && self.plugin_starts.closing.is_none() {
             self.plugin_starts.refresh_owed |= pending.is_some_and(StartRequest::is_refresh);
             // As in the compile: keep moved parameters before a worker is
             // replaced. Nothing is replaced when no worker is missing.
@@ -504,6 +534,7 @@ impl Studio {
             request,
             project: self.project_generation,
             previous_status,
+            notes: MonitorNotes::default(),
         });
         false
     }
@@ -550,6 +581,9 @@ impl Studio {
     }
 
     fn missing_plugins_started(&mut self, view: View, adopt: bool) -> bool {
+        if self.plugin_starts.closing.is_some() {
+            return false;
+        }
         self.project.ensure_insert_uids();
         // The jobs borrow the project: nothing is copied for a worker that
         // is already starting.
@@ -584,7 +618,12 @@ impl Studio {
                     return Ok(());
                 }
                 let moved = runtime.control.with_params(|table| table.dirty);
-                let captured = capture_running_insert(insert, self.sample_rate, runtime, true);
+                let captured = capture_running_insert(
+                    insert,
+                    self.sample_rate,
+                    runtime,
+                    Some(&self.plugin_manager),
+                );
                 if moved == Some(true) {
                     runtime.control.update_params(|table| table.dirty = true);
                 }
@@ -634,6 +673,10 @@ impl Studio {
     /// An external clock cannot be kept waiting. Its start replaces a waiting
     /// request and uses the workers started for it.
     pub(super) fn start_playback_for_clock(&mut self) {
+        if self.plugin_starts.closing.is_some() {
+            self.error = Some("playback not started: rusty is still keeping your plug-in settings. restart the external clock in a moment.".into());
+            return;
+        }
         let take = self
             .plugin_starts
             .pending()
@@ -697,6 +740,9 @@ impl Studio {
 
     /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
+        if !self.poll_closing_plugins(ctx) {
+            return;
+        }
         if self.plugin_starts.waiting.is_none() {
             self.capture_handed_over_values();
         }
@@ -734,6 +780,7 @@ impl Studio {
             }
             return;
         }
+        let notes = self.plugin_starts.monitor_notes().map(std::mem::take);
         self.finish_waiting();
         let failed = self.plugin_starts.decode.failed.clone();
         if request == StartRequest::Rebuild && self.publication_transaction_blocks_restart() {
@@ -750,7 +797,16 @@ impl Studio {
                     self.view = visible;
                 }
             }
-            StartRequest::Monitor => self.start_monitor_driver(),
+            StartRequest::Monitor => {
+                self.start_monitor_driver();
+                if let Some(notes) = notes {
+                    if self.driver.is_some() {
+                        self.play_monitor_notes(ctx, notes);
+                    } else if let Some(pending) = self.plugin_starts.monitor_notes() {
+                        *pending = notes;
+                    }
+                }
+            }
             StartRequest::Rebuild => {
                 if self.playing {
                     self.restart_for_edit();

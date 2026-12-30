@@ -247,21 +247,37 @@ pub fn opened_device_matches(raw: &DeviceId, expected: &DeviceId) -> bool {
 /// A port on the application client and the peers found when it opened.
 type JackPorts = Vec<(String, Vec<String>)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "JackPorts", into = "JackPorts")]
 pub struct JackRoute(Arc<Mutex<JackPorts>>);
+
+impl From<JackPorts> for JackRoute {
+    fn from(ports: JackPorts) -> Self {
+        Self(Arc::new(Mutex::new(ports)))
+    }
+}
+
+impl From<JackRoute> for JackPorts {
+    fn from(route: JackRoute) -> Self {
+        let ports = route.0.lock().unwrap_or_else(|error| error.into_inner());
+        ports.clone()
+    }
+}
 
 impl JackRoute {
     pub fn opened(before: &BTreeSet<String>, capture: bool, channels: usize) -> Option<Self> {
-        Self::from_snapshot(&JackGraph::open()?, before, capture, channels)
+        let own = std::process::id();
+        Self::from_snapshot(&JackGraph::open()?, before, own, capture, channels)
     }
 
     pub(super) fn from_snapshot(
         graph: &JackGraph,
         before: &BTreeSet<String>,
+        process: u32,
         capture: bool,
         channels: usize,
     ) -> Option<Self> {
-        let current = graph.stream_clients(capture);
+        let current = graph.stream_clients(process, capture);
         let mut added = current.difference(before);
         let client = added.next()?;
         if added.next().is_some() {
@@ -449,7 +465,13 @@ pub struct JackGraph {
 
 impl JackGraph {
     pub fn open() -> Option<Self> {
-        jack_control(&JackRequest::Snapshot(std::process::id())).ok()?
+        // The engine process has the streams, and this one those that play in
+        // the app.
+        let owners = [Some(std::process::id()), crate::process::engine_pid()];
+        jack_control(&JackRequest::Snapshot(
+            owners.into_iter().flatten().collect(),
+        ))
+        .ok()?
     }
 
     /// Whether anything in the graph can receive audio playback. PipeWire has
@@ -490,13 +512,14 @@ impl JackGraph {
         Some(numbered.into_iter().map(|(_, name)| name).collect())
     }
 
-    pub fn stream_clients(&self, capture: bool) -> BTreeSet<String> {
+    /// Clients of the streams that `process` has open.
+    pub fn stream_clients(&self, process: u32, capture: bool) -> BTreeSet<String> {
         // CPAL 0.18 creates one client per stream and JACK disambiguates
-        // another stream from this process by adding a suffix. The caller's
+        // another stream from the same process by adding a suffix. The caller's
         // before/after diff accepts one new client only, so concurrent opens
-        // within this process remain ambiguous and fail closed.
+        // within that process remain ambiguous and fail closed.
         let direction = if capture { "in" } else { "out" };
-        let prefix = format!("cpal_client_{}_{direction}", std::process::id());
+        let prefix = format!("cpal_client_{process}_{direction}");
         let first = format!("{direction}_0");
         self.ports
             .keys()
@@ -516,7 +539,8 @@ impl JackGraph {
 
 #[derive(Deserialize, Serialize)]
 enum JackRequest {
-    Snapshot(u32),
+    /// All ports, and the peers of those that these processes own.
+    Snapshot(Vec<u32>),
     Restore(Vec<JackConnection>),
     ConnectStereo([String; 2], String),
 }
@@ -616,13 +640,16 @@ fn query_jack(request: JackRequest) -> Result<Option<JackGraph>, String> {
     let (client, _) = jack::Client::new("rusty_control", jack::ClientOptions::NO_START_SERVER)
         .map_err(|error| format!("The JACK server is unavailable: {error}"))?;
     match request {
-        JackRequest::Snapshot(pid) => {
-            let prefix = format!("cpal_client_{pid}_");
+        JackRequest::Snapshot(owners) => {
+            let own: Vec<String> = owners
+                .iter()
+                .map(|pid| format!("cpal_client_{pid}_"))
+                .collect();
             let ports = client
                 .ports(None, None, jack::PortFlags::empty())
                 .into_iter()
                 .map(|name| {
-                    let peers = if name.starts_with(&prefix) {
+                    let peers = if own.iter().any(|prefix| name.starts_with(prefix)) {
                         jack_connections(&client, &name)
                     } else {
                         Vec::new()
@@ -735,8 +762,9 @@ mod tests {
             stereo_destination: Some("sink".into()),
         };
         graph.ports.insert(format!("{client}:out_0"), vec![]);
-        let before = graph.stream_clients(false);
-        let retry = |graph: &JackGraph| JackRoute::from_snapshot(graph, &before, false, 2);
+        let own = std::process::id();
+        let before = graph.stream_clients(own, false);
+        let retry = |graph: &JackGraph| JackRoute::from_snapshot(graph, &before, own, false, 2);
         assert!(retry(&graph).is_none());
         graph.ports.insert(format!("{client}-01:out_0"), vec![]);
         assert!(retry(&graph).is_none());
@@ -757,9 +785,10 @@ mod tests {
         graph.ports.insert(format!("{client}:out_0"), Vec::new());
         let before = BTreeSet::new();
 
-        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_none());
+        let own = std::process::id();
+        assert!(JackRoute::from_snapshot(&graph, &before, own, false, 2).is_none());
         graph.ports.insert(format!("{client}:out_1"), Vec::new());
-        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_some());
+        assert!(JackRoute::from_snapshot(&graph, &before, own, false, 2).is_some());
     }
 
     #[test]
@@ -779,8 +808,13 @@ mod tests {
         }
 
         assert_eq!(
-            graph.stream_clients(false),
+            graph.stream_clients(pid, false),
             BTreeSet::from([own, own_second]),
+        );
+        // The engine process owns the streams it opened for the app.
+        assert_eq!(
+            graph.stream_clients(foreign_pid, false),
+            BTreeSet::from([foreign]),
         );
     }
 

@@ -391,6 +391,7 @@ impl fmt::Debug for ConvolutionReverb {
 
 impl ConvolutionReverb {
     pub fn new(ir: &PreparedIr, rate: u32, controls: ConvolutionControls) -> Self {
+        let _shared = crate::process::shared_scope();
         let left_samples: Vec<_> = ir.frames.iter().map(|frame| frame.left).collect();
         let right_samples: Vec<_> = ir.frames.iter().map(|frame| frame.right).collect();
         let left = Convolution::new(&left_samples);

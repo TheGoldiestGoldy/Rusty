@@ -26,6 +26,9 @@ pub struct StreamHealth {
     /// A panic was caught inside the render callback; the stream now
     /// outputs silence until it is restarted.
     pub panicked: AtomicBool,
+    /// The engine process that ran this stream ended (see [`crate::process`]).
+    /// Set by the app.
+    pub engine_lost: AtomicBool,
     /// Frames in the most recent callback, for the xrun log.
     pub last_buffer_frames: AtomicU32,
     /// Smallest callback frames seen on this stream; zero = none yet.
@@ -35,6 +38,13 @@ pub struct StreamHealth {
 }
 
 impl StreamHealth {
+    /// Whether this stream will play nothing any more, for whatever reason.
+    pub fn stopped(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+            || self.device_lost.load(Ordering::Acquire)
+            || self.engine_lost.load(Ordering::Acquire)
+    }
+
     fn record_xrun(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
         self.backend_xruns.fetch_add(1, Ordering::Relaxed);

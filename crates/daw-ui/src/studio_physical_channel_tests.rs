@@ -29,7 +29,7 @@ fn fixture_capture(source: &CaptureSource, period: u32) -> Result<CaptureInput, 
         InputChannelMap::Mono(4),
         VIRTUAL_RATE,
         period,
-        Arc::new(RecordingMonitor::new()),
+        RecordingMonitor::shared(),
     )
 }
 

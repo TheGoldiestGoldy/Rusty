@@ -105,12 +105,7 @@ impl Studio {
             // size may be the user's repair.
             let stalled = self.audio_health.stream_stalled;
             self.current_audio_driver()
-                .filter(|driver| {
-                    let health = &driver.telemetry().health;
-                    !stalled
-                        && !health.panicked.load(Ordering::Acquire)
-                        && !health.device_lost.load(Ordering::Acquire)
-                })
+                .filter(|driver| !stalled && !driver.telemetry().health.stopped())
                 .map(|driver| BufferTrial {
                     frames,
                     route,
@@ -196,7 +191,7 @@ impl Studio {
             None => fs::remove_file(&preference).map_err(|error| error.to_string()),
         };
         self.note_output_clock_reconfiguration("the audio buffer change failed.");
-        self.input_probes.clear();
+        self.clear_input_probes();
         self.buffer_frames = previous_frames;
         #[cfg(feature = "native-pipewire")]
         {
@@ -205,6 +200,8 @@ impl Studio {
         self.settings.calibration_status =
             Some("buffer change failed; confirm or measure this route's offset.".into());
         self.drop_all_drivers();
+        // The size before this one worked, so it gets one try.
+        self.restart_after_engine_loss();
         self.error = None;
         if resume && !self.playing {
             let visible = self.view;
