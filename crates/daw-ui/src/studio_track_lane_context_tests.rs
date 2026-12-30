@@ -773,6 +773,8 @@ fn time_signature_controls_change_numerator_and_denominator_independently() {
     top_bar_click(&ctx, &mut studio, view);
     let split = time_signature_control_position(&ctx, &mut studio, "split time signature controls");
     top_bar_click(&ctx, &mut studio, split);
+    // Let the toolbar settle at its expanded height before reading the hit rects.
+    top_bar_frame(&ctx, &mut studio, vec![]);
     top_bar_frame(&ctx, &mut studio, vec![]);
     let lcd = |row: &str| {
         ctx.read_response(egui::Id::new(("time_signature_lcd", row)))
@@ -782,7 +784,7 @@ fn time_signature_controls_change_numerator_and_denominator_independently() {
     let (beats, value) = (lcd("beats_per_bar"), lcd("beat_value"));
     assert!(
         beats.bottom() <= value.top(),
-        "BEATS/BAR sits above BEAT VALUE"
+        "BEATS/BAR {beats:?} must sit above BEAT VALUE {value:?}"
     );
     let picker = ctx
         .read_response(egui::Id::new("time_signature_picker"))
@@ -790,7 +792,7 @@ fn time_signature_controls_change_numerator_and_denominator_independently() {
         .rect;
     assert!(
         value.bottom() <= picker.top(),
-        "the picker sits below both rows"
+        "the picker {picker:?} must sit below BEATS/BAR {beats:?} and BEAT VALUE {value:?}"
     );
     // Up key of the BEATS/BAR row: 4/4 -> 5/4, beat value untouched.
     let up = |lcd: Rect| Pos2::new(lcd.right() + 3.0 + 16.0 + 2.0 + 8.0, lcd.center().y);
