@@ -32,6 +32,7 @@ impl NativeWindowGeometry {
             .clamp(self.min_scale, 1.0)
     }
 
+    #[cfg(test)]
     pub(super) fn body_size(self, available: Vec2) -> Vec2 {
         self.design * self.fit_scale(available)
     }
