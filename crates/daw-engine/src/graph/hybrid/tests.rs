@@ -578,7 +578,10 @@ fn another_engines_workers_take_a_returned_graph() {
 /// The suite runs with and without the variable, to cover both answers.
 #[test]
 fn only_the_variable_turns_it_on() {
-    let on = std::env::var_os("RUSTY_EXPERIMENT_HYBRID").is_some();
+    let on = std::env::var("RUSTY_EXPERIMENT_HYBRID")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|count| count > 0);
     let (controller, engine) = create_engine(song(1, 7, None));
     assert_eq!(controller.reads_ahead(), on);
     assert_eq!(pages_of(engine.graph()).is_empty(), !on);

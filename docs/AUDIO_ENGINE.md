@@ -145,7 +145,7 @@ Workers: one fewer than the CPU cores, at most 7, none on dual-cores. `RUSTIE_RE
 
 ## Read-ahead playback (experiment, off by default)
 
-`RUSTY_EXPERIMENT_HYBRID=N` starts N ordinary-priority threads that read Arrangement clips ahead of playback (`graph/hybrid.rs`). It explores multi-core help on systems that grant no real-time priority. Nothing starts without the variable, and exports never use it.
+`RUSTY_EXPERIMENT_HYBRID=N` requests up to N ordinary-priority threads, capped by the engine worker limit, to read Arrangement clips ahead of playback (`graph/hybrid.rs`). It explores multi-core help on systems that grant no real-time priority. Nothing starts without the variable, and exports never use it.
 
 A track takes part if all its Arrangement clips are held in memory. Reversed and pitched clips count. Stretched clips do not, nor do files of 30 seconds or more, which stream from disk. A worker keeps its own copy of such a lane (the audio itself is shared) and reads it into eight pages of 256 frames past the playback position. That is 43 ms at 48 kHz and 16.5 KB per track.
 
