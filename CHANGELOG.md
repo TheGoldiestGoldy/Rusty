@@ -1,5 +1,8 @@
 # Rusty changelog
 
+## 27 December 2026 · Rack effects on compact screens
+
+- Scroll the rack’s add effect menu to reach the last effects when the full list would extend below the window.
 ## Unreleased · Time signatures
 
 - Choose the opening time signature from the transport dropdown. Show the separate beats-per-bar and beat-value controls from the View menu.

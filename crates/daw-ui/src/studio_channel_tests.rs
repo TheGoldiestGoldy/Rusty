@@ -382,6 +382,7 @@ fn compact_channel_arrows_scroll_the_strip_past_nested_device_controls() {
     let start = frame(Vec::new());
     assert!(strip().max_offset > 0.0);
     assert_eq!(strip().offset, 0.0);
+    let original_devices = strip().devices;
     let right = arrow(&start, "›");
     frame(vec![egui::Event::PointerMoved(right), click(right, true)]);
     frame(vec![click(right, false)]);
@@ -405,4 +406,22 @@ fn compact_channel_arrows_scroll_the_strip_past_nested_device_controls() {
         0.0,
         "left arrow must reveal the first device"
     );
+
+    let header = arrow(&start, "INPUT");
+    frame(vec![
+        egui::Event::PointerMoved(Pos2::new(750.0, header.y)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -800.0),
+            modifiers: egui::Modifiers::SHIFT,
+        },
+    ]);
+    for _ in 0..8 {
+        frame(Vec::new());
+    }
+    assert!(
+        strip().offset > 0.0,
+        "Shift+wheel must still scroll after both arrows"
+    );
+    assert_eq!(strip().devices, original_devices);
 }

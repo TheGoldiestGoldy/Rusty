@@ -814,3 +814,146 @@ fn active_macro_mapping_still_owns_live_parameter_values() {
         before
     );
 }
+
+#[test]
+fn compact_rack_add_reaches_last_effect_on_second_chain() {
+    for scale in [1.0, 2.0] {
+        exercise_rack_menu(scale, true, false);
+        exercise_rack_menu(scale, true, true);
+        exercise_rack_menu(scale, false, false);
+    }
+}
+
+fn exercise_rack_menu(scale: f32, enabled: bool, choose_plugin: bool) {
+    let ctx = eg_test_context();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut rack = DeviceRack {
+        uid: 1,
+        kind: RackKind::Audio,
+        selector: 0,
+        chains: vec![RackChain::new(2), RackChain::new(3)],
+        macros: Default::default(),
+    };
+    rack.chains[1].name = "Second".into();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0) / scale);
+    let mut time = 0.0;
+    let mut frame = |events| {
+        time += 0.05;
+        let mut edit = None;
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                edit = rack_editor(ui, &rack, enabled, |_| None);
+            });
+        });
+        (output, edit)
+    };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (mut output, _) = frame(vec![]);
+    for label in [rack.chains[1].name.as_str(), "add effect"] {
+        let pos = text_center(&output, label);
+        frame(vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+        assert!(frame(vec![click(pos, false)]).1.is_none());
+        output = frame(vec![]).0;
+    }
+    if !enabled {
+        assert!(!has_text(&output, "plug-in…"));
+        assert!(!has_text(&output, BuiltinEffectKind::Eq3.label()));
+        return;
+    }
+    let pos = text_center(&output, BuiltinEffectKind::Eq3.label());
+    frame(vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -800.0),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..10 {
+        output = frame(vec![]).0;
+    }
+    let last = text_center(&output, BuiltinEffectKind::Tuner.label());
+    assert!(screen.contains(last), "{last:?}");
+    if choose_plugin {
+        frame(vec![
+            egui::Event::PointerMoved(last),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 800.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..10 {
+            output = frame(vec![]).0;
+        }
+        let first = text_center(&output, "plug-in…");
+        assert!(screen.contains(first));
+        frame(vec![egui::Event::PointerMoved(first), click(first, true)]);
+        assert!(matches!(
+            frame(vec![click(first, false)]).1,
+            Some(RackEdit::ChoosePlugin {
+                chain: 3,
+                instrument: false
+            })
+        ));
+        assert!(!has_text(&frame(vec![]).0, "plug-in…"));
+        return;
+    }
+    frame(vec![egui::Event::PointerMoved(last), click(last, true)]);
+    let action = frame(vec![click(last, false)]).1;
+    assert!(matches!(
+        action,
+        Some(RackEdit::AddEffect {
+            chain: 3,
+            kind: BuiltinEffectKind::Tuner
+        })
+    ));
+
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project = Project::new("Compact rack", Tempo::default());
+    let mut track = Track::new(10, "Audio", TrackKind::Audio);
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        effects: vec![daw_core::TrackEffectRef::Rack(1)],
+        ..Default::default()
+    });
+    track.racks.push(rack);
+    studio.project.tracks.push(track);
+    studio.history = ProjectHistory::new(&studio.project);
+    let before = studio.project.clone();
+    studio.apply_rack_edit(10, 1, action.unwrap()).unwrap();
+    let selection = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), false);
+    assert_eq!(studio.history.undo_len(), 1);
+    let after = studio.project.clone();
+    let chains = &after.tracks[0].racks[0].chains;
+    assert_eq!(chains[0], before.tracks[0].racks[0].chains[0]);
+    assert_eq!(chains[1].devices.len(), 1);
+    assert!(studio.fx_rebuild_pending && studio.dirty);
+    studio
+        .history
+        .undo(&mut studio.project, selection.clone())
+        .unwrap();
+    assert_eq!(studio.project, before);
+    studio.history.redo(&mut studio.project, selection).unwrap();
+    assert_eq!(studio.project, after);
+    let saved = daw_core::project_to_json(&after, false).unwrap();
+    assert_eq!(load_project_bytes(&saved).unwrap().project, after);
+}

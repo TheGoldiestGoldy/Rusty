@@ -280,22 +280,26 @@ pub(super) fn rack_editor(
                     rack_chain_controls(ui, rack.kind, chain, &mut edit);
                     ui.menu_button("add effect", |ui| {
                         eg_menu_body(ui);
-                        if ui.button("plug-in…").clicked() {
-                            edit = Some(RackEdit::ChoosePlugin {
-                                chain: chain.uid,
-                                instrument: false,
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.ctx().content_rect().height() * 0.6)
+                            .show(ui, |ui| {
+                                if ui.button("plug-in…").clicked() {
+                                    edit = Some(RackEdit::ChoosePlugin {
+                                        chain: chain.uid,
+                                        instrument: false,
+                                    });
+                                    ui.close();
+                                }
+                                for kind in BUILTIN_EFFECTS {
+                                    if ui.button(kind.label()).clicked() {
+                                        edit = Some(RackEdit::AddEffect {
+                                            chain: chain.uid,
+                                            kind,
+                                        });
+                                        ui.close();
+                                    }
+                                }
                             });
-                            ui.close();
-                        }
-                        for kind in BUILTIN_EFFECTS {
-                            if ui.button(kind.label()).clicked() {
-                                edit = Some(RackEdit::AddEffect {
-                                    chain: chain.uid,
-                                    kind,
-                                });
-                                ui.close();
-                            }
-                        }
                     });
                 });
                 if let Some(instrument) = &chain.instrument {
