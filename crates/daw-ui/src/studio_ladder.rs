@@ -575,16 +575,19 @@ impl Studio {
         }
         controls(ui, row(135., 89.), state, v, PRESETS[index].values);
         let stage_rect = row(54., 78.);
+        let scope_width = (stage_rect.width() * 0.26).min(192.);
         let stage_controls = Rect::from_min_size(
             stage_rect.min,
-            Vec2::new((stage_rect.width() - 200.0).max(0.0), stage_rect.height()),
+            Vec2::new(stage_rect.width() - scope_width - 8., stage_rect.height()),
         );
         stage(&p, stage_controls, state.page, v, live.unwrap_or_default());
         let scope_rect = Rect::from_min_size(
-            stage_rect.right_top() - Vec2::new(192.0, 0.0),
-            Vec2::new(192.0, stage_rect.height()),
+            stage_rect.right_top() - Vec2::new(scope_width, 0.0),
+            Vec2::new(scope_width, stage_rect.height()),
         );
-        self.draw_native_scope(ui, scope_rect, track, BuiltinKind::Ladder, "SOURCE");
+        if let Some(key) = self.instrument_key(track) {
+            self.draw_native_scope(ui, scope_rect, key);
+        }
         help_at(
             ui,
             stage_controls,

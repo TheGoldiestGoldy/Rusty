@@ -1,114 +1,111 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
 use super::*;
+use daw_engine::{EngineTelemetry, NativeParamHandle, engine::NativeScopeRequest};
+use std::sync::{Arc, Weak, atomic::Ordering};
 
-const NATIVE_SCOPE_SAMPLES: usize = 256;
-const NATIVE_SCOPE_REFRESH: f64 = 1.0 / 30.0;
-const NATIVE_SCOPE_STALE: f64 = 0.15;
+const REFRESH: f64 = 1.0 / 30.0;
+const STALE: f64 = 0.15;
 
 #[derive(Default)]
 pub(super) struct NativeScopeState {
     samples: Vec<f32>,
-    node: Option<u32>,
-    revision: u64,
-    graph_generation: u64,
-    publication: u64,
+    owner: Weak<EngineTelemetry>,
+    store: Weak<NativeParamStore>,
+    request: Option<NativeScopeRequest>,
+    graph: u64,
+    publication: Option<u64>,
     last_read: f64,
     last_signal: f64,
-    peak: f32,
+    visible: bool,
 }
 
 impl NativeScopeState {
-    fn update(
-        &mut self,
-        now: f64,
-        telemetry: Option<&daw_engine::EngineTelemetry>,
-        node: Option<u32>,
-        graph_generation: u64,
-    ) {
-        let changed = self.node != node || self.graph_generation != graph_generation;
-        if changed {
-            self.node = node;
-            self.revision = self.revision.wrapping_add(1).max(1);
-            self.graph_generation = graph_generation;
-            self.publication = 0;
-            self.last_signal = now;
-            self.samples.clear();
+    fn close(&mut self) {
+        if let Some(request) = self.request.take()
+            && let Some(owner) = self.owner.upgrade()
+        {
+            owner.clear_native_scope(request);
         }
-        if let (Some(telemetry), Some(node)) = (telemetry, node) {
-            telemetry.request_native_scope(node, self.revision, graph_generation);
-            if now - self.last_read >= NATIVE_SCOPE_REFRESH || changed {
-                self.last_read = now;
-                if let Some(publication) = telemetry.read_native_scope(&mut self.samples_mut())
-                    && publication.revision == self.revision
-                    && publication.graph_generation == graph_generation
-                    && publication.node_id == node
-                {
-                    self.samples.truncate(publication.len);
-                    self.publication = publication.generation;
-                    self.last_signal = now;
-                    self.peak = self
-                        .samples
-                        .iter()
-                        .map(|sample| sample.abs())
-                        .fold(0.0, f32::max);
-                }
-            }
-        }
-        if node.is_none() || now - self.last_signal > NATIVE_SCOPE_STALE || self.peak <= 0.0001 {
-            self.samples.clear();
-            self.peak = 0.0;
+        self.samples.clear();
+        self.publication = None;
+    }
+
+    pub(super) fn finish_frame(&mut self) {
+        if !std::mem::take(&mut self.visible) && self.request.is_some() {
+            self.close();
         }
     }
 
-    fn samples_mut(&mut self) -> &mut [f32] {
-        if self.samples.len() != NATIVE_SCOPE_SAMPLES {
-            self.samples.resize(NATIVE_SCOPE_SAMPLES, 0.0);
+    fn update(&mut self, now: f64, telemetry: &Arc<EngineTelemetry>, store: &NativeParamHandle) {
+        self.visible = true;
+        let graph = telemetry.graph_swaps.load(Ordering::Acquire);
+        if self.owner.as_ptr() != Arc::as_ptr(telemetry)
+            || self.store.as_ptr() != Arc::as_ptr(store)
+            || self.graph != graph
+        {
+            self.close();
+            self.owner = Arc::downgrade(telemetry);
+            self.store = Arc::downgrade(store);
+            self.graph = graph;
         }
-        &mut self.samples
+        let request = *self.request.get_or_insert_with(|| {
+            self.last_read = f64::NEG_INFINITY;
+            telemetry.request_native_scope(store)
+        });
+        if now - self.last_read >= REFRESH {
+            self.last_read = now;
+            let mut scratch = [0.0; 256];
+            if let Some((publication, len)) = telemetry.read_native_scope(request, &mut scratch)
+                && Some(publication) != self.publication
+            {
+                self.publication = Some(publication);
+                self.samples.clear();
+                let signal = &scratch[..len];
+                if signal.iter().any(|sample| sample.abs() > 0.0001) {
+                    self.last_signal = now;
+                    self.samples.extend_from_slice(signal);
+                }
+            }
+        }
+        if now - self.last_signal >= STALE {
+            self.samples.clear();
+        }
     }
 }
 
 impl Studio {
-    pub(super) fn native_scope_node(&self, track: u64, expected: BuiltinKind) -> Option<u32> {
-        let track_data = self.project.tracks.iter().find(|item| item.id == track)?;
-        if Self::instrument_rack(track_data).is_some() {
-            return None;
+    pub(super) fn draw_native_scope(&mut self, ui: &mut egui::Ui, rect: Rect, key: InstrumentKey) {
+        if ui.is_rect_visible(rect) {
+            self.paint_native_scope(ui.painter(), rect, key);
         }
-        let (kind, _, _) = self.native_device_of(track)?;
-        (kind == expected)
-            .then(|| Self::track_midi_node(track).ok())
-            .flatten()
     }
 
-    pub(super) fn draw_native_scope(
+    pub(super) fn paint_native_scope(
         &mut self,
-        ui: &mut egui::Ui,
+        painter: &egui::Painter,
         rect: Rect,
-        track: u64,
-        expected: BuiltinKind,
-        label: &str,
+        key: InstrumentKey,
     ) {
-        let node = self.native_scope_node(track, expected);
-        let telemetry = self.driver.as_ref().map(|driver| &**driver.telemetry());
-        let now = ui.input(|input| input.time);
-        let graph_generation = telemetry.map_or(
-            0,
-            daw_engine::EngineTelemetry::native_scope_graph_generation,
-        );
-        self.meters
-            .native_scope
-            .update(now, telemetry, node, graph_generation);
-        eg_scope(ui.painter(), rect, &self.meters.native_scope.samples);
+        let state = &mut self.meters.native_scope;
+        if let (Some(driver), Some(store)) = (&self.driver, self.instrument_handles.native(&key)) {
+            state.update(painter.ctx().input(|i| i.time), driver.telemetry(), store);
+        } else {
+            state.close();
+        }
+        eg_scope(painter, rect, &state.samples);
         eg_label(
-            ui.painter(),
-            rect.left_top() + Vec2::new(8.0, 8.0),
+            painter,
+            rect.left_top() + Vec2::new(8.0, 4.0),
             egui::Align2::LEFT_TOP,
-            label,
+            "source",
             EG_ASH,
         );
-        if !self.meters.native_scope.samples.is_empty() {
-            repaint::motion(ui.ctx());
+        if !state.samples.is_empty() {
+            repaint::motion(painter.ctx());
         }
     }
 }
+
+#[cfg(test)]
+#[path = "studio_native_scope_tests.rs"]
+mod tests;

@@ -27,6 +27,7 @@ mod node_tap;
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
+mod scope;
 pub(crate) mod shared;
 mod spatial;
 mod streamed_clip;
@@ -1122,6 +1123,7 @@ const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
 
 #[derive(Debug)]
 pub struct NodeSpec {
+    native_scope: Option<Box<scope::Lane>>,
     pub id: u32,
     pub kind: NodeKind,
     pub gain: f32,
@@ -1295,6 +1297,7 @@ impl NodeSpec {
         Self {
             id,
             kind: NodeKind::AudioTrack,
+            native_scope: None,
             gain: 1.0,
             pan: 0.0,
             session_fader_audible: true,
@@ -1861,8 +1864,7 @@ pub struct AudioGraph {
     /// Per node: delay on its own source when a slower key arrives later
     /// than its audio inputs, so key and signal meet aligned.
     source_delays: Vec<DelayLine>,
-    /// Optional callback-owned raw source telemetry mailbox.
-    native_scope: Option<usize>,
+    native_scope: scope::Selection,
     /// Per-node key accumulators, cleared by the node that consumes them.
     keys: Vec<KeyInputs>,
     topological_order: Vec<usize>,
@@ -1958,11 +1960,6 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
-    /// Attach the callback-owned native scope mailbox. This only stores a
-    /// pointer; publication remains bounded and lock-free in the node job.
-    pub(crate) fn set_native_scope(&mut self, scope: &crate::engine::NativeScopeRing) {
-        self.native_scope = Some(scope as *const _ as usize);
-    }
     /// Prepare transport metadata for the worker blocks starting in this
     /// render span. Insert boundaries can differ after worker adoption.
     pub(crate) fn prepare_plugin_transport(
@@ -4699,7 +4696,7 @@ impl GraphBuilder {
             key_delays,
             source_delays,
             keys,
-            native_scope: None,
+            native_scope: scope::Selection::default(),
             topological_order: order,
             master,
             master_output_pair: self.master_output_pair,

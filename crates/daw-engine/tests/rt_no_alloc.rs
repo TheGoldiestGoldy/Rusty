@@ -14,6 +14,9 @@ use daw_engine::{
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
+#[path = "rt_no_alloc/native_scope.rs"]
+mod native_scope;
+
 #[test]
 fn a_mapped_click_crosses_a_ramp_and_meter_change_without_allocating() {
     use daw_core::{MusicalTime, PPQ, Tempo, TempoMap, TimeSignature};

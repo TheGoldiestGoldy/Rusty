@@ -30,7 +30,7 @@ use crate::track_capture::TrackCapture;
 
 #[path = "native_scope.rs"]
 mod native_scope;
-pub use native_scope::{NativeScopePublication, NativeScopeRing};
+pub use native_scope::NativeScopeRequest;
 
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
@@ -417,9 +417,7 @@ pub struct EngineTelemetry {
     pub output_peak_right_bits: AtomicU32,
     /// Recent master output (mono sum, decimated) for the UI scope.
     pub scope: ScopeRing,
-    /// Raw pre-effects source scope for the selected native node. This is a
-    /// separate mailbox from the master scope and never affects rendering.
-    pub native_scope: NativeScopeRing,
+    native_scope: native_scope::NativeScopeRing,
     #[cfg(feature = "test-gates")]
     #[doc(hidden)]
     pub test_output_capture: std::sync::Mutex<Option<Arc<crate::media::test_gates::OutputState>>>,
@@ -512,22 +510,6 @@ pub struct MasterLoudness {
 }
 
 impl EngineTelemetry {
-    /// Select a graph node by its stable graph id, caller-owned revision and
-    /// current graph generation.
-    pub fn request_native_scope(&self, node_id: u32, revision: u64, graph_generation: u64) {
-        self.native_scope
-            .request(node_id, revision, graph_generation);
-    }
-
-    /// Current callback graph generation used to reject pre-swap audio.
-    pub fn native_scope_graph_generation(&self) -> u64 {
-        self.graph_swaps.load(Ordering::Acquire)
-    }
-
-    /// Read the latest bounded raw-source publication.
-    pub fn read_native_scope(&self, out: &mut [f32]) -> Option<NativeScopePublication> {
-        self.native_scope.read_latest(out)
-    }
     /// Latest live master loudness and true peak. Values are absent until
     /// the meter has a gated reading (silence, or less than a full window).
     pub fn master_loudness(&self) -> MasterLoudness {
@@ -1571,7 +1553,7 @@ impl RenderEngine {
                     .live_swap_frame
                     .store(self.project_frame, Ordering::Relaxed);
                 self.chase_pending = true;
-                self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.graph_swaps.fetch_add(1, Ordering::Release);
                 continue;
             }
             // A hard replacement changes the meaning of node IDs. Do not
@@ -1598,7 +1580,7 @@ impl RenderEngine {
             self.playing = false;
             self.monitoring = false;
             self.chase_pending = true;
-            self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.graph_swaps.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -2910,11 +2892,13 @@ impl RenderEngine {
                 old.prepare_plugin_transport(frame, 1, playing, recording, self.loop_range);
             }
             let fading = self.fading.is_some();
+            self.prepare_scope();
             let wet = if playing {
                 self.graph.render_frame(frame)
             } else {
                 self.graph.render_midi_frame_at(frame, self.engine_frame)
             };
+            self.publish_scope(1);
             let dry = self.graph.master_dry_frame();
             if playing
                 && !fading
@@ -3355,6 +3339,7 @@ impl RenderEngine {
         // An export keeps its workers awake for the next block. In playback that
         // costs clearly more processor time and is hardly faster.
         let more = len < limit && !apply_monitor;
+        self.prepare_scope();
         let fading = self.fading.is_some();
         if fading {
             self.render_fading_block(len, apply_monitor, more);
@@ -3369,6 +3354,9 @@ impl RenderEngine {
             self.render_graph_block(len, false, more);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
+        }
+        if fading || self.playing || self.monitoring {
+            self.publish_scope(len);
         }
         if !fading {
             self.meter_wet[..len].copy_from_slice(&self.block[..len]);
@@ -3867,29 +3855,6 @@ mod tests {
             .add_node(NodeSpec::master(10))
             .route(1, 10, 1.0);
         create_engine(builder.build().unwrap())
-    }
-
-    #[test]
-    fn native_scope_publishes_requested_node_raw_source_with_revision() {
-        let (mut ui, mut engine) = fixture();
-        ui.immediate(EngineCommand::Play).unwrap();
-        ui.telemetry().request_native_scope(1, 7, 0);
-        let mut output = [0.0_f32; 16];
-        engine.process_interleaved(&mut output, 2);
-        let mut scope = [0.0_f32; 16];
-        let publication = ui
-            .telemetry()
-            .read_native_scope(&mut scope)
-            .expect("native scope");
-        assert_eq!(publication.node_id, 1);
-        assert_eq!(publication.revision, 7);
-        assert_eq!(publication.graph_generation, 0);
-        assert_eq!(publication.len, 8);
-        assert!(
-            scope[..8]
-                .iter()
-                .all(|sample| (*sample - 0.375).abs() < 1e-6)
-        );
     }
 
     #[test]

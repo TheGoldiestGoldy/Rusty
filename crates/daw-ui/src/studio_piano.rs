@@ -1700,7 +1700,8 @@ impl Studio {
                     egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                  // Drag a box on empty grid to select notes (Ctrl/Shift adds).
-                 // A plain band fixes its phrase span, including rests.
+                 // A single onset selects notes, not the air around a chord.
+                 // A band across successive onsets keeps its phrase rests.
                  // An additive band preserves an existing span when it selects
                  // no new notes, and unions it with the new area when it does.
                  if canvas_response.drag_started()
@@ -1760,7 +1761,11 @@ impl Studio {
                                 previous_span
                             };
                         } else {
-                            self.piano_span = Some(band_span);
+                            let mut starts = roll.notes.iter()
+                                .filter(|(id, _)| hit.contains(id))
+                                .map(|(_, note)| note.start.ticks());
+                            let first = starts.next();
+                            self.piano_span = starts.any(|tick| Some(tick) != first).then_some(band_span);
                         }
                         self.piano_rubber = None;
                     }

@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## Unreleased · Piano roll and instruments
+
+- Paste notes or a chord at the blue line without including the space around the selection. A phrase selected across several starts keeps its rests.
+- Resize the JUNE-6 panel and keyboard together. Built-in editors open sized for the instrument and scroll on smaller screens.
+- JUNE-6 and LDR-3 show the instrument's sound before effects. In an instrument rack, select a branch's preset label to see its source.
+
 ## Unreleased · Audio engine recovery
 
 - Playback and recording run in their own process. If it stops, Rusty and your open project stay. An interrupted take keeps the audio recorded so far. Press Play to start the engine again.

@@ -516,6 +516,7 @@ impl Studio {
                 .add_enabled(editing, egui::Button::new("save preset…"))
                 .clicked();
         });
+        let mut scope = None;
         device_scroll(ui, "controls", |ui| {
             let control_enabled = |param| {
                 controls_enabled
@@ -601,10 +602,53 @@ impl Studio {
             if selector_enabled {
                 draw_control_menu(SELECTOR_PARAM, response);
             }
+            if rack.kind == RackKind::Instrument {
+                let id = ui.id().with(("rack source", track_id, rack_uid));
+                let mut selected = ui.ctx().data(|data| data.get_temp::<u64>(id));
+                let mut found = false;
+                ui.horizontal_wrapped(|ui| {
+                    let mut branch = 0;
+                    rack.visit_native_instruments(&mut |device| {
+                        let Some(kind @ (BuiltinKind::June | BuiltinKind::Ladder)) =
+                            BuiltinKind::from_bank(&device.bank)
+                        else {
+                            return;
+                        };
+                        branch += 1;
+                        if ui
+                            .selectable_label(
+                                selected == Some(device.uid),
+                                format!("{branch} · {} · {}", kind.code(), device.preset),
+                            )
+                            .help(
+                                "SOURCE",
+                                "Show or hide this instrument's sound before effects.",
+                            )
+                            .clicked()
+                        {
+                            selected = (selected != Some(device.uid)).then_some(device.uid);
+                        }
+                        found |= selected == Some(device.uid);
+                    });
+                });
+                if let Some(uid) = selected.filter(|_| found) {
+                    ui.ctx().data_mut(|data| data.insert_temp(id, uid));
+                    let (rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 80.), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        scope = Some((ui.painter_at(rect), rect, uid));
+                    }
+                } else {
+                    ui.ctx().data_mut(|data| data.remove::<u64>(id));
+                }
+            }
             structural = rack_editor(ui, rack, controls_enabled, |uid| {
                 self.rack_plugin_control(track_id, uid)
             });
         });
+        if let Some((painter, rect, uid)) = scope {
+            self.paint_native_scope(&painter, rect, (track_id, uid));
+        }
         if let Some(edit) = structural
             && let Err(error) = self.apply_rack_edit(track_id, rack_uid, edit)
         {

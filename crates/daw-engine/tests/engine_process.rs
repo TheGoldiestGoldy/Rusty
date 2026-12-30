@@ -871,6 +871,7 @@ fn workers_sound_the_same() {
 /// One native synth with a held chord.
 fn synth_song(knobs: &NativeParamHandle, kind: NativeKind) -> AudioGraph {
     let mut synth = NodeSpec::midi(1);
+    synth.set_native_scope(knobs);
     synth.source = Source::SoundFont {
         instrument: build_native_instrument(kind, RATE, Arc::clone(knobs)),
     };
@@ -896,6 +897,7 @@ fn knobs_sound_the_same() {
             |player| {
                 let store = knobs.lock().unwrap().remove(0);
                 player.start();
+                let request = player.controller.telemetry().request_native_scope(&store);
                 for note in [48, 55, 64] {
                     player
                         .controller
@@ -906,6 +908,17 @@ fn knobs_sound_the_same() {
                         })
                         .unwrap();
                 }
+                player.blocks(4);
+                let mut trace = [0.0; 256];
+                let (_, len) = player
+                    .controller
+                    .telemetry()
+                    .read_native_scope(request, &mut trace)
+                    .unwrap();
+                assert!(
+                    trace[..len].iter().any(|sample| sample.abs() > 0.00001),
+                    "{kind:?}"
+                );
                 let mut values = preset.to_vec();
                 for step in 0..3 * values.len() {
                     let index = step % values.len();

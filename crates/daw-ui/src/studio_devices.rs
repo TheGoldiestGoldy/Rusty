@@ -226,6 +226,39 @@ impl Studio {
         }
     }
 
+    pub(super) fn device_window(&self, screen: Rect) -> egui::Window<'static> {
+        let window = eg_window("devices & plug-ins").resizable(true);
+        let id = egui::Id::new("studio_devices_window");
+        if !matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1) {
+            return window.id(id).default_size(Vec2::new(720., 450.));
+        }
+        let kind = self
+            .selected_track
+            .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
+            .and_then(|t| t.instrument.as_ref())
+            .and_then(|device| BuiltinKind::from_bank(&device.bank));
+        let preferred = match (self.device_tab, kind) {
+            (DeviceTab::Native, Some(BuiltinKind::June)) => Vec2::new(864., 400.),
+            (DeviceTab::Native, Some(BuiltinKind::Ladder)) => Vec2::new(820., 400.),
+            (DeviceTab::Native, Some(BuiltinKind::Tines)) => Vec2::new(820., 400.),
+            (DeviceTab::Native, Some(_)) if screen.width() < 1080. => Vec2::new(660., 556.),
+            (DeviceTab::Native, Some(_)) => Vec2::new(1040., 400.),
+            (DeviceTab::Lnf1, _) => Vec2::new(956., 480.),
+            _ => Vec2::new(720., 450.),
+        };
+        let size = preferred.min((screen.size() - Vec2::new(36., 84.)).max(Vec2::ZERO));
+        // Reopening restores this instrument's resize, never another face's.
+        let face = if self.device_tab == DeviceTab::Lnf1 {
+            id.with("lnf1")
+        } else {
+            id.with(kind)
+        };
+        window
+            .id(face)
+            .default_size(size)
+            .default_pos(screen.center() - size * 0.5 - Vec2::new(8., 24.))
+    }
+
     pub(super) fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
@@ -249,14 +282,20 @@ impl Studio {
         {
             self.native_instrument_automation_menu(ui, track);
         }
-        egui::ScrollArea::vertical()
+        let native = matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1);
+        egui::ScrollArea::new([native, true])
             .id_salt("slate_device_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.device_tab {
-                DeviceTab::Instrument => self.instrument_device_editor(ui),
-                DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
-                DeviceTab::Native => self.draw_native_device(ui),
-                DeviceTab::Hardware => self.draw_hardware_controls(ui),
+            .show(ui, |ui| {
+                if native {
+                    ui.set_width(ui.available_width().max(540.));
+                }
+                match self.device_tab {
+                    DeviceTab::Instrument => self.instrument_device_editor(ui),
+                    DeviceTab::Lnf1 => self.draw_lnf1_device(ui),
+                    DeviceTab::Native => self.draw_native_device(ui),
+                    DeviceTab::Hardware => self.draw_hardware_controls(ui),
+                }
             });
     }
 

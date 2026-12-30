@@ -243,6 +243,7 @@ pub use daw_core::native_params::{NativePage, NativeParamSpec, NativePreset, Par
 /// instances (a track's monitor and its Session clip voices).
 #[derive(Debug)]
 pub struct NativeParamStore {
+    scope_id: u32,
     values: [AtomicU32; MAX_NATIVE_PARAMS],
     changed: AtomicBool,
     ladder_meter: AtomicU32,
@@ -252,15 +253,22 @@ pub type NativeParamHandle = Arc<NativeParamStore>;
 
 impl NativeParamStore {
     pub fn new(values: &[f32]) -> NativeParamHandle {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
         let store = crate::process::shared(|| {
             Arc::new(Self {
                 values: core::array::from_fn(|_| AtomicU32::new(0)),
                 changed: AtomicBool::new(false),
                 ladder_meter: AtomicU32::new(0),
+                scope_id: NEXT.fetch_add(1, Ordering::Relaxed),
             })
         });
         store.set_values(values);
         store
+    }
+
+    /// Process-local identity shared by the device's live render lanes.
+    pub fn scope_id(&self) -> u32 {
+        self.scope_id
     }
 
     /// Active voices and latest voice cutoff in Hz, from the most recent

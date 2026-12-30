@@ -5500,10 +5500,7 @@ impl Studio {
         });
         if self.show_devices {
             let mut open = true;
-            eg_window("devices & plug-ins")
-                .id(egui::Id::new("studio_devices_window"))
-                .default_width(720.0)
-                .default_height(450.0)
+            self.device_window(ctx.content_rect())
                 .open(&mut open)
                 .show(ctx, |ui| {
                     help_region(ui, ui.max_rect(), "DEVICES");
@@ -5600,6 +5597,7 @@ impl Studio {
         self.poll_close(ctx);
         // Clear cached pad drop geometry when no drum rack rendered this pass.
         self.finish_drum_rack_frame(ctx);
+        self.meters.native_scope.finish_frame();
         // Last, so that it sees every note and panic of this frame.
         self.schedule_midi_polls(ctx);
     }

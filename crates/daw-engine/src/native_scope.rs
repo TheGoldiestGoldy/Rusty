@@ -1,182 +1,206 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//! Only the callback publishes, after all workers have returned. A request
+//! identifies a live parameter store (one track/device UID pair), not a node
+//! number that another graph or rack branch can reuse.
+use super::{EngineTelemetry, RenderEngine};
+use crate::NativeParamStore;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use crate::graph::StereoFrame;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+const WINDOW: usize = 256;
 
-/// Bounded mailbox for the raw source signal of one selected native node.
-/// The request is written by the control/UI side; the audio callback publishes
-/// only when the node id matches. `revision` lets callers reject stale graph
-/// selections without identifying a rack by position.
-pub struct NativeScopeRing {
-    samples: Box<[AtomicU32]>,
-    request_node: AtomicU32,
-    request_revision: AtomicU64,
-    request_graph_generation: AtomicU64,
-    /// Even values are stable; odd values mean a publication is being written.
-    publication: AtomicU64,
-    published_node: AtomicU32,
-    published_revision: AtomicU64,
-    published_graph_generation: AtomicU64,
-    published_len: AtomicU32,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NativeScopeRequest(u64);
+
+#[derive(Default)]
+pub(super) struct NativeScopeRing {
+    ticket: AtomicU32,
+    requested: AtomicU64,
+    sequence: AtomicU64,
+    published: AtomicU64,
+    graph: AtomicU64,
+    end: AtomicU32,
+    len: AtomicU32,
+    samples: ScopeSamples,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeScopePublication {
-    pub generation: u64,
-    pub graph_generation: u64,
-    pub node_id: u32,
-    pub revision: u64,
-    pub len: usize,
+struct ScopeSamples([AtomicU32; WINDOW]);
+impl Default for ScopeSamples {
+    fn default() -> Self {
+        Self([const { AtomicU32::new(0) }; WINDOW])
+    }
+}
+
+impl EngineTelemetry {
+    pub fn request_native_scope(&self, store: &NativeParamStore) -> NativeScopeRequest {
+        let ring = &self.native_scope;
+        let ticket = ring.ticket.fetch_add(1, Ordering::Relaxed);
+        let request = (u64::from(ticket) << 32) | u64::from(store.scope_id());
+        ring.requested.store(request, Ordering::Release);
+        NativeScopeRequest(request)
+    }
+
+    pub fn clear_native_scope(&self, request: NativeScopeRequest) {
+        let _ = self.native_scope.requested.compare_exchange(
+            request.0,
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns (publication counter, sample count). The destination is scratch:
+    /// on failure no part of it is suitable for display.
+    pub fn read_native_scope(
+        &self,
+        request: NativeScopeRequest,
+        out: &mut [f32],
+    ) -> Option<(u64, usize)> {
+        let ring = &self.native_scope;
+        let sequence = ring.sequence.load(Ordering::Acquire);
+        if sequence & 1 != 0 || ring.published.load(Ordering::Relaxed) != request.0 {
+            return None;
+        }
+        let graph = ring.graph.load(Ordering::Relaxed);
+        let len = out.len().min(ring.len.load(Ordering::Relaxed) as usize);
+        let start = ring.end.load(Ordering::Relaxed) as usize + WINDOW - len;
+        for (i, dst) in out[..len].iter_mut().enumerate() {
+            *dst = f32::from_bits(ring.samples.0[(start + i) % WINDOW].load(Ordering::Relaxed));
+        }
+        // If any payload load observed the next write, its release fence
+        // synchronizes with this fence and the odd sequence must be visible.
+        fence(Ordering::Acquire);
+        (ring.sequence.load(Ordering::Relaxed) == sequence
+            && ring.requested.load(Ordering::Acquire) == request.0
+            && self.graph_swaps.load(Ordering::Acquire) == graph)
+            .then_some((sequence, len))
+    }
 }
 
 impl NativeScopeRing {
-    pub const CAPACITY: usize = 4096;
-    const NONE: u32 = u32::MAX;
-
-    pub fn request(&self, node_id: u32, revision: u64, graph_generation: u64) {
-        self.request_revision.store(revision, Ordering::Relaxed);
-        self.request_graph_generation
-            .store(graph_generation, Ordering::Relaxed);
-        self.request_node.store(node_id, Ordering::Release);
-    }
-
-    pub(crate) fn publish_if_requested(&self, node_id: u32, source: &[StereoFrame]) {
-        let requested = self.request_node.load(Ordering::Acquire);
-        if requested != node_id {
-            return;
+    fn append(&self, request: u64, graph: u64, samples: impl ExactSizeIterator<Item = f32>) {
+        let same = self.published.load(Ordering::Relaxed) == request
+            && self.graph.load(Ordering::Relaxed) == graph;
+        let old = if same {
+            self.len.load(Ordering::Relaxed) as usize
+        } else {
+            0
+        };
+        let end = self.end.load(Ordering::Relaxed) as usize;
+        let count = samples.len();
+        let seq = self.sequence.load(Ordering::Relaxed);
+        self.sequence.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (i, value) in samples.enumerate() {
+            self.samples.0[(end + i) % WINDOW].store(value.to_bits(), Ordering::Relaxed);
         }
-        let revision = self.request_revision.load(Ordering::Relaxed);
-        let graph_generation = self.request_graph_generation.load(Ordering::Acquire);
-        let len = source.len().min(Self::CAPACITY);
-        let sequence = self.publication.load(Ordering::Relaxed);
-        let stable = sequence | 1;
-        self.publication.store(stable, Ordering::Release);
-        for (index, frame) in source[..len].iter().enumerate() {
-            let mono = (frame.left + frame.right) * 0.5;
-            self.samples[index].store(mono.to_bits(), Ordering::Relaxed);
-        }
-        self.published_node.store(node_id, Ordering::Relaxed);
-        self.published_revision.store(revision, Ordering::Relaxed);
-        self.published_graph_generation
-            .store(graph_generation, Ordering::Relaxed);
-        self.published_len.store(len as u32, Ordering::Relaxed);
-        self.publication
-            .store(stable.wrapping_add(1) & !1, Ordering::Release);
-    }
-
-    /// Read one coherent bounded publication. A concurrent callback publication
-    /// causes one retry at most; callers can simply retry on `None`.
-    pub fn read_latest(&self, out: &mut [f32]) -> Option<NativeScopePublication> {
-        let capacity = out.len().min(Self::CAPACITY);
-        for _ in 0..2 {
-            let generation = self.publication.load(Ordering::Acquire);
-            if generation == 0 || generation & 1 != 0 {
-                out.fill(0.0);
-                return None;
-            }
-            let node_id = self.published_node.load(Ordering::Relaxed);
-            let revision = self.published_revision.load(Ordering::Relaxed);
-            let graph_generation = self.published_graph_generation.load(Ordering::Relaxed);
-            let len = (self.published_len.load(Ordering::Relaxed) as usize).min(capacity);
-            for (index, slot) in out[..len].iter_mut().enumerate() {
-                *slot = f32::from_bits(self.samples[index].load(Ordering::Relaxed));
-            }
-            if self.publication.load(Ordering::Acquire) == generation {
-                out[len..].fill(0.0);
-                return Some(NativeScopePublication {
-                    generation,
-                    graph_generation,
-                    node_id,
-                    revision,
-                    len,
-                });
-            }
-        }
-        out.fill(0.0);
-        None
+        self.end
+            .store(((end + count) % WINDOW) as u32, Ordering::Relaxed);
+        self.len
+            .store((old + count).min(WINDOW) as u32, Ordering::Relaxed);
+        self.graph.store(graph, Ordering::Relaxed);
+        self.published.store(request, Ordering::Relaxed);
+        self.sequence.store(seq.wrapping_add(2), Ordering::Release);
     }
 }
 
-impl Default for NativeScopeRing {
-    fn default() -> Self {
-        Self {
-            samples: (0..Self::CAPACITY).map(|_| AtomicU32::new(0)).collect(),
-            request_node: AtomicU32::new(Self::NONE),
-            request_revision: AtomicU64::new(0),
-            request_graph_generation: AtomicU64::new(0),
-            publication: AtomicU64::new(0),
-            published_node: AtomicU32::new(Self::NONE),
-            published_revision: AtomicU64::new(0),
-            published_graph_generation: AtomicU64::new(0),
-            published_len: AtomicU32::new(0),
+impl RenderEngine {
+    pub(super) fn prepare_scope(&mut self) {
+        let request = self
+            .telemetry
+            .native_scope
+            .requested
+            .load(Ordering::Acquire);
+        self.graph.select_scope(request);
+    }
+
+    pub(super) fn publish_scope(&self, len: usize) {
+        if let Some((request, samples)) = self.graph.scope_samples(len) {
+            let graph = self.telemetry.graph_swaps.load(Ordering::Relaxed);
+            self.telemetry.native_scope.append(request, graph, samples);
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{EngineCommand, GraphBuilder, NodeSpec, Source, StereoFrame, create_engine};
 
     #[test]
-    fn reader_rejects_in_progress_seqlock_publication() {
-        let ring = NativeScopeRing::default();
-        ring.publication.store(1, Ordering::Release);
-        let mut out = [1.0_f32; 4];
-        assert!(ring.read_latest(&mut out).is_none());
-        assert_eq!(out, [0.0; 4]);
+    fn native_scope_sums_only_matching_lanes_and_drops_old_graph_during_fade() {
+        let selected = NativeParamStore::new(&[]);
+        let other = NativeParamStore::new(&[]);
+        let make = |value: f32| {
+            let mut builder = GraphBuilder::new(48000);
+            for (id, store, sample) in [
+                (1, &selected, value),
+                (2, &other, 0.7),
+                (3, &selected, 0.125),
+            ] {
+                let mut node = NodeSpec::audio(
+                    id,
+                    Source::Samples {
+                        frames: vec![
+                            StereoFrame {
+                                left: sample,
+                                right: sample
+                            };
+                            1024
+                        ]
+                        .into(),
+                        start_frame: 0,
+                    },
+                );
+                node.set_native_scope(store);
+                builder.add_node(node).route(id, 9, 1.0);
+            }
+            builder.add_node(NodeSpec::master(9));
+            builder.build().unwrap()
+        };
+        let (mut control, mut engine) = create_engine(make(0.25));
+        let t = control.telemetry().clone();
+        let request = t.request_native_scope(&selected);
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 256];
+        engine.process_interleaved(&mut out, 2);
+        let mut trace = [0.0; WINDOW];
+        assert_eq!(t.read_native_scope(request, &mut trace).unwrap().1, 128);
+        assert_eq!(trace[..128], [0.375; 128]);
+        assert!(control.replace_graph_live(make(-0.25), 1).is_ok());
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(t.read_native_scope(request, &mut trace).unwrap().1, 128);
+        assert_eq!(trace[..128], [-0.125; 128]);
+        let next = t.request_native_scope(&other);
+        assert!(t.read_native_scope(request, &mut trace).is_none());
+        assert!(t.read_native_scope(next, &mut trace).is_none());
+        engine.process_interleaved(&mut out[..2], 2);
+        assert_eq!(t.read_native_scope(next, &mut trace).unwrap().1, 1);
+        assert_eq!(trace[0], 0.7);
     }
 
     #[test]
-    fn publication_carries_graph_generation() {
-        let ring = NativeScopeRing::default();
-        ring.request(7, 3, 11);
-        ring.publish_if_requested(
-            7,
-            &[StereoFrame {
-                left: 0.25,
-                right: 0.5,
-            }],
-        );
-        let mut out = [0.0_f32; 4];
-        let publication = ring.read_latest(&mut out).expect("publication");
-        assert_eq!(publication.graph_generation, 11);
-        assert_eq!(publication.node_id, 7);
-        assert_eq!(publication.revision, 3);
-        assert_eq!(publication.len, 1);
-        assert_eq!(out[0], 0.375);
-    }
-
-    #[test]
-    fn wrong_node_does_not_publish_requested_scope() {
-        let ring = NativeScopeRing::default();
-        ring.request(7, 3, 11);
-        ring.publish_if_requested(
-            8,
-            &[StereoFrame {
-                left: 1.0,
-                right: 1.0,
-            }],
-        );
-        let mut out = [1.0_f32; 4];
-        assert!(ring.read_latest(&mut out).is_none());
-        assert_eq!(out, [0.0; 4]);
-    }
-
-    #[test]
-    fn old_graph_publication_remains_identifiable_after_request_changes() {
-        let ring = NativeScopeRing::default();
-        ring.request(7, 3, 11);
-        ring.publish_if_requested(
-            7,
-            &[StereoFrame {
-                left: 0.25,
-                right: 0.5,
-            }],
-        );
-        ring.request(7, 4, 12);
-        let mut out = [0.0_f32; 4];
-        let publication = ring.read_latest(&mut out).expect("old publication");
-        assert_eq!(publication.graph_generation, 11);
-        assert_ne!(publication.graph_generation, 12);
-        assert_eq!(publication.revision, 3);
+    fn concurrent_reads_never_mix_publications() {
+        let t = EngineTelemetry::default();
+        let request = t.request_native_scope(&NativeParamStore::new(&[]));
+        let ring = &t.native_scope;
+        ring.append(request.0, 0, [1.0; WINDOW].into_iter());
+        let mut trace = [0.0; WINDOW];
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 2..2000 {
+                    ring.append(request.0, 0, [n as f32; WINDOW].into_iter());
+                }
+            });
+            for _ in 0..4000 {
+                if let Some((sequence, len)) = t.read_native_scope(request, &mut trace) {
+                    assert_eq!(len, WINDOW);
+                    assert!(trace.iter().all(|&x| x == (sequence / 2) as f32));
+                }
+            }
+        });
+        assert!(t.read_native_scope(request, &mut trace).is_some());
+        assert_eq!(trace, [1999.0; WINDOW]);
+        t.graph_swaps.fetch_add(1, Ordering::Release);
+        assert!(t.read_native_scope(request, &mut trace).is_none());
     }
 }
