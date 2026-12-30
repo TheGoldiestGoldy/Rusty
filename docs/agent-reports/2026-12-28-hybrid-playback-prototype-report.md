@@ -31,7 +31,7 @@ Why falling back is safe:
 - **Nobody waits.** Both sides only try to take a page. If it is taken, late or missing, the callback reads the clips itself.
 - **Every page carries its start position.** An edited track is a new track with new pages, so an old page can never be played.
 
-A track takes part if all its clips are in memory. Files of 30 seconds or more stream from disk and do not take part. Neither do stretched clips.
+A track takes part if all its clips are resident. Automatic streaming excludes files of 30 seconds or more, while stretched clips never take part; forcing resident media can include long files.
 
 ## 2. Current state and measurements
 
