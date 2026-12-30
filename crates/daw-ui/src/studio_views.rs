@@ -2613,6 +2613,38 @@ impl Studio {
 }
 
 #[cfg(test)]
+pub(super) fn top_bar_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| studio.studio_transport(ctx),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn top_bar_click(ctx: &egui::Context, studio: &mut Studio, at: Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    top_bar_frame(
+        ctx,
+        studio,
+        vec![egui::Event::PointerMoved(at), button(true)],
+    );
+    top_bar_frame(ctx, studio, vec![button(false)]);
+}
+
+#[cfg(test)]
 #[path = "studio_track_lane_context_tests.rs"]
 mod track_lane_context_tests;
 #[cfg(test)]

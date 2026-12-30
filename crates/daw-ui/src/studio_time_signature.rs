@@ -76,7 +76,7 @@ fn signature_option(
     current: TimeSignature,
     numerator: u8,
     denominator: u8,
-) -> bool {
+) -> egui::Response {
     ui.add_sized(
         Vec2::new(44.0, 20.0),
         egui::Button::selectable(
@@ -85,7 +85,6 @@ fn signature_option(
         ),
     )
     .help("TIME SIGNATURE", "set the opening time signature.")
-    .clicked()
 }
 
 fn time_signature_menu(ui: &mut egui::Ui, current: TimeSignature) -> Option<(u8, u8)> {
@@ -95,7 +94,7 @@ fn time_signature_menu(ui: &mut egui::Ui, current: TimeSignature) -> Option<(u8,
     ui.label(egui::RichText::new("common").color(EG_ASH));
     ui.horizontal(|ui| {
         for (numerator, denominator) in COMMON_SIGNATURES {
-            if signature_option(ui, current, numerator, denominator) {
+            if signature_option(ui, current, numerator, denominator).clicked() {
                 picked = Some((numerator, denominator));
             }
         }
@@ -104,11 +103,21 @@ fn time_signature_menu(ui: &mut egui::Ui, current: TimeSignature) -> Option<(u8,
     ui.label(egui::RichText::new("all time signatures").color(EG_ASH));
     egui::ScrollArea::vertical()
         .max_height(196.0)
+        .animated(false)
         .show(ui, |ui| {
             for numerator in 1..=32 {
                 ui.horizontal(|ui| {
                     for denominator in DENOMINATORS {
-                        if signature_option(ui, current, numerator, denominator) {
+                        let option = signature_option(ui, current, numerator, denominator);
+                        let fully_visible = option.interact_rect.contains_rect(option.rect);
+                        let clicked = option.clicked();
+                        // Reveal keyboard focus before it can activate a clipped choice.
+                        if !fully_visible && (option.gained_focus() || clicked) {
+                            option.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if clicked
+                            && (fully_visible || option.clicked_by(egui::PointerButton::Primary))
+                        {
                             picked = Some((numerator, denominator));
                         }
                     }
@@ -388,3 +397,7 @@ impl Studio {
         changed
     }
 }
+
+#[cfg(test)]
+#[path = "studio_time_signature_tests.rs"]
+mod tests;
