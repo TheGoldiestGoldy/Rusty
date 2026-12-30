@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · Time signatures
+
+- Choose the opening time signature from the transport dropdown. Show the separate beats-per-bar and beat-value controls from the View menu.
+
 ## Unreleased · Piano roll and instruments
 
 - Paste notes or a chord at the blue line without including the space around the selection. A phrase selected across several starts keeps its rests.

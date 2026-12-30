@@ -244,6 +244,10 @@ use studio_arrange_row::*;
 mod studio_views;
 use studio_views::*;
 
+#[path = "studio_time_signature.rs"]
+mod studio_time_signature;
+use studio_time_signature::*;
+
 #[path = "studio_oled.rs"]
 mod studio_oled;
 use studio_oled::*;
@@ -4923,10 +4927,11 @@ impl Studio {
             }
             return;
         }
+        let choosing_time_signature = time_signature_popup_open(ctx);
         let shortcuts = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::Tab),
+                !choosing_time_signature && input.key_pressed(egui::Key::Space),
+                !choosing_time_signature && input.key_pressed(egui::Key::Tab),
                 input.modifiers.shift,
                 input.modifiers.command,
                 input.key_pressed(egui::Key::S),
