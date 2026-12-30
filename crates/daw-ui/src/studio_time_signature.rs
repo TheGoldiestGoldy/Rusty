@@ -3,6 +3,7 @@
 use super::*;
 
 const SHOW_SPLIT_TIME_SIGNATURE: &str = "show_split_time_signature";
+const TIME_SIGNATURE_POPUP: &str = "time_signature_popup";
 const DENOMINATORS: [u8; 6] = [1, 2, 4, 8, 16, 32];
 const COMMON_SIGNATURES: [(u8, u8); 6] = [(2, 4), (3, 4), (4, 4), (5, 4), (6, 8), (7, 8)];
 
@@ -69,6 +70,10 @@ pub(super) fn time_signature_view_toggle(ui: &mut egui::Ui) {
         ui.data_mut(|data| data.insert_temp(id, shown));
         ui.close();
     }
+}
+
+pub(super) fn time_signature_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_id_open(ctx, egui::Id::new(TIME_SIGNATURE_POPUP))
 }
 
 fn signature_option(
@@ -177,7 +182,7 @@ impl Studio {
                 format!("time signature {value}"),
             )
         });
-        let popup_id = egui::Popup::default_response_id(&response);
+        let popup_id = egui::Id::new(TIME_SIGNATURE_POPUP);
         let painter = ui.painter_at(rect);
         let color = if recording { EG_ASH } else { EG_EMBER_HI };
         eg_lcd_backdrop(&painter, rect);
@@ -220,6 +225,7 @@ impl Studio {
             );
         }
         egui::Popup::from_toggle_button_response(&response)
+            .id(popup_id)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| time_signature_menu(ui, signature))
             .and_then(|popup| popup.inner)

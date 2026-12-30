@@ -4921,10 +4921,11 @@ impl Studio {
             }
             return;
         }
+        let choosing_time_signature = time_signature_popup_open(ctx);
         let shortcuts = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::Tab),
+                !choosing_time_signature && input.key_pressed(egui::Key::Space),
+                !choosing_time_signature && input.key_pressed(egui::Key::Tab),
                 input.modifiers.shift,
                 input.modifiers.command,
                 input.key_pressed(egui::Key::S),

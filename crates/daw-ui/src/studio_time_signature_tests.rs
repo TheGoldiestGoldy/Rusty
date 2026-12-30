@@ -2,6 +2,34 @@
 
 use super::*;
 
+fn time_signature_editor_frame(
+    ctx: &egui::Context,
+    studio: &mut Studio,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 900.0))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            studio.editor_shortcuts(ctx);
+            studio.studio_transport(ctx);
+        },
+    )
+}
+
+fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
 fn time_signature_control_position(ctx: &egui::Context, studio: &mut Studio, label: &str) -> Pos2 {
     let output = ctx.run(
         egui::RawInput {
@@ -98,30 +126,28 @@ fn time_signature_keyboard_focus_scrolls_to_each_option_before_selecting() {
     let ctx = eg_test_context();
     install_midnight_ember_theme(&ctx);
     let mut studio = Studio::with_sample_rate(48_000);
-    top_bar_frame(&ctx, &mut studio, vec![]);
-    top_bar_frame(&ctx, &mut studio, vec![]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
 
-    let picker_id = egui::Id::new("time_signature_picker");
-    let picker = ctx.read_response(picker_id).expect("time signature picker");
-    let popup_id = egui::Popup::default_response_id(&picker);
-    ctx.memory_mut(|memory| memory.request_focus(picker_id));
-    let key = |key, pressed| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    };
-    top_bar_frame(&ctx, &mut studio, vec![key(egui::Key::Enter, true)]);
-    top_bar_frame(&ctx, &mut studio, vec![key(egui::Key::Enter, false)]);
+    let picker = ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .expect("time signature picker");
+    let popup_id = egui::Id::new(TIME_SIGNATURE_POPUP);
+    ctx.memory_mut(|memory| memory.request_focus(picker.id));
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Enter, true)]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Enter, false)]);
     assert!(egui::Popup::is_id_open(&ctx, popup_id));
 
     let mut reached_last_option = false;
     for tab in 1..=210 {
-        top_bar_frame(&ctx, &mut studio, vec![key(egui::Key::Tab, true)]);
-        top_bar_frame(&ctx, &mut studio, vec![key(egui::Key::Tab, false)]);
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
+        assert!(
+            studio.view == View::Arrangement,
+            "Tab {tab} stays in Arrangement"
+        );
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, false)]);
         // The scroll area applies focus scrolling after laying out this pass.
-        let output = top_bar_frame(&ctx, &mut studio, vec![]);
+        let output = time_signature_editor_frame(&ctx, &mut studio, vec![]);
         let focused = ctx
             .memory(|memory| memory.focused())
             .and_then(|id| ctx.read_response(id))
@@ -148,12 +174,73 @@ fn time_signature_keyboard_focus_scrolls_to_each_option_before_selecting() {
         "Tab can reach the last supported meter"
     );
     assert_eq!(studio.opening_time_signature(), TimeSignature::default());
-    top_bar_frame(&ctx, &mut studio, vec![key(egui::Key::Enter, true)]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Enter, true)]);
     assert_eq!(
         studio.opening_time_signature(),
         TimeSignature::new(32, 32).unwrap()
     );
     assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+}
+
+#[test]
+fn time_signature_popup_owns_tab_and_space_until_closed() {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    let mut studio = Studio::with_sample_rate(48_000);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    let picker = ctx
+        .read_response(egui::Id::new("time_signature_picker"))
+        .expect("time signature picker");
+    let popup_id = egui::Id::new(TIME_SIGNATURE_POPUP);
+    let at = picker.rect.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    time_signature_editor_frame(
+        &ctx,
+        &mut studio,
+        vec![egui::Event::PointerMoved(at), button(true)],
+    );
+    time_signature_editor_frame(&ctx, &mut studio, vec![button(false)]);
+    assert!(egui::Popup::is_id_open(&ctx, popup_id));
+
+    // Cover global shortcuts before any focus target in the popup has claimed them.
+    let clear_focus = || {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        })
+    };
+    clear_focus();
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
+    assert!(
+        studio.view == View::Arrangement,
+        "Tab stays in Arrangement while the picker is open"
+    );
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, false)]);
+    clear_focus();
+    studio.playing = true;
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, true)]);
+    assert!(
+        studio.playing,
+        "Space must not stop playback while choosing a meter"
+    );
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, false)]);
+
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Escape, true)]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Escape, false)]);
+    assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+    assert!(!ctx.wants_keyboard_input());
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
+    assert!(
+        studio.view == View::Session,
+        "plain Tab switches outside the popup"
+    );
 }
 
 #[test]
