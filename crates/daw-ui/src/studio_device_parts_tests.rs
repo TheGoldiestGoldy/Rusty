@@ -94,7 +94,10 @@ fn ctrl_z_brings_the_pad_back_while_the_pads_have_the_keyboard() {
     click_pad(&mut strip, 2);
     strip.key(egui::Key::Delete);
     assert!(pads(&strip)[2].sample.is_none());
-    assert!(strip.studio.drum_ui.keyboard_focus, "the pads have the keys");
+    assert!(
+        strip.studio.drum_ui.keyboard_focus,
+        "the pads have the keys"
+    );
     strip.ctrl_z();
     assert!(strip.studio.project == before, "ctrl+z did nothing");
 }

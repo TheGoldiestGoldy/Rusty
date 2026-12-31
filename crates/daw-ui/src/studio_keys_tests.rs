@@ -269,7 +269,11 @@ impl Desk {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
-            self.frame(Modifiers::NONE, vec![Event::PointerMoved(pos), button], draw);
+            self.frame(
+                Modifiers::NONE,
+                vec![Event::PointerMoved(pos), button],
+                draw,
+            );
         }
         self.idle(draw);
     }
@@ -392,7 +396,10 @@ fn ctrl_z_reaches_the_song_after_a_click_in_the_library() {
     let draw: Draw = &mut |studio, ctx| studio.studio_browser(ctx);
     desk.idle(draw);
     desk.idle(draw);
-    assert!(desk.ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
+    assert!(
+        desk.ctx
+            .memory(|memory| memory.has_focus(library_keyboard_id()))
+    );
     assert!(desk.ctx.wants_keyboard_input() && !desk.typing());
     assert!(desk.ctrl_z_reaches_the_song(draw));
 }
