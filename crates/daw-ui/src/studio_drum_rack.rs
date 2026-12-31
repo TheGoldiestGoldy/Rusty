@@ -1630,7 +1630,7 @@ impl Studio {
                     // The seven pads outside the 3x3 map still play from the
                     // keyboard once focus reaches them with Tab.
                     if response.has_focus()
-                        && ui.input(|input| input.modifiers.is_none() && input.key_pressed(egui::Key::Enter))
+                        && ui.input(|input| pressed_with(input, egui::Key::Enter, |with| with.is_none()))
                     {
                         key_press = Some(pad);
                     }
@@ -1772,7 +1772,7 @@ impl Studio {
                     ui.input(|input| {
                         for (pad, _, number, _, letter) in AUDITION_MAP {
                             for key in [number, letter] {
-                                if input.modifiers.is_none() && input.key_pressed(key) {
+                                if pressed_with(input, key, |with| with.is_none()) {
                                     audition_start = Some((key, pad));
                                 }
                             }

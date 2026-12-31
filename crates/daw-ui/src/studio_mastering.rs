@@ -1580,7 +1580,7 @@ impl Studio {
                 .unwrap_or(Pos2::new(-1.0, -1.0)),
         );
         let enter = ctx.input(|input| {
-            input.key_pressed(egui::Key::Enter) && (input.modifiers.command || over_library)
+            pressed_with(input, egui::Key::Enter, |with| with.command || over_library)
         });
         if !enter {
             return;
@@ -1605,8 +1605,8 @@ impl Studio {
         };
         if let Some(action) = action {
             let consumed = ctx.input_mut(|input| {
-                let modifiers = input.modifiers;
-                input.consume_key(modifiers, egui::Key::Enter)
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
             });
             if consumed {
                 self.apply_browser_trigger(action);

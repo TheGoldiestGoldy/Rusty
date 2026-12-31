@@ -163,6 +163,9 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_keys.rs"]
+mod studio_keys;
+use studio_keys::*;
 #[path = "studio_menu.rs"]
 mod studio_menu;
 use studio_menu::*;
@@ -4931,6 +4934,10 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        each_key_press(ctx, |ctx| self.editor_shortcut(ctx));
+    }
+
+    fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
             return;
         }
@@ -4950,27 +4957,12 @@ impl Studio {
             return;
         }
         let choosing_time_signature = time_signature_popup_open(ctx);
-        // A quick Ctrl+Z can let go of Ctrl before the frame ends. Count the
-        // modifiers that travelled with a key as well as those still down.
-        let modifiers = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .fold(input.modifiers, |held, event| match event {
-                    egui::Event::Key {
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => held | *modifiers,
-                    _ => held,
-                })
-        });
         let shortcuts = ctx.input(|input| {
             (
                 !choosing_time_signature && input.key_pressed(egui::Key::Space),
                 !choosing_time_signature && input.key_pressed(egui::Key::Tab),
-                modifiers.shift,
-                modifiers.command,
+                input.modifiers.shift,
+                input.modifiers.command,
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::O),
                 input.key_pressed(egui::Key::F),
@@ -4988,13 +4980,13 @@ impl Studio {
         let tool_modal = self.piano_tool_dialog.is_some();
         // Ctrl+N works in every editor mode, including the computer MIDI
         // keyboard, but never steals the key from a text field or a modal.
-        let command_n = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::N));
+        let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
         if command_n && !tool_modal && !ctx.wants_keyboard_input() {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
-        let command_z = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::Z));
-        let command_y = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::Y));
+        let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
+        let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
         if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
@@ -5002,10 +4994,10 @@ impl Studio {
         // Arrangement/editor keyboard map. Plain letters are ignored while a
         // text field or search box owns the keyboard.
         let keys = ctx.input(|input| {
-            let command = modifiers.command;
+            let command = input.modifiers.command;
             (
                 command,
-                modifiers.shift,
+                input.modifiers.shift,
                 input.key_pressed(egui::Key::D),
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Q),

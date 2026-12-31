@@ -95,16 +95,21 @@ pub(super) fn delete_answer(ui: &mut egui::Ui, verb: &str) -> Option<bool> {
         })
         .inner;
     // Enter counts when the musician can have read the question: a new press,
-    // later than the frame that first showed it.
+    // later than the frame that first painted it. A new window is laid out
+    // once before it is painted.
     let id = ui.id().with("delete question");
     let now = ui.ctx().cumulative_frame_nr();
+    let painted = ui.is_visible() && !ui.is_sizing_pass() && ui.opacity() > 0.0;
     let shown = ui.data_mut(|data| {
-        let shown = data.get_temp_mut_or(id, (now, now));
-        if shown.1 + 1 < now {
-            shown.0 = now;
-        }
-        shown.1 = now;
-        shown.0
+        // The frame that first painted it, and the last one it was drawn in.
+        let (first, last) = data.get_temp(id).unwrap_or((now, now));
+        let first: u64 = match painted {
+            true if last + 1 >= now => first,
+            true => now,
+            false => now + 1,
+        };
+        data.insert_temp(id, (first, now));
+        first
     });
     let typing = ui.ctx().wants_keyboard_input();
     ui.input_mut(|input| {

@@ -218,7 +218,7 @@ impl SettingsSection {
             }
             Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
             Self::General => {
-                "hover help, autosaves, delete warnings, the chord highlight and the default template."
+                "hover help, autosaves, delete warnings, the scale highlight and the default template."
             }
         }
     }
@@ -452,8 +452,8 @@ impl Studio {
         }
         let (comma, f3) = ctx.input(|input| {
             (
-                input.modifiers.command && input.key_pressed(egui::Key::Comma),
-                !input.modifiers.any() && input.key_pressed(egui::Key::F3),
+                pressed_with(input, egui::Key::Comma, |with| with.command),
+                pressed_with(input, egui::Key::F3, |with| !with.any()),
             )
         });
         if comma {

@@ -1092,7 +1092,7 @@ impl Studio {
             || self.asks_about_unsaved_work();
         let marker_add_key = !marker_wants_keyboard
             && !marker_modal_open
-            && ctx.input(|input| input.key_pressed(egui::Key::M) && !input.modifiers.command);
+            && ctx.input(|input| pressed_with(input, egui::Key::M, |with| !with.command));
         let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
         marker_ui.observe_project(&self.project.markers, marker_scope, marker_add_key);
         let marker_press = marker_pointer_press(ctx);

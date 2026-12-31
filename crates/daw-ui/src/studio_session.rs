@@ -555,7 +555,7 @@ impl Studio {
                 input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::Enter),
                 input.key_down(egui::Key::Enter),
-                input.modifiers.shift,
+                pressed_with(input, egui::Key::Enter, |with| with.shift),
             )
         });
         // A digit remapped to a computer-MIDI note is a performance key, not

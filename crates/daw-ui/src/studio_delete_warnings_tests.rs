@@ -578,3 +578,28 @@ fn the_question_counts_the_clips_it_is_about() {
     desk.key(egui::Key::Enter);
     assert_eq!(desk.clips(), [71]);
 }
+
+/// The first pass of a new window is laid out but not painted. Enter counts
+/// only once the question itself was in an earlier frame.
+#[test]
+fn enter_waits_until_the_question_was_painted() {
+    let mut desk = Desk::new();
+    desk.delete_from_menu(71);
+    let mut painted = false;
+    for frame in 0..6 {
+        let enter = |pressed| Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let texts = desk.frame(vec![enter(true), enter(false)]);
+        if desk.clips().len() == 2 {
+            assert!(painted, "answered in frame {frame}, before it was painted");
+            return;
+        }
+        painted = texts.iter().any(|(text, _)| text == "delete this clip?");
+    }
+    panic!("Enter never answered");
+}

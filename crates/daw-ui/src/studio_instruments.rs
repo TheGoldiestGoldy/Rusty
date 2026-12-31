@@ -705,10 +705,10 @@ impl Studio {
         if !active {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+        if ctx.input(|i| pressed_with(i, egui::Key::OpenBracket, |with| !with.any())) {
             self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+        if ctx.input(|i| pressed_with(i, egui::Key::CloseBracket, |with| !with.any())) {
             self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
         }
         const KEYS: [egui::Key; 17] = [
@@ -738,8 +738,8 @@ impl Studio {
             let note = (base + i32::from(semitone)) as u8;
             let pressed = ctx.input(|input| {
                 input.events.iter().any(|event| {
-                matches!(event, egui::Event::Key { key: pressed, pressed: true, repeat: false, .. }
-                    if *pressed == key)
+                matches!(event, egui::Event::Key { key: pressed, pressed: true, repeat: false, modifiers, .. }
+                    if *pressed == key && !modifiers.any())
             })
             });
             if pressed
