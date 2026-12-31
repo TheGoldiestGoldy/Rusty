@@ -612,7 +612,7 @@ pub(super) fn eg_toolbar_legend(text: &str) -> egui::RichText {
     egui::RichText::new(text).font(eg_legend_font(12.0))
 }
 
-fn eg_legend_font(size: f32) -> FontId {
+pub(super) fn eg_legend_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(EG_FONT_LEGEND.into()))
 }
 
@@ -1946,6 +1946,11 @@ pub(super) fn eg_disclosure_row(
     shown
 }
 
+/// The id of an `eg_window` that sets none of its own.
+pub(super) fn eg_window_id(title: &str) -> egui::Id {
+    egui::Id::new(("eg_window", title.to_owned()))
+}
+
 /// Every floating window: black ground and smoke outline (from the theme),
 /// and the title as an uppercase display legend like ARRANGEMENT or SESSION.
 /// The id comes from the title as written, so callers keep lowercase copy.
@@ -1959,7 +1964,7 @@ pub(super) fn eg_window(title: &str) -> egui::Window<'static> {
     title.hash(&mut hasher);
     let step = (hasher.finish() % 6) as f32 * 28.0;
     egui::Window::new(egui::RichText::new(title.to_uppercase()))
-        .id(egui::Id::new(("eg_window", title.to_owned())))
+        .id(eg_window_id(title))
         // No collapse arrow on any window.
         .collapsible(false)
         .default_pos(Pos2::new(380.0 + step, 140.0 + step))

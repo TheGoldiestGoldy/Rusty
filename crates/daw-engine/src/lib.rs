@@ -41,6 +41,7 @@ pub mod plugin_editor;
 pub mod plugin_params;
 pub mod plugin_sandbox;
 pub mod plugin_state_parts;
+pub mod plugin_state_request;
 pub mod preview_render;
 pub mod process;
 pub mod realtime;

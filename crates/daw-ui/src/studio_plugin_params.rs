@@ -659,6 +659,11 @@ impl Studio {
         if parked && !runtime.has_announced_state() {
             return;
         }
+        if self.plugin_starts.removals.waiting() {
+            // It is being asked already. The value stays unsaved until then.
+            runtime.capture_later();
+            return;
+        }
         if let Err(error) = capture_insert(
             &mut self.plugin_starts,
             insert,
@@ -895,11 +900,10 @@ pub(super) fn plugin_param_row(
             } else if response.drag_stopped() {
                 gesture = Some(ParamGesture::End(info.id));
             }
-            response.context_menu(|ui| {
-                eg_menu_body(ui);
+            eg_context_menu(&response, "parameter", &info.name, |ui| {
                 if info.automatable()
                     && ui
-                        .button("show automation")
+                        .add(EgMenuItem::new("show automation"))
                         .help(
                             "SHOW AUTOMATION",
                             "add a lane for this parameter under the track.",
@@ -910,7 +914,7 @@ pub(super) fn plugin_param_row(
                     ui.close();
                 }
                 if ui
-                    .button("reset to default")
+                    .add(EgMenuItem::new("reset to default"))
                     .help("RESET", "set this parameter back to the plug-in's default.")
                     .clicked()
                 {

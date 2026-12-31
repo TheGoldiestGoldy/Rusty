@@ -644,17 +644,16 @@ pub(super) fn mixer_send_knobs(
                                 if pre { "pre-fader" } else { "post-fader" }
                             ),
                         );
-                        response.context_menu(|ui| { eg_menu_body(ui);
-                            if ui.button("show send automation")
+                        eg_context_menu(&response, "send", letter, |ui| {
+                            if ui.add(EgMenuItem::new("show send automation"))
                                 .help("SEND AUTOMATION", "add this send's level lane in the arrangement.")
                                 .clicked()
                             {
                                 edit = Some(SendEdit::ShowAutomation(*return_id));
                                 ui.close();
                             }
-                            let mut checked = pre;
                             if ui
-                                .checkbox(&mut checked, "pre-fader")
+                                .add(EgMenuItem::new("pre-fader").switch(pre))
                                 .help(
                                     "PRE-FADER",
                                     "send the signal before this channel's fader, so the fader does not change the send. mute and solo still apply.",

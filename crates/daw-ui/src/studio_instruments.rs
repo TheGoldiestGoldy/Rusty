@@ -705,10 +705,10 @@ impl Studio {
         if !active {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+        if ctx.input(|i| pressed_with(i, egui::Key::OpenBracket, |with| !with.any())) {
             self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+        if ctx.input(|i| pressed_with(i, egui::Key::CloseBracket, |with| !with.any())) {
             self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
         }
         const KEYS: [egui::Key; 17] = [
@@ -738,8 +738,8 @@ impl Studio {
             let note = (base + i32::from(semitone)) as u8;
             let pressed = ctx.input(|input| {
                 input.events.iter().any(|event| {
-                matches!(event, egui::Event::Key { key: pressed, pressed: true, repeat: false, .. }
-                    if *pressed == key)
+                matches!(event, egui::Event::Key { key: pressed, pressed: true, repeat: false, modifiers, .. }
+                    if *pressed == key && !modifiers.any())
             })
             });
             if pressed
@@ -871,15 +871,14 @@ impl Studio {
                     ));
                     button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
                     paint_row_marks(ui, &button, &self.library.marks, &preset_id);
-                    button.context_menu(|ui| {
-                        eg_menu_body(ui);
+                    eg_context_menu(&button, "instrument", preset.name, |ui| {
                         mark_menu(ui, &self.library.marks, &preset_id, true, mark);
                     });
                     if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {
                         button.scroll_to_me(Some(egui::Align::Center));
                     }
                     visible.push((preset_id.clone(), LibraryItem::Instrument(preset)));
-                    if button.clicked() {
+                    if button.clicked() || button.secondary_clicked() {
                         *select = Some(preset_id);
                     }
                 }

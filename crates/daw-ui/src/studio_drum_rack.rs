@@ -1630,7 +1630,7 @@ impl Studio {
                     // The seven pads outside the 3x3 map still play from the
                     // keyboard once focus reaches them with Tab.
                     if response.has_focus()
-                        && ui.input(|input| input.modifiers.is_none() && input.key_pressed(egui::Key::Enter))
+                        && ui.input(|input| pressed_with(input, egui::Key::Enter, |with| with.is_none()))
                     {
                         key_press = Some(pad);
                     }
@@ -1664,13 +1664,16 @@ impl Studio {
                         }
                     }
                     if !library_drag_active {
-                        response.context_menu(|ui| { eg_menu_body(ui);
-                            if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
+                        if response.secondary_clicked() {
+                            select = Some(pad);
+                        }
+                        eg_context_menu(&response, "pad", &name, |ui| {
+                            if ui.add(EgMenuItem::new("clear pad")).on_hover_text("remove this pad's sample.").clicked() {
                                 new_sample = Some((pad, None));
                                 ui.close();
                             }
                             let mute = if info.muted { "unmute pad" } else { "mute pad" };
-                            if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
+                            if ui.add(EgMenuItem::new(mute)).on_hover_text("silence or restore this pad.").clicked() {
                                 toggle_mute = Some(pad);
                                 ui.close();
                             }
@@ -1769,7 +1772,7 @@ impl Studio {
                     ui.input(|input| {
                         for (pad, _, number, _, letter) in AUDITION_MAP {
                             for key in [number, letter] {
-                                if input.modifiers.is_none() && input.key_pressed(key) {
+                                if pressed_with(input, key, |with| with.is_none()) {
                                     audition_start = Some((key, pad));
                                 }
                             }

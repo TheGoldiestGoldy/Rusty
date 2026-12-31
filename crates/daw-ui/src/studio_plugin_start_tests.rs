@@ -1209,7 +1209,7 @@ fn knobs_on_a_duplicated_channel_stay_on_their_own_channel_while_a_recording_wai
         studio.backend = Backend::Alsa;
         studio.computer_keyboard = true;
         studio.next_id = 100;
-        studio.duplicate_channel(1);
+        studio.duplicate_channels(&[1]);
         let copy = studio.selected_track.unwrap();
         assert_eq!(studio.project.tracks[1].id, copy);
         assert_eq!(studio.project.tracks[1].live_inserts[0].uid, 42);
@@ -1251,7 +1251,7 @@ fn duplicating_a_channel_while_a_recording_waits_keeps_a_value_set_by_hand() {
         studio.toggle_session_take(2, 30);
         assert!(studio.transport_waits_for_plugins());
         move_level(&studio, 1, 0, 0.6);
-        studio.duplicate_channel(1);
+        studio.duplicate_channels(&[1]);
         let copy = studio.selected_track.unwrap();
         studio.poll_plugin_starts(&ctx);
         folder.release();
@@ -2042,13 +2042,12 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
             let mut studio = playing_pair(&folder, &clap);
             studio.history = ProjectHistory::new(&studio.project);
             move_level(&studio, 1, 0, 0.6);
-            if whole_channel {
-                studio.remove_tracks(&[1]);
-                assert_eq!(studio.project.tracks.len(), 1);
-            } else {
-                let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
-                studio.remove_devices(1, &[plugin]);
-                assert_eq!(studio.project.tracks[0].live_inserts.len(), 1);
+            remove_first(&mut studio, whole_channel);
+            until_gone(&mut studio, whole_channel);
+            if !whole_channel {
+                let left = studio.project.tracks[0].live_inserts.iter();
+                let left: Vec<_> = left.map(|insert| insert.uid).collect();
+                assert_eq!(left, [43], "the other plug-in stays");
             }
             let selection = studio.editor_selection();
             let history = &mut studio.history;
@@ -2058,6 +2057,721 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
             let inserts = &studio.project.tracks[0].live_inserts;
             assert_level(saved_level(&inserts[0]), 0.6, "the removed plug-in");
             assert_level(saved_level(&inserts[1]), 0.2, "the other plug-in");
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}
+
+/// Stop keeps the plug-ins loaded, and their own windows still change them.
+#[test]
+fn undo_after_stop_brings_a_removed_plugin_back_with_its_latest_sound() {
+    for whole_channel in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let mut studio = playing_pair(&folder, &clap);
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.computer_keyboard = false;
+            studio.project.tracks[1].armed = false;
+            move_level(&studio, 1, 0, 0.6);
+            studio.stop_playback();
+            assert!(studio.driver.is_none() && studio.parked_driver.is_some());
+            remove_first(&mut studio, whole_channel);
+            until_gone(&mut studio, whole_channel);
+            if !whole_channel {
+                let left = studio.project.tracks[0].live_inserts.iter();
+                let left: Vec<_> = left.map(|insert| insert.uid).collect();
+                assert_eq!(left, [43], "the other plug-in stays");
+            }
+            studio.history_step(false);
+            let inserts = &studio.project.tracks[0].live_inserts;
+            assert_level(saved_level(&inserts[0]), 0.6, "the removed plug-in");
+        });
+        assert!(ran);
+    }
+}
+
+/// Remove plug-in 42, or the channel it is on.
+fn remove_first(studio: &mut Studio, whole_channel: bool) {
+    if whole_channel {
+        studio.remove_tracks(&[1]);
+    } else {
+        studio.remove_devices(1, &[StripDevice::Insert(TrackEffectRef::Plugin(42))]);
+    }
+}
+
+fn first_is_here(studio: &Studio) -> bool {
+    let mut tracks = studio.project.tracks.iter();
+    tracks.any(|track| track.id == 1 && track.live_inserts.iter().any(|insert| insert.uid == 42))
+}
+
+/// Frames until the removal has happened. The channel or the plug-in goes,
+/// nothing else.
+fn until_gone(studio: &mut Studio, whole_channel: bool) {
+    let ctx = egui::Context::default();
+    wait_until("the plug-in was never removed", || {
+        studio.poll_plugin_starts(&ctx);
+        !first_is_here(studio)
+    });
+    let left = studio.project.tracks.iter().any(|track| track.id == 1);
+    assert_eq!(left, !whole_channel);
+}
+
+/// Track 1 runs `count` copies of a plug-in, 42 and up, whose sound was moved
+/// in its own window. From now on none of them says what it sounds like.
+/// Removing the file `hold` in the folder ends that.
+fn silent_plugins(folder: &Folder, clap: &Path, count: u64, stopped: bool) -> (Studio, PathBuf) {
+    let (bundle, gate) = state_gated_bundle(folder, clap);
+    let inserts = (0..count).map(|index| {
+        let mut insert = insert(bundle.clone());
+        insert.uid = 42 + index;
+        insert
+    });
+    let mut studio = studio_with(inserts.collect());
+    studio.backend = Backend::Alsa;
+    studio
+        .project
+        .tracks
+        .push(Track::new(2, "Other", TrackKind::Audio));
+    studio.next_id = 100;
+    studio.set_delete_warnings(false);
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    for index in 0..count as usize {
+        move_level(&studio, 1, index, 0.6);
+    }
+    if stopped {
+        studio.stop_playback();
+        assert!(studio.driver.is_none() && studio.parked_driver.is_some());
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    let hold = gate.join("hold");
+    fs::write(&hold, "").unwrap();
+    (studio, hold)
+}
+
+/// No frame waits for a plug-in that does not answer, and three take no
+/// longer than one. A second Delete meanwhile removes nothing else.
+#[test]
+fn the_window_stays_live_while_plugins_do_not_say_what_they_sound_like() {
+    const FRAME: Duration = Duration::from_millis(250);
+    for (count, stopped) in [(1, false), (1, true), (3, false), (3, true)] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let (mut studio, _hold) = silent_plugins(&folder, &clap, count, stopped);
+            let before = studio.project.clone();
+            let started = Instant::now();
+            remove_first(&mut studio, false);
+            let pressed = started.elapsed();
+            eprintln!("{count} silent plug-ins, stopped {stopped}: Delete took {pressed:?}");
+            assert!(pressed < FRAME, "{count}, stopped {stopped}: {pressed:?}");
+            studio.ask_to_remove_channels(vec![2]);
+            studio.remove_devices(1, &[StripDevice::Insert(TrackEffectRef::Plugin(43))]);
+            let ctx = egui::Context::default();
+            while !studio.delete_question_open() {
+                assert!(started.elapsed() < Duration::from_secs(2), "one deadline");
+                assert!(studio.project == before, "nothing else goes meanwhile");
+                let frame = Instant::now();
+                studio.poll_plugin_starts(&ctx);
+                assert!(frame.elapsed() < FRAME, "{:?}", frame.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                studio.project == before,
+                "a lost sound is asked about first"
+            );
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}
+
+/// "remove insert" in the plug-in tools is the same removal as the X on the
+/// device: undo brings the latest sound back, and a silent plug-in is asked
+/// about first.
+#[test]
+fn remove_insert_keeps_the_latest_sound_for_undo() {
+    for silent in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+            if !silent {
+                fs::remove_file(&hold).unwrap();
+            }
+            studio.click_track_header(1, false);
+            let ctx = eg_test_context();
+            let draw = |studio: &mut Studio, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 900.0))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.plugin_device_ui(ui));
+                })
+            };
+            draw(&mut studio, vec![]);
+            let output = draw(&mut studio, vec![]);
+            let row = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "remove insert" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            let pos = row.expect("the remove insert button");
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                draw(&mut studio, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            if silent {
+                wait_until("nothing was asked", || {
+                    studio.poll_plugin_starts(&egui::Context::default());
+                    assert!(first_is_here(&studio), "gone unasked");
+                    studio.delete_question_open()
+                });
+            } else {
+                until_gone(&mut studio, false);
+                studio.history_step(false);
+                let insert = &studio.project.tracks[0].live_inserts[0];
+                assert_level(saved_level(insert), 0.6, "after undo");
+            }
+        });
+        assert!(ran);
+    }
+}
+
+/// Play is not held up by a removal that waits, and the plug-in still goes.
+#[test]
+fn play_during_the_wait_starts_and_the_plugin_still_goes() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+        remove_first(&mut studio, false);
+        assert!(press_play(&mut studio) < Duration::from_millis(500));
+        fs::remove_file(&hold).unwrap();
+        let ctx = egui::Context::default();
+        wait_until("neither played nor removed", || {
+            studio.poll_plugin_starts(&ctx);
+            assert!(!studio.delete_question_open(), "the sound was lost");
+            studio.playing && !first_is_here(&studio)
+        });
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// A healthy plug-in goes without a question, whatever its neighbour does.
+#[test]
+fn a_silent_neighbour_does_not_raise_the_question() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_pair(&folder, &clap);
+        let runtimes = &studio.live_plugin_runtimes;
+        let neighbour = runtimes.values().find(|runtime| runtime.uid == 43).unwrap();
+        let pid = neighbour.pid.load(Ordering::Relaxed);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        wait_until("the bridge outlived its worker", || {
+            neighbour.bridge.is_finished()
+        });
+        studio.history = ProjectHistory::new(&studio.project);
+        move_level(&studio, 1, 0, 0.6);
+        remove_first(&mut studio, false);
+        until_gone(&mut studio, false);
+        assert!(!studio.delete_question_open());
+        studio.history_step(false);
+        let insert = &studio.project.tracks[0].live_inserts[0];
+        assert_level(saved_level(insert), 0.6, "after undo");
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// The stream has just closed and its plug-ins are still saying what they
+/// sound like. A Delete waits for that instead of taking the older sound.
+#[test]
+fn a_delete_while_the_stream_closes_keeps_the_latest_sound() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        studio.drop_all_drivers();
+        assert!(studio.plugin_starts.closing.is_some());
+        remove_first(&mut studio, false);
+        assert!(first_is_here(&studio), "its latest sound is not in yet");
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, false);
+        studio.history_step(false);
+        let insert = &studio.project.tracks[0].live_inserts[0];
+        assert_level(saved_level(insert), 0.6, "after undo");
+    });
+    assert!(ran);
+}
+
+/// The tick of the first question counts when a second one has to follow.
+#[test]
+fn the_tick_survives_the_question_about_a_silent_plugin() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 1, true);
+        studio.set_delete_warnings(true);
+        let ctx = eg_test_context();
+        let frame = |studio: &mut Studio, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                studio.poll_plugin_starts(ctx);
+                studio.draw_delete_window(ctx);
+            });
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().starts_with("don't ask") => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        studio.ask_to_remove_channels(vec![1]);
+        frame(&mut studio, vec![]);
+        let pos = frame(&mut studio, vec![]).expect("the tick box");
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut studio, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![enter(true), enter(false)]);
+        wait_until("nothing was asked", || {
+            frame(&mut studio, vec![]);
+            studio.delete_question_open()
+        });
+        assert!(first_is_here(&studio));
+        frame(&mut studio, vec![]);
+        frame(&mut studio, vec![enter(true), enter(false)]);
+        assert!(!first_is_here(&studio));
+        assert!(!studio.settings.delete_warnings.ask());
+    });
+    assert!(ran);
+}
+
+/// Undo while Rusty still waits takes the Delete back. It undoes nothing
+/// else, and the plug-in does not go afterwards.
+#[test]
+fn undo_during_the_wait_keeps_the_plugin_and_the_edit_before_it() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+        studio.project.tracks[1].volume = 0.25;
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        let undo_steps = studio.history.undo_len();
+        remove_first(&mut studio, false);
+        studio.history_step(false);
+        assert_eq!(studio.history.undo_len(), undo_steps);
+        assert_eq!(studio.project.tracks[1].volume, 0.25);
+        fs::remove_file(&hold).unwrap();
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < until {
+            studio.poll_plugin_starts(&ctx);
+            assert!(first_is_here(&studio) && !studio.delete_question_open());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // It can still be removed, and comes back with its latest sound.
+        remove_first(&mut studio, false);
+        until_gone(&mut studio, false);
+        studio.history_step(false);
+        let insert = &studio.project.tracks[0].live_inserts[0];
+        assert_level(saved_level(insert), 0.6, "back again");
+        assert_eq!(studio.project.tracks[1].volume, 0.25);
+    });
+    assert!(ran);
+}
+
+/// Track 1 holds a plug-in that does not answer (42) and behind it a healthy
+/// one (43). Both were moved to 0.6 in their own windows.
+fn silent_before_healthy(folder: &Folder, clap: &Path, stopped: bool) -> (Studio, PathBuf) {
+    let healthy = held(folder, clap, "healthy");
+    folder.release();
+    let (bundle, gate) = state_gated_bundle(folder, clap);
+    let mut inserts = vec![insert(bundle), insert(healthy)];
+    inserts[0].uid = 42;
+    inserts[1].uid = 43;
+    let mut studio = studio_with(inserts);
+    studio.backend = Backend::Alsa;
+    studio.next_id = 100;
+    studio.set_delete_warnings(false);
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    move_level(&studio, 1, 0, 0.6);
+    move_level(&studio, 1, 1, 0.6);
+    if stopped {
+        studio.stop_playback();
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    let hold = gate.join("hold");
+    fs::write(&hold, "").unwrap();
+    (studio, hold)
+}
+
+/// The answers tell how the plug-ins sounded when they were asked. What the
+/// plug-in behind the removed one does after that is newer: a knob turned on
+/// its card, or a preset loaded in its window.
+#[test]
+fn what_a_neighbour_does_during_the_wait_is_kept() {
+    for (stopped, preset) in [(true, false), (false, false), (false, true)] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let (mut studio, hold) = silent_before_healthy(&folder, &clap, stopped);
+            let case = format!("stopped {stopped}, preset {preset}");
+            remove_first(&mut studio, false);
+            let ctx = egui::Context::default();
+            let control = studio.plugin_control(1, 1).unwrap();
+            // The healthy one has answered long before the silent one does.
+            std::thread::sleep(Duration::from_millis(100));
+            if preset {
+                control.set_param(7, 0.9);
+                studio.wait_for_param_echo(&control);
+                std::thread::sleep(Duration::from_millis(100));
+                // Rusty hears only that something changed, as from a window.
+                control.mark_param_touched(
+                    7,
+                    &[daw_engine::plugin_params::PluginParamValue {
+                        id: 7,
+                        value: 0.3,
+                        text: String::new(),
+                    }],
+                );
+                control.mark_state_dirty();
+            } else {
+                studio.apply_param_gesture(&ctx, 1, 1, &control, ParamGesture::Move(7, 0.9));
+                studio.apply_param_gesture(&ctx, 1, 1, &control, ParamGesture::End(7));
+            }
+            assert_eq!(studio.error, None, "{case}");
+            assert!(first_is_here(&studio), "{case}: it still waits");
+            fs::remove_file(&hold).unwrap();
+            until_gone(&mut studio, false);
+            let path = folder.0.join("after.rusty");
+            studio.save_project_to(path.clone(), Some(false));
+            wait_until("the song was never saved", || {
+                studio.poll_save(&ctx);
+                studio.save_job.is_none()
+            });
+            assert_file_keeps(
+                &daw_core::load_project_bytes(&fs::read(&path).unwrap())
+                    .unwrap()
+                    .project,
+                0.9,
+            );
+            if stopped {
+                press_play(&mut studio);
+            }
+            wait_for_plugin_starts(&mut studio);
+            assert!(studio.playing, "{case}: {:?}", studio.error);
+            assert_eq!(studio.project.tracks[0].live_inserts[0].uid, 43);
+            let control = studio.plugin_control(1, 0).unwrap();
+            wait_until(&format!("{case}: the next Play is older"), || {
+                (worker_level(&control) - 0.9).abs() < 0.01
+            });
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}
+
+/// A plug-in that crashes during the wait takes its latest sound along, so
+/// Rusty asks before the removal goes on.
+#[test]
+fn a_crash_during_the_wait_raises_the_question() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 1, false);
+        remove_first(&mut studio, false);
+        let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+        let pid = runtime.pid.load(Ordering::Relaxed);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let ctx = egui::Context::default();
+        wait_until("nothing was asked", || {
+            studio.poll_plugin_starts(&ctx);
+            assert!(first_is_here(&studio), "gone unasked");
+            studio.delete_question_open()
+        });
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// Two channels go in one Delete and come back in one Undo, each with its own
+/// latest sound. A duplicated channel has the same plug-in ids as the first.
+#[test]
+fn several_channels_removed_during_one_wait_come_back_as_they_sounded() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (bundle, gate) = state_gated_bundle(&folder, &clap);
+        let mut plugin = insert(bundle);
+        plugin.uid = 42;
+        let mut studio = studio_with(vec![plugin.clone()]);
+        studio.backend = Backend::Alsa;
+        for id in [2, 3] {
+            let mut track = Track::new(id, "Other", TrackKind::Audio);
+            if id == 2 {
+                track.live_inserts = vec![plugin.clone()];
+            }
+            studio.project.tracks.push(track);
+        }
+        studio.next_id = 100;
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        move_level(&studio, 1, 0, 0.6);
+        move_level(&studio, 2, 0, 0.4);
+        studio.history = ProjectHistory::new(&studio.project);
+        let hold = gate.join("hold");
+        fs::write(&hold, "").unwrap();
+        assert!(studio.remove_tracks(&[1, 2]));
+        assert_eq!(studio.project.tracks.len(), 3, "both wait");
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, true);
+        let left: Vec<_> = studio.project.tracks.iter().map(|track| track.id).collect();
+        assert_eq!(left, [3]);
+        studio.history_step(false);
+        for (track, level) in [(0, 0.6), (1, 0.4)] {
+            let insert = &studio.project.tracks[track].live_inserts[0];
+            assert_level(saved_level(insert), level, "after one undo");
+        }
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// Delete, Ctrl+S, Ctrl+Z: the plug-in stays, and the save holds how it sounds
+/// now, although it was still busy with the question of the Delete.
+#[test]
+fn a_save_after_an_undone_delete_holds_the_latest_sound() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        let path = folder.0.join("song.rusty");
+        saved_song(&mut studio, &path);
+        fs::remove_file(&hold).unwrap();
+        move_level(&studio, 1, 0, 0.4);
+        fs::write(&hold, "").unwrap();
+        remove_first(&mut studio, false);
+        studio.save_project(false);
+        fs::remove_file(&hold).unwrap();
+        studio.history_step(false);
+        let ctx = egui::Context::default();
+        let level = || {
+            let bytes = fs::read(&path).unwrap();
+            let file = daw_core::load_project_bytes(&bytes).unwrap().project;
+            saved_level(&file.tracks[0].live_inserts[0])
+        };
+        wait_until("the save lacks the latest sound", || {
+            studio.poll_plugin_starts(&ctx);
+            studio.poll_save(&ctx);
+            studio.save_job.is_none() && level().is_some_and(|level| (level - 0.4).abs() < 0.01)
+        });
+        assert!(first_is_here(&studio));
+        assert!(!studio.dirty, "{:?}", studio.error);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// The desktop closes Rusty while a removal waits. The last autosave asks the
+/// plug-in again, so the first question must be over by then.
+#[test]
+fn closing_during_the_wait_frees_the_plugin_for_the_last_autosave() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 1, true);
+        remove_first(&mut studio, false);
+        let control = studio.plugin_control(1, 0).unwrap();
+        assert!(control.request_state().is_err(), "it is being asked");
+        studio.end_removal_wait();
+        assert!(control.request_state().is_ok());
+        assert!(first_is_here(&studio) && !studio.plugin_starts.removals.waiting());
+    });
+    assert!(ran);
+}
+
+/// The answer to a Delete in one song means nothing in the next one, even
+/// where the same numbers are used.
+#[test]
+fn a_song_opened_during_the_wait_keeps_its_plugin() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+        let next = studio.project.clone();
+        remove_first(&mut studio, false);
+        let path = folder.0.join("next.rusty");
+        assert!(studio.install_project(path, next, HashMap::new(), Vec::new()));
+        fs::remove_file(&hold).unwrap();
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < until {
+            studio.poll_plugin_starts(&ctx);
+            assert!(first_is_here(&studio) && !studio.delete_question_open());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    assert!(ran);
+}
+
+/// Ctrl+S right after Delete saves the song without the plug-in, and what was
+/// selected during the wait stays selected.
+#[test]
+fn a_save_during_the_wait_follows_the_delete() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+        let path = folder.0.join("song.rusty");
+        saved_song(&mut studio, &path);
+        remove_first(&mut studio, true);
+        studio.click_track_header(2, false);
+        studio.save_project(false);
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, true);
+        assert_eq!(studio.selected_track, Some(2));
+        let ctx = egui::Context::default();
+        wait_until("the song was never saved again", || {
+            studio.poll_plugin_starts(&ctx);
+            studio.poll_save(&ctx);
+            let bytes = fs::read(&path).unwrap();
+            let file = daw_core::load_project_bytes(&bytes).unwrap().project;
+            studio.save_job.is_none() && file.tracks.iter().all(|track| track.id != 1)
+        });
+    });
+    assert!(ran);
+}
+
+fn saved_song(studio: &mut Studio, path: &Path) {
+    let hold = path.with_file_name("state-gate").join("hold");
+    fs::remove_file(&hold).unwrap();
+    studio.save_project_to(path.to_owned(), Some(false));
+    assert!(studio.save_job.is_some(), "{:?}", studio.error);
+    let ctx = egui::Context::default();
+    wait_until("the song was never saved", || {
+        studio.poll_save(&ctx);
+        studio.save_job.is_none()
+    });
+    fs::write(&hold, "").unwrap();
+}
+
+/// A plug-in that does not hand over its latest sound cannot come back with
+/// it. Rusty says so and asks, also with the delete warnings off for good.
+#[test]
+fn a_delete_that_undo_cannot_restore_asks_with_the_warnings_off() {
+    for whole_channel in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let mut studio = playing_pair(&folder, &clap);
+            studio.set_delete_warnings(false);
+            let runtime = studio
+                .live_plugin_runtimes
+                .values()
+                .find(|runtime| runtime.uid == 42)
+                .unwrap();
+            let pid = runtime.pid.load(Ordering::Relaxed);
+            // SAFETY: signals the test's own child process.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            wait_until("the bridge outlived its worker", || {
+                runtime.bridge.is_finished()
+            });
+            let ctx = eg_test_context();
+            let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
+            let remove = |studio: &mut Studio| {
+                if whole_channel {
+                    studio.ask_to_remove_channels(vec![1]);
+                } else {
+                    studio.remove_devices(1, &[plugin]);
+                }
+                // The other plug-in on the channel does answer.
+                wait_until("it never stopped waiting", || {
+                    studio.poll_plugin_starts(&egui::Context::default());
+                    !studio.plugin_starts.removals.waiting()
+                });
+            };
+            let answer = |studio: &mut Studio, key: Option<egui::Key>| {
+                let events = key.map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    events: events.into_iter().collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| studio.draw_delete_window(ctx));
+                let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                });
+                texts.collect::<Vec<_>>()
+            };
+            let here = |studio: &Studio| {
+                studio.project.tracks.len() == 2 && studio.project.tracks[0].live_inserts.len() == 2
+            };
+
+            remove(&mut studio);
+            assert!(here(&studio), "nothing goes unasked");
+            answer(&mut studio, None);
+            let question = answer(&mut studio, None);
+            assert!(
+                question.iter().any(|text| text.contains("latest sound")),
+                "{question:?}"
+            );
+            assert!(
+                !question.iter().any(|text| text.contains("don't ask again")),
+                "this question cannot be switched off: {question:?}"
+            );
+            answer(&mut studio, Some(egui::Key::Escape));
+            assert!(here(&studio) && answer(&mut studio, None).is_empty());
+
+            remove(&mut studio);
+            answer(&mut studio, None);
+            answer(&mut studio, Some(egui::Key::Enter));
+            assert!(!here(&studio), "gone once confirmed");
             studio.stop_playback();
         });
         assert!(ran);

@@ -2123,3 +2123,55 @@ fn new_project_never_seeds_afterburn_labels_and_history_label_is_markers() {
     let label = snapshot.change_label(&daw_core::ProjectSnapshot::new(&edited));
     assert_eq!(label, "Edit markers");
 }
+
+/// A highlighted marker is what Delete and Backspace remove, never the clip
+/// or the channel that was selected before it.
+#[test]
+fn delete_and_backspace_remove_the_highlighted_marker_and_nothing_behind_it() {
+    let none = egui::Modifiers::NONE;
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        for behind_is_a_channel in [false, true] {
+            for from_list in [false, true] {
+                let h = Harness::new();
+                let mut studio =
+                    marker_studio(vec![marker(10, 3840, "Verse"), marker(11, 7680, "Hook")]);
+                studio.set_delete_warnings(false);
+                studio.zoom = 56.0;
+                let track = studio.project.tracks[0].id;
+                let clip = studio.project.tracks[0].clips.first().map(|clip| clip.id);
+                if behind_is_a_channel {
+                    studio.click_track_header(track, false);
+                } else if let Some(clip) = clip {
+                    studio.select_arrangement_clip(track, clip, false, false);
+                }
+                reset_history(&mut studio);
+                h.settle(&mut studio);
+                if from_list {
+                    h.frame(
+                        &mut studio,
+                        vec![Harness::key_event(egui::Key::F4, none)],
+                        none,
+                    );
+                    h.settle(&mut studio);
+                    let list = h.settle(&mut studio);
+                    let row = text_pos(&list, |text| {
+                        text.starts_with("02") && text.contains("Hook")
+                    })
+                    .expect("the list row");
+                    h.click(&mut studio, row);
+                } else {
+                    let lane = h.lane();
+                    let x = marker_x_in_lane(lane, &studio, 7680) + 3.0;
+                    h.click(&mut studio, Pos2::new(x, lane.center().y));
+                }
+                let before = studio.project.clone();
+                h.frame(&mut studio, vec![Harness::key_event(key, none)], none);
+                let left: Vec<_> = studio.project.markers.iter().map(|m| m.id).collect();
+                assert_eq!(left, [10], "{key:?}, list {from_list}");
+                assert!(studio.project.tracks == before.tracks);
+                studio.history_step(false);
+                assert!(studio.project == before, "one undo brings it back");
+            }
+        }
+    }
+}

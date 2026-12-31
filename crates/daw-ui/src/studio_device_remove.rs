@@ -88,8 +88,31 @@ fn effect_name(effects: &[BuiltinEffect], uid: u64) -> Option<String> {
     Some(effect.kind.label().into())
 }
 
+/// Whether Delete or Backspace arrived in this frame only as repeats of a key
+/// that is still held down.
+fn delete_key_only_repeats(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        let mut held = false;
+        for event in &input.events {
+            if let egui::Event::Key {
+                key: egui::Key::Delete | egui::Key::Backspace,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            {
+                if !repeat {
+                    return false;
+                }
+                held = true;
+            }
+        }
+        held
+    })
+}
+
 impl Studio {
-    fn device_name(&self, owner: u64, device: StripDevice) -> Option<String> {
+    pub(super) fn device_name(&self, owner: u64, device: StripDevice) -> Option<String> {
         if owner == MASTER_CHANNEL_KEY {
             let StripDevice::Insert(TrackEffectRef::Builtin(uid)) = device else {
                 return None;
@@ -176,20 +199,9 @@ impl Studio {
         self.edit_focus = EditFocus::Device { owner, device };
     }
 
-    /// Store what running plug-ins sound like now, as part of the state that
-    /// undo goes back to. Call before their inserts are removed.
-    pub(super) fn keep_plugin_sound(&mut self, tracks: &[u64]) {
-        let selection = self.editor_selection();
-        self.history.observe(&mut self.project, selection, false);
-        for track in tracks {
-            self.capture_live_plugin_states(Some(*track));
-        }
-        self.history.absorb(&mut self.project);
-    }
-
     /// Remove devices in one undo step. The focus stays on them, so undo also
     /// brings the selection back, and a held key has nothing more to remove.
-    pub(super) fn remove_devices(&mut self, owner: u64, devices: &[StripDevice]) {
+    pub(super) fn take_out_devices(&mut self, owner: u64, devices: &[StripDevice]) {
         let found: Vec<_> = devices
             .iter()
             .filter_map(|device| Some((*device, self.device_name(owner, *device)?)))
@@ -208,10 +220,6 @@ impl Studio {
         };
         let has = |wanted: fn(&StripDevice) -> bool| found.iter().any(|(device, _)| wanted(device));
         let plugin = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Plugin(_))));
-        let rack = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Rack(_))));
-        if plugin || rack {
-            self.keep_plugin_sound(&[owner]);
-        }
         self.edit_project(|project| {
             if owner == MASTER_CHANNEL_KEY {
                 project.master.effects.retain(|effect| {
@@ -287,17 +295,53 @@ impl Studio {
                 "remove the selected devices. undo restores them.",
                 !self.selected_devices(ctx).1.is_empty(),
             ),
-            EditFocus::Channel => (
-                "delete channel…",
-                "remove the selected channel. rusty asks first.",
-                !self.selected_channels().is_empty(),
-            ),
+            EditFocus::Channel => {
+                let (label, help) = if self.settings.delete_warnings.ask() {
+                    (
+                        "delete channel…",
+                        "remove the selected channel. rusty asks first.",
+                    )
+                } else {
+                    (
+                        "delete channel",
+                        "remove the selected channels with their clips and devices. undo restores them.",
+                    )
+                };
+                (label, help, !self.selected_channels().is_empty())
+            }
+        }
+    }
+
+    /// Whether an open window keeps Delete away from what lies behind it.
+    /// A selected device stays in reach beside the Devices window: that
+    /// window edits the same channel, and the device's box is orange. Clips,
+    /// notes, points and channels behind a window stay.
+    pub(super) fn delete_is_blocked(&self) -> bool {
+        self.settings.open
+            || self.piano_tool_dialog.is_some()
+            || self.show_devices && !matches!(self.edit_focus, EditFocus::Device { .. })
+    }
+
+    /// Delete or Backspace was pressed outside a text field. While a menu or a
+    /// dialog is open the key is not meant for the song behind it.
+    pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
+        if !self.delete_question_open() && !dialog_or_menu_open(ctx) {
+            self.delete_edit_selection(ctx);
         }
     }
 
     /// Edit → Delete and the Delete key must never disagree about the target.
     pub(super) fn delete_edit_selection(&mut self, ctx: &egui::Context) {
-        if self.settings.open || self.show_devices || self.piano_tool_dialog.is_some() {
+        if self.delete_is_blocked() || self.still_removing() {
+            return;
+        }
+        // A key that stays down repeats. It removes one selection, not also
+        // what lies behind it or moves into its place.
+        let points = self.edit_focus == EditFocus::Automation;
+        if !points && !self.midi_detail_owns_edits() && delete_key_only_repeats(ctx) {
+            return;
+        }
+        if self.delete_focused_marker(ctx) {
             return;
         }
         match self.edit_focus {
@@ -331,7 +375,7 @@ impl Studio {
             && !self.drum_ui.grid_has_focus(ctx)
             && matches!(self.edit_focus, EditFocus::Device { .. })
         {
-            self.delete_edit_selection(ctx);
+            self.delete_key(ctx);
         }
     }
 
@@ -344,15 +388,62 @@ impl Studio {
         self.project
             .tracks
             .iter()
+            .filter(|track| {
+                track.id == selected || several && self.selected_tracks.contains(&track.id)
+            })
+            .filter(|track| !self.folded_away(track))
             .map(|track| track.id)
-            .filter(|id| *id == selected || several && self.selected_tracks.contains(id))
             .collect()
     }
 
-    /// A channel takes its clips along, so Rusty asks first.
+    /// The highlighted channels when there are several.
+    pub(super) fn several_channels(&self) -> Vec<u64> {
+        if self.selected_tracks.len() > 1 {
+            self.selected_channels()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Hidden inside a folded group. The mixer shows every channel.
+    pub(super) fn folded_away(&self, track: &Track) -> bool {
+        self.view == View::Arrangement
+            && self.detail != Detail::Mixer
+            && self
+                .project
+                .group_ancestors(track)
+                .any(|group| self.folded_arrangement_groups.contains(&group.id))
+    }
+
+    /// A highlighted marker is what Delete means, not the clip or channel that
+    /// was selected before it. False when no marker is highlighted.
+    fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
+        if self.view != View::Arrangement || marker_shortcuts_blocked(self, ctx) {
+            return false;
+        }
+        let mut markers = MarkerUiState::load(ctx);
+        let Some(id) = markers.focused_marker() else {
+            return false;
+        };
+        if self.delete_marker(id) {
+            markers.clear_marker_context();
+            markers.save(ctx);
+        }
+        true
+    }
+
+    /// A channel takes its clips along, so Rusty asks first, from the key
+    /// and from a menu alike. With the delete warnings off it removes the
+    /// channels at once: undo brings them back whole. When undo could not,
+    /// it asks all the same.
     pub(super) fn ask_to_remove_channels(&mut self, channels: Vec<u64>) {
-        if self.channels_can_go() {
+        if channels.is_empty() || self.still_removing() || !self.channels_can_go() {
+            return;
+        }
+        if self.settings.delete_warnings.ask() {
             self.track_delete = channels;
+        } else {
+            self.remove_tracks(&channels);
         }
     }
 

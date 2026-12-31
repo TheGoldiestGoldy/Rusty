@@ -2057,7 +2057,14 @@ fn right_click_on_a_track_lane_opens_that_tracks_menu() {
                     let mut command = None;
                     response.context_menu(|ui| {
                         eg_menu_body(ui);
-                        track_context_menu(ui, 7, TrackKind::Midi, None, &[], false, &mut command);
+                        let target = ChannelMenuTarget {
+                            track: 7,
+                            name: "Keys",
+                            kind: TrackKind::Midi,
+                            group: None,
+                            several: 1,
+                        };
+                        track_context_menu(ui, target, &[], false, &mut command);
                     });
                     menu_open = response.context_menu_opened();
                 });

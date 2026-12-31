@@ -131,7 +131,7 @@ fn duplicating_a_track_with_takes_rekeys_lanes_and_comp_links() {
     let (mut studio, source_id) = take_studio();
     let source = track(&studio, source_id).clone();
     let before = studio.project.tracks.len();
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     assert_eq!(studio.project.tracks.len(), before + 1);
     let copy_id = studio.selected_track.unwrap();
     let copy = track(&studio, copy_id).clone();
@@ -197,7 +197,7 @@ fn take_lane_ids_are_reserved_when_checking_channel_id_space() {
     let (mut studio, source_id) = take_studio();
     let before = studio.project.tracks.len();
     studio.next_id = u64::MAX - 4;
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     assert_eq!(studio.project.tracks.len(), before);
     assert_eq!(studio.error.as_deref(), Some("no track ids available"));
 }
@@ -206,7 +206,7 @@ fn take_lane_ids_are_reserved_when_checking_channel_id_space() {
 fn duplicate_channel_copies_everything_with_new_ids() {
     let (mut studio, source_id) = rich_studio();
     let before = studio.project.tracks.len();
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     assert_eq!(studio.project.tracks.len(), before + 1);
     let copy_id = studio.selected_track.unwrap();
     assert_ne!(copy_id, source_id);
@@ -269,7 +269,7 @@ fn duplicate_channel_copies_everything_with_new_ids() {
     assert_eq!(studio.project.next_object_id(), Some(studio.next_id));
     assert!(studio.project.validate_groups().is_ok());
     // A second duplicate gets a free name.
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     let names = studio
         .project
         .tracks
@@ -283,7 +283,7 @@ fn duplicate_channel_copies_everything_with_new_ids() {
 fn editing_duplicate_leaves_original_unchanged() {
     let (mut studio, source_id) = rich_studio();
     let original = track(&studio, source_id).clone();
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     let copy_id = studio.selected_track.unwrap();
     let copy = studio.project.track_mut(copy_id).unwrap();
     if let ClipKind::Midi(midi) = &mut copy.clips[0].kind {
@@ -306,7 +306,7 @@ fn editing_duplicate_leaves_original_unchanged() {
 #[test]
 fn paste_creates_new_channel_never_overwrites() {
     let (mut studio, source_id) = rich_studio();
-    studio.copy_channel(source_id);
+    studio.copy_channels(&[source_id]);
     let other = studio
         .project
         .tracks
@@ -347,7 +347,7 @@ fn paste_creates_new_channel_never_overwrites() {
 fn group_channel_copies_as_an_empty_bus() {
     let (mut studio, source_id) = rich_studio();
     let group = track(&studio, source_id).group_id.unwrap();
-    studio.duplicate_channel(group);
+    studio.duplicate_channels(&[group]);
     let copy = studio.selected_track.unwrap();
     assert_eq!(track(&studio, copy).kind, TrackKind::Group);
     assert!(
@@ -381,7 +381,7 @@ fn track_limit_stops_duplicate() {
             .tracks
             .push(Track::new(id, "Filler", TrackKind::Audio));
     }
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     assert_eq!(studio.project.tracks.len(), MAX_TRACKS);
     assert_eq!(studio.status, "track limit reached");
 }
@@ -425,7 +425,7 @@ fn channel_duplicate_undo_and_redo() {
         .history
         .observe(&mut studio.project, selection, false);
     let before = studio.project.clone();
-    studio.duplicate_channel(source_id);
+    studio.duplicate_channels(&[source_id]);
     let after = studio.project.clone();
     let copy_id = studio.selected_track.unwrap();
     let duplicated = studio.editor_selection();
@@ -489,6 +489,6 @@ fn double_click_header_selects_and_opens_channel_tab() {
 fn channel_menu_lists_copy_duplicate_paste_before_rename() {
     let source = include_str!("studio_track_management.rs");
     let menu = source.find("channel_clipboard_menu(ui, track_id").unwrap();
-    let rename = source.find("rename track…").unwrap();
+    let rename = source.find("rename channel…").unwrap();
     assert!(menu < rename);
 }

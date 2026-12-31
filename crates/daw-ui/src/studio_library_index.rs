@@ -605,11 +605,11 @@ pub(super) fn mark_menu(
     let starred = marks.favourites.contains(id);
     if star
         && ui
-            .button(if starred {
+            .add(EgMenuItem::new(if starred {
                 "★ unfavourite"
             } else {
                 "★ favourite"
-            })
+            }))
             .clicked()
     {
         *action = Some(MarkAction::Favourite(id.to_owned()));
@@ -617,6 +617,7 @@ pub(super) fn mark_menu(
     }
     let current = marks.colours.get(id).copied();
     ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().button_padding.x - 4.0);
         for colour in 0..index::COLOURS {
             if colour_swatch(ui, colour, current == Some(colour)).clicked() {
                 let chosen = (current != Some(colour)).then_some(colour);
@@ -625,7 +626,7 @@ pub(super) fn mark_menu(
             }
         }
     });
-    if ui.button("tags…").clicked() {
+    if ui.add(EgMenuItem::new("tags…")).clicked() {
         *action = Some(MarkAction::EditTags(id.to_owned()));
         ui.close();
     }

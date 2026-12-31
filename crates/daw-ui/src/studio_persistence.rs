@@ -966,7 +966,7 @@ impl Studio {
         };
         // Keep the entire request, including the target, until Save can
         // include the retiring plug-ins. Audio health polls their replies.
-        if self.plugin_starts.closing.is_some() {
+        if self.plugin_starts.keeps_settings() {
             repaint::after(ctx, repaint::MOTION);
             return;
         }
@@ -1592,6 +1592,7 @@ impl Studio {
         if !self.has_unsaved_work() {
             return false;
         }
+        self.end_removal_wait();
         let limit = Duration::from_secs(10);
         let _ = self.recovery.wait_for_autosave(limit);
         // First without asking the plug-ins: one that hangs could take longer

@@ -60,13 +60,14 @@ pub(super) fn time_signature_view_toggle(ui: &mut egui::Ui) {
     let id = egui::Id::new(SHOW_SPLIT_TIME_SIGNATURE);
     let mut shown = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     if ui
-        .checkbox(&mut shown, "split time signature controls")
+        .add(EgMenuItem::new("split time signature controls").switch(shown))
         .help(
             "SPLIT TIME SIGNATURE CONTROLS",
             "show separate beats per bar and beat value controls above the time signature.",
         )
-        .changed()
+        .clicked()
     {
+        shown = !shown;
         ui.data_mut(|data| data.insert_temp(id, shown));
         ui.close();
     }

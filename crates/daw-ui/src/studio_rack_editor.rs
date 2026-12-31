@@ -475,22 +475,20 @@ fn rack_plugin_editor(
                                     }
                                     if enabled && param.info.automatable() {
                                         // Label stays available when a macro owns the knob.
-                                        ui.interact(
+                                        let label = ui.interact(
                                             response.rect,
                                             response.id.with("macro"),
                                             egui::Sense::click(),
-                                        )
-                                        .context_menu(
+                                        );
+                                        eg_context_menu(
+                                            &label,
+                                            "parameter",
+                                            &param.info.name,
                                             |ui| {
-                                                eg_menu_body(ui);
                                                 for control in 0..MACRO_COUNT {
-                                                    if ui
-                                                        .button(format!(
-                                                            "map to macro {}",
-                                                            control + 1
-                                                        ))
-                                                        .clicked()
-                                                    {
+                                                    let row =
+                                                        format!("map to macro {}", control + 1);
+                                                    if ui.add(EgMenuItem::new(row)).clicked() {
                                                         *edit = Some(RackEdit::Assign {
                                                             control,
                                                             target,
@@ -651,11 +649,13 @@ fn rack_child_editor(
                                 });
                             }
                             if enabled {
-                                response.context_menu(|ui| {
-                                    eg_menu_body(ui);
+                                eg_context_menu(&response, "parameter", info.name, |ui| {
                                     for control in 0..MACRO_COUNT {
                                         if ui
-                                            .button(format!("map to macro {}", control + 1))
+                                            .add(EgMenuItem::new(format!(
+                                                "map to macro {}",
+                                                control + 1
+                                            )))
                                             .clicked()
                                         {
                                             *edit = Some(RackEdit::Assign { control, target });

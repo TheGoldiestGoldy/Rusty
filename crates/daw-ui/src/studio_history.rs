@@ -782,6 +782,11 @@ impl Studio {
     }
 
     pub(super) fn history_step(&mut self, redo: bool) {
+        // A Delete that still waits is the last thing done, so undo takes it
+        // back and nothing else.
+        if self.cancel_removal() && !redo {
+            return;
+        }
         // The playing graph can't follow a restored project until the take
         // ends, and the take is placed on tracks and clips that undo removes.
         if self.audio_take_active() {

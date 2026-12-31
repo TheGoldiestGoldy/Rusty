@@ -1003,124 +1003,129 @@ impl Studio {
                     // Menu titles are text buttons: boxed, lamp legend,
                     // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
-                    ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_body(ui);
-                        if ui.add(egui::Button::new("new project").shortcut_text("ctrl+n"))
+                    ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_rows(ui);
+                        if ui.add(EgMenuItem::new("new project").keys("ctrl+n"))
                             .help("NEW PROJECT", "start an empty project. unsaved work is saved, discarded or kept first.")
                             .clicked() {
                             action = Some("new_project"); ui.close();
                         }
-                        if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
+                        if ui.add(EgMenuItem::new("open…").keys("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
-                        if ui.add(egui::Button::new("save").shortcut_text("ctrl+s")).help("SAVE", "save the project to its file.").clicked() {
+                        if ui.add(EgMenuItem::new("save").keys("ctrl+s")).help("SAVE", "save the project to its file.").clicked() {
                             action = Some("save"); ui.close();
                         }
-                        if ui.button("save as…").help("SAVE AS", "save the project under a new name or folder.").clicked() {
+                        if ui.add(EgMenuItem::new("save as…")).help("SAVE AS", "save the project under a new name or folder.").clicked() {
                             action = Some("save_as"); ui.close();
                         }
-                        if ui.button("collect all and save")
+                        if ui.add(EgMenuItem::new("collect all and save"))
                             .help("COLLECT MEDIA", "copy referenced media into this project's media folder and save portable references.")
                             .clicked() { action = Some("collect_media"); ui.close(); }
-                        if ui.button("recover this project's autosave…")
+                        if ui.add(EgMenuItem::new("recover this project's autosave…"))
                             .help("RECOVER", "open a valid autosave, then use save as.")
                             .clicked() { action = Some("recover"); ui.close(); }
-                        if ui.button("save as template…")
+                        if ui.add(EgMenuItem::new("save as template…"))
                             .help("SAVE TEMPLATE", "save this project's setup, with copies of its media, as a reusable template.")
                             .clicked() { action = Some("save_template"); ui.close(); }
-                        if ui.button("new from template…")
+                        if ui.add(EgMenuItem::new("new from template…"))
                             .help("NEW FROM TEMPLATE", "start an unsaved project from a template.")
                             .clicked() { action = Some("new_template"); ui.close(); }
-                        if ui.button("open demo song")
+                        if ui.add(EgMenuItem::new("open demo song"))
                             .help("DEMO SONG", "open the built-in example song as an unsaved project.")
                             .clicked() { action = Some("demo_song"); ui.close(); }
-                        if ui.button("export…")
+                        if ui.add(EgMenuItem::new("export…"))
                             .help("EXPORT", "render the arrangement mix, tracks, stems or midi.").clicked() {
                             action = Some("export"); ui.close();
                         }
-                        ui.separator();
-                        if ui.button("import audio…").help("IMPORT", "add a wav, flac, mp3 or ogg file.").clicked() {
+                        eg_menu_rule(ui);
+                        if ui.add(EgMenuItem::new("import audio…")).help("IMPORT", "add a wav, flac, mp3 or ogg file.").clicked() {
                             action = Some("audio"); ui.close();
                         }
-                        if ui.button("import midi file…")
+                        if ui.add(EgMenuItem::new("import midi file…"))
                             .on_hover_text("open a .mid file: each midi track becomes a rusty track with notes, cc and pitch bend")
                             .clicked() { action = Some("import_midi"); ui.close(); }
-                        if ui.button("export midi clip…")
+                        if ui.add(EgMenuItem::new("export midi clip…"))
                             .on_hover_text("save the selected midi clip as a type 1 .mid file at 960 ppq")
                             .clicked() { action = Some("export_midi_clip"); ui.close(); }
-                        if ui.button("export all midi…")
+                        if ui.add(EgMenuItem::new("export all midi…"))
                             .on_hover_text("save every midi track of the arrangement as one type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
                     }).response.help("FILE", "open, save, recover, import and export.");
-                    ui.menu_button(eg_toolbar_legend("EDIT"), |ui| { eg_menu_body(ui);
+                    ui.menu_button(eg_toolbar_legend("EDIT"), |ui| { eg_menu_rows(ui);
                         if ui.add_enabled(self.history.can_undo(),
-                            egui::Button::new("undo").shortcut_text("ctrl+z"))
+                            EgMenuItem::new("undo").keys("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
                             .clicked() { action = Some("undo"); ui.close(); }
                         if ui.add_enabled(self.history.can_redo(),
-                            egui::Button::new("redo").shortcut_text("ctrl+shift+z"))
+                            EgMenuItem::new("redo").keys("ctrl+shift+z"))
                             .help("REDO", "redo the change you just undid.")
                             .clicked() { action = Some("redo"); ui.close(); }
-                        ui.separator();
+                        eg_menu_rule(ui);
                         if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("copy").shortcut_text("ctrl+c"))
+                            EgMenuItem::new("copy").keys("ctrl+c"))
                             .help("COPY", "copy the selected clips.")
                             .clicked() { action = Some("copy_clip"); ui.close(); }
                         if ui.add_enabled(!self.clip_clipboard.is_empty(),
-                            egui::Button::new("paste").shortcut_text("ctrl+v"))
+                            EgMenuItem::new("paste").keys("ctrl+v"))
                             .help("PASTE", "paste the copied clips at the playhead.")
                             .clicked() { action = Some("paste_clip"); ui.close(); }
                         if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("duplicate").shortcut_text("ctrl+d"))
+                            EgMenuItem::new("duplicate").keys("ctrl+d"))
                             .help("DUPLICATE", "place a copy of the selected clips right after them.")
                             .clicked() { action = Some("duplicate_clip"); ui.close(); }
                         if ui.add_enabled(self.view == View::Arrangement && self.selected_clip.is_some(),
-                            egui::Button::new("split").shortcut_text("s"))
+                            EgMenuItem::new("split").keys("s"))
                             .help("SPLIT", "cut the selected clip in two at the playhead.")
                             .clicked() { action = Some("split_clip"); ui.close(); }
                         let note_target = self.piano_editable_clip().is_some();
                         let has_notes = note_target && !self.piano_selection.is_empty();
                         let (label, help, enabled) = self.delete_target(ctx, has_notes);
-                        if ui.add_enabled(enabled && !self.settings.open && !self.show_devices
-                                && self.piano_tool_dialog.is_none(),
-                            egui::Button::new(label).shortcut_text("del"))
+                        if ui.add_enabled(enabled && !self.delete_is_blocked(),
+                            EgMenuItem::new(label).keys("del"))
                             .help("DELETE", help)
                             .clicked() { action = Some("delete_selection"); ui.close(); }
-                        ui.separator();
+                        self.delete_warnings_menu_row(ui);
+                        eg_menu_rule(ui);
                         if ui.add_enabled(has_notes,
-                            egui::Button::new("copy notes").shortcut_text("ctrl+c"))
+                            EgMenuItem::new("copy notes").keys("ctrl+c"))
                             .help("COPY NOTES", "copy the selected notes with the rests inside the selection.")
                             .clicked() { action = Some("copy_notes"); ui.close(); }
                         if ui.add_enabled(has_notes,
-                            egui::Button::new("cut notes").shortcut_text("ctrl+x"))
+                            EgMenuItem::new("cut notes").keys("ctrl+x"))
                             .help("CUT NOTES", "copy the selected notes, then remove only those notes.")
                             .clicked() { action = Some("cut_notes"); ui.close(); }
                         if ui.add_enabled(note_target && self.piano_phrase.is_some()
                                 && self.piano_insertion.is_some(),
-                            egui::Button::new("paste notes").shortcut_text("ctrl+v"))
+                            EgMenuItem::new("paste notes").keys("ctrl+v"))
                             .help("PASTE NOTES", "paste the copied phrase once at the ruler paste line.")
                             .clicked() { action = Some("paste_notes"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete. note actions follow the piano roll.");
-                    ui.menu_button(eg_toolbar_legend("VIEW"), |ui| { eg_menu_body(ui);
+                    ui.menu_button(eg_toolbar_legend("VIEW"), |ui| { eg_menu_rows(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
                             let mut shown = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
-                            if ui.checkbox(&mut shown, "tempo lane").changed() {
+                            if ui.add(EgMenuItem::new("tempo lane").switch(shown)).clicked() {
+                                shown = !shown;
                                 ui.ctx().data_mut(|data| data.insert_temp(id, shown));
                                 ui.close();
                             }
                         }
                         time_signature_view_toggle(ui);
-                        if ui.add(egui::Button::new("audio and midi…").shortcut_text("F3"))
+                        if ui.add(EgMenuItem::new("audio and midi…").keys("F3"))
                             .help("AUDIO / MIDI", "open settings on DEVICES: audio inputs and the midi keyboard.")
                             .clicked() {
                             self.open_settings(SettingsSection::Devices);
                             ui.close();
                         }
-                        ui.separator();
-                        if ui.checkbox(&mut self.history_panel_open, "history")
+                        eg_menu_rule(ui);
+                        if ui.add(EgMenuItem::new("history").switch(self.history_panel_open))
                             .help("HISTORY", "every recorded edit with a label. click a step to jump there.")
-                            .changed() { ui.close(); }
-                        ui.separator();
+                            .clicked() {
+                            self.history_panel_open = !self.history_panel_open;
+                            ui.close();
+                        }
+                        eg_menu_rule(ui);
+                        eg_menu_note(ui, "hover help");
                         self.hover_help_mode_menu(ui);
                     }).response.help("VIEW", "tempo lane, time signature controls, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
@@ -1523,9 +1528,12 @@ impl Studio {
         // cannot collide with the left-click GRID popup.
         let mut context_choice = None;
         let (grid_now, snap_now) = (self.grid, self.snap);
-        egui::Popup::context_menu(&response)
-            .id(egui::Id::new("arrangement_grid_context_menu"))
-            .show(|ui| grid_menu(ui, grid_now, snap_now, &mut context_choice));
+        eg_context_popup(
+            egui::Popup::context_menu(&response).id(egui::Id::new("arrangement_grid_context_menu")),
+            "grid",
+            "",
+            |ui| grid_rows(ui, grid_now, snap_now, &mut context_choice),
+        );
         if let Some(choice) = context_choice {
             self.apply_grid_choice(choice);
         }
@@ -1781,6 +1789,13 @@ impl Studio {
         });
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
+        let several_channels = self.several_channels();
+        let several_clips: Vec<u64> = if self.arrangement_selection.len() > 1 {
+            let clips = self.selected_arrangement_clips();
+            clips.map(|(_, clip)| clip.id).collect()
+        } else {
+            Vec::new()
+        };
         let automation_returns: Vec<_> = self
             .project
             .returns()
@@ -1941,6 +1956,8 @@ impl Studio {
                     selected_tracks: &self.selected_tracks,
                     selected_clip: self.selected_clip,
                     arrangement_selection: &self.arrangement_selection,
+                    several_channels: &several_channels,
+                    several_clips: &several_clips,
                     folded_groups: &self.folded_arrangement_groups,
                     groups: &groups,
                     can_paste,
@@ -2115,8 +2132,7 @@ impl Studio {
                     &mut actions,
                 );
 
-                canvas_response.context_menu(|ui| {
-                    eg_menu_body(ui);
+                eg_context_menu(&canvas_response, "arrangement", "", |ui| {
                     empty_track_context_menu(ui, &mut actions.track_action);
                     grid_menu(ui, grid_now, snap_now, &mut actions.grid_choice);
                 });

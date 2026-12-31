@@ -33,7 +33,20 @@ pub(super) struct TrackPrintSpan {
     pub(super) frames: u64,
 }
 
-pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackAction>) {
+/// These rows mean one channel. Among `several` highlighted ones they say which.
+pub(super) fn track_print_menu(
+    ui: &mut egui::Ui,
+    track: &Track,
+    several: usize,
+    action: &mut Option<TrackAction>,
+) {
+    let of = |verb: &str| {
+        if several > 1 {
+            format!("{verb} of {}", menu_name(&track.name))
+        } else {
+            verb.to_owned()
+        }
+    };
     if !matches!(
         track.kind,
         TrackKind::Audio | TrackKind::Midi | TrackKind::Group
@@ -42,11 +55,11 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
     }
     if !track.take_lanes.is_empty() {
         if ui
-            .button(if track.take_lanes_collapsed {
+            .add(EgMenuItem::new(of(if track.take_lanes_collapsed {
                 "show take lanes"
             } else {
                 "hide take lanes"
-            })
+            })))
             .help(
                 "TAKE LANES",
                 "show or hide the loop-recorded takes under this track.",
@@ -57,7 +70,7 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
             ui.close();
         }
         if track.clips.iter().any(|clip| clip.take_id.is_some())
-            && ui.button("flatten comp")
+            && ui.add(EgMenuItem::new(of("flatten comp")))
                 .help("FLATTEN COMP", "render the comp into one new audio clip. the takes and their files stay; undo restores the comp.")
                 .clicked()
         {
@@ -65,37 +78,50 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
             ui.close();
         }
     }
-    ui.menu_button("render track", |ui| { eg_menu_body(ui);
-        if ui.button("bounce to new audio track")
-            .help("BOUNCE", "render the device chain before the fader and mute the original track.")
+    let render = if several > 1 {
+        format!("render {}", menu_name(&track.name))
+    } else {
+        "render channel".to_owned()
+    };
+    eg_submenu(ui, EgMenuItem::new(render), |ui| {
+        if ui
+            .add(EgMenuItem::new("bounce to new audio track"))
+            .help(
+                "BOUNCE",
+                "render the device chain before the fader and mute the original track.",
+            )
             .clicked()
         {
             *action = Some(TrackAction::Print(track.id, TrackPrint::Bounce));
             ui.close();
         }
-        if ui.button("bounce selection to new track")
-            .help("BOUNCE SELECTION", "render the selected clips’ time range, or use the arrangement loop bracket.")
+        if ui
+            .add(EgMenuItem::new("bounce selection to new track"))
+            .help(
+                "BOUNCE SELECTION",
+                "render the selected clips’ time range, or use the arrangement loop bracket.",
+            )
             .clicked()
         {
             *action = Some(TrackAction::Print(track.id, TrackPrint::BounceSelection));
             ui.close();
         }
         if track.frozen.is_some() {
-            if ui.button("unfreeze")
+            if ui.add(EgMenuItem::new("unfreeze"))
                 .help("UNFREEZE", "restore the arrangement track's devices and original clips.")
                 .clicked()
             {
                 *action = Some(TrackAction::Unfreeze(track.id));
                 ui.close();
             }
-            if ui.button("flatten to audio")
+            if ui.add(EgMenuItem::new("flatten to audio"))
                 .help("FLATTEN", "replace the arrangement clips and devices with the frozen audio. undo restores them.")
                 .clicked()
             {
                 *action = Some(TrackAction::Flatten(track.id));
                 ui.close();
             }
-        } else if track.kind != TrackKind::Group && ui.button("freeze")
+        } else if track.kind != TrackKind::Group && ui.add(EgMenuItem::new("freeze"))
             .help("FREEZE", "use a rendered file for arrangement playback while keeping the original clips and devices for unfreeze.")
             .clicked()
         {

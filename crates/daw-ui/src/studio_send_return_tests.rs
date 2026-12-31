@@ -558,7 +558,7 @@ fn deleting_a_return_and_its_sends_is_one_undo_step() {
 fn copy_duplicate_and_paste_keep_sends_to_returns_that_still_exist() {
     let mut studio = studio_with(project_with_send(Some(0.5), 0.4, false));
     studio.project.tracks[0].sends[0].pre_fader = true;
-    studio.duplicate_channel(1);
+    studio.duplicate_channels(&[1]);
     let copy = studio
         .project
         .tracks
@@ -566,7 +566,7 @@ fn copy_duplicate_and_paste_keep_sends_to_returns_that_still_exist() {
         .find(|t| t.name == "Source copy")
         .unwrap();
     assert_eq!(copy.sends, studio.project.tracks[0].sends);
-    studio.copy_channel(1);
+    studio.copy_channels(&[1]);
     studio.remove_tracks(&[3]);
     studio.paste_channel(None);
     let pasted = studio

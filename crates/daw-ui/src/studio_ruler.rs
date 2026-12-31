@@ -111,9 +111,12 @@ fn tempo_lane_ui(
                 data.remove::<TimeSignature>(signature_id);
             });
         }
-        egui::Popup::context_menu(&background)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+        eg_context_popup(
+            egui::Popup::context_menu(&background)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            "tempo",
+            "",
+            |ui| {
                 let Some(pos) = ui.ctx().data(|data| data.get_temp::<Pos2>(origin_id)) else {
                     return;
                 };
@@ -123,7 +126,7 @@ fn tempo_lane_ui(
                     return;
                 };
                 let (at, bpm) = point_at(pos);
-                if ui.button("add tempo point").clicked() {
+                if ui.add(EgMenuItem::new("add tempo point")).clicked() {
                     edit = Some(TempoLaneEdit::Point {
                         original: None,
                         at,
@@ -131,19 +134,21 @@ fn tempo_lane_ui(
                     });
                     ui.close();
                 }
-                ui.separator();
-                ui.label(format!("time signature at bar {}", bar + 1));
+                eg_menu_rule(ui);
+                eg_menu_note(ui, &format!("time signature at bar {}", bar + 1));
                 let mut signature = ui
                     .ctx()
                     .data(|data| data.get_temp::<TimeSignature>(signature_id))
                     .unwrap_or_else(|| daw_core::meter::meter_at(meters.1, meters.0, bar));
-                ui.add(
-                    egui::DragValue::new(&mut signature.numerator)
-                        .range(1..=32)
-                        .prefix("beats  ")
-                        .update_while_editing(false),
-                );
-                ui.horizontal(|ui| {
+                eg_menu_fields(ui, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut signature.numerator)
+                            .range(1..=32)
+                            .prefix("beats  ")
+                            .update_while_editing(false),
+                    );
+                });
+                eg_menu_fields(ui, |ui| {
                     for denominator in [1, 2, 4, 8, 16, 32] {
                         ui.selectable_value(
                             &mut signature.denominator,
@@ -154,11 +159,12 @@ fn tempo_lane_ui(
                 });
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(signature_id, signature));
-                if ui.button("apply").clicked() {
+                if ui.add(EgMenuItem::new("apply")).clicked() {
                     edit = Some(TempoLaneEdit::Meter(bar_index, signature));
                     ui.close();
                 }
-            });
+            },
+        );
     }
 
     let mut points = map.changes().peekable();
@@ -271,16 +277,18 @@ fn tempo_lane_ui(
                 bpm,
             });
         }
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
-            if ui.selectable_label(ramp, "ramp to next point").clicked() {
+        eg_context_menu(&response, "tempo point", "", |ui| {
+            if ui
+                .add(EgMenuItem::new("ramp to next point").switch(ramp))
+                .clicked()
+            {
                 edit = Some(TempoLaneEdit::Ramp(at, !ramp));
                 ui.close();
             }
             if ui
                 .add_enabled(
                     at != MusicalTime::ZERO,
-                    egui::Button::new("delete tempo point"),
+                    EgMenuItem::new("delete tempo point"),
                 )
                 .clicked()
             {
@@ -643,40 +651,63 @@ pub(super) fn draw_ruler(
             *time_selection = Some((anchor.min(tick), anchor.max(tick)));
         }
     }
-    ruler_response.context_menu(|ui| { eg_menu_body(ui);
+    eg_context_menu(&ruler_response, "ruler", "", |ui| {
         let has_selection = time_selection.is_some_and(|(start, end)| end > start);
-        if ui.add_enabled(has_selection, egui::Button::new("insert silence"))
+        if ui.add_enabled(has_selection, EgMenuItem::new("insert silence"))
             .help("INSERT SILENCE", "shift the selected range to the right across clips, automation, tempo and markers.")
             .clicked() {
             actions.run_insert_time = true;
             ui.close();
         }
-        if ui.add_enabled(has_selection, egui::Button::new("delete time"))
-            .help("DELETE TIME", "remove the selected range from clips, automation, tempo and markers.")
-            .clicked() {
+        if ui
+            .add_enabled(has_selection, EgMenuItem::new("delete time"))
+            .help(
+                "DELETE TIME",
+                "remove the selected range from clips, automation, tempo and markers.",
+            )
+            .clicked()
+        {
             actions.run_delete_time = true;
             ui.close();
         }
-        if ui.add_enabled(has_selection, egui::Button::new("clear time selection")).clicked() {
+        if ui
+            .add_enabled(has_selection, EgMenuItem::new("clear time selection"))
+            .clicked()
+        {
             actions.clear_time_selection = true;
             ui.close();
         }
-        ui.separator();
-        if ui.add_enabled(marker_editable, egui::Button::new("add marker at playhead"))
+        eg_menu_rule(ui);
+        if ui
+            .add_enabled(
+                marker_editable,
+                EgMenuItem::new("add marker at playhead").keys("m"),
+            )
             .help("ADD MARKER", "add a marker at the playhead. key: m.")
-            .clicked() {
+            .clicked()
+        {
             actions.run_add_marker = true;
             ui.close();
         }
-        if ui.button("loop between markers")
-            .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead.")
-            .clicked() {
+        if ui
+            .add(EgMenuItem::new("loop between markers"))
+            .help(
+                "LOOP BETWEEN MARKERS",
+                "set the loop bracket between the two markers surrounding the playhead.",
+            )
+            .clicked()
+        {
             actions.run_loop_markers = true;
             ui.close();
         }
-        if ui.button("marker list")
-            .help("MARKER LIST", "show every marker location in order. key: F4.")
-            .clicked() {
+        if ui
+            .add(EgMenuItem::new("marker list").keys("f4"))
+            .help(
+                "MARKER LIST",
+                "show every marker location in order. key: F4.",
+            )
+            .clicked()
+        {
             actions.open_markers_list = true;
             ui.close();
         }
