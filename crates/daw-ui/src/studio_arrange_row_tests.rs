@@ -592,3 +592,63 @@ fn a_crossfade_drag_stores_its_length_in_every_frame() {
     assert_eq!(fade(&rows), Some(500));
     assert!(!rows.studio.arrange_drag.is_dragging());
 }
+
+/// Whether the menu row `name` in this frame shows a key.
+fn row_has_key(output: &egui::FullOutput, name: &str) -> bool {
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some((
+            text.galley.text().to_owned(),
+            text.visual_bounding_rect().center().y,
+        )),
+        _ => None,
+    });
+    let texts: Vec<_> = texts.collect();
+    let row = texts.iter().find(|(text, _)| text == name);
+    let row = row.unwrap_or_else(|| panic!("no {name}: {texts:?}")).1;
+    texts
+        .iter()
+        .any(|(text, y)| text == "CTRL" && (y - row).abs() < 8.0)
+}
+
+/// Ctrl+I creates a clip at the playhead, not where the menu opened.
+#[test]
+fn a_clip_made_here_shows_no_key_that_makes_one_elsewhere() {
+    let mut rows = Rows::new();
+    let lane = rows.on_head(1, 930.0, 45.0);
+    right_click(&mut rows, lane);
+    let menu = rows.frame(vec![]);
+    assert!(!row_has_key(&menu, "create midi clip here"));
+    assert!(row_has_key(&menu, "copy channel"));
+}
+
+/// Ctrl+C copies only selected points, so the row shows it only then. The
+/// right-click makes the points what the keys act on.
+#[test]
+fn an_automation_menu_shows_keys_only_for_selected_points() {
+    for selected in [false, true] {
+        let mut rows = Rows::new();
+        let mut lane = AutomationLane::new(daw_core::AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
+        rows.studio.project.tracks[0].automation.push(lane);
+        if selected {
+            rows.studio.automation_selected.push((1, 0, 0));
+        }
+        rows.studio.selected_track = Some(1);
+        rows.studio.edit_focus = EditFocus::Channel;
+        rows.frame(vec![]);
+        let output = rows.frame(vec![]);
+        let dots = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "…" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        right_click(&mut rows, dots.expect("the lane's menu"));
+        let menu = rows.frame(vec![]);
+        for name in ["copy points", "paste at playhead"] {
+            assert_eq!(row_has_key(&menu, name), selected, "{name}");
+        }
+        assert_eq!(rows.studio.edit_focus == EditFocus::Automation, selected);
+        assert_eq!(rows.studio.automation_selected.len(), usize::from(selected));
+    }
+}
