@@ -155,11 +155,12 @@ pub(super) fn check_export_space(free: Option<u64>, needed: u64) -> Result<(), S
     let Some(free) = free.filter(|&free| free < needed) else {
         return Ok(());
     };
-    let gigabytes = |bytes: u64| bytes as f64 / 1e9;
+    // Rounded apart, so that the two numbers never look the same.
+    let (needed, free) = (needed.div_ceil(10_000_000), free / 10_000_000);
     Err(format!(
         "not enough space: this export needs {:.2} GB and the folder has {:.2} GB free. free some space or choose another folder.",
-        gigabytes(needed),
-        gigabytes(free)
+        needed as f64 / 100.0,
+        free as f64 / 100.0
     ))
 }
 
@@ -521,8 +522,12 @@ mod export_format_tests {
         assert_eq!(free_space(Path::new("/no/such/folder")), None);
         assert_eq!(check_export_space(None, u64::MAX), Ok(()));
         assert_eq!(check_export_space(Some(1), 1), Ok(()));
-        let error = check_export_space(Some(1), 2).unwrap_err();
-        assert!(error.starts_with("not enough space"), "{error}");
+        let error = check_export_space(Some(1_050_000_000), 1_050_000_001).unwrap_err();
+        assert!(
+            error.starts_with("not enough space")
+                && error.contains("needs 1.06 GB and the folder has 1.05 GB free"),
+            "{error}"
+        );
     }
 
     #[test]
