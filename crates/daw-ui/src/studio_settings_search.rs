@@ -163,7 +163,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         ),
         (
             General,
-            "chord highlight",
+            "scale highlight",
             "colour of the piano roll's highlight: the rows a scale and its chords use, and the lamps on their keys.",
         ),
     ]

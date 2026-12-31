@@ -8,7 +8,7 @@ use super::*;
 
 /// Preference file with the colour's name, such as `yellow`.
 const PREF: &str = "scale-highlight-colour";
-const HELP: &str = "colour of the piano roll's highlight: the rows a scale and its chords use, and the marks on their keys.";
+const HELP: &str = "colour of the piano roll's highlight: the rows a scale and its chords use, and the lamps on their keys.";
 
 /// The colours the owner chose for the highlight, yellow first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,11 +39,15 @@ impl ScaleTint {
     }
 }
 
-/// How bright a row of the scale is, out of 255: a little above the black
-/// rows, far below the notes, and the same for every colour.
-const SCALE_ROW_LUMA: f32 = 21.0;
+/// How strongly the rows of the scale are filled, and the thin lines at their
+/// top and bottom, as a share of the full yellow. The other colours come out
+/// as bright as yellow does. Lines as strong as the fill are no lines.
+const SCALE_FILL: f32 = 0.19;
+const SCALE_LINE: f32 = 0.52;
+/// The lines of the root row, as a share of ember.
+const ROOT_LINE: f32 = 0.6;
 /// Space on the right edge of a key for its mark.
-pub(super) const SCALE_MARK_W: f32 = 6.0;
+pub(super) const SCALE_MARK_W: f32 = 9.0;
 
 /// Where a pitch stands in the clip's scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,51 @@ impl ScaleDegree {
     }
 }
 
+fn share_of(color: Color32, share: f32) -> Color32 {
+    let part = |channel: u8| (f32::from(channel) * share).round() as u8;
+    Color32::from_rgb(part(color.r()), part(color.g()), part(color.b()))
+}
+
+/// `share` of `tint`, made as bright as the same share of yellow is.
+fn as_bright_as_yellow(tint: Color32, share: f32) -> Color32 {
+    let luma = |color: Color32| {
+        0.2126 * f32::from(color.r())
+            + 0.7152 * f32::from(color.g())
+            + 0.0722 * f32::from(color.b())
+    };
+    share_of(tint, share * luma(ScaleTint::Yellow.color()) / luma(tint))
+}
+
+/// Draw the thin lines of a row of the scale, one physical pixel each, inside
+/// `row`, whose last point is the hairline between rows. The line between two
+/// rows of the scale belongs to the upper one.
+pub(super) fn paint_scale_row_lines(
+    painter: &egui::Painter,
+    row: Rect,
+    degree: ScaleDegree,
+    above: ScaleDegree,
+    tint: Color32,
+) {
+    let color = match degree {
+        ScaleDegree::Root => share_of(EG_EMBER, ROOT_LINE),
+        ScaleDegree::InScale => as_bright_as_yellow(tint, SCALE_LINE),
+        ScaleDegree::Outside => return,
+    };
+    let scale = painter.pixels_per_point();
+    let line = |pixel: f32| {
+        let top = pixel / scale;
+        Rect::from_min_max(
+            Pos2::new(row.left(), top),
+            Pos2::new(row.right(), top + 1.0 / scale),
+        )
+    };
+    if above == ScaleDegree::Outside {
+        painter.rect_filled(line((row.top() * scale).round()), 0.0, color);
+    }
+    let hairline = ((row.bottom() - 1.0) * scale).round();
+    painter.rect_filled(line(hairline - 1.0), 0.0, color);
+}
+
 /// Fill of one piano-roll row. `tint` is the highlight colour, or None while
 /// the highlight is off.
 pub(super) fn scale_row_fill(
@@ -72,12 +121,7 @@ pub(super) fn scale_row_fill(
 ) -> Color32 {
     match (tint, degree) {
         (Some(_), ScaleDegree::Root) => EG_EMBER_LO,
-        (Some(tint), ScaleDegree::InScale) => {
-            let luma = 0.2126 * f32::from(tint.r())
-                + 0.7152 * f32::from(tint.g())
-                + 0.0722 * f32::from(tint.b());
-            eg_shade(tint, SCALE_ROW_LUMA / luma.max(1.0))
-        }
+        (Some(tint), ScaleDegree::InScale) => as_bright_as_yellow(tint, SCALE_FILL),
         // Black is a material: rows differ by hairlines and a barely lifted
         // carbon for black keys, not grey soup.
         _ if black_key => EG_CARBON,
@@ -85,24 +129,28 @@ pub(super) fn scale_row_fill(
     }
 }
 
-/// The mark on a key: as tall as the key for the root, a small square for the
-/// other notes of the scale, none outside the scale.
+/// The mark on a key: a bar as tall as the key for the root, a small lamp for
+/// the other notes of the scale, none outside the scale.
 pub(super) fn scale_key_mark(key: Rect, degree: ScaleDegree) -> Option<Rect> {
     let size = match degree {
         ScaleDegree::Root => Vec2::new(3.0, key.height()),
-        ScaleDegree::InScale => Vec2::new(4.0, key.height().min(4.0)),
+        ScaleDegree::InScale => Vec2::splat(6.0),
         ScaleDegree::Outside => return None,
     };
     // Whole pixels from the key's own edge, so marks do not shimmer in a
     // scrolled keyboard.
     let top = key.top() + ((key.height() - size.y) * 0.5).floor();
-    Some(Rect::from_min_size(
-        Pos2::new(key.right() - 1.0 - size.x, top),
-        size,
-    ))
+    // One more pixel for the socket around a lamp.
+    let right = if degree == ScaleDegree::Root {
+        key.right() - 1.0
+    } else {
+        key.right() - 2.0
+    };
+    Some(Rect::from_min_size(Pos2::new(right - size.x, top), size))
 }
 
-/// Mark the key of a row: the root in ember, the scale in its own colour.
+/// Mark the key of a row: the root in ember, the scale in its own colour. A
+/// dark socket sets a lamp off from the key, which is white like yellow is.
 pub(super) fn paint_scale_key_mark(
     painter: &egui::Painter,
     key: Rect,
@@ -113,6 +161,7 @@ pub(super) fn paint_scale_key_mark(
         let color = if degree == ScaleDegree::Root {
             EG_EMBER
         } else {
+            painter.rect_filled(mark.expand(1.0), 0.0, EG_CHASSIS_INK);
             tint
         };
         painter.rect_filled(mark, 0.0, color);
@@ -143,7 +192,7 @@ impl Studio {
 
     /// The group on the GENERAL page of Settings.
     pub(super) fn settings_scale_tint(&mut self, ui: &mut egui::Ui) {
-        eg_group_row(ui, "chord highlight", None);
+        eg_group_row(ui, "scale highlight", None);
         ui.add_space(4.0);
         let row = ui.horizontal(|ui| {
             for color in ScaleTint::ALL {
@@ -156,7 +205,7 @@ impl Studio {
                     self.settings.scale_tint == color,
                     EgKeyStyle::Toggle,
                 )
-                .help("CHORD HIGHLIGHT", HELP);
+                .help("SCALE HIGHLIGHT", HELP);
                 // The colour itself: its name alone says little.
                 let chip = Rect::from_center_size(
                     key.rect.left_center() + Vec2::new(11.0, 0.0),
@@ -168,7 +217,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "chord highlight", row.response.rect);
+        self.settings_anchor(ui, "scale highlight", row.response.rect);
     }
 }
 

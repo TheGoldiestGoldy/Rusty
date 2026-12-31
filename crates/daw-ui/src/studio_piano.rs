@@ -1291,15 +1291,21 @@ impl Studio {
                     }
                     let key = (pitch % 12) as usize;
                     let is_black = matches!(key, 1 | 3 | 6 | 8 | 10);
-                    let in_key = scale.contains_midi_note(pitch);
-                    let root_note = (pitch % 12) == scale.root.semitone();
-                    let degree = ScaleDegree::of(root_note, in_key);
+                    let degree_of = |pitch: u8| {
+                        let root = pitch % 12 == scale.root.semitone();
+                        ScaleDegree::of(root, scale.contains_midi_note(pitch))
+                    };
+                    let degree = degree_of(pitch);
                     let row_color = scale_row_fill(scale_tint, degree, is_black);
                     let row_rect = Rect::from_min_size(
                         Pos2::new(rect.left() + PIANO_KEY_W, y),
                         Vec2::new(width - PIANO_KEY_W, row_height)
                     );
                     painter.rect_filled(row_rect, 0.0, row_color);
+                    if let Some(tint) = scale_tint {
+                        let above = i.checked_sub(1).map_or(ScaleDegree::Outside, |i| degree_of(rows[i]));
+                        paint_scale_row_lines(&painter, row_rect, degree, above, tint);
+                    }
                     // Light-chassis keyboard, like the native devices.
                     let key_rect = Rect::from_min_size(Pos2::new(rect.left(), y),
                         Vec2::new(PIANO_KEY_W - 1.0, row_height - 1.0));
