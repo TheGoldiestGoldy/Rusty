@@ -242,6 +242,8 @@ pub(super) struct AppSettings {
     pub(super) media_streaming: bool,
     pub(super) media_budget_mb: usize,
     pub(super) autosave_keep: usize,
+    /// A whole-song export keeps the ending. Off only when the user chose it.
+    pub(super) export_ending: bool,
     /// Template folder name used for a fresh launch; empty = the built-in
     /// starter project. Additive preference file: no project schema change.
     pub(super) default_template: String,
@@ -279,6 +281,7 @@ impl Default for AppSettings {
             alsa_output: None,
             preferred_sample_rate: None,
             media_streaming: true,
+            export_ending: true,
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             default_template: String::new(),
@@ -351,6 +354,7 @@ impl AppSettings {
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
             .unwrap_or(AUTOSAVE_KEEP_DEFAULT);
+        let export_ending = read_pref(dir, "export-ending").as_deref().map(str::trim) != Some("0");
         let default_template = read_pref(dir, "default-template")
             .map(|text| text.trim().to_string())
             .filter(|slug| !slug.is_empty() && *slug == template_slug(slug))
@@ -379,6 +383,7 @@ impl AppSettings {
             media_streaming,
             media_budget_mb,
             autosave_keep,
+            export_ending,
             default_template,
             plugin_folders,
             library_places,
@@ -533,6 +538,16 @@ impl Studio {
         self.settings.autosave_keep = keep;
         if let Err(error) = self.settings.save("autosave-keep", &format!("{keep}\n")) {
             self.error = Some(format!("could not save the autosave count: {error}"));
+        }
+    }
+
+    pub(super) fn set_export_ending(&mut self, keep: bool) {
+        self.settings.export_ending = keep;
+        if let Err(error) = self
+            .settings
+            .save("export-ending", if keep { "1\n" } else { "0\n" })
+        {
+            self.error = Some(format!("could not save the export ending choice: {error}"));
         }
     }
 

@@ -82,6 +82,71 @@ pub(super) fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// Room an export takes in the chosen folder while it runs.
+pub(super) struct ExportSpace {
+    /// Files still to be written.
+    pub(super) files: u64,
+    /// Renders still to be staged before the first of them is encoded.
+    pub(super) staged: u64,
+    pub(super) staged_frames: u64,
+    /// The song without its ending, whose length is not known yet.
+    pub(super) song_frames: u64,
+    pub(super) rate: u32,
+}
+
+impl ExportSpace {
+    /// The least it can take, so that an export that fits is never refused.
+    pub(super) fn needed(&self, options: &ExportOptions) -> u64 {
+        let rate = options.rate.unwrap_or(self.rate);
+        let frames =
+            (u128::from(self.song_frames) * u128::from(rate) / u128::from(self.rate)) as u64;
+        let file = match options.format {
+            ExportFormat::Wav16 => frames.saturating_mul(4),
+            ExportFormat::Wav24 => frames.saturating_mul(6),
+            ExportFormat::WavFloat => frames.saturating_mul(8),
+            // How far these shrink the sound shows only afterwards.
+            _ => 0,
+        };
+        let converted = if rate == self.rate {
+            0
+        } else {
+            frames.saturating_mul(8)
+        };
+        let staged = self.staged_frames.saturating_mul(8);
+        // Each staged render goes as soon as its file is written: the peak
+        // comes at the first file or at the last.
+        let first = staged.saturating_mul(self.staged).saturating_add(file);
+        let last = staged.saturating_add(file.saturating_mul(self.files));
+        first.max(last).saturating_add(converted)
+    }
+}
+
+/// Refuse an export that cannot fit before it writes anything.
+pub(super) fn check_export_space(folder: &Path, needed: u64) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with a null byte and both pointers live through the call.
+    if unsafe { libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) } != 0 {
+        return Ok(());
+    }
+    // SAFETY: statvfs returned 0, so it filled in the whole struct.
+    let disk = unsafe { disk.assume_init() };
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    // Some network folders report no size at all. The export then finds out itself.
+    if disk.f_blocks == 0 || needed <= free {
+        return Ok(());
+    }
+    let gigabytes = |bytes: u64| bytes as f64 / 1e9;
+    Err(format!(
+        "not enough space: this export needs {:.2} GB and the folder has {:.2} GB free. free some space or choose another folder.",
+        gigabytes(needed),
+        gigabytes(free)
+    ))
+}
+
 pub(super) fn write_export_pcm(
     source: &Path,
     output: &Path,
@@ -155,6 +220,7 @@ pub(super) fn write_export_pcm(
     Ok(ExportMeasurement {
         peak: peak.peaks().0,
         lufs: loudness.integrated_lufs(),
+        ending_cut: false,
     })
 }
 
@@ -198,6 +264,8 @@ fn normalize_export_pcm(
     })
 }
 
+/// Reads `frames` frames. A stem whose own limit came sooner is silent from
+/// there to the end that all stems share.
 fn export_wav_chunks(
     path: &Path,
     frames: u64,
@@ -214,12 +282,7 @@ fn export_wav_chunks(
         left -= count;
         Some(
             (0..count * 2)
-                .map(|_| {
-                    samples
-                        .next()
-                        .ok_or("short pcm input".to_owned())?
-                        .map_err(export_error)
-                })
+                .map(|_| samples.next().unwrap_or(Ok(0.0)).map_err(export_error))
                 .collect(),
         )
     }))
@@ -258,10 +321,7 @@ fn resample_export_wav(
             for channel in &mut input {
                 channel[index] = if read < frames * 2 {
                     read += 1;
-                    reader
-                        .next()
-                        .ok_or("short pcm input")?
-                        .map_err(export_error)?
+                    reader.next().unwrap_or(Ok(0.0)).map_err(export_error)?
                 } else {
                     0.0
                 };
@@ -381,6 +441,41 @@ fn write_export_flac(
 #[cfg(test)]
 mod export_format_tests {
     use super::*;
+
+    #[test]
+    fn stems_staged_together_count_together() {
+        let space = |files, staged| ExportSpace {
+            files,
+            staged,
+            staged_frames: 1_500,
+            song_frames: 1_000,
+            rate: 48_000,
+        };
+        let needed = |space: ExportSpace, format, rate| {
+            space.needed(&ExportOptions {
+                format,
+                rate,
+                ..ExportOptions::default()
+            })
+        };
+        // Ten renders of 12,000 bytes and the first file of 8,000.
+        assert_eq!(needed(space(10, 10), ExportFormat::WavFloat, None), 128_000);
+        // One render at a time: the last one beside all ten files.
+        assert_eq!(needed(space(10, 1), ExportFormat::WavFloat, None), 92_000);
+        assert_eq!(needed(space(1, 1), ExportFormat::Wav16, None), 16_000);
+        assert_eq!(needed(space(10, 10), ExportFormat::Mp3V0, None), 120_000);
+        // 2,000 frames at 96 kHz: ten files of 16,000 and one conversion.
+        assert_eq!(
+            needed(space(10, 10), ExportFormat::WavFloat, Some(96_000)),
+            188_000
+        );
+
+        let folder = std::env::temp_dir();
+        assert_eq!(check_export_space(&folder, 0), Ok(()));
+        let error = check_export_space(&folder, u64::MAX).unwrap_err();
+        assert!(error.starts_with("not enough space"), "{error}");
+        assert_eq!(check_export_space(Path::new("/no/such/folder"), 1), Ok(()));
+    }
 
     #[test]
     fn lame_cbr_and_v0_decode_and_loudness_normalization_hits_target() {

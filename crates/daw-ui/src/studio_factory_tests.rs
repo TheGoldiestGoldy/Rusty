@@ -3726,6 +3726,7 @@ fn run_production_stems_job(studio: &mut Studio, destination: &Path) -> Vec<Vec<
     studio.export_job = Some(ArrangementExportJob {
         options: ExportOptions {
             content: ExportContent::Stems,
+            until_silence: false,
             ..ExportOptions::default()
         },
         project: studio.project.clone(),

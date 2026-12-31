@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## Unreleased · Export
+
+- A whole-song export keeps the ending: echoes, reverbs and long releases play on until they are silent, at most 10 s after the last clip, or longer when a device asks for it. Before, the file stopped half a second after the song unless you ticked a box. A song without an ending stops exactly with its last clip.
+- If the limit cuts off a sound, Rusty says so after the export and tells you how to keep all of it. It also notices when the limit falls in the quiet before another echo.
+- Untick "keep the ending until it is silent" if you don't want it. Rusty remembers the choice. A loop bracket or clip range always has its exact length.
+- Stems share the longest ending, also when automation makes one LDR-3 ring longer than the other stems. Before, that export could fail with "short pcm input".
+- Rusty checks the free space in the chosen folder before it renders, and says how much an export needs when it cannot fit.
+
 ## Unreleased · Recording
 
 - Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so short hold-ups during a take no longer cut pieces out of it.
