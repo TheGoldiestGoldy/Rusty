@@ -3726,6 +3726,7 @@ fn run_production_stems_job(studio: &mut Studio, destination: &Path) -> Vec<Vec<
     studio.export_job = Some(ArrangementExportJob {
         options: ExportOptions {
             content: ExportContent::Stems,
+            until_silence: false,
             ..ExportOptions::default()
         },
         project: studio.project.clone(),
@@ -3747,6 +3748,7 @@ fn run_production_stems_job(studio: &mut Studio, destination: &Path) -> Vec<Vec<
         cancel: Arc::new(AtomicBool::new(false)),
         progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         result: None,
+        free: free_space,
     });
     studio.poll_arrangement_export();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
