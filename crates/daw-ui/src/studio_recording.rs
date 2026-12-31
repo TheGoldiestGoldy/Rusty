@@ -3,6 +3,7 @@
 // separate WAV worker without disk access, locks, or allocations.
 // All files are saved outside the application/repository under ~/Music.
 
+use super::studio_input_open::QUEUED_BEHIND_INPUT;
 use super::studio_sound_arrival::SoundArrival;
 use super::*;
 
@@ -1755,7 +1756,7 @@ pub(super) fn pipewire_track_channels(
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
-const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -8522,7 +8523,11 @@ impl Studio {
     }
 
     /// Everything a waiting Record press must find unchanged when it starts.
-    fn record_intent(&mut self, tracks: &[u64], arm: Option<u64>) -> Option<QueuedRecordIntent> {
+    pub(super) fn record_intent(
+        &mut self,
+        tracks: &[u64],
+        arm: Option<u64>,
+    ) -> Option<QueuedRecordIntent> {
         let targets = match self.capture_target_snapshot(tracks) {
             Ok(targets) => targets,
             Err(error) => {
@@ -8551,55 +8556,6 @@ impl Studio {
             arm,
             ready_since: Instant::now(),
         })
-    }
-
-    /// A meter may still be opening the input this take needs. Keep the press
-    /// and start when the input is free. Returns false when nothing is in the
-    /// way.
-    fn queue_recording_behind_input(&mut self, tracks: &[u64], arm: Option<u64>) -> bool {
-        let blocked = tracks.iter().any(|&id| {
-            self.track_capture_settings(Some(id))
-                .is_ok_and(|(source, _)| self.input_open_blocks(&source.id, tracks))
-        });
-        if !blocked {
-            return false;
-        }
-        self.error = None;
-        if let Some(intent) = self.record_intent(tracks, arm) {
-            self.clear_publication_failure();
-            self.pending_queued_resume = Some(intent);
-            self.status = "record queued • stop or escape to cancel".into();
-            self.schedule_queued_media_preparation();
-        }
-        true
-    }
-
-    /// Whether the waiting take still needs an input that a meter is opening.
-    pub(super) fn queued_take_awaits_input(&self) -> bool {
-        self.pending_queued_resume.as_ref().is_some_and(|intent| {
-            let tracks: Vec<u64> = intent
-                .targets
-                .iter()
-                .map(|target| target.track_id)
-                .collect();
-            intent
-                .targets
-                .iter()
-                .any(|target| self.input_open_blocks(&target.source_id, &tracks))
-        })
-    }
-
-    /// An input that never opens must not start a take minutes later.
-    pub(super) fn expire_queued_take(&mut self) {
-        let waited_out = self
-            .pending_queued_resume
-            .as_ref()
-            .is_some_and(|intent| intent.ready_since.elapsed() >= CAPTURE_OPEN_TIMEOUT);
-        if waited_out && self.queued_take_awaits_input() {
-            self.cancel_pending_queued_recording(Some(
-                "queued recording canceled: the input did not open within 2 seconds. nothing was recorded.",
-            ));
-        }
     }
 
     fn cancel_queued_recording(&mut self, message: impl Into<String>) -> bool {
@@ -8977,7 +8933,12 @@ impl Studio {
             && self.recorder.is_none()
             && self.midi_take.is_none()
         {
-            self.status = "record queued • preparing playback media…".into();
+            self.status = if self.queued_take_awaits_input() {
+                QUEUED_BEHIND_INPUT
+            } else {
+                "record queued • preparing playback media…"
+            }
+            .into();
             return;
         }
         if self.midi_take.is_some() {

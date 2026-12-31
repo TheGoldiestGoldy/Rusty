@@ -532,6 +532,7 @@ fn private_pulse_switches_inputs_and_recovers_take_after_disconnect() {
         String::from_utf8(result.stdout).unwrap()
     }
 
+    #[track_caller]
     fn wait_for(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(4);
         while !condition() {

@@ -60,6 +60,9 @@ fn a_queued_take_waits_for_an_idle_input_that_is_opening() {
     }
     assert!(studio.pending_queued_resume.is_some(), "{:?}", studio.error);
     let meter = slow_idle_input(&mut studio, 2);
+    // However slowly this runs, the limit for opening an input must not end it.
+    let far = Instant::now() + Duration::from_secs(3_600);
+    studio.pending_queued_resume.as_mut().unwrap().ready_since = far;
     for _ in 0..300 {
         poll_frame(&mut studio, &ctx);
     }
@@ -102,6 +105,9 @@ fn record_pressed_while_the_input_opens_starts_once_when_it_is_ready() {
             assert!(studio.status.contains("record queued"), "{what}");
             // A second press must not add a second take.
             studio.toggle_recording();
+            assert!(studio.status.contains("waiting for the input"), "{what}");
+            let far = Instant::now() + Duration::from_secs(3_600);
+            studio.pending_queued_resume.as_mut().unwrap().ready_since = far;
             for _ in 0..50 {
                 poll_frame(&mut studio, &ctx);
             }
@@ -255,15 +261,18 @@ fn a_queued_take_gives_up_on_an_input_that_never_opens() {
     let fanout = FakeFanoutGuard::enable().enable_transport();
     let ctx = egui::Context::default();
     let meter = slow_idle_input(&mut studio, 1);
-    let pressed = Instant::now();
     studio.toggle_recording();
-    while studio.recorder_has_queued_intent() {
-        poll_frame(&mut studio, &ctx);
-        assert!(pressed.elapsed() < Duration::from_secs(4), "still waiting");
-    }
-    assert!(pressed.elapsed() >= Duration::from_millis(1_990));
+    let started = studio.pending_queued_resume.as_ref().unwrap().ready_since;
+    // A second press neither adds a take nor buys more time.
+    studio.toggle_recording();
+    let intent = studio.pending_queued_resume.as_mut().unwrap();
+    assert_eq!(intent.ready_since, started);
+    intent.ready_since = started.checked_sub(CAPTURE_OPEN_TIMEOUT).unwrap();
+    poll_frame(&mut studio, &ctx);
+    assert!(!studio.recorder_has_queued_intent());
     let error = studio.error.clone().expect("the musician must be told");
     assert!(error.contains("the input did not open"), "{error}");
+    assert!(error.contains("the new take did not start"), "{error}");
     // The input opens after all. The old press must stay dead.
     studio.project.tracks[0].armed = false;
     studio.project.tracks[1].armed = false;
@@ -274,4 +283,46 @@ fn a_queued_take_gives_up_on_an_input_that_never_opens() {
     }
     assert!(studio.recorder.is_none());
     assert_eq!(fanout.transport_starts(), 0);
+}
+
+#[test]
+fn a_track_tap_starts_while_another_tracks_meter_opens() {
+    let rate = 48_000_u32;
+    let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "tap-beside-meter");
+    studio.project.tracks[0].armed = false;
+    studio.project.tracks[1].input_tap = Some(AudioInputTap::Master);
+    studio.history = ProjectHistory::new(&studio.project);
+    let _meter = slow_idle_input(&mut studio, 1);
+    assert!(!studio.queue_recording_behind_input(&[2], None));
+    assert!(studio.error.is_none(), "{:?}", studio.error);
+    assert!(!studio.recorder_has_queued_intent());
+    // The same press on the ordinary track waits.
+    assert!(studio.queue_recording_behind_input(&[1], Some(1)));
+}
+
+#[test]
+fn a_full_server_queue_ends_the_take_after_an_earlier_hold_up_too() {
+    let rate = 48_000_u32;
+    let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "overflow-after-hold-up");
+    let _fanout = FakeFanoutGuard::enable().enable_transport();
+    studio.toggle_recording();
+    let mut sink = take_fake_fanout_sink();
+    let clock = Arc::clone(&sink.clock);
+    // 18 channels at 48 kHz fill the server's 4 MiB in 1.21 s.
+    clock.queue_ns.store(1_213_000_000, Ordering::Relaxed);
+    let (_, _, bytes) = fixture_bytes(rate, 1, 480);
+    let start = clock.elapsed_ns() + 1_000_000_000;
+    let ms = |at: u64| start + at * 1_000_000;
+    for at in 0..100 {
+        sink.write_at(&bytes, ms(at * 10));
+    }
+    // Held up for 0.8 s, 110 ms of it read, then held up for 1.2 s.
+    for at in 0..11 {
+        sink.write_at(&bytes, ms(1_800) + at * 50_000);
+    }
+    assert_eq!(clock.fault_kind(), None);
+    let kept = clock.committed_frames();
+    sink.write_at(&bytes, ms(3_001));
+    assert_eq!(clock.fault_kind(), Some(CaptureFaultKind::Discontinuity));
+    assert_eq!(clock.committed_frames(), kept);
 }

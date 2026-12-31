@@ -2,8 +2,12 @@
 //! Automatic meters and monitors. Only the worker waits for the audio helper,
 //! device and JACK connections. The window adopts a stream on a later frame.
 
+use super::studio_recording::CAPTURE_OPEN_TIMEOUT;
 use super::*;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+
+pub(super) const QUEUED_BEHIND_INPUT: &str =
+    "record queued • waiting for the input • stop or escape to cancel";
 
 pub(super) struct OpeningInput {
     project: u64,
@@ -98,6 +102,66 @@ impl Studio {
             return true;
         }
         false
+    }
+
+    /// A meter may still be opening the input this take needs. Keep the press
+    /// and start when the input is free. Returns false when nothing is in the
+    /// way.
+    pub(super) fn queue_recording_behind_input(
+        &mut self,
+        tracks: &[u64],
+        arm: Option<u64>,
+    ) -> bool {
+        // A track tap records what another track plays and opens no input.
+        let tapped = self
+            .project
+            .tracks
+            .iter()
+            .any(|track| tracks.contains(&track.id) && track.input_tap.is_some());
+        let blocked = !tapped
+            && tracks.iter().any(|&id| {
+                self.track_capture_settings(Some(id))
+                    .is_ok_and(|(source, _)| self.input_open_blocks(&source.id, tracks))
+            });
+        if !blocked {
+            return false;
+        }
+        self.error = None;
+        if let Some(intent) = self.record_intent(tracks, arm) {
+            self.clear_publication_failure();
+            self.pending_queued_resume = Some(intent);
+            self.status = QUEUED_BEHIND_INPUT.into();
+            self.schedule_queued_media_preparation();
+        }
+        true
+    }
+
+    /// Whether the waiting take still needs an input that a meter is opening.
+    pub(super) fn queued_take_awaits_input(&self) -> bool {
+        self.pending_queued_resume.as_ref().is_some_and(|intent| {
+            let tracks: Vec<u64> = intent
+                .targets
+                .iter()
+                .map(|target| target.track_id)
+                .collect();
+            intent
+                .targets
+                .iter()
+                .any(|target| self.input_open_blocks(&target.source_id, &tracks))
+        })
+    }
+
+    /// An input that never opens must not start a take minutes later.
+    pub(super) fn expire_queued_take(&mut self) {
+        let waited_out = self
+            .pending_queued_resume
+            .as_ref()
+            .is_some_and(|intent| intent.ready_since.elapsed() >= CAPTURE_OPEN_TIMEOUT);
+        if waited_out && self.queued_take_awaits_input() {
+            self.cancel_pending_queued_recording(Some(
+                "queued recording canceled: the input did not open within 2 seconds, so the new take did not start.",
+            ));
+        }
     }
 
     pub(super) fn begin_input_open(

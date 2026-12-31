@@ -9,7 +9,7 @@
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Lost sound | `studio_recording.rs` | Rusty asked PulseAudio for a recording queue of one 512-frame piece. The server drops what does not fit and tells nobody. Rusty now takes the server's largest queue. The piece size, and so the latency, stays the same. | Working |
-| Late sound | `studio_sound_arrival.rs`, `studio_recording.rs` | After a hold-up, waiting sound arrives all at once. Its place in the song now comes from the sound received so far, not from the moment it arrives. A timing reply with more than one piece waiting no longer counts as the input's age. | Working |
+| Late sound | `studio_sound_arrival.rs`, `studio_recording.rs` | After a hold-up, waiting sound arrives all at once. Its place in the song now comes from the sound received so far, not from the moment it arrives, also when a second hold-up follows. A timing reply with more than one piece waiting no longer counts as the input's age. | Working |
 | Overflow | `studio_recording.rs` | When sound is as late as three quarters of the queue the server granted, the take ends with what came before, through the existing discontinuity message. | Unit-tested |
 | Record at once | `studio_recording.rs`, `studio_input_open.rs`, `studio_live_edit.rs` | A press while a meter opens the input is kept as the existing queued take. One at most; Stop and Escape cancel it. After two seconds without the input Rusty says so and drops it. | Working |
 | Documents | `CHANGELOG.md`, `docs/KNOWN_LIMITATIONS.md` | User-visible changes and one limit. | Done |
@@ -22,29 +22,39 @@ The release build ran on a private display with a private PulseAudio 17 server. 
 
 | Exercise | Before (`956b1d708`) | After |
 | --- | --- | --- |
-| Two-track takes with samples missing | 6 of 15, 36 to 394 frames each | 0 of 40, and 0 of 11,527,435 frames in a four-minute take with all processors busy |
-| Input reader held up 0.1, 0.5 or 1 s across Record, one track | take moved by 103, 499 and 1,000 ms, starting with old sound | moved by less than 2 ms |
-| The same around Record, the end of a count-in and a punch-in, and in mid-take, one and two tracks | 5 of 13 cases wrong for Record with one track, others not run | 78 of 78 right, largest move 9.7 ms, no gap |
+| Two-track takes with samples missing | 6 of 15, 36 to 394 frames each | 0 of 40 |
+| A four-minute take on two tracks, with 32 busy loops on 16 processors | not run | all 11,527,811 frames right |
+| Input reader held up once for 0.1, 0.5 or 1 s across Record, one track | take moved by 103, 499 and 1,000 ms, starting with old sound | moved by 10.2 ms at most |
+| Held up once: across Record, the end of a count-in and a punch-in, just before each, and in mid-take; one and two tracks | 5 of 9 cases wrong for Record with one track, others not run | 54 of 54 right, and 24 of 24 takes without a hold-up |
+| Held up twice, 5 to 80 ms apart, across the same three starts; one and two tracks | the first version of this change: 2 of 9 wrong, by 99 and 499 ms | 54 of 54 right, and 18 of 18 without a hold-up |
 | Record within 0.2 s after Stop, twelve armed tracks | refused in 5 of 12 presses, up to 0.25 s after Stop | started every time |
 | Record pressed twice while a take is being saved | the queued take was refused | one take, 5 of 5 in each of two runs |
+
+"Right" means: every sample there, no older sound, both tracks alike, and the start within 20 ms of a take without a hold-up. Ordinary takes differ by up to 7 ms from run to run. The largest move after a hold-up was 16.4 ms, once, while a build was running. Twelve repeats of that case stayed between 3.5 and 6.3 ms.
+
+In one earlier run the song file missed four saves in a row. The cause is not this change: Rusty ignores Ctrl+S while an earlier save still waits for the disk. It shows "still saving", the song stays marked unsaved, and closing asks. Holding one disk write for 15 seconds gave the same pattern. It is being followed up separately.
 
 ## 3. Verification
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 3,992 passed, 0 failed |
+| Rust tests | `python3 scripts/test-local.py` | 3,998 passed, 0 failed. `discarded_prepared_work_keeps_admission_until_destruction_finishes` passed on its automatic second run; it does the same on code without this change. |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 101 passed, 1 ignored. It covers the engine crate. The input callback is covered by the recording rehearsal in `studio_record_start_tests.rs`. |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | 101 passed; both checks passed |
 | App launch and use | Release build on a private display: the exercises in section 2, a late write error on one of two tracks, undo, redo, save, close, cold reopen | Verified |
 | Audio output | Private null output only. Playback before closing and after reopening equalled the sum of the takes with no difference. | Not heard by a person |
-| Regression | New tests failed first: 11,520 frames lost, a take 23,042 frames off, two refused presses | Verified |
+| Private sound servers | The ignored backend tests, by name, in a sandbox: PulseAudio (input switching and disconnect, hardware panel, 32 streamed tracks for 60 s), ALSA null, named and five-channel devices, JACK with 5 and 2 channels | 11 of 11 passed. The 32-track run had no disk underrun and 1 and 9 driver xruns in two runs of the unoptimised test build. |
+| Regression | New tests failed first: 11,520 frames lost, takes 23,042 frames and 490 ms off, a full queue not noticed, presses refused | Verified |
 
 ## 4. Known issues and limitations
 
 - Sound lost inside the sound server or its driver may still go unreported.
 - Not tested: pipewire-pulse, a real interface, listening.
+- If the sound card itself pauses just before a start, the take can start early by that pause, or with up to a tenth of a second of silence.
+- Sound still on its way from the sound server at Stop is not in the take. This is as before and is being followed up separately.
+- On interfaces with many channels the queue is shorter. A hold-up of 0.91 s with 18 channels at 48 kHz ends the take, even if nothing was lost.
 - A take started without a count-in can begin with up to about 5 ms of silence, as before: the first input piece is already under way when the song starts.
 - If the song is rolling, a queued take restarts from where Record was pressed, as it already did while a take was being saved.
 - Recording into a Session slot still refuses a press while the input opens.
