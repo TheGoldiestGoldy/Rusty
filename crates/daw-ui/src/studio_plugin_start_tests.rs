@@ -2092,6 +2092,50 @@ fn undo_after_stop_brings_a_removed_plugin_back_with_its_latest_sound() {
     }
 }
 
+/// A plug-in inside a rack goes as a part of its own. Its sound was set in
+/// its own window, so undo has to bring that back with it, in one step, and
+/// the rack around it stays.
+#[test]
+fn undo_brings_a_plugin_removed_from_a_rack_back_with_its_latest_sound() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut plugin = insert(held(&folder, &clap, "part"));
+        folder.release();
+        plugin.uid = 42;
+        let mut studio = studio_with(Vec::new());
+        studio.backend = Backend::Alsa;
+        rack_with(&mut studio.project.tracks[0], plugin);
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+        let control = runtime.control.clone();
+        control.set_param(7, 0.6);
+        wait_until("the plug-in never took the value", || {
+            (worker_level(&control) - 0.6).abs() < 0.01
+        });
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.remove_part(1, PartRef::Rack(RackPart::Device(42)));
+        let ctx = egui::Context::default();
+        wait_until("the plug-in was never removed", || {
+            studio.poll_plugin_starts(&ctx);
+            studio.project.tracks[0].racks[0].chains[0]
+                .devices
+                .is_empty()
+        });
+        assert!(studio.status.starts_with("removed "), "{}", studio.status);
+        let selection = studio.editor_selection();
+        let history = &mut studio.history;
+        history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 1, "one step");
+        studio.history_step(false);
+        assert_level(project_level(&studio.project), 0.6, "back as it sounded");
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
 /// Remove plug-in 42, or the channel it is on.
 fn remove_first(studio: &mut Studio, whole_channel: bool) {
     if whole_channel {

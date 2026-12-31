@@ -350,4 +350,4 @@ fn note_overflow(ui: &egui::Ui, past: Vec2) {
 
 #[cfg(test)]
 #[path = "studio_device_strip_tests.rs"]
-mod device_strip_tests;
+pub(super) mod device_strip_tests;

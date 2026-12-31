@@ -265,15 +265,53 @@ pub(super) fn track_can_create_instrument_rack(track: &Track) -> bool {
         && track.racks.iter().all(native_rack_supported)
 }
 
+/// What the parts of a rack card are told and tell back.
+#[derive(Default)]
+pub(super) struct RackRows {
+    /// The part that Delete removes. It is lit like a selected box.
+    pub(super) lit: Option<RackPart>,
+    /// The innermost part the pointer went for in this frame.
+    pub(super) pointed: Option<RackPart>,
+}
+
+/// One part of a rack: a chain, its instrument or a device in it. `draw`
+/// returns the row with its name. The lit part wears what a selected box
+/// wears, a band behind its name and an edge around all of it.
+fn rack_block(
+    ui: &mut egui::Ui,
+    part: RackPart,
+    rows: &mut RackRows,
+    draw: impl FnOnce(&mut egui::Ui, &mut RackRows) -> Rect,
+) {
+    let band = ui.painter().add(egui::Shape::Noop);
+    let right = ui.max_rect().right();
+    let block = ui.scope(|ui| draw(ui, rows));
+    let rect = block.response.rect.with_max_x(right);
+    // A part drawn inside this one was asked first.
+    if rows.pointed.is_none() && pointed_in(ui, rect) {
+        rows.pointed = Some(part);
+    }
+    if rows.lit == Some(part) {
+        let name = rect.with_max_y(block.inner.bottom());
+        let ground = egui::Shape::rect_filled(name, 4.0, EG_EMBER_LO);
+        ui.painter().set(band, ground);
+        let edge = Stroke::new(2.0_f32, EG_EMBER);
+        ui.painter()
+            .rect_stroke(rect, 4.0, edge, egui::StrokeKind::Inside);
+    }
+}
+
 pub(super) fn rack_editor(
     ui: &mut egui::Ui,
     rack: &DeviceRack,
     enabled: bool,
+    rows: &mut RackRows,
     plugin_control: impl Fn(u64) -> Option<LivePluginControl>,
 ) -> Option<RackEdit> {
     let mut edit = None;
     for chain in &rack.chains {
-        egui::CollapsingHeader::new(&chain.name)
+        rack_block(ui, RackPart::Chain(chain.uid), rows, |ui, rows| {
+            let chain_rows = egui::CollapsingHeader::new(&chain.name)
             .id_salt(chain.uid)
             .show(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
@@ -299,13 +337,17 @@ pub(super) fn rack_editor(
                     });
                 });
                 if let Some(instrument) = &chain.instrument {
-                    ui.weak(match instrument {
-                        RackInstrument::Sine => "sine",
-                        RackInstrument::Native(device) => &device.preset,
-                        RackInstrument::Plugin(device) => &device.class_id,
-                        RackInstrument::Rack(_) => "instrument rack",
-                    });
+                    let name = |ui: &mut egui::Ui| {
+                        let name = ui.weak(match instrument {
+                            RackInstrument::Sine => "sine",
+                            RackInstrument::Native(device) => &device.preset,
+                            RackInstrument::Plugin(device) => &device.class_id,
+                            RackInstrument::Rack(_) => "instrument rack",
+                        });
+                        name.rect
+                    };
                     if matches!(instrument, RackInstrument::Sine) {
+                        name(ui);
                         ui.add_enabled_ui(enabled, |ui| {
                             ui.menu_button("choose instrument", |ui| {
                                 eg_menu_body(ui);
@@ -345,37 +387,39 @@ pub(super) fn rack_editor(
                                 }
                             });
                         });
-                    }
-                    if let RackInstrument::Plugin(plugin) = instrument {
-                        rack_plugin_editor(
-                            ui,
-                            rack,
-                            plugin,
-                            enabled,
-                            plugin_control(plugin.uid),
-                            &mut edit,
-                        );
+                    } else {
+                        // The sine is what a chain plays without an
+                        // instrument, so only another one can be removed.
+                        let part = RackPart::Instrument(chain.uid);
+                        rack_block(ui, part, rows, |ui, _| {
+                            let name = name(ui);
+                            if let RackInstrument::Plugin(plugin) = instrument {
+                                let control = plugin_control(plugin.uid);
+                                rack_plugin_editor(ui, rack, plugin, enabled, control, &mut edit);
+                            }
+                            name
+                        });
                     }
                 }
                 for device in &chain.devices {
-                    match device {
+                    let part = RackPart::Device(device.uid());
+                    rack_block(ui, part, rows, |ui, _| match device {
                         RackDevice::Builtin(effect) => {
                             rack_child_editor(ui, rack, effect, enabled, &mut edit)
                         }
-                        RackDevice::Plugin(plugin) => rack_plugin_editor(
-                            ui,
-                            rack,
-                            plugin,
-                            enabled,
-                            plugin_control(plugin.uid),
-                            &mut edit,
-                        ),
-                        RackDevice::Rack(nested) => {
-                            ui.weak(format!("rack · {} chains", nested.chains.len()));
+                        RackDevice::Plugin(plugin) => {
+                            let control = plugin_control(plugin.uid);
+                            rack_plugin_editor(ui, rack, plugin, enabled, control, &mut edit)
                         }
-                    }
+                        RackDevice::Rack(nested) => {
+                            let name = format!("rack · {} chains", nested.chains.len());
+                            ui.weak(name).rect
+                        }
+                    });
                 }
             });
+            chain_rows.header_response.rect
+        });
     }
     if ui
         .add_enabled(
@@ -400,6 +444,7 @@ pub(super) fn rack_editor(
     edit
 }
 
+/// The knobs of a plug-in in a rack. Returns the row with its name.
 fn rack_plugin_editor(
     ui: &mut egui::Ui,
     rack: &DeviceRack,
@@ -407,8 +452,8 @@ fn rack_plugin_editor(
     enabled: bool,
     control: Option<LivePluginControl>,
     edit: &mut Option<RackEdit>,
-) {
-    egui::CollapsingHeader::new(&plugin.class_id)
+) -> Rect {
+    let rows = egui::CollapsingHeader::new(&plugin.class_id)
         .id_salt(plugin.uid)
         .show(ui, |ui| {
             let Some(control) = control else {
@@ -505,6 +550,7 @@ fn rack_plugin_editor(
                     });
                 });
         });
+    rows.header_response.rect
 }
 
 fn rack_chain_controls(
@@ -590,14 +636,15 @@ fn rack_zone(ui: &mut egui::Ui, label: &str, zone: Option<[u8; 2]>) -> Option<[u
     active.then_some([start, end])
 }
 
+/// The knobs of an effect in a rack. Returns the row with its name.
 fn rack_child_editor(
     ui: &mut egui::Ui,
     rack: &DeviceRack,
     effect: &BuiltinEffect,
     enabled: bool,
     edit: &mut Option<RackEdit>,
-) {
-    egui::CollapsingHeader::new(effect.kind.label())
+) -> Rect {
+    let rows = egui::CollapsingHeader::new(effect.kind.label())
         .id_salt(effect.uid)
         .show(ui, |ui| {
             let values = effect.param_values();
@@ -741,6 +788,7 @@ fn rack_child_editor(
                 }
             });
         });
+    rows.header_response.rect
 }
 
 fn rack_mapping_editor(ui: &mut egui::Ui, rack: &DeviceRack, edit: &mut Option<RackEdit>) {

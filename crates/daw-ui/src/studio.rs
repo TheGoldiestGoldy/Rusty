@@ -13,7 +13,8 @@ use crate::file_window::{Answer, FileWindow};
 use daw_core::ClipEnvelope;
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
 use daw_core::device_rack::{
-    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
+    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, RackPart,
+    SELECTOR_PARAM,
 };
 use daw_core::device_rack::{MAX_RACK_CHAINS, MacroMapping, RackChain};
 use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank, DrumLayer, DrumLayerMode, DrumLayers};
@@ -163,6 +164,9 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_device_parts.rs"]
+mod studio_device_parts;
+use studio_device_parts::*;
 #[path = "studio_keys.rs"]
 mod studio_keys;
 use studio_keys::*;

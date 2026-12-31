@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Selecting and removing what is in the bottom panel. The selected device is
 // the edit focus itself, so a box is orange exactly when Delete removes it.
+// A part inside a device can be the focus instead: `studio_device_parts.rs`.
 
 use super::*;
 
@@ -327,6 +328,23 @@ impl Studio {
                 "remove the selected devices. undo restores them.",
                 !self.selected_devices(ctx).1.is_empty(),
             ),
+            EditFocus::Part { .. } => {
+                let (label, help) = match self.part_target() {
+                    Some((_, PartRef::Rack(RackPart::Chain(_)))) => (
+                        "delete chain",
+                        "remove the highlighted chain with what is in it. undo restores it.",
+                    ),
+                    Some((_, PartRef::Rack(_))) => (
+                        "delete device",
+                        "remove the highlighted device from its chain. undo restores it.",
+                    ),
+                    _ => (
+                        "clear pad",
+                        "empty the highlighted pad. its knobs stay. undo restores its sound.",
+                    ),
+                };
+                (label, help, self.part_target().is_some())
+            }
             EditFocus::Channel => {
                 let (label, help) = if self.settings.delete_warnings.ask() {
                     (
@@ -351,7 +369,11 @@ impl Studio {
     pub(super) fn delete_is_blocked(&self) -> bool {
         self.settings.open
             || self.piano_tool_dialog.is_some()
-            || self.show_devices && !matches!(self.edit_focus, EditFocus::Device { .. })
+            || self.show_devices
+                && !matches!(
+                    self.edit_focus,
+                    EditFocus::Device { .. } | EditFocus::Part { .. }
+                )
     }
 
     /// Delete or Backspace was pressed outside a text field. While a menu or a
@@ -381,6 +403,11 @@ impl Studio {
                 let (owner, devices) = self.selected_devices(ctx);
                 self.remove_devices(owner, &devices);
             }
+            EditFocus::Part { .. } => {
+                if let Some((owner, part)) = self.part_target() {
+                    self.remove_part(owner, part);
+                }
+            }
             EditFocus::Channel => {
                 let channels = self.selected_channels();
                 self.ask_to_remove_channels(channels);
@@ -398,15 +425,24 @@ impl Studio {
     }
 
     /// The Delete key while a widget has the keyboard, such as the grip of the
-    /// selected device. A text field keeps the key for itself. So do the drum
-    /// pads: whoever just played one does not mean the whole rack.
+    /// selected device. A text field keeps the key for itself. While the drum
+    /// pads have the keyboard the key means the lit pad: whoever just played
+    /// one does not mean the whole rack.
     pub(super) fn delete_device_key(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|memory| memory.focused());
         let typing = |id| egui::text_edit::TextEditState::load(ctx, id).is_some();
-        if focused.is_some_and(|id| !typing(id))
-            && !self.drum_ui.grid_has_focus(ctx)
-            && matches!(self.edit_focus, EditFocus::Device { .. })
+        if !focused.is_some_and(|id| !typing(id)) {
+            return;
+        }
+        if self.drum_ui.grid_has_focus(ctx)
+            && let Some(owner) = self.drum_ui.track
         {
+            self.highlight_part(ctx, owner, DevicePart::Pad);
+        }
+        if matches!(
+            self.edit_focus,
+            EditFocus::Device { .. } | EditFocus::Part { .. }
+        ) {
             self.delete_key(ctx);
         }
     }

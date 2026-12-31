@@ -1536,6 +1536,9 @@ impl Studio {
         let mut click_nav = false;
         let mut visible_pad_rects = [Rect::NOTHING; DRUM_PADS];
         let mut kit_choice = None;
+        // The pointer or a key went for the lit pad or for what belongs to it:
+        // its knobs and keys, its sample, its output and its layers.
+        let mut pad_meant = false;
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
         let loaded = pads
@@ -1592,7 +1595,7 @@ impl Studio {
             } else {
                 egui::Layout::top_down(egui::Align::Min)
             };
-            ui.with_layout(layout, |ui| {
+            let pad_row = ui.with_layout(layout, |ui| {
                 // ---- 4 x 4 pads, pad 1 bottom-left like a hardware grid.
                 let pad_size = Vec2::new(78.0, 38.0);
                 let gap = 5.0;
@@ -1666,6 +1669,7 @@ impl Studio {
                     if !library_drag_active {
                         if response.secondary_clicked() {
                             select = Some(pad);
+                            pad_meant = true;
                         }
                         eg_context_menu(&response, "pad", &name, |ui| {
                             if ui.add(EgMenuItem::new("clear pad")).on_hover_text("remove this pad's sample.").clicked() {
@@ -1786,6 +1790,7 @@ impl Studio {
                     if let Some(held) = self.drum_ui.pressed.take() {
                         self.stop_audition_note(held);
                     }
+                    pad_meant = true;
                     self.drum_ui.selected_pad = pad;
                     self.note_pad_selection_navigation();
                     self.drum_ui.keyboard_audition = Some((key, pad));
@@ -1922,6 +1927,7 @@ impl Studio {
                 });
                 self.drum_ui.editor_rect = to_screen(ui, editor.response.rect);
             });
+            pad_meant |= pointed_in(ui, pad_row.response.rect);
         });
 
         if next_bank != bank {
@@ -2038,14 +2044,17 @@ impl Studio {
         let selected_sample_replaced = new_sample
             .as_ref()
             .is_some_and(|(slot, _)| *slot == selected);
-        if let Some((pad, sample)) = new_sample {
-            if let Some(sample) = &sample {
+        match new_sample {
+            Some((pad, Some(sample))) => {
                 self.native_samples.retry_failed();
-                self.native_samples.request(sample);
+                self.native_samples.request(&sample);
+                self.edit_drum_rack(track_id, true, |rack| {
+                    replace_pad_sound(rack, bank, pad, Some(sample));
+                });
             }
-            self.edit_drum_rack(track_id, true, |rack| {
-                replace_pad_sound(rack, bank, pad, sample);
-            });
+            // The same as Delete on the lit pad.
+            Some((slot, None)) => self.take_out_part(track_id, PartRef::Pad { bank, slot }),
+            None => {}
         }
         let show_sample = !selected_sample_replaced;
         let output_track = rack.output_track(bank, selected);
@@ -2061,8 +2070,19 @@ impl Studio {
             );
         };
         match side.as_mut() {
-            Some(side) => device_scroll(side, "pad-side", draw_side),
-            None => draw_side(ui),
+            Some(side) => {
+                device_scroll(side, "pad-side", draw_side);
+                pad_meant |= pointed_in(side, side.max_rect());
+            }
+            None => {
+                let top = ui.cursor().top();
+                draw_side(ui);
+                let below = ui.min_rect().with_min_y(top);
+                pad_meant |= pointed_in(ui, below);
+            }
+        }
+        if pad_meant {
+            DevicePart::Pad.pressed(ui.ctx(), track_id);
         }
         if let Some(choice) = kit_choice {
             self.load_drum_kit(track_id, bank, &choice);

@@ -5,15 +5,15 @@ use egui::{Event, PointerButton, RawInput};
 
 const WINDOW: Vec2 = Vec2::new(2400.0, 1100.0);
 
-struct Strip {
+pub(in crate::studio) struct Strip {
     ctx: egui::Context,
-    studio: Studio,
+    pub(in crate::studio) studio: Studio,
     track: u64,
     modifiers: egui::Modifiers,
 }
 
 impl Strip {
-    fn new(kind: TrackKind, height: f32, edit: impl FnOnce(&mut Track)) -> Self {
+    pub(in crate::studio) fn new(kind: TrackKind, height: f32, edit: impl FnOnce(&mut Track)) -> Self {
         let ctx = eg_test_context();
         // The spacing of the app decides what fits.
         install_midnight_ember_theme(&ctx);
@@ -36,7 +36,7 @@ impl Strip {
         strip
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+    pub(in crate::studio) fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
             modifiers: self.modifiers,
@@ -52,7 +52,7 @@ impl Strip {
         self.ctx.run(input, run).shapes
     }
 
-    fn click(&mut self, pos: Pos2) {
+    pub(in crate::studio) fn click(&mut self, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![Event::PointerMoved(pos), button(pos, pressed)]);
         }
@@ -60,7 +60,7 @@ impl Strip {
 
     /// Press a key and let it go, as a tap on a keyboard does. egui calls a
     /// press of a key that is still down a repeat.
-    fn key(&mut self, key: egui::Key) {
+    pub(in crate::studio) fn key(&mut self, key: egui::Key) {
         self.frame(vec![key_event(key, true), key_event(key, false)]);
     }
 
@@ -73,13 +73,13 @@ impl Strip {
         self.frame(vec![key_event(key, false)]);
     }
 
-    fn channels(&self) -> Vec<u64> {
+    pub(in crate::studio) fn channels(&self) -> Vec<u64> {
         let tracks = self.studio.project.tracks.iter();
         tracks.map(|track| track.id).collect()
     }
 
     /// Record what changed as one undo step, then undo it.
-    fn undo(&mut self) {
+    pub(in crate::studio) fn undo(&mut self) {
         let selection = self.studio.editor_selection();
         let history = &mut self.studio.history;
         history.observe(&mut self.studio.project, selection, false);
@@ -87,7 +87,7 @@ impl Strip {
     }
 
     /// Click a box beside its controls.
-    fn pick(&mut self, frame: Rect) {
+    pub(in crate::studio) fn pick(&mut self, frame: Rect) {
         self.click(frame.left_center() + Vec2::new(4.0, 0.0));
     }
 
@@ -96,7 +96,7 @@ impl Strip {
     }
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
+pub(in crate::studio) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -105,7 +105,7 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
-fn key_event(key: egui::Key, pressed: bool) -> Event {
+pub(in crate::studio) fn key_event(key: egui::Key, pressed: bool) -> Event {
     Event::Key {
         key,
         physical_key: None,
@@ -121,7 +121,7 @@ fn effects(kinds: &[BuiltinEffectKind]) -> impl FnOnce(&mut Track) + use<> {
 }
 
 /// The boxes, from left to right. Only a box has a header band.
-fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+pub(in crate::studio) fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
     let rects = |fill: Color32| {
         shapes
             .iter()
@@ -143,7 +143,7 @@ fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
 }
 
 /// Which boxes are orange, from left to right.
-fn orange(shapes: &[egui::epaint::ClippedShape]) -> Vec<bool> {
+pub(in crate::studio) fn orange(shapes: &[egui::epaint::ClippedShape]) -> Vec<bool> {
     let edges: Vec<_> = shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
@@ -165,7 +165,7 @@ fn close_key(frame: Rect) -> Pos2 {
     frame.right_top() + Vec2::new(-18.0, 17.0) * zoom
 }
 
-fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+pub(in crate::studio) fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
     let mut found = Vec::new();
     for clipped in shapes {
         let mut stack = vec![&clipped.shape];
@@ -184,7 +184,7 @@ fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
     found
 }
 
-fn center(shapes: &[egui::epaint::ClippedShape], legend: &str) -> Pos2 {
+pub(in crate::studio) fn center(shapes: &[egui::epaint::ClippedShape], legend: &str) -> Pos2 {
     let texts = texts(shapes);
     let found = texts.iter().find(|(text, ..)| text == legend);
     found
@@ -1255,7 +1255,8 @@ fn creating_a_channel_does_not_leave_the_source_selected() {
     }
 }
 
-/// After a click on a pad the keyboard plays pads. Delete is no answer to one.
+/// After a click on a pad the keyboard plays pads. Delete empties that pad and
+/// leaves the rack.
 #[test]
 fn delete_after_playing_a_pad_keeps_the_drum_rack() {
     let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {

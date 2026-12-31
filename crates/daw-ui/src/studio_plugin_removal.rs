@@ -18,18 +18,44 @@ use std::task::Poll;
 pub(super) enum Removal {
     Channels(Vec<u64>),
     Devices(u64, Vec<StripDevice>),
+    /// A part inside a device of a channel.
+    Part(u64, PartRef),
 }
 
 impl Removal {
     /// The plug-ins that go with it, by track and insert uid. A duplicated
     /// channel keeps the uids of its plug-ins.
-    fn plugins(&self, project: &Project) -> HashSet<(u64, u64)> {
+    pub(super) fn plugins(&self, project: &Project) -> HashSet<(u64, u64)> {
         let mut going = HashSet::new();
+        if let Self::Part(owner, part) = self {
+            // What the track holds now and no longer holds without the part.
+            let PartRef::Rack(part) = part else {
+                return going;
+            };
+            let before = project.tracks.iter().find(|track| track.id == *owner);
+            let after = project.without_rack_part(*owner, *part);
+            if let (Some(before), Ok(after)) = (before, after) {
+                let mut stay = HashSet::new();
+                for rack in &after.racks {
+                    rack.visit_plugins(&mut |insert, _instrument| {
+                        stay.insert(insert.uid);
+                    });
+                }
+                for rack in &before.racks {
+                    rack.visit_plugins(&mut |insert, _instrument| {
+                        if !stay.contains(&insert.uid) {
+                            going.insert((*owner, insert.uid));
+                        }
+                    });
+                }
+            }
+            return going;
+        }
         for track in &project.tracks {
             let whole = match self {
                 Self::Channels(ids) => ids.contains(&track.id),
                 Self::Devices(owner, _) if *owner == track.id => false,
-                Self::Devices(..) => continue,
+                Self::Devices(..) | Self::Part(..) => continue,
             };
             let goes = |device| {
                 whole
@@ -126,7 +152,7 @@ impl Studio {
     }
 
     /// Ask the plug-ins on `tracks` for their sound, then remove.
-    fn remove(&mut self, what: Removal, tracks: &[u64]) -> bool {
+    pub(super) fn remove(&mut self, what: Removal, tracks: &[u64]) -> bool {
         if self.still_removing() {
             return false;
         }
@@ -330,6 +356,7 @@ impl Studio {
                 }
             }
             Removal::Devices(owner, devices) => self.take_out_devices(owner, &devices),
+            Removal::Part(owner, part) => self.take_out_part(owner, part),
         }
     }
 
@@ -404,6 +431,7 @@ impl Studio {
             Removal::Devices(owner, devices) => devices
                 .first()
                 .and_then(|device| self.device_name(*owner, *device)),
+            Removal::Part(owner, part) => self.part_name(*owner, *part),
         }
     }
 

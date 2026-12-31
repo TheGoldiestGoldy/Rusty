@@ -402,6 +402,9 @@ impl Studio {
         let (_, selected) = self.selected_devices(&ctx);
         let lock = self.device_lock(track_id);
         let mut picked = None;
+        // A part inside a box that the pointer went for. It is the target
+        // then, not the box around it.
+        let mut part = None;
         let mut removed = None;
         let scroll_by = std::mem::take(&mut strip.scroll_by);
         let offset = strip.offset;
@@ -479,6 +482,7 @@ impl Studio {
                                     ),
                                 });
                             let rect = frame.rect;
+                            part = part.or(DevicePart::press_of(&ctx, track_id));
                             if let Some(device) = device {
                                 if let Some(click) = box_click(ui, &frame, name.as_ref())
                                     && (click == BoxClick::Face || !selected.contains(&device))
@@ -525,6 +529,7 @@ impl Studio {
                                     height,
                                     has_instrument.then_some(chosen),
                                 );
+                                part = part.or(DevicePart::press_of(&ctx, track_id));
                                 if has_instrument && let Some(click) = box_click(ui, &frame, None) {
                                     picked = Some((fallback, click));
                                 }
@@ -598,7 +603,9 @@ impl Studio {
             strip.reveal = moved;
             ctx.request_repaint();
         }
-        if let Some(picked) = picked {
+        if let Some(part) = part {
+            self.highlight_part(&ctx, track_id, part);
+        } else if let Some(picked) = picked {
             self.click_device(&ctx, track_id, picked, &strip.effects);
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
