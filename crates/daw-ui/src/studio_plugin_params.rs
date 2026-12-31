@@ -659,6 +659,11 @@ impl Studio {
         if parked && !runtime.has_announced_state() {
             return;
         }
+        if self.plugin_starts.removals.waiting() {
+            // It is being asked already. The value stays unsaved until then.
+            runtime.capture_later();
+            return;
+        }
         if let Err(error) = capture_insert(
             &mut self.plugin_starts,
             insert,

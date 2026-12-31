@@ -1592,8 +1592,7 @@ impl Studio {
         if !self.has_unsaved_work() {
             return false;
         }
-        // A removal that still waits did not happen; its plug-ins answer here.
-        self.forget_removals();
+        self.end_removal_wait();
         let limit = Duration::from_secs(10);
         let _ = self.recovery.wait_for_autosave(limit);
         // First without asking the plug-ins: one that hangs could take longer

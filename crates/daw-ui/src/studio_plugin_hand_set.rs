@@ -21,13 +21,26 @@ pub(super) struct StateRequest {
     instrument: bool,
     untaken: BTreeSet<u32>,
     continues: Option<daw_core::plugin_state::PluginStateBlob>,
+    /// Track and insert uid.
+    at: (u64, u64),
+    asked: Asked,
+}
+
+/// What Rusty knew about a plug-in when it was asked. Anything newer is not
+/// in the answer.
+#[derive(Default)]
+struct Asked {
+    values: ByHand,
+    announcements: u32,
 }
 
 pub(super) struct StateReply {
     before: Option<daw_core::plugin_state::PluginStateBlob>,
     continues: Option<daw_core::plugin_state::PluginStateBlob>,
     untaken: BTreeSet<u32>,
-    pub(super) plugin: u64,
+    /// Track and insert uid.
+    pub(super) at: (u64, u64),
+    asked: Asked,
     result: Result<ClapLiveInsert, String>,
 }
 
@@ -49,7 +62,7 @@ pub(super) struct StateCollection {
 
 impl Drop for StateCollection {
     fn drop(&mut self) {
-        self.dropped.store(true, Ordering::Release);
+        self.let_go();
     }
 }
 
@@ -84,7 +97,6 @@ impl StateCollection {
                         }
                     }
                     let mut insert = request.insert;
-                    let plugin = insert.uid;
                     let before = insert.state.clone();
                     let result = request.request.wait(Duration::ZERO).and_then(|bytes| {
                         store_plugin_snapshot(
@@ -115,7 +127,8 @@ impl StateCollection {
                         StateReply {
                             before,
                             continues: request.continues,
-                            plugin,
+                            at: request.at,
+                            asked: request.asked,
                             untaken: request.untaken,
                             result,
                         },
@@ -130,6 +143,18 @@ impl StateCollection {
             replies,
             dropped,
         })
+    }
+
+    /// Stop asking. `poll` is ready once the plug-ins can be asked again.
+    pub(super) fn let_go(&self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+
+    /// Stop asking and wait until the plug-ins can be asked again, which takes
+    /// one short step of the thread. Only for when Rusty closes.
+    pub(super) fn finish(self) {
+        self.let_go();
+        let _ = self.replies.recv_timeout(Duration::from_millis(200));
     }
 
     /// Never waits. Ready with None when the collecting stopped early.
@@ -165,6 +190,8 @@ pub(super) struct HandSet {
     /// The plug-in said its state changed, a preset in its window say, and no
     /// capture has stored that yet.
     announced: bool,
+    /// How often it has said so.
+    announcements: u32,
 }
 
 impl HandSet {
@@ -186,7 +213,13 @@ impl LivePluginRuntime {
         let untaken = self.control.untaken_params();
         let request = self.control.request_state()?;
         self.control.take_params_dirty();
+        let hand_set = self.hand_set.borrow();
         Ok(StateRequest {
+            at: (self.track, insert.uid),
+            asked: Asked {
+                values: hand_set.seen.clone(),
+                announcements: hand_set.announcements,
+            },
             request,
             control: self.control.clone(),
             insert: insert.clone(),
@@ -198,24 +231,47 @@ impl LivePluginRuntime {
     }
 
     /// Store an answer in the insert it came from. Undo or a newer preset wins
-    /// the race: then the project already holds what counts.
+    /// the race: then the project already holds what counts. True when the
+    /// plug-in has changed since it was asked, so that a new answer would tell
+    /// more. What changed stays unsaved until then.
     pub(super) fn store_state(
         &self,
         insert: &mut ClapLiveInsert,
         reply: StateReply,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if insert.state != reply.before || *self.continues.borrow() != reply.continues {
-            return Ok(());
+            return Ok(false);
         }
         let snapshot = reply.result?;
         insert.class_id = snapshot.class_id;
         insert.state = snapshot.state;
         self.continues.replace(insert.state.clone());
-        self.state_stored();
-        if insert.state.is_some() {
-            self.values_saved_except(&reply.untaken);
+        self.note_unsaved_values();
+        let mut unsaved = reply.untaken;
+        let (turned, announced) = {
+            let hand_set = self.hand_set.borrow();
+            let asked = &reply.asked.values;
+            let turned = hand_set.seen.iter().filter(|(id, value)| {
+                let at = asked.binary_search_by_key(id, |&(id, _)| id);
+                !at.is_ok_and(|at| asked[at].1 == *value)
+            });
+            let before = unsaved.len();
+            unsaved.extend(turned.map(|&(id, _)| id));
+            (
+                unsaved.len() != before,
+                hand_set.announcements != reply.asked.announcements,
+            )
+        };
+        if !announced {
+            self.state_stored();
         }
-        Ok(())
+        if insert.state.is_some() {
+            self.values_saved_except(&unsaved);
+        }
+        if turned {
+            self.capture_later();
+        }
+        Ok(turned || announced)
     }
 
     fn note_unsaved_values(&self) {
@@ -257,7 +313,9 @@ impl LivePluginRuntime {
     }
 
     pub(super) fn state_announced(&self) {
-        self.hand_set.borrow_mut().announced = true;
+        let mut hand_set = self.hand_set.borrow_mut();
+        hand_set.announced = true;
+        hand_set.announcements = hand_set.announcements.wrapping_add(1);
     }
 
     pub(super) fn state_stored(&self) {
@@ -637,6 +695,7 @@ impl Studio {
         }
         let mut lost = Vec::new();
         for track in &mut self.project.tracks {
+            let id = track.id;
             let unkept = studio_plugin_start::visit_worker_inserts(
                 track,
                 &self.live_plugin_runtimes,
@@ -648,15 +707,15 @@ impl Studio {
                     let before = insert.state.clone();
                     let stored = runtime.store_state(insert, reply);
                     if stored.is_err() {
-                        lost.push(insert.uid);
+                        lost.push((id, insert.uid));
                     }
                     self.dirty |= insert.state != before;
-                    stored
+                    stored.map(|_newer| ())
                 },
             );
             self.audio_health.unkept_plugins.extend(unkept);
         }
-        lost.extend(replies.values().map(|reply| reply.plugin));
+        lost.extend(replies.values().map(|reply| reply.at));
         self.plugin_starts.removals.closing_lost(Some(&lost));
         if removing {
             self.history.absorb(&mut self.project);

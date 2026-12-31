@@ -21,8 +21,9 @@ pub(super) enum Removal {
 }
 
 impl Removal {
-    /// The plug-ins that go with it.
-    fn plugins(&self, project: &Project) -> HashSet<u64> {
+    /// The plug-ins that go with it, by track and insert uid. A duplicated
+    /// channel keeps the uids of its plug-ins.
+    fn plugins(&self, project: &Project) -> HashSet<(u64, u64)> {
         let mut going = HashSet::new();
         for track in &project.tracks {
             let whole = match self {
@@ -37,13 +38,13 @@ impl Removal {
             };
             for insert in &track.live_inserts {
                 if goes(TrackEffectRef::Plugin(insert.uid)) {
-                    going.insert(insert.uid);
+                    going.insert((track.id, insert.uid));
                 }
             }
             for rack in &track.racks {
                 if goes(TrackEffectRef::Rack(rack.uid)) {
                     rack.visit_plugins(&mut |insert, _instrument| {
-                        going.insert(insert.uid);
+                        going.insert((track.id, insert.uid));
                     });
                 }
             }
@@ -58,13 +59,18 @@ type SaveLater = Box<dyn FnOnce(&mut Studio)>;
 struct Waiting {
     what: Removal,
     /// The plug-ins it takes along. Only these can raise the question.
-    going: HashSet<u64>,
+    going: HashSet<(u64, u64)>,
     project: u64,
     /// None while the plug-ins are being read already because their stream
     /// closed.
     states: Option<StateCollection>,
     /// None of `going` refused to say so far.
     kept: bool,
+    /// Plug-ins that changed after they were asked have been asked once more.
+    asked_again: bool,
+    /// Undo took it back. It only waits until the plug-ins are free to answer
+    /// again, so that a save after it gets their sound.
+    cancelled: bool,
     /// The delete questions stopped with this one; say so at the end.
     quiet: bool,
     /// Save was asked for meanwhile. It follows the removal.
@@ -85,10 +91,10 @@ impl Removals {
 
     /// The closing plug-ins that did not say what they sound like; None for
     /// all of them.
-    pub(super) fn closing_lost(&mut self, plugins: Option<&[u64]>) {
+    pub(super) fn closing_lost(&mut self, plugins: Option<&[(u64, u64)]>) {
         if let Some(waiting) = &mut self.waiting {
             waiting.kept &= match plugins {
-                Some(plugins) => !plugins.iter().any(|uid| waiting.going.contains(uid)),
+                Some(plugins) => !plugins.iter().any(|at| waiting.going.contains(at)),
                 None => waiting.going.is_empty(),
             };
         }
@@ -129,6 +135,7 @@ impl Studio {
             return false;
         }
         let going = what.plugins(&self.project);
+        self.poll_native_plugin_edits();
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
         let mut kept = true;
@@ -156,6 +163,8 @@ impl Studio {
             project: self.project_generation,
             states,
             kept,
+            asked_again: false,
+            cancelled: false,
             quiet: false,
             save: None,
         });
@@ -175,7 +184,7 @@ impl Studio {
     fn request_plugin_states(
         &mut self,
         tracks: &[u64],
-        going: &HashSet<u64>,
+        going: &HashSet<(u64, u64)>,
     ) -> (Vec<StateRequest>, bool) {
         let mut requests = Vec::new();
         let mut kept = true;
@@ -187,6 +196,7 @@ impl Studio {
             if !tracks.contains(&track.id) {
                 continue;
             }
+            let id = track.id;
             capture_track(
                 track,
                 &self.live_plugin_runtimes,
@@ -201,7 +211,7 @@ impl Studio {
                     }
                     match runtime.request_state(insert) {
                         Ok(request) => requests.push(request),
-                        Err(_) => kept &= !going.contains(&insert.uid),
+                        Err(_) => kept &= !going.contains(&(id, insert.uid)),
                     }
                     Ok(())
                 },
@@ -221,7 +231,7 @@ impl Studio {
         }
         repaint::after(ctx, repaint::MOTION);
         // A held pointer is in the middle of an edit of its own.
-        if ctx.input(|input| input.pointer.any_down()) {
+        if !waiting.cancelled && ctx.input(|input| input.pointer.any_down()) {
             return;
         }
         let replies = match &waiting.states {
@@ -232,22 +242,36 @@ impl Studio {
             // The closing plug-ins have been read by now.
             None => Some(HashMap::new()),
         };
-        let Some(waiting) = self.plugin_starts.removals.waiting.take() else {
+        let Some(mut waiting) = self.plugin_starts.removals.waiting.take() else {
             return;
         };
-        let kept = match replies {
-            Some(replies) => {
-                let selection = self.editor_selection();
-                self.history.observe(&mut self.project, selection, false);
-                let kept = self.store_plugin_states(replies, &waiting.going);
-                self.history.absorb(&mut self.project);
-                kept
+        if !waiting.cancelled {
+            waiting.kept &= match replies {
+                Some(replies) => {
+                    self.poll_native_plugin_edits();
+                    let selection = self.editor_selection();
+                    self.history.observe(&mut self.project, selection, false);
+                    let (kept, again) =
+                        self.store_plugin_states(replies, &waiting.going, !waiting.asked_again);
+                    self.history.absorb(&mut self.project);
+                    if !again.is_empty()
+                        && let Ok(states) =
+                            StateCollection::start(waiting.project, self.sample_rate, again)
+                    {
+                        waiting.kept &= kept;
+                        waiting.asked_again = true;
+                        waiting.states = Some(states);
+                        self.plugin_starts.removals.waiting = Some(waiting);
+                        return;
+                    }
+                    kept
+                }
+                None => waiting.going.is_empty(),
+            };
+            self.remove_or_ask(waiting.what, waiting.kept);
+            if waiting.quiet {
+                self.status.push_str(NO_MORE_QUESTIONS);
             }
-            None => waiting.going.is_empty(),
-        };
-        self.remove_or_ask(waiting.what, waiting.kept && kept);
-        if waiting.quiet {
-            self.status.push_str(NO_MORE_QUESTIONS);
         }
         if let Some(save) = waiting.save {
             save(self);
@@ -255,12 +279,18 @@ impl Studio {
     }
 
     /// Put the answers into the project. False when one of `going` is missing.
+    /// With `ask_again`, also new requests to those that changed meanwhile.
     fn store_plugin_states(
         &mut self,
         mut replies: HashMap<usize, StateReply>,
-        going: &HashSet<u64>,
-    ) -> bool {
+        going: &HashSet<(u64, u64)>,
+        ask_again: bool,
+    ) -> (bool, Vec<StateRequest>) {
         let mut kept = true;
+        let mut again = Vec::new();
+        // A parked plug-in gets no values, so asking again tells nothing new
+        // about a knob. The knob stays unsaved.
+        let streams = self.running_callback().is_some();
         for track in &mut self.project.tracks {
             let id = track.id;
             visit_worker_inserts(
@@ -273,8 +303,14 @@ impl Studio {
                     };
                     let before = insert.state.clone();
                     let unsaved = runtime.unsaved_values();
-                    if runtime.store_state(insert, reply).is_err() {
-                        kept &= !going.contains(&insert.uid);
+                    let stored = runtime.store_state(insert, reply);
+                    kept &= stored.is_ok() || !going.contains(&(id, insert.uid));
+                    let newer = stored == Ok(true) && (streams || runtime.has_announced_state());
+                    if ask_again && newer {
+                        match runtime.request_state(insert) {
+                            Ok(request) => again.push(request),
+                            Err(_) => kept &= !going.contains(&(id, insert.uid)),
+                        }
                     }
                     if insert.state != before {
                         self.dirty = true;
@@ -290,7 +326,8 @@ impl Studio {
             );
         }
         // A worker that is gone took its sound along.
-        kept && !replies.values().any(|reply| going.contains(&reply.plugin))
+        kept &= !replies.values().any(|reply| going.contains(&reply.at));
+        (kept, again)
     }
 
     fn take_out(&mut self, what: Removal) {
@@ -317,16 +354,29 @@ impl Studio {
 
     /// Undo takes a waiting removal back. Nothing has gone yet.
     pub(super) fn cancel_removal(&mut self) -> bool {
-        let Some(waiting) = self.plugin_starts.removals.waiting.take() else {
+        let waiting = self.plugin_starts.removals.waiting.as_mut();
+        let Some(waiting) = waiting.filter(|waiting| !waiting.cancelled) else {
             return false;
         };
-        if let Some(name) = self.removal_name(&waiting.what) {
+        waiting.cancelled = true;
+        if let Some(states) = &waiting.states {
+            states.let_go();
+        }
+        let what = waiting.what.clone();
+        if let Some(name) = self.removal_name(&what) {
             self.status = format!("kept {name}.");
         }
-        if let Some(save) = waiting.save {
-            save(self);
-        }
         true
+    }
+
+    /// Rusty closes now, so a waiting removal does not happen. Its plug-ins
+    /// can be asked again when this returns.
+    pub(super) fn end_removal_wait(&mut self) {
+        let waiting = self.plugin_starts.removals.waiting.take();
+        if let Some(states) = waiting.and_then(|waiting| waiting.states) {
+            states.finish();
+        }
+        self.forget_removals();
     }
 
     /// Save after the waiting removal, so that the file matches the screen.

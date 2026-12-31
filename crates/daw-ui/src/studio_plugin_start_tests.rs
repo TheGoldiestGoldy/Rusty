@@ -2044,6 +2044,11 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
             move_level(&studio, 1, 0, 0.6);
             remove_first(&mut studio, whole_channel);
             until_gone(&mut studio, whole_channel);
+            if !whole_channel {
+                let left = studio.project.tracks[0].live_inserts.iter();
+                let left: Vec<_> = left.map(|insert| insert.uid).collect();
+                assert_eq!(left, [43], "the other plug-in stays");
+            }
             let selection = studio.editor_selection();
             let history = &mut studio.history;
             history.observe(&mut studio.project, selection, false);
@@ -2074,6 +2079,11 @@ fn undo_after_stop_brings_a_removed_plugin_back_with_its_latest_sound() {
             assert!(studio.driver.is_none() && studio.parked_driver.is_some());
             remove_first(&mut studio, whole_channel);
             until_gone(&mut studio, whole_channel);
+            if !whole_channel {
+                let left = studio.project.tracks[0].live_inserts.iter();
+                let left: Vec<_> = left.map(|insert| insert.uid).collect();
+                assert_eq!(left, [43], "the other plug-in stays");
+            }
             studio.history_step(false);
             let inserts = &studio.project.tracks[0].live_inserts;
             assert_level(saved_level(&inserts[0]), 0.6, "the removed plug-in");
@@ -2401,6 +2411,220 @@ fn undo_during_the_wait_keeps_the_plugin_and_the_edit_before_it() {
         let insert = &studio.project.tracks[0].live_inserts[0];
         assert_level(saved_level(insert), 0.6, "back again");
         assert_eq!(studio.project.tracks[1].volume, 0.25);
+    });
+    assert!(ran);
+}
+
+/// Track 1 holds a plug-in that does not answer (42) and behind it a healthy
+/// one (43). Both were moved to 0.6 in their own windows.
+fn silent_before_healthy(folder: &Folder, clap: &Path, stopped: bool) -> (Studio, PathBuf) {
+    let healthy = held(folder, clap, "healthy");
+    folder.release();
+    let (bundle, gate) = state_gated_bundle(folder, clap);
+    let mut inserts = vec![insert(bundle), insert(healthy)];
+    inserts[0].uid = 42;
+    inserts[1].uid = 43;
+    let mut studio = studio_with(inserts);
+    studio.backend = Backend::Alsa;
+    studio.next_id = 100;
+    studio.set_delete_warnings(false);
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    move_level(&studio, 1, 0, 0.6);
+    move_level(&studio, 1, 1, 0.6);
+    if stopped {
+        studio.stop_playback();
+    }
+    studio.history = ProjectHistory::new(&studio.project);
+    let hold = gate.join("hold");
+    fs::write(&hold, "").unwrap();
+    (studio, hold)
+}
+
+/// The answers tell how the plug-ins sounded when they were asked. What the
+/// plug-in behind the removed one does after that is newer: a knob turned on
+/// its card, or a preset loaded in its window.
+#[test]
+fn what_a_neighbour_does_during_the_wait_is_kept() {
+    for (stopped, preset) in [(true, false), (false, false), (false, true)] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let (mut studio, hold) = silent_before_healthy(&folder, &clap, stopped);
+            let case = format!("stopped {stopped}, preset {preset}");
+            remove_first(&mut studio, false);
+            let ctx = egui::Context::default();
+            let control = studio.plugin_control(1, 1).unwrap();
+            // The healthy one has answered long before the silent one does.
+            std::thread::sleep(Duration::from_millis(100));
+            if preset {
+                control.set_param(7, 0.9);
+                studio.wait_for_param_echo(&control);
+                std::thread::sleep(Duration::from_millis(100));
+                // Rusty hears only that something changed, as from a window.
+                control.mark_param_touched(
+                    7,
+                    &[daw_engine::plugin_params::PluginParamValue {
+                        id: 7,
+                        value: 0.3,
+                        text: String::new(),
+                    }],
+                );
+                control.mark_state_dirty();
+            } else {
+                studio.apply_param_gesture(&ctx, 1, 1, &control, ParamGesture::Move(7, 0.9));
+                studio.apply_param_gesture(&ctx, 1, 1, &control, ParamGesture::End(7));
+            }
+            assert_eq!(studio.error, None, "{case}");
+            assert!(first_is_here(&studio), "{case}: it still waits");
+            fs::remove_file(&hold).unwrap();
+            until_gone(&mut studio, false);
+            let path = folder.0.join("after.rusty");
+            studio.save_project_to(path.clone(), Some(false));
+            wait_until("the song was never saved", || {
+                studio.poll_save(&ctx);
+                studio.save_job.is_none()
+            });
+            assert_file_keeps(
+                &daw_core::load_project_bytes(&fs::read(&path).unwrap())
+                    .unwrap()
+                    .project,
+                0.9,
+            );
+            if stopped {
+                press_play(&mut studio);
+            }
+            wait_for_plugin_starts(&mut studio);
+            assert!(studio.playing, "{case}: {:?}", studio.error);
+            assert_eq!(studio.project.tracks[0].live_inserts[0].uid, 43);
+            let control = studio.plugin_control(1, 0).unwrap();
+            wait_until(&format!("{case}: the next Play is older"), || {
+                (worker_level(&control) - 0.9).abs() < 0.01
+            });
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}
+
+/// A plug-in that crashes during the wait takes its latest sound along, so
+/// Rusty asks before the removal goes on.
+#[test]
+fn a_crash_during_the_wait_raises_the_question() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 1, false);
+        remove_first(&mut studio, false);
+        let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+        let pid = runtime.pid.load(Ordering::Relaxed);
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let ctx = egui::Context::default();
+        wait_until("nothing was asked", || {
+            studio.poll_plugin_starts(&ctx);
+            assert!(first_is_here(&studio), "gone unasked");
+            studio.delete_question_open()
+        });
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// Two channels go in one Delete and come back in one Undo, each with its own
+/// latest sound. A duplicated channel has the same plug-in ids as the first.
+#[test]
+fn several_channels_removed_during_one_wait_come_back_as_they_sounded() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (bundle, gate) = state_gated_bundle(&folder, &clap);
+        let mut plugin = insert(bundle);
+        plugin.uid = 42;
+        let mut studio = studio_with(vec![plugin.clone()]);
+        studio.backend = Backend::Alsa;
+        for id in [2, 3] {
+            let mut track = Track::new(id, "Other", TrackKind::Audio);
+            if id == 2 {
+                track.live_inserts = vec![plugin.clone()];
+            }
+            studio.project.tracks.push(track);
+        }
+        studio.next_id = 100;
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        move_level(&studio, 1, 0, 0.6);
+        move_level(&studio, 2, 0, 0.4);
+        studio.history = ProjectHistory::new(&studio.project);
+        let hold = gate.join("hold");
+        fs::write(&hold, "").unwrap();
+        assert!(studio.remove_tracks(&[1, 2]));
+        assert_eq!(studio.project.tracks.len(), 3, "both wait");
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, true);
+        let left: Vec<_> = studio.project.tracks.iter().map(|track| track.id).collect();
+        assert_eq!(left, [3]);
+        studio.history_step(false);
+        for (track, level) in [(0, 0.6), (1, 0.4)] {
+            let insert = &studio.project.tracks[track].live_inserts[0];
+            assert_level(saved_level(insert), level, "after one undo");
+        }
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// Delete, Ctrl+S, Ctrl+Z: the plug-in stays, and the save holds how it sounds
+/// now, although it was still busy with the question of the Delete.
+#[test]
+fn a_save_after_an_undone_delete_holds_the_latest_sound() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        let path = folder.0.join("song.rusty");
+        saved_song(&mut studio, &path);
+        fs::remove_file(&hold).unwrap();
+        move_level(&studio, 1, 0, 0.4);
+        fs::write(&hold, "").unwrap();
+        remove_first(&mut studio, false);
+        studio.save_project(false);
+        fs::remove_file(&hold).unwrap();
+        studio.history_step(false);
+        let ctx = egui::Context::default();
+        let level = || {
+            let bytes = fs::read(&path).unwrap();
+            let file = daw_core::load_project_bytes(&bytes).unwrap().project;
+            saved_level(&file.tracks[0].live_inserts[0])
+        };
+        wait_until("the save lacks the latest sound", || {
+            studio.poll_plugin_starts(&ctx);
+            studio.poll_save(&ctx);
+            studio.save_job.is_none() && level().is_some_and(|level| (level - 0.4).abs() < 0.01)
+        });
+        assert!(first_is_here(&studio));
+        assert!(!studio.dirty, "{:?}", studio.error);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// The desktop closes Rusty while a removal waits. The last autosave asks the
+/// plug-in again, so the first question must be over by then.
+#[test]
+fn closing_during_the_wait_frees_the_plugin_for_the_last_autosave() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 1, true);
+        remove_first(&mut studio, false);
+        let control = studio.plugin_control(1, 0).unwrap();
+        assert!(control.request_state().is_err(), "it is being asked");
+        studio.end_removal_wait();
+        assert!(control.request_state().is_ok());
+        assert!(first_is_here(&studio) && !studio.plugin_starts.removals.waiting());
     });
     assert!(ran);
 }
