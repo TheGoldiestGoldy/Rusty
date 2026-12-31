@@ -99,8 +99,10 @@ fn menu_head(ui: &mut egui::Ui, kind: &str, name: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(ui.spacing().button_padding.x);
-        let kind = egui::RichText::new(kind).font(eg_mono(10.0)).color(EG_ASH);
-        ui.add(egui::Label::new(kind).selectable(false));
+        if !kind.is_empty() {
+            let kind = egui::RichText::new(kind).font(eg_mono(10.0)).color(EG_ASH);
+            ui.add(egui::Label::new(kind).selectable(false));
+        }
         if !shown.is_empty() {
             let name = egui::RichText::new(shown)
                 .font(eg_mono(10.0))
@@ -110,6 +112,39 @@ fn menu_head(ui: &mut egui::Ui, kind: &str, name: &str) {
         ui.add_space(ui.spacing().button_padding.x);
     });
     eg_menu_rule(ui);
+}
+
+/// The head of a menu that is about one thing, or about `several` highlighted
+/// ones: "clip Keys", or "3 clips".
+pub(super) fn menu_subject<'a>(
+    kind: &'a str,
+    name: &'a str,
+    several: usize,
+) -> (&'a str, std::borrow::Cow<'a, str>) {
+    if several > 1 {
+        ("", format!("{several} {kind}s").into())
+    } else {
+        (kind, name.into())
+    }
+}
+
+/// How many highlighted things a menu on `id` is about: all, or just the one.
+pub(super) fn several_with(highlighted: &[u64], id: u64) -> usize {
+    if highlighted.contains(&id) {
+        highlighted.len()
+    } else {
+        1
+    }
+}
+
+/// A name inside a row, short enough for the menu to keep its width.
+pub(super) fn menu_name(name: &str) -> String {
+    const LONGEST: usize = 16;
+    if name.chars().count() <= LONGEST {
+        return format!("‘{name}’");
+    }
+    let start: String = name.chars().take(LONGEST - 1).collect();
+    format!("‘{}…’", start.trim_end())
 }
 
 const WITHOUT_KEYS: &str = "menu without keys";

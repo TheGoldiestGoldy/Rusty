@@ -396,6 +396,15 @@ impl Studio {
             .collect()
     }
 
+    /// The highlighted channels when there are several.
+    pub(super) fn several_channels(&self) -> Vec<u64> {
+        if self.selected_tracks.len() > 1 {
+            self.selected_channels()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Hidden inside a folded group. The mixer shows every channel.
     pub(super) fn folded_away(&self, track: &Track) -> bool {
         self.view == View::Arrangement

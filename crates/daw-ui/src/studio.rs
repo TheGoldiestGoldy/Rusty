@@ -1207,7 +1207,7 @@ pub struct Studio {
     /// (scroll offset, visible width). The overview strip reads it next frame.
     arrangement_viewport: Option<(f32, f32)>,
     track_delete: Vec<u64>,
-    clip_delete: Option<(u64, u64)>,
+    clip_delete: Vec<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
     slice_dialog: Option<SliceDialog>,
     fold: bool,
@@ -1316,7 +1316,7 @@ pub struct Studio {
     queued_piano_zoom: Option<(f32, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
     /// A copied channel (track). Paste always makes a new channel.
-    channel_clipboard: Option<ChannelClipboard>,
+    channel_clipboard: Option<Vec<ChannelClipboard>>,
     /// Whether Ctrl+C / Ctrl+V / Ctrl+D act on clips or on the channel.
     edit_focus: EditFocus,
     /// Arrangement notes and automation the engine's sequencer plays now.
@@ -2175,7 +2175,7 @@ impl Studio {
             follow_playhead: false,
             arrangement_viewport: None,
             track_delete: Vec::new(),
-            clip_delete: None,
+            clip_delete: Vec::new(),
             slice_dialog: None,
             fold: false,
             scale_highlight: true,
@@ -4535,7 +4535,7 @@ impl Studio {
         if self.clip_clipboard.len() > 1 {
             self.clip_clipboard.clear();
         }
-        self.clip_delete = None;
+        self.clip_delete.clear();
         self.project_path = path;
         // Pad and sampler drop hit geometry may be from the previous project.
         self.drum_ui = DrumRackUi::default();

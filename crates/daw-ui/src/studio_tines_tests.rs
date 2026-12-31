@@ -83,7 +83,7 @@ fn tines_copies_undo_and_export_with_the_project() {
             .observe(&mut studio.project, selection, false);
     };
     observe(&mut studio);
-    studio.duplicate_channel(first);
+    studio.duplicate_channels(&[first]);
     observe(&mut studio);
     let tines = |studio: &Studio| -> Vec<Vec<f32>> {
         studio

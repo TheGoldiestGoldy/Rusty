@@ -1062,6 +1062,7 @@ impl Studio {
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
+        let several_channels = self.several_channels();
         let mut header_click = None;
         let mut open_channel = None;
         let mut focus_slot: Option<(u64, u64)> = None;
@@ -1234,13 +1235,14 @@ impl Studio {
                     if header_response.secondary_clicked() { menu_open = Some((track.id, None)); }
                     let id = track.id;
                     let kind = track.kind;
+                    let target = ChannelMenuTarget::new(track, &several_channels);
+                    let (what, who) = target.head();
                     note_file_drop_zone(ui, header, Some(id), None);
                     if let Some(item) = library_drop_on(ui, header, Some(kind)) {
                         library_drop = Some((id, None, item));
                     }
-                    let parent = track.group_id;
-                    eg_context_menu(&header_response, "channel", &track.name, |ui| track_context_menu(
-                        ui, id, kind, parent, &groups, can_paste, &mut track_action));
+                    eg_context_menu(&header_response, what, &who, |ui| track_context_menu(
+                        ui, target, &groups, can_paste, &mut track_action));
                     let name = egui::WidgetText::from(egui::RichText::new(name).font(eg_display(13.5)));
                     let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate),
                         header.width() - 24.0, eg_display(13.5));
@@ -1380,8 +1382,10 @@ impl Studio {
                         let can_record = taking || (recording_slot.is_none() && track.armed &&
                             (empty || track.kind == TrackKind::Midi && self.midi_overdub));
                         help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for channel actions.");
-                        eg_context_menu(&lane_response, "channel", &track.name, |ui| track_context_menu(
-                            ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
+                        let target = ChannelMenuTarget::new(track, &several_channels);
+                        let (what, who) = target.head();
+                        eg_context_menu(&lane_response, what, &who, |ui| track_context_menu(
+                            ui, target, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
                             painter.rect_filled(slot, 2.0, EG_CARBON);
                             eg_hatch(&painter, slot, 7.0, Color32::from_white_alpha(10));
@@ -1501,7 +1505,8 @@ impl Studio {
                             }
                             let id = track.id;
                             eg_context_menu(&clip_response, "clip", &track.name, |ui| clip_context_menu(
-                                ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
+                                ui, ClipMenuTarget { track: id, clip: clip.id, name: &track.name,
+                                    several: 1, kind: track.kind,
                                     parent: track.group_id, can_split: false,
                                     can_paste_channel: can_paste,
                                     audio_reversed: audio_reversed(&clip.kind),
@@ -1594,6 +1599,7 @@ impl Studio {
                 .flatten();
             if let Some((clip, scene)) = clip {
                 self.selected_track = Some(channel);
+                self.selected_tracks.retain(|id| *id == channel);
                 self.selected_clip = Some(clip);
                 self.session_slot = Some((channel, scene));
                 self.edit_focus = EditFocus::Clips;

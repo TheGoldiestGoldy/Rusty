@@ -33,7 +33,20 @@ pub(super) struct TrackPrintSpan {
     pub(super) frames: u64,
 }
 
-pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackAction>) {
+/// These rows mean one channel. Among `several` highlighted ones they say which.
+pub(super) fn track_print_menu(
+    ui: &mut egui::Ui,
+    track: &Track,
+    several: usize,
+    action: &mut Option<TrackAction>,
+) {
+    let of = |verb: &str| {
+        if several > 1 {
+            format!("{verb} of {}", menu_name(&track.name))
+        } else {
+            verb.to_owned()
+        }
+    };
     if !matches!(
         track.kind,
         TrackKind::Audio | TrackKind::Midi | TrackKind::Group
@@ -42,11 +55,11 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
     }
     if !track.take_lanes.is_empty() {
         if ui
-            .add(EgMenuItem::new(if track.take_lanes_collapsed {
+            .add(EgMenuItem::new(of(if track.take_lanes_collapsed {
                 "show take lanes"
             } else {
                 "hide take lanes"
-            }))
+            })))
             .help(
                 "TAKE LANES",
                 "show or hide the loop-recorded takes under this track.",
@@ -57,7 +70,7 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
             ui.close();
         }
         if track.clips.iter().any(|clip| clip.take_id.is_some())
-            && ui.add(EgMenuItem::new("flatten comp"))
+            && ui.add(EgMenuItem::new(of("flatten comp")))
                 .help("FLATTEN COMP", "render the comp into one new audio clip. the takes and their files stay; undo restores the comp.")
                 .clicked()
         {
@@ -65,7 +78,12 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
             ui.close();
         }
     }
-    eg_submenu(ui, EgMenuItem::new("render channel"), |ui| {
+    let render = if several > 1 {
+        format!("render {}", menu_name(&track.name))
+    } else {
+        "render channel".to_owned()
+    };
+    eg_submenu(ui, EgMenuItem::new(render), |ui| {
         if ui
             .add(EgMenuItem::new("bounce to new audio track"))
             .help(

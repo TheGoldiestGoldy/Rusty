@@ -166,22 +166,22 @@ fn a_ticked_box_stops_the_question_for_the_session_once_the_delete_went_ahead() 
 
     // Ticked, then cancelled: nothing goes, and the menu still asks.
     desk.delete_from_menu(70);
-    assert_eq!(desk.studio.clip_delete, Some((7, 70)), "a menu asks first");
+    assert_eq!(desk.studio.clip_delete, [(7, 70)], "a menu asks first");
     desk.click("don't ask again this session", Desk::frame);
     desk.key(egui::Key::Escape);
-    assert_eq!(desk.studio.clip_delete, None);
+    assert_eq!(desk.studio.clip_delete, []);
     assert!(desk.studio.project == before);
     desk.delete_from_menu(70);
     assert_eq!(
         desk.studio.clip_delete,
-        Some((7, 70)),
+        [(7, 70)],
         "backing out left the question on, with an empty box"
     );
 
     // Ticked, then deleted: this clip goes, and the next one goes unasked.
     desk.click("don't ask again this session", Desk::frame);
     desk.click("delete", Desk::frame);
-    assert_eq!(desk.studio.clip_delete, None);
+    assert_eq!(desk.studio.clip_delete, []);
     assert_eq!(desk.clips(), [71, 72]);
     let status = &desk.studio.status;
     assert!(
@@ -190,7 +190,7 @@ fn a_ticked_box_stops_the_question_for_the_session_once_the_delete_went_ahead() 
     );
     desk.observe();
     desk.delete_from_menu(71);
-    assert_eq!(desk.studio.clip_delete, None, "no question in this session");
+    assert_eq!(desk.studio.clip_delete, [], "no question in this session");
     assert_eq!(desk.clips(), [72]);
     desk.undo();
     assert_eq!(desk.clips(), [71, 72], "one undo step per delete");
@@ -211,7 +211,7 @@ fn enter_deletes_the_clip_and_escape_keeps_it() {
     desk.frame(vec![]);
     desk.key(egui::Key::Escape);
     assert_eq!(desk.clips(), [70, 71, 72]);
-    assert_eq!(desk.studio.clip_delete, None);
+    assert_eq!(desk.studio.clip_delete, []);
 
     desk.delete_from_menu(71);
     desk.frame(vec![]);
@@ -367,9 +367,9 @@ fn the_keys_leave_the_song_alone_while_a_dialog_a_menu_or_a_field_is_open() {
     let covers: [Cover; 5] = [
         (
             "while a delete question is open",
-            |studio| studio.clip_delete = Some((7, 70)),
+            |studio| studio.clip_delete = vec![(7, 70)],
             |studio, ctx| studio.draw_clip_delete_window(ctx),
-            |studio| studio.clip_delete = None,
+            |studio| studio.clip_delete.clear(),
         ),
         (
             "while a channel is being renamed",
@@ -511,7 +511,7 @@ fn enter_answers_only_a_question_that_was_on_screen() {
         desk.frame(vec![enter(true, true)]);
     }
     assert_eq!(desk.clips(), [70, 71, 72], "not asked yet, or held");
-    assert_eq!(desk.studio.clip_delete, Some((7, 71)));
+    assert_eq!(desk.studio.clip_delete, [(7, 71)]);
     desk.frame(vec![enter(false, false)]);
     desk.frame(vec![enter(true, false)]);
     assert_eq!(desk.clips(), [70, 72]);
@@ -559,4 +559,22 @@ fn the_keys_never_remove_a_channel_hidden_in_a_folded_group() {
     desk.studio.detail = Detail::Mixer;
     press(&mut desk);
     assert_eq!(desk.channels(), [7, 20]);
+}
+
+/// A menu that is about several clips asks once, about all of them.
+#[test]
+fn the_question_counts_the_clips_it_is_about() {
+    let mut desk = Desk::new();
+    desk.studio.view = View::Arrangement;
+    desk.studio.select_arrangement_clip(7, 70, false, false);
+    desk.studio.select_arrangement_clip(7, 72, true, false);
+    desk.delete_from_menu(72);
+    desk.frame(vec![]);
+    let texts = desk.frame(vec![]);
+    let asked = texts
+        .iter()
+        .any(|(text, _)| text == "delete these 2 clips?");
+    assert!(asked, "{texts:?}");
+    desk.key(egui::Key::Enter);
+    assert_eq!(desk.clips(), [71]);
 }

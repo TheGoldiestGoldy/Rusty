@@ -1209,7 +1209,7 @@ fn knobs_on_a_duplicated_channel_stay_on_their_own_channel_while_a_recording_wai
         studio.backend = Backend::Alsa;
         studio.computer_keyboard = true;
         studio.next_id = 100;
-        studio.duplicate_channel(1);
+        studio.duplicate_channels(&[1]);
         let copy = studio.selected_track.unwrap();
         assert_eq!(studio.project.tracks[1].id, copy);
         assert_eq!(studio.project.tracks[1].live_inserts[0].uid, 42);
@@ -1251,7 +1251,7 @@ fn duplicating_a_channel_while_a_recording_waits_keeps_a_value_set_by_hand() {
         studio.toggle_session_take(2, 30);
         assert!(studio.transport_waits_for_plugins());
         move_level(&studio, 1, 0, 0.6);
-        studio.duplicate_channel(1);
+        studio.duplicate_channels(&[1]);
         let copy = studio.selected_track.unwrap();
         studio.poll_plugin_starts(&ctx);
         folder.release();

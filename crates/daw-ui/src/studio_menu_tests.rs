@@ -226,6 +226,130 @@ fn the_key_on_a_menu_row_does_what_the_row_does() {
     }
 }
 
+/// With several clips or channels highlighted, a row of the menu does to all of
+/// them what its key does. That is also so for the rows without a key.
+#[test]
+fn a_menu_row_acts_on_everything_highlighted_like_its_key() {
+    let several = || {
+        let mut studio = song();
+        let track = &mut studio.project.tracks[1];
+        track.clips.push(clip(
+            21,
+            3,
+            ClipKind::Audio(AudioClip::new("second.wav".into())),
+        ));
+        let mut last = Track::new(3, "Bass", TrackKind::Midi);
+        last.clips = vec![clip(30, 1, ClipKind::Midi(MidiClip::new(Vec::new())))];
+        studio.project.tracks.push(last);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio
+    };
+    let clips = || {
+        let mut studio = several();
+        studio.select_arrangement_clip(1, 10, false, false);
+        studio.select_arrangement_clip(2, 20, true, false);
+        studio.select_arrangement_clip(3, 30, true, false);
+        studio
+    };
+    let channels = || {
+        let mut studio = several();
+        studio.click_track_header(1, false);
+        studio.click_track_header(3, true);
+        studio
+    };
+    let compare = |make: &dyn Fn() -> Studio, keys, row: &dyn Fn(&mut Studio)| {
+        let (mut by_key, mut by_row) = (make(), make());
+        press(&mut by_key, keys);
+        row(&mut by_row);
+        assert!(by_key.project == by_row.project, "{keys}");
+        by_row
+    };
+    let (track, clip) = (2, 20);
+    let gone = compare(&clips, "del", &|studio| {
+        studio.apply_clip_action(ClipAction::Delete { track, clip });
+    });
+    let left: Vec<_> = gone.project.tracks.iter().map(|t| t.clips.len()).collect();
+    assert_eq!(left, [0, 1, 0]);
+    let doubled = compare(&clips, "ctrl+d", &|studio| {
+        studio.apply_clip_action(ClipAction::Duplicate { track, clip });
+    });
+    let left: Vec<_> = doubled
+        .project
+        .tracks
+        .iter()
+        .map(|t| t.clips.len())
+        .collect();
+    assert_eq!(left, [2, 3, 2]);
+    compare(&clips, "s", &|studio| {
+        studio.apply_clip_action(ClipAction::SplitAtPlayhead { track, clip });
+    });
+    let mut copied = clips();
+    copied.apply_clip_action(ClipAction::Copy { track, clip });
+    assert_eq!(copied.clip_clipboard.len(), 3);
+    let color = Some(daw_core::TimelineColor::Mint);
+    let mut painted = clips();
+    painted.apply_clip_action(ClipAction::SetColor { track, clip, color });
+    painted.apply_clip_action(ClipAction::Stretch {
+        track: 1,
+        clip: 10,
+        factor_num: 2,
+        factor_den: 1,
+    });
+    let tracks = &painted.project.tracks;
+    let colors: Vec<_> = tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.color)
+        .collect();
+    assert_eq!(colors, [color, color, None, color]);
+    assert_eq!(tracks[0].clips[0].duration.ticks(), 8 * PPQ);
+    assert_eq!(tracks[2].clips[0].duration.ticks(), 8 * PPQ);
+    assert_eq!(tracks[1].clips[0].duration.ticks(), 4 * PPQ, "audio stays");
+
+    let gone = compare(&channels, "del", &|studio| {
+        studio.apply_track_action(TrackAction::Remove(1));
+    });
+    let names = |studio: &Studio| -> Vec<String> {
+        let tracks = studio.project.tracks.iter();
+        tracks.map(|track| track.name.clone()).collect()
+    };
+    assert_eq!(names(&gone), ["Vocal"]);
+    let doubled = compare(&channels, "ctrl+d", &|studio| {
+        studio.apply_track_action(TrackAction::DuplicateChannel(1));
+    });
+    let twice = ["Keys", "Keys copy", "Vocal", "Bass", "Bass copy"];
+    assert_eq!(names(&doubled), twice);
+    let pasted = {
+        let mut studio = channels();
+        studio.apply_track_action(TrackAction::CopyChannel(1));
+        studio.click_track_header(3, false);
+        studio.apply_track_action(TrackAction::PasteChannel(3));
+        studio
+    };
+    let after = ["Keys", "Vocal", "Bass", "Keys copy", "Bass copy"];
+    assert_eq!(names(&pasted), after, "in their order");
+    let mut painted = channels();
+    painted.apply_track_action(TrackAction::SetColor(1, color));
+    let colors: Vec<_> = painted.project.tracks.iter().map(|t| t.color).collect();
+    assert_eq!(colors, [color, None, color]);
+    let mut grouped = channels();
+    grouped.apply_track_action(TrackAction::NewGroup(Some(1)));
+    assert_eq!(names(&grouped), ["GROUP 1", "Keys", "Bass", "Vocal"]);
+    let bus = Some(grouped.project.tracks[0].id);
+    let members: Vec<_> = grouped.project.tracks.iter().map(|t| t.group_id).collect();
+    assert_eq!(members, [None, bus, bus, None]);
+    // One only, although two are highlighted.
+    let mut renamed = channels();
+    renamed.apply_track_action(TrackAction::BeginRename(3));
+    assert_eq!(renamed.track_rename, Some((3, "Bass".to_owned())));
+
+    // Outside the highlighted ones only the clicked one is meant.
+    let mut other = clips();
+    other.apply_clip_action(ClipAction::Delete { track: 2, clip: 21 });
+    let left: Vec<_> = other.project.tracks.iter().map(|t| t.clips.len()).collect();
+    assert_eq!(left, [1, 1, 1]);
+}
+
 /// Session has no playhead inside a clip, so S does nothing there.
 #[test]
 fn split_shows_its_key_only_where_the_key_works() {
@@ -238,6 +362,8 @@ fn split_shows_its_key_only_where_the_key_works() {
                 ClipMenuTarget {
                     track: 1,
                     clip: 2,
+                    name: "Keys",
+                    several: 1,
                     kind: TrackKind::Midi,
                     parent: None,
                     can_split,
@@ -256,30 +382,60 @@ fn split_shows_its_key_only_where_the_key_works() {
     }
 }
 
-/// The rows of a clip's track submenu act on the channel, while the keys act
-/// on the highlighted clip. So that submenu shows none.
+/// The rows of a clip's channel submenu act on the channel, while the keys act
+/// on the highlighted clip. So the submenu, opened for real, shows none.
 #[test]
 fn a_channel_menu_inside_a_clip_menu_shows_no_keys() {
-    let menu = |without: bool| {
-        let ctx = eg_test_context();
-        let mut action = None;
-        let shapes = frame(&ctx, vec![], |ui| {
-            let mut rows = |ui: &mut egui::Ui| {
-                track_context_menu(ui, 1, TrackKind::Midi, None, &[], true, &mut action);
-            };
-            if without {
-                eg_menu_without_keys(ui, rows);
-            } else {
-                rows(ui);
-            }
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let draw = |ui: &mut egui::Ui| {
+        let area = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::splat(60.0));
+        let response = ui.interact(area, egui::Id::new("target"), Sense::click());
+        let (mut track_action, mut clip_action) = (None, None);
+        eg_context_menu(&response, "clip", "Keys", |ui| {
+            clip_context_menu(
+                ui,
+                ClipMenuTarget {
+                    track: 1,
+                    clip: 2,
+                    name: "Keys",
+                    several: 1,
+                    kind: TrackKind::Midi,
+                    parent: None,
+                    can_split: true,
+                    can_paste_channel: true,
+                    audio_reversed: None,
+                    color: None,
+                    crossfade_curve: None,
+                },
+                &[],
+                &mut track_action,
+                &mut clip_action,
+            );
         });
-        let texts = texts(&shapes);
-        texts
-            .iter()
-            .any(|(text, _)| text == "CTRL" || text == "DEL")
     };
-    assert!(menu(false));
-    assert!(!menu(true));
+    frame(&ctx, vec![], draw);
+    let spot = Pos2::new(60.0, 60.0);
+    frame(&ctx, click(spot, PointerButton::Secondary), draw);
+    frame(&ctx, vec![], draw);
+    let row = place(&frame(&ctx, vec![], draw), "channel");
+    frame(&ctx, click(row.center(), PointerButton::Primary), draw);
+    frame(&ctx, vec![], draw);
+    let shown = texts(&frame(&ctx, vec![], draw));
+    let find = |wanted: &str| shown.iter().find(|(text, _)| text == wanted);
+    let (_, inside) = find("copy channel").unwrap_or_else(|| panic!("{shown:?}"));
+    let (_, last) = find("delete channel").expect("its last row");
+    let cap = |text: &str| ["CTRL", "C", "D", "V", "DEL"].contains(&text);
+    let caps = |right: bool| {
+        shown.iter().any(|(text, at)| {
+            cap(text)
+                && (at.left() > inside.left()) == right
+                && (!right || at.top() >= inside.top() - 4.0 && at.bottom() <= last.bottom() + 4.0)
+        })
+    };
+    assert!(caps(false), "the clip's own rows show theirs");
+    assert!(!caps(true), "the channel's rows show none: {shown:?}");
 }
 
 /// The longest channel menu, opened in the bottom right corner of a small
@@ -308,12 +464,10 @@ fn the_longest_menu_fits_a_small_window_and_no_row_runs_into_its_keys() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let response = ui.interact(screen, egui::Id::new("target"), Sense::click());
                 eg_context_menu(&response, "channel", &track.name, |ui| {
-                    track_print_menu(ui, &track, &mut action);
+                    track_print_menu(ui, &track, 1, &mut action);
                     track_context_menu(
                         ui,
-                        1,
-                        TrackKind::Audio,
-                        Some(2),
+                        ChannelMenuTarget::new(&track, &[]),
                         &groups,
                         true,
                         &mut action,

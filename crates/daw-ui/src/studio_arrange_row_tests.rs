@@ -652,3 +652,49 @@ fn an_automation_menu_shows_keys_only_for_selected_points() {
         assert_eq!(rows.studio.automation_selected.len(), usize::from(selected));
     }
 }
+
+fn shown_texts(output: &egui::FullOutput) -> Vec<String> {
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The head says how many things the rows act on, and a row that can mean only
+/// one of them says which.
+#[test]
+fn a_menu_on_several_things_says_so() {
+    let mut rows = Rows::new();
+    rows.studio.select_arrangement_clip(1, 2, false, false);
+    rows.studio.select_arrangement_clip(3, 4, true, false);
+    let on_clip = rows.on_head(3, 300.0, 45.0);
+    right_click(&mut rows, on_clip);
+    let menu = shown_texts(&rows.frame(vec![]));
+    assert!(menu.contains(&"2 clips".to_owned()), "{menu:?}");
+    assert!(menu.contains(&"channel ‘Vocal’".to_owned()), "{menu:?}");
+
+    let mut rows = Rows::new();
+    rows.studio.click_track_header(1, false);
+    rows.studio.click_track_header(3, true);
+    let head = rows.on_head(1, 14.0, 25.0);
+    right_click(&mut rows, head);
+    let menu = shown_texts(&rows.frame(vec![]));
+    for text in [
+        "2 channels",
+        "copy channels",
+        "duplicate channels",
+        "delete channels",
+        "group these channels into new bus",
+        "rename ‘Keys’…",
+        "render ‘Keys’",
+    ] {
+        assert!(menu.contains(&text.to_owned()), "{text}: {menu:?}");
+    }
+
+    let mut rows = Rows::new();
+    let head = rows.on_head(1, 14.0, 25.0);
+    right_click(&mut rows, head);
+    let menu = shown_texts(&rows.frame(vec![]));
+    assert!(menu.contains(&"channel".to_owned()) && menu.contains(&"rename channel…".to_owned()));
+}

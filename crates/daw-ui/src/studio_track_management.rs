@@ -86,18 +86,63 @@ pub(super) fn group_menu_entries(project: &Project) -> Vec<GroupMenuEntry> {
         .collect()
 }
 
+/// What a channel menu is about.
+#[derive(Clone, Copy)]
+pub(super) struct ChannelMenuTarget<'a> {
+    pub(super) track: u64,
+    pub(super) name: &'a str,
+    pub(super) kind: TrackKind,
+    pub(super) group: Option<u64>,
+    /// How many highlighted channels its rows act on, this one among them.
+    pub(super) several: usize,
+}
+
+impl<'a> ChannelMenuTarget<'a> {
+    pub(super) fn new(track: &'a Track, highlighted: &[u64]) -> Self {
+        Self {
+            track: track.id,
+            name: &track.name,
+            kind: track.kind,
+            group: track.group_id,
+            several: several_with(highlighted, track.id),
+        }
+    }
+
+    pub(super) fn head(&self) -> (&'a str, std::borrow::Cow<'a, str>) {
+        menu_subject("channel", self.name, self.several)
+    }
+
+    /// A row that means one channel only. Among several it says which.
+    fn one(&self, alone: &'static str, among: impl Fn(String) -> String) -> EgMenuItem<'static> {
+        if self.several > 1 {
+            EgMenuItem::new(among(menu_name(self.name)))
+        } else {
+            EgMenuItem::new(alone)
+        }
+    }
+}
+
 pub(super) fn track_context_menu(
     ui: &mut egui::Ui,
-    track_id: u64,
-    kind: TrackKind,
-    current_group: Option<u64>,
+    target: ChannelMenuTarget<'_>,
     groups: &[GroupMenuEntry],
     can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
-    channel_clipboard_menu(ui, track_id, kind, can_paste, action);
+    let ChannelMenuTarget {
+        track: track_id,
+        kind,
+        group: current_group,
+        several,
+        ..
+    } = target;
+    let many = several > 1;
+    channel_clipboard_menu(ui, track_id, kind, many, can_paste, action);
     eg_menu_rule(ui);
-    if ui.add(EgMenuItem::new("rename channel…")).clicked() {
+    if ui
+        .add(target.one("rename channel…", |name| format!("rename {name}…")))
+        .clicked()
+    {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
@@ -144,7 +189,9 @@ pub(super) fn track_context_menu(
     }
     if kind == TrackKind::Audio
         && ui
-            .add(EgMenuItem::new("import audio clip into this channel…"))
+            .add(target.one("import audio clip into this channel…", |name| {
+                format!("import audio clip into {name}…")
+            }))
             .clicked()
     {
         *action = Some(TrackAction::ImportAudioToTrack(track_id));
@@ -152,14 +199,18 @@ pub(super) fn track_context_menu(
     }
     if kind == TrackKind::Group {
         if ui
-            .add(EgMenuItem::new("midi track in this group"))
+            .add(target.one("midi track in this group", |name| {
+                format!("midi track in {name}")
+            }))
             .clicked()
         {
             *action = Some(TrackAction::AddMidiToGroup(track_id));
             ui.close();
         }
         if ui
-            .add(EgMenuItem::new("audio track in this group…"))
+            .add(target.one("audio track in this group…", |name| {
+                format!("audio track in {name}…")
+            }))
             .clicked()
         {
             *action = Some(TrackAction::AddAudioToGroup(track_id));
@@ -168,14 +219,18 @@ pub(super) fn track_context_menu(
     }
     if matches!(kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group) {
         if ui
-            .add(EgMenuItem::new(if kind == TrackKind::Group {
-                "group this bus into new bus"
-            } else {
-                "group this channel into new bus"
+            .add(EgMenuItem::new(match kind {
+                _ if many => "group these channels into new bus",
+                TrackKind::Group => "group this bus into new bus",
+                _ => "group this channel into new bus",
             }))
             .help(
                 "NEW GROUP",
-                "route this channel through a new group at its current position.",
+                if many {
+                    "route these channels through one new group, where the first of them is now."
+                } else {
+                    "route this channel through a new group at its current position."
+                },
             )
             .clicked()
         {
@@ -194,7 +249,11 @@ pub(super) fn track_context_menu(
                         .add(EgMenuItem::new(&group.name))
                         .help(
                             "MOVE TO GROUP",
-                            "route this channel into the selected group.",
+                            if many {
+                                "route these channels into the selected group."
+                            } else {
+                                "route this channel into the selected group."
+                            },
                         )
                         .clicked()
                     {
@@ -209,7 +268,11 @@ pub(super) fn track_context_menu(
                 .add(EgMenuItem::new("remove from group"))
                 .help(
                     "REMOVE FROM GROUP",
-                    "route this channel directly to the master.",
+                    if many {
+                        "route these channels directly to the master."
+                    } else {
+                        "route this channel directly to the master."
+                    },
                 )
                 .clicked()
         {
@@ -221,7 +284,8 @@ pub(super) fn track_context_menu(
         kind,
         TrackKind::Midi | TrackKind::Audio | TrackKind::Group | TrackKind::Return
     ) {
-        eg_submenu(ui, EgMenuItem::new("automation"), |ui| {
+        let row = target.one("automation", |name| format!("automation of {name}"));
+        eg_submenu(ui, row, |ui| {
             if ui
                 .add(EgMenuItem::new("show last-moved plug-in parameter"))
                 .help(
@@ -246,6 +310,7 @@ pub(super) fn track_context_menu(
     }
     eg_menu_rule(ui);
     let delete = match kind {
+        _ if many => "delete channels",
         TrackKind::Group => "delete group (keep its channels)",
         TrackKind::Return => "delete return (and the sends to it)",
         _ => "delete channel",
@@ -254,7 +319,11 @@ pub(super) fn track_context_menu(
         .add(EgMenuItem::new(delete).keys("del"))
         .help(
             "DELETE CHANNEL",
-            "remove this channel with its clips, devices and automation. rusty asks first unless delete warnings are off. ctrl+z brings it back.",
+            if many {
+                "remove these channels with their clips, devices and automation. rusty asks first unless delete warnings are off. ctrl+z brings them back."
+            } else {
+                "remove this channel with its clips, devices and automation. rusty asks first unless delete warnings are off. ctrl+z brings it back."
+            },
         )
         .clicked()
     {
@@ -306,8 +375,10 @@ impl Studio {
             }
         }
         match action {
-            TrackAction::CopyChannel(id) => self.copy_channel(id),
-            TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),
+            TrackAction::CopyChannel(id) => self.copy_channels(&self.highlighted_with(id)),
+            TrackAction::DuplicateChannel(id) => {
+                self.duplicate_channels(&self.highlighted_with(id));
+            }
             TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
             TrackAction::Print(id, purpose) => {
                 if let Err(error) = self.print_track(id, purpose) {
@@ -335,9 +406,12 @@ impl Studio {
             TrackAction::AddMidi => self.add_midi_track_from_ui(),
             TrackAction::AddReturn => self.add_return_track(),
             TrackAction::SetColor(id, color) => {
-                if let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) {
-                    track.color = color;
-                    self.dirty = true;
+                let ids = self.highlighted_with(id);
+                for track in &mut self.project.tracks {
+                    if ids.contains(&track.id) {
+                        track.color = color;
+                        self.dirty = true;
+                    }
                 }
             }
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
@@ -377,14 +451,28 @@ impl Studio {
                     self.error = Some(format!("maximum {MAX_TRACKS} tracks and groups"));
                     return;
                 }
-                let index = if let Some(member) = member {
-                    let Some(index) = self.project.tracks.iter().position(|track| {
-                        track.id == member
+                let mut members = member
+                    .map(|member| self.top_channels(&self.highlighted_with(member)))
+                    .unwrap_or_default();
+                members.retain(|id| {
+                    self.project.tracks.iter().any(|track| {
+                        track.id == *id
                             && matches!(
                                 track.kind,
                                 TrackKind::Audio | TrackKind::Midi | TrackKind::Group
                             )
-                    }) else {
+                    })
+                });
+                let index = if member.is_some() {
+                    let Some(&member) = members.first() else {
+                        return;
+                    };
+                    let Some(index) = self
+                        .project
+                        .tracks
+                        .iter()
+                        .position(|track| track.id == member)
+                    else {
                         return;
                     };
                     index
@@ -406,6 +494,9 @@ impl Studio {
                 }
                 self.project.tracks.insert(index, group);
                 self.project.keep_returns_last();
+                for &other in members.iter().skip(1) {
+                    self.assign_group(other, Some(id));
+                }
                 self.selected_track = Some(id);
                 self.selected_tracks = vec![id];
                 self.dirty = true;
@@ -416,10 +507,46 @@ impl Studio {
                     self.track_rename = Some((id, track.name.clone()));
                 }
             }
-            TrackAction::MoveToGroup(id, group) => self.assign_group(id, Some(group)),
-            TrackAction::Ungroup(id) => self.assign_group(id, None),
-            TrackAction::Remove(id) => self.ask_to_remove_channels(vec![id]),
+            TrackAction::MoveToGroup(id, group) => {
+                for id in self.top_channels(&self.highlighted_with(id)) {
+                    if id != group {
+                        self.assign_group(id, Some(group));
+                    }
+                }
+            }
+            TrackAction::Ungroup(id) => {
+                for id in self.highlighted_with(id) {
+                    self.assign_group(id, None);
+                }
+            }
+            TrackAction::Remove(id) => self.ask_to_remove_channels(self.highlighted_with(id)),
         }
+    }
+
+    /// The channels that a menu or a key on `id` is about: all highlighted
+    /// ones when it is one of several, else only itself.
+    pub(super) fn highlighted_with(&self, id: u64) -> Vec<u64> {
+        let several = self.selected_channels();
+        if several.contains(&id) {
+            several
+        } else {
+            vec![id]
+        }
+    }
+
+    /// `ids` without the channels that move along with a group among them.
+    fn top_channels(&self, ids: &[u64]) -> Vec<u64> {
+        let tracks = self.project.tracks.iter();
+        tracks
+            .filter(|track| {
+                ids.contains(&track.id)
+                    && !self
+                        .project
+                        .group_ancestors(track)
+                        .any(|group| ids.contains(&group.id))
+            })
+            .map(|track| track.id)
+            .collect()
     }
 
     /// Remove channels in one undo step.
@@ -745,6 +872,7 @@ impl Studio {
             self.selected_track.into_iter().collect()
         };
         let can_paste = self.channel_clipboard.is_some();
+        let highlighted = self.several_channels();
         let mut open_channel = None;
         let input_meter = self.visible_input_meter();
         let recording = self.recorder.as_ref().map(|take| {
@@ -872,8 +1000,13 @@ impl Studio {
                                     if name.clicked() { select = Some(id); }
                                     if name.double_clicked() { open_channel = Some(id); }
                                     if name.secondary_clicked() { menu_open = Some(id); }
-                                    eg_context_menu(&name, "channel", &label, |ui| track_context_menu(
-                                        ui, id, kind, group_id, &groups, can_paste, &mut action));
+                                    let target = ChannelMenuTarget {
+                                        track: id, name: &label, kind, group: group_id,
+                                        several: several_with(&highlighted, id),
+                                    };
+                                    let (what, who) = target.head();
+                                    eg_context_menu(&name, what, &who, |ui| track_context_menu(
+                                        ui, target, &groups, can_paste, &mut action));
                                     let mut insert_names: Vec<String> = track.effects.iter()
                                         .map(|effect| effect.kind.label().to_uppercase())
                                         .collect();

@@ -401,7 +401,7 @@ impl Studio {
 
     /// Whether a delete waits for an answer from the user.
     pub(super) fn delete_question_open(&self) -> bool {
-        self.clip_delete.is_some()
+        !self.clip_delete.is_empty()
             || !self.track_delete.is_empty()
             || self.plugin_starts.removals.lossy.is_some()
     }

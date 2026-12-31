@@ -1029,6 +1029,8 @@ fn clip_menu_texts(kind: TrackKind, audio_reversed: Option<bool>) -> Vec<String>
                     ClipMenuTarget {
                         track: 1,
                         clip: 2,
+                        name: "Keys",
+                        several: 1,
                         kind,
                         parent: None,
                         can_split: true,

@@ -1789,6 +1789,13 @@ impl Studio {
         });
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
+        let several_channels = self.several_channels();
+        let several_clips: Vec<u64> = if self.arrangement_selection.len() > 1 {
+            let clips = self.selected_arrangement_clips();
+            clips.map(|(_, clip)| clip.id).collect()
+        } else {
+            Vec::new()
+        };
         let automation_returns: Vec<_> = self
             .project
             .returns()
@@ -1949,6 +1956,8 @@ impl Studio {
                     selected_tracks: &self.selected_tracks,
                     selected_clip: self.selected_clip,
                     arrangement_selection: &self.arrangement_selection,
+                    several_channels: &several_channels,
+                    several_clips: &several_clips,
                     folded_groups: &self.folded_arrangement_groups,
                     groups: &groups,
                     can_paste,
