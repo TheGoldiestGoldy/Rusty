@@ -350,7 +350,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("copy points")
+            .add(EgMenuItem::new("copy points").keys("ctrl+c"))
             .help(
                 "COPY POINTS",
                 "copy the selected points, or the whole lane when nothing is selected.",
@@ -364,7 +364,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("paste at playhead")
+            .add(EgMenuItem::new("paste at playhead").keys("ctrl+v"))
             .help(
                 "PASTE POINTS",
                 "paste the copied points starting at the playhead.",
@@ -378,7 +378,11 @@ pub(super) fn automation_lane_ui(
             });
             ui.close();
         }
-        if !selected.is_empty() && ui.button("delete selected points").clicked() {
+        if !selected.is_empty()
+            && ui
+                .add(EgMenuItem::new("delete selected points").keys("del"))
+                .clicked()
+        {
             edit = Some(AutomationEdit::DeleteSelection {
                 track: owner,
                 lane: lane_index,

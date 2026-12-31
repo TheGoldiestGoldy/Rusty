@@ -421,8 +421,7 @@ fn draw_row_lane(
             }) {
                 if ui
                     .add(
-                        egui::Button::new("create midi clip here")
-                            .shortcut_text("ctrl+i"),
+                        EgMenuItem::new("create midi clip here").keys("ctrl+i"),
                     )
                     .help(
                         "CREATE MIDI CLIP",

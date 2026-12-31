@@ -163,6 +163,12 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_delete_warnings.rs"]
+mod studio_delete_warnings;
+use studio_delete_warnings::*;
+#[path = "studio_scale_tint.rs"]
+mod studio_scale_tint;
+use studio_scale_tint::*;
 
 #[path = "studio_rack_editor.rs"]
 mod studio_rack_editor;

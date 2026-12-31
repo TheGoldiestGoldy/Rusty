@@ -173,6 +173,8 @@ Reuse these before drawing anything new. To add a glyph, character or painter, p
 | `eg_knob` (537) | rotary control; see deviation 1 |
 | `eg_scope` (589) | honest waveform polyline (book R10) |
 | `eg_list_row` (643) | list row |
+| `EgMenuItem`, `eg_keycaps`, `eg_menu_header` | A menu row or a question's button. It draws the key that does the same job as caps on the right, one cap per key, in capitals. Use it wherever a menu names a shortcut; no other way of writing a shortcut in a menu. `eg_menu_header` is the one dim word that says what the menu acts on. |
+| `scale_row_fill`, `paint_scale_key_lamp` in `studio_scale_tint.rs` | The piano roll's scale highlight: dimmed rows in the colour the user chose from the five timeline colours, and a lamp in a dark rail on each key of the scale (as tall as the key on the root). |
 | `eg_glyph_icon` `EgGlyph::Sliders` / `EgGlyph::Ceiling` (1066) | Library category glyphs added 19 Dec 2026: mixing (three fader lanes) and mastering (a ceiling rail above a peak trace), built on the same 1 px geometry as the earlier glyphs. |
 | `EgGlyph::Close` with `device_close` in `studio_device_strip.rs` | the X that removes a device, at the top right of its box |
 | `device_box`, selected | ember edge of 2 px on an ember-low header band. It means that Delete removes this device, so use it for nothing else. |

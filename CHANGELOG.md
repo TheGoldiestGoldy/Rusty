@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## Unreleased · Deleting, menus and the scale highlight
+
+- The questions before a channel is removed and before a clip's menu deletes the clip can be switched off. Tick "don't ask again this session" in the question to stop them until Rusty closes, or turn off "ask before deleting" in the Edit menu or in Settings > General to stop them for good. Delete and Backspace then remove the highlighted channel at once, and Ctrl+Z brings it back.
+- Delete and Backspace remove a device selected in the channel strip while the Devices window is open. Holding the key does not go on to the next channel.
+- Menus show the key of every action that has one as key caps, in the right-click menus and in File, Edit and View.
+- The clip menu is in groups: copy, duplicate, split, reverse and consolidate, then colour, crossfade and stretch, then delete, then the track's menu. Colour choices show their colour.
+- The piano roll's scale highlight is easier to see. Each key of the scale has a lamp, a long one on the root. Choose the highlight's colour in Settings > General.
+
 ## Unreleased · Arrangement
 
 - Right-click the track header or its name for track actions. Moving across tracks no longer changes the selection. Click to select a track for editing, or double-click its header to show its channel.

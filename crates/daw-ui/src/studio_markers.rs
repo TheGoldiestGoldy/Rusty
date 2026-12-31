@@ -949,7 +949,7 @@ impl MarkerUiState {
                                 }
                                 ui.separator();
                             }
-                            if ui.add_enabled(row.editable, egui::Button::new("add marker at playhead"))
+                            if ui.add_enabled(row.editable, EgMenuItem::new("add marker at playhead").keys("m"))
                                 .help("ADD MARKER", "add a marker at the playhead. key: m.")
                                 .clicked() {
                                 actions.run_add_marker = true;
@@ -961,7 +961,7 @@ impl MarkerUiState {
                                 actions.run_loop_markers = true;
                                 ui.close();
                             }
-                            if ui.button("marker list")
+                            if ui.add(EgMenuItem::new("marker list").keys("f4"))
                                 .help("MARKER LIST", "show every marker location in order. key: F4.")
                                 .clicked() {
                                 actions.open_markers_list = true;

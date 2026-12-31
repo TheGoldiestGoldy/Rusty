@@ -88,6 +88,29 @@ fn effect_name(effects: &[BuiltinEffect], uid: u64) -> Option<String> {
     Some(effect.kind.label().into())
 }
 
+/// Whether Delete or Backspace arrived in this frame only as repeats of a key
+/// that is still held down.
+fn delete_key_only_repeats(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        let mut held = false;
+        for event in &input.events {
+            if let egui::Event::Key {
+                key: egui::Key::Delete | egui::Key::Backspace,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            {
+                if !repeat {
+                    return false;
+                }
+                held = true;
+            }
+        }
+        held
+    })
+}
+
 impl Studio {
     fn device_name(&self, owner: u64, device: StripDevice) -> Option<String> {
         if owner == MASTER_CHANNEL_KEY {
@@ -287,17 +310,36 @@ impl Studio {
                 "remove the selected devices. undo restores them.",
                 !self.selected_devices(ctx).1.is_empty(),
             ),
-            EditFocus::Channel => (
-                "delete channel…",
-                "remove the selected channel. rusty asks first.",
-                !self.selected_channels().is_empty(),
-            ),
+            EditFocus::Channel => {
+                let (label, help) = if self.settings.delete_warnings.ask() {
+                    (
+                        "delete channel…",
+                        "remove the selected channel. rusty asks first.",
+                    )
+                } else {
+                    (
+                        "delete channel",
+                        "remove the selected channels with their clips and devices. undo restores them.",
+                    )
+                };
+                (label, help, !self.selected_channels().is_empty())
+            }
         }
+    }
+
+    /// Whether an open window keeps Delete away from what lies behind it.
+    /// A selected device stays in reach beside the Devices window: that
+    /// window edits the same channel, and the device's box is orange. Clips,
+    /// notes, points and channels behind a window stay.
+    pub(super) fn delete_is_blocked(&self) -> bool {
+        self.settings.open
+            || self.piano_tool_dialog.is_some()
+            || self.show_devices && !matches!(self.edit_focus, EditFocus::Device { .. })
     }
 
     /// Edit → Delete and the Delete key must never disagree about the target.
     pub(super) fn delete_edit_selection(&mut self, ctx: &egui::Context) {
-        if self.settings.open || self.show_devices || self.piano_tool_dialog.is_some() {
+        if self.delete_is_blocked() {
             return;
         }
         match self.edit_focus {
@@ -306,8 +348,13 @@ impl Studio {
                 self.remove_devices(owner, &devices);
             }
             EditFocus::Channel => {
-                let channels = self.selected_channels();
-                self.ask_to_remove_channels(channels);
+                // A key that stays down repeats. With the questions off it
+                // removes one selection, not the channel that moved into its
+                // place as well.
+                if !delete_key_only_repeats(ctx) {
+                    let channels = self.selected_channels();
+                    self.ask_to_remove_channels(channels);
+                }
             }
             EditFocus::Automation => self.delete_selected_automation_points(),
             EditFocus::Clips if self.midi_detail_owns_edits() => {
@@ -349,10 +396,17 @@ impl Studio {
             .collect()
     }
 
-    /// A channel takes its clips along, so Rusty asks first.
+    /// A channel takes its clips along, so Rusty asks first, from the key
+    /// and from a menu alike. With the delete warnings off it removes the
+    /// channels at once: undo brings them back whole.
     pub(super) fn ask_to_remove_channels(&mut self, channels: Vec<u64>) {
-        if self.channels_can_go() {
+        if channels.is_empty() || !self.channels_can_go() {
+            return;
+        }
+        if self.settings.delete_warnings.ask() {
             self.track_delete = channels;
+        } else {
+            self.remove_tracks(&channels);
         }
     }
 

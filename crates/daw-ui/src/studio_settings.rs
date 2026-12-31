@@ -217,7 +217,9 @@ impl SettingsSection {
                 "folders rusty searches for plug-ins, your own folders and what the scan found."
             }
             Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
-            Self::General => "hover help and how many autosaves to keep.",
+            Self::General => {
+                "hover help, autosaves, delete warnings, the scale highlight colour and the default template."
+            }
         }
     }
 }
@@ -254,6 +256,10 @@ pub(super) struct AppSettings {
     pub(super) library_side: LibrarySide,
     /// How armed automation follows a knob (190): touch or latch.
     pub(super) automation_record_mode: AutomationRecordMode,
+    /// Whether Rusty asks before it removes a channel or a menu deletes a clip.
+    pub(super) delete_warnings: DeleteWarnings,
+    /// Colour of the piano roll's scale highlight.
+    pub(super) scale_tint: daw_core::TimelineColor,
     pub(super) query: String,
     pub(super) results: Vec<usize>,
     focus_search: bool,
@@ -281,6 +287,8 @@ impl Default for AppSettings {
             library_places: Vec::new(),
             library_side: LibrarySide::default(),
             automation_record_mode: AutomationRecordMode::default(),
+            delete_warnings: DeleteWarnings::default(),
+            scale_tint: daw_core::TimelineColor::default(),
             query: String::new(),
             results: Vec::new(),
             focus_search: false,
@@ -361,6 +369,8 @@ impl AppSettings {
         let alsa_output = read_pref(dir, "alsa-output")
             .and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
             .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
+        let delete_warnings = DeleteWarnings::load(dir);
+        let scale_tint = load_scale_tint(dir);
         Self {
             config_dir,
             input_calibrations,
@@ -374,6 +384,8 @@ impl AppSettings {
             library_places,
             library_side,
             automation_record_mode,
+            delete_warnings,
+            scale_tint,
             ..Self::default()
         }
     }
@@ -1201,6 +1213,10 @@ impl Studio {
             }
         });
         self.settings_anchor(ui, "autosave keep", autosave.response.rect);
+        ui.add_space(8.0);
+        self.settings_delete_warnings(ui);
+        ui.add_space(8.0);
+        self.settings_scale_tint(ui);
         ui.add_space(8.0);
         eg_group_row(ui, "default template", None);
         ui.add_space(4.0);

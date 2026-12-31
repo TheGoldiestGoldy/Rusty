@@ -1004,15 +1004,15 @@ impl Studio {
                     // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
                     ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_body(ui);
-                        if ui.add(egui::Button::new("new project").shortcut_text("ctrl+n"))
+                        if ui.add(EgMenuItem::new("new project").keys("ctrl+n"))
                             .help("NEW PROJECT", "start an empty project. unsaved work is saved, discarded or kept first.")
                             .clicked() {
                             action = Some("new_project"); ui.close();
                         }
-                        if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
+                        if ui.add(EgMenuItem::new("open…").keys("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
-                        if ui.add(egui::Button::new("save").shortcut_text("ctrl+s")).help("SAVE", "save the project to its file.").clicked() {
+                        if ui.add(EgMenuItem::new("save").keys("ctrl+s")).help("SAVE", "save the project to its file.").clicked() {
                             action = Some("save"); ui.close();
                         }
                         if ui.button("save as…").help("SAVE AS", "save the project under a new name or folder.").clicked() {
@@ -1053,50 +1053,50 @@ impl Studio {
                     }).response.help("FILE", "open, save, recover, import and export.");
                     ui.menu_button(eg_toolbar_legend("EDIT"), |ui| { eg_menu_body(ui);
                         if ui.add_enabled(self.history.can_undo(),
-                            egui::Button::new("undo").shortcut_text("ctrl+z"))
+                            EgMenuItem::new("undo").keys("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
                             .clicked() { action = Some("undo"); ui.close(); }
                         if ui.add_enabled(self.history.can_redo(),
-                            egui::Button::new("redo").shortcut_text("ctrl+shift+z"))
+                            EgMenuItem::new("redo").keys("ctrl+shift+z"))
                             .help("REDO", "redo the change you just undid.")
                             .clicked() { action = Some("redo"); ui.close(); }
                         ui.separator();
                         if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("copy").shortcut_text("ctrl+c"))
+                            EgMenuItem::new("copy").keys("ctrl+c"))
                             .help("COPY", "copy the selected clips.")
                             .clicked() { action = Some("copy_clip"); ui.close(); }
                         if ui.add_enabled(!self.clip_clipboard.is_empty(),
-                            egui::Button::new("paste").shortcut_text("ctrl+v"))
+                            EgMenuItem::new("paste").keys("ctrl+v"))
                             .help("PASTE", "paste the copied clips at the playhead.")
                             .clicked() { action = Some("paste_clip"); ui.close(); }
                         if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("duplicate").shortcut_text("ctrl+d"))
+                            EgMenuItem::new("duplicate").keys("ctrl+d"))
                             .help("DUPLICATE", "place a copy of the selected clips right after them.")
                             .clicked() { action = Some("duplicate_clip"); ui.close(); }
                         if ui.add_enabled(self.view == View::Arrangement && self.selected_clip.is_some(),
-                            egui::Button::new("split").shortcut_text("s"))
+                            EgMenuItem::new("split").keys("s"))
                             .help("SPLIT", "cut the selected clip in two at the playhead.")
                             .clicked() { action = Some("split_clip"); ui.close(); }
                         let note_target = self.piano_editable_clip().is_some();
                         let has_notes = note_target && !self.piano_selection.is_empty();
                         let (label, help, enabled) = self.delete_target(ctx, has_notes);
-                        if ui.add_enabled(enabled && !self.settings.open && !self.show_devices
-                                && self.piano_tool_dialog.is_none(),
-                            egui::Button::new(label).shortcut_text("del"))
+                        if ui.add_enabled(enabled && !self.delete_is_blocked(),
+                            EgMenuItem::new(label).keys("del"))
                             .help("DELETE", help)
                             .clicked() { action = Some("delete_selection"); ui.close(); }
+                        self.delete_warnings_menu_row(ui);
                         ui.separator();
                         if ui.add_enabled(has_notes,
-                            egui::Button::new("copy notes").shortcut_text("ctrl+c"))
+                            EgMenuItem::new("copy notes").keys("ctrl+c"))
                             .help("COPY NOTES", "copy the selected notes with the rests inside the selection.")
                             .clicked() { action = Some("copy_notes"); ui.close(); }
                         if ui.add_enabled(has_notes,
-                            egui::Button::new("cut notes").shortcut_text("ctrl+x"))
+                            EgMenuItem::new("cut notes").keys("ctrl+x"))
                             .help("CUT NOTES", "copy the selected notes, then remove only those notes.")
                             .clicked() { action = Some("cut_notes"); ui.close(); }
                         if ui.add_enabled(note_target && self.piano_phrase.is_some()
                                 && self.piano_insertion.is_some(),
-                            egui::Button::new("paste notes").shortcut_text("ctrl+v"))
+                            EgMenuItem::new("paste notes").keys("ctrl+v"))
                             .help("PASTE NOTES", "paste the copied phrase once at the ruler paste line.")
                             .clicked() { action = Some("paste_notes"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete. note actions follow the piano roll.");
@@ -1110,7 +1110,7 @@ impl Studio {
                             }
                         }
                         time_signature_view_toggle(ui);
-                        if ui.add(egui::Button::new("audio and midi…").shortcut_text("F3"))
+                        if ui.add(EgMenuItem::new("audio and midi…").keys("F3"))
                             .help("AUDIO / MIDI", "open settings on DEVICES: audio inputs and the midi keyboard.")
                             .clicked() {
                             self.open_settings(SettingsSection::Devices);

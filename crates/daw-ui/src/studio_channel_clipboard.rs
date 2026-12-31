@@ -53,7 +53,7 @@ pub(super) fn channel_clipboard_menu(
         "copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation."
     };
     if ui
-        .add(egui::Button::new("copy channel").shortcut_text("ctrl+c"))
+        .add(EgMenuItem::new("copy channel").keys("ctrl+c"))
         .help("COPY CHANNEL", copy_help)
         .clicked()
     {
@@ -61,7 +61,7 @@ pub(super) fn channel_clipboard_menu(
         ui.close();
     }
     if ui
-        .add(egui::Button::new("duplicate channel").shortcut_text("ctrl+d"))
+        .add(EgMenuItem::new("duplicate channel").keys("ctrl+d"))
         .help(
             "DUPLICATE CHANNEL",
             "add an independent copy of this channel right below it.",
@@ -73,7 +73,7 @@ pub(super) fn channel_clipboard_menu(
     }
     let paste = ui.add_enabled(
         can_paste,
-        egui::Button::new("paste channel").shortcut_text("ctrl+v"),
+        EgMenuItem::new("paste channel").keys("ctrl+v"),
     );
     let paste = if can_paste {
         paste.help(

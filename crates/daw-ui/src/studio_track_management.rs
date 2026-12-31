@@ -105,13 +105,20 @@ pub(super) fn track_context_menu(
     ui.menu_button("track colour", |ui| {
         eg_menu_body(ui);
         for color in daw_core::TimelineColor::ALL {
-            if ui.button(color.label()).clicked() {
+            let name = color.label().to_lowercase();
+            if ui
+                .add(EgMenuItem::new(&name).swatch(Some(eg_timeline_color(color))))
+                .clicked()
+            {
                 *action = Some(TrackAction::SetColor(track_id, Some(color)));
                 ui.close();
             }
         }
         ui.separator();
-        if ui.button("default").clicked() {
+        if ui
+            .add(EgMenuItem::new("default").swatch(None))
+            .clicked()
+        {
             *action = Some(TrackAction::SetColor(track_id, None));
             ui.close();
         }
@@ -236,12 +243,17 @@ pub(super) fn track_context_menu(
         });
     }
     ui.separator();
+    let delete = match kind {
+        TrackKind::Group => "delete group (keep its tracks)",
+        TrackKind::Return => "delete return (and the sends to it)",
+        _ => "delete track",
+    };
     if ui
-        .button(match kind {
-            TrackKind::Group => "delete group (keep its tracks)",
-            TrackKind::Return => "delete return (and the sends to it)",
-            _ => "delete track",
-        })
+        .add(EgMenuItem::new(delete).keys("del"))
+        .help(
+            "DELETE CHANNEL",
+            "remove this channel with its clips, devices and automation. rusty asks first unless delete warnings are off. ctrl+z brings it back.",
+        )
         .clicked()
     {
         *action = Some(TrackAction::Remove(track_id));
@@ -412,19 +424,38 @@ impl Studio {
     /// Remove channels in one undo step.
     pub(super) fn remove_tracks(&mut self, ids: &[u64]) {
         // A take can have started while the question was open.
-        if !self.channels_can_go() {
+        if ids.is_empty() || !self.channels_can_go() {
             return;
         }
+        let mut going = self
+            .project
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| ids.contains(&track.id));
+        let first = going.next().map(|(place, track)| (place, track.name.clone()));
+        let others = going.count();
         self.keep_plugin_sound(ids);
         let before = self.project.tracks.len();
         for &id in ids {
             self.remove_track(id);
         }
-        if self.project.tracks.len() == before {
+        let Some((place, name)) = first.filter(|_| self.project.tracks.len() != before) else {
             return;
-        }
+        };
         self.selected_tracks.retain(|id| !ids.contains(id));
-        self.selected_track = self.project.tracks.first().map(|t| t.id);
+        // The channel that moved into the gap is next, not the first one: a
+        // second Delete then removes a neighbour the eye is already on.
+        let tracks = &self.project.tracks;
+        self.selected_track = tracks.get(place).or(tracks.last()).map(|track| track.id);
+        self.status = if others == 0 {
+            format!("removed ‘{name}’. ctrl+z brings it back.")
+        } else {
+            format!(
+                "removed {} channels. ctrl+z brings them back.",
+                others + 1
+            )
+        };
         self.selected_clip = self
             .project
             .tracks
@@ -506,15 +537,16 @@ impl Studio {
                 ui.set_max_width(420.0);
                 ui.label(question);
                 ui.weak(warning);
+                delete_question_tick(ui, &mut self.settings.delete_warnings);
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new("remove").shortcut_text("enter"))
+                        .add(EgMenuItem::new("remove").keys("enter").framed())
                         .clicked()
                     {
                         confirmed = true;
                     }
                     if ui
-                        .add(egui::Button::new("cancel").shortcut_text("esc"))
+                        .add(EgMenuItem::new("cancel").keys("esc").framed())
                         .clicked()
                     {
                         cancelled = true;
@@ -529,9 +561,12 @@ impl Studio {
             });
         if cancelled || confirmed {
             let ids = std::mem::take(&mut self.track_delete);
+            let before = self.project.tracks.len();
             if !cancelled {
                 self.remove_tracks(&ids);
             }
+            // A take that started meanwhile keeps the channels, and the box.
+            self.delete_question_answered(self.project.tracks.len() != before);
         }
     }
 

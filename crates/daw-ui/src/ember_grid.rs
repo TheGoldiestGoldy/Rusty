@@ -636,6 +636,241 @@ pub(super) fn eg_menu_title(text: &str) -> egui::RichText {
     ))
 }
 
+/// What a menu acts on: one dim word above its rows.
+pub(super) fn eg_menu_header(ui: &mut egui::Ui, text: &str) {
+    let padding = ui.spacing().button_padding.x;
+    ui.horizontal(|ui| {
+        ui.add_space(padding);
+        ui.label(egui::RichText::new(text).font(eg_mono(10.0)).color(EG_ASH));
+    });
+    ui.separator();
+}
+
+/// Height of a key cap, and the space between two caps.
+const EG_KEYCAP_H: f32 = 16.0;
+const EG_KEYCAP_GAP: f32 = 3.0;
+/// Room in front of a menu row's name for its mark: a radio dot or a colour.
+const EG_MENU_MARK_W: f32 = 18.0;
+
+/// The legends of a shortcut such as `ctrl+shift+z`, one per key, in capitals
+/// like the keys of a keyboard.
+fn eg_keycap_legends(keys: &str) -> impl Iterator<Item = String> + '_ {
+    keys.split('+')
+        .filter(|key| !key.is_empty())
+        .map(str::to_uppercase)
+}
+
+fn eg_keycap_text(
+    painter: &egui::Painter,
+    legend: String,
+    ink: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    painter.layout_no_wrap(legend, eg_mono(10.0), ink)
+}
+
+fn eg_keycap_width(text: &egui::Galley) -> f32 {
+    (text.size().x + 8.0).ceil().max(EG_KEYCAP_H)
+}
+
+/// Width of the caps that `eg_keycaps` draws for a shortcut.
+pub(super) fn eg_keycaps_width(painter: &egui::Painter, keys: &str) -> f32 {
+    let caps: f32 = eg_keycap_legends(keys)
+        .map(|legend| {
+            eg_keycap_width(&eg_keycap_text(painter, legend, Color32::PLACEHOLDER)) + EG_KEYCAP_GAP
+        })
+        .sum();
+    (caps - EG_KEYCAP_GAP).max(0.0)
+}
+
+/// A shortcut as key caps that end at `right`: one cap for each key. `touched`
+/// lights them together with the row under the pointer.
+pub(super) fn eg_keycaps(painter: &egui::Painter, right: Pos2, keys: &str, touched: bool) {
+    let (line, ink) = if touched {
+        (EG_ASH, EG_BONE)
+    } else {
+        (EG_LINE2, EG_ASH)
+    };
+    let mut left = (right.x - eg_keycaps_width(painter, keys)).round();
+    let top = (right.y - EG_KEYCAP_H * 0.5).round();
+    for legend in eg_keycap_legends(keys) {
+        let text = eg_keycap_text(painter, legend, ink);
+        let cap = Rect::from_min_size(
+            Pos2::new(left, top),
+            Vec2::new(eg_keycap_width(&text), EG_KEYCAP_H),
+        );
+        painter.rect(
+            cap,
+            3.0,
+            EG_GRAPHITE,
+            Stroke::new(1.0_f32, line),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(cap.center() - text.size() * 0.5, text, ink);
+        left = cap.right() + EG_KEYCAP_GAP;
+    }
+}
+
+/// A row in a menu, or a button in a question: its name and, when a key does
+/// the same job, that key as caps at the right end. Every menu that names a
+/// shortcut uses this row, so keys look the same everywhere.
+#[must_use = "add it to a ui with ui.add"]
+pub(super) struct EgMenuItem<'a> {
+    label: &'a str,
+    keys: &'a str,
+    value: Option<(&'a str, bool)>,
+    selected: bool,
+    radio: Option<bool>,
+    swatch: Option<Option<Color32>>,
+    framed: bool,
+}
+
+impl<'a> EgMenuItem<'a> {
+    pub(super) fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            keys: "",
+            value: None,
+            selected: false,
+            radio: None,
+            swatch: None,
+            framed: false,
+        }
+    }
+
+    /// The shortcut that does the same, written like `ctrl+shift+z`.
+    pub(super) fn keys(mut self, keys: &'a str) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    /// The state of a switch at the right end, such as `on`; `lit` while on.
+    pub(super) fn value(mut self, value: &'a str, lit: bool) -> Self {
+        self.value = Some((value, lit));
+        self
+    }
+
+    /// This row is the current choice of its list.
+    pub(super) fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// A radio dot in front of the name, filled when this row is the choice.
+    pub(super) fn radio(mut self, on: bool) -> Self {
+        self.radio = Some(on);
+        self
+    }
+
+    /// A square in front of the name for a row that chooses a colour: filled
+    /// with the colour, or an empty outline for "no colour of its own".
+    pub(super) fn swatch(mut self, color: Option<Color32>) -> Self {
+        self.swatch = Some(color);
+        self
+    }
+
+    /// Boxed like a key even when idle: for the buttons of a question.
+    pub(super) fn framed(mut self) -> Self {
+        self.framed = true;
+        self
+    }
+}
+
+impl egui::Widget for EgMenuItem<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let Self {
+            label,
+            keys,
+            value,
+            selected,
+            radio,
+            swatch,
+            framed,
+        } = self;
+        let padding = ui.spacing().button_padding;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let name = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+        let state = value.map(|(text, lit)| {
+            let color = if lit { EG_EMBER } else { EG_ASH };
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), eg_mono(11.0), color)
+        });
+        let lead = if radio.is_some() || swatch.is_some() {
+            EG_MENU_MARK_W
+        } else {
+            0.0
+        };
+        let tail = eg_keycaps_width(ui.painter(), keys)
+            + state.as_ref().map_or(0.0, |text| text.size().x);
+        let gap = if tail > 0.0 { EG_GRID * 2.0 } else { 0.0 };
+        let desired = Vec2::new(
+            padding.x * 2.0 + lead + name.size().x + gap + tail,
+            (name.size().y + padding.y * 2.0).max(ui.spacing().interact_size.y),
+        );
+        let (rect, response) = ui.allocate_at_least(desired, Sense::click());
+        let chosen = selected || radio == Some(true);
+        let enabled = ui.is_enabled();
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, chosen, label)
+        });
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let visuals = ui.style().interact_selectable(&response, selected);
+        let touched =
+            response.hovered() || response.is_pointer_button_down_on() || response.has_focus();
+        let painter = ui.painter();
+        if framed || selected || touched {
+            painter.rect(
+                rect.expand(visuals.expansion),
+                visuals.corner_radius,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let ink = visuals.text_color();
+        let middle = rect.center().y;
+        let left = rect.left() + padding.x;
+        if let Some(on) = radio {
+            let center = Pos2::new(left + 6.0, middle);
+            painter.circle(center, 6.0, visuals.bg_fill, visuals.bg_stroke);
+            if on {
+                painter.circle_filled(center, 3.0, ink);
+            }
+        }
+        if let Some(color) = swatch {
+            let square = Rect::from_center_size(Pos2::new(left + 5.0, middle), Vec2::splat(10.0));
+            match color {
+                Some(color) => {
+                    painter.rect_filled(square, 0.0, color);
+                }
+                None => {
+                    painter.rect_stroke(
+                        square,
+                        0.0,
+                        Stroke::new(1.0_f32, EG_ASH),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        painter.galley(
+            Pos2::new(left + lead, middle - name.size().y * 0.5),
+            name,
+            ink,
+        );
+        let right = Pos2::new(rect.right() - padding.x, middle);
+        eg_keycaps(painter, right, keys, touched);
+        if let Some(text) = state {
+            let at = Pos2::new(right.x - text.size().x, middle - text.size().y * 0.5);
+            painter.galley(at, text, EG_ASH);
+        }
+        response
+    }
+}
+
 /// A tab as a key: always boxed, lamp legend when idle, lit when chosen.
 pub(super) fn eg_tab<V: PartialEq>(
     ui: &mut egui::Ui,

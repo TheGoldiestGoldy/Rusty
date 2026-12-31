@@ -99,13 +99,11 @@ pub(super) fn clip_context_menu(
         color,
         crossfade_curve,
     } = target;
-    ui.label(
-        egui::RichText::new("CLIP ACTIONS")
-            .size(10.0)
-            .color(STUDIO_DIM),
-    );
+    // The clip's own actions first, with the key that does the same; then
+    // what it looks and sounds like; then the one that removes it.
+    eg_menu_header(ui, "clip");
     if ui
-        .button("copy clip")
+        .add(EgMenuItem::new("copy").keys("ctrl+c"))
         .help(
             "COPY CLIP",
             "copy this clip. ctrl+v pastes it at the playhead.",
@@ -116,40 +114,71 @@ pub(super) fn clip_context_menu(
         ui.close();
     }
     if ui
-        .button("duplicate clip")
+        .add(EgMenuItem::new("duplicate").keys("ctrl+d"))
         .help("DUPLICATE CLIP", "place a copy right after this clip.")
         .clicked()
     {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
     }
-    if let Some(reversed) = audio_reversed {
-        if ui
-            .add(
-                egui::Button::new("reverse")
-                    .selected(reversed)
-                    .shortcut_text("r"),
-            )
+    if ui
+        .add_enabled(
+            can_split,
+            EgMenuItem::new("split at playhead").keys("s"),
+        )
+        .help(
+            "SPLIT",
+            "cut this clip in two at the playhead. the audio file is not changed.",
+        )
+        .clicked()
+    {
+        *clip_action = Some(ClipAction::SplitAtPlayhead { track, clip });
+        ui.close();
+    }
+    if let Some(reversed) = audio_reversed
+        && ui
+            .add(EgMenuItem::new("reverse").keys("r").selected(reversed))
             .help(
                 "REVERSE",
                 "play this clip backwards. the audio file is not changed. click again to undo.",
             )
             .clicked()
-        {
-            *clip_action = Some(ClipAction::ToggleReverse { track, clip });
-            ui.close();
-        }
-        if ui.button("slice to drum rack…").help("SLICE TO DRUM RACK",
-            "cut this clip into pads on a new DRUM RACK track with a midi clip that plays it back.")
-            .clicked() {
-            *clip_action = Some(ClipAction::SliceToDrumRack { track, clip });
-            ui.close();
-        }
+    {
+        *clip_action = Some(ClipAction::ToggleReverse { track, clip });
+        ui.close();
     }
+    if ui
+        .add(EgMenuItem::new("consolidate"))
+        .help(
+            "CONSOLIDATE",
+            "render the selected audio clips (lane only) or merge selected midi clips into one clip over the exact range.",
+        )
+        .clicked()
+    {
+        *clip_action = Some(ClipAction::Consolidate { track, clip });
+        ui.close();
+    }
+    if audio_reversed.is_some()
+        && ui
+            .add(EgMenuItem::new("slice to drum rack…"))
+            .help(
+                "SLICE TO DRUM RACK",
+                "cut this clip into pads on a new DRUM RACK track with a midi clip that plays it back.",
+            )
+            .clicked()
+    {
+        *clip_action = Some(ClipAction::SliceToDrumRack { track, clip });
+        ui.close();
+    }
+    ui.separator();
     ui.menu_button("colour", |ui| {
         eg_menu_body(ui);
         if ui
-            .add(egui::Button::new("track colour").selected(color.is_none()))
+            .add(
+                EgMenuItem::new("track colour")
+                    .swatch(None)
+                    .selected(color.is_none()),
+            )
             .help("CLIP COLOUR", "follow this track's colour.")
             .clicked()
         {
@@ -161,9 +190,14 @@ pub(super) fn clip_context_menu(
             ui.close();
         }
         for choice in daw_core::TimelineColor::ALL {
-            let selected = color == Some(choice);
+            let name = choice.label().to_lowercase();
             if ui
-                .add(egui::Button::new(choice.label().to_lowercase()).selected(selected))
+                .add(
+                    EgMenuItem::new(&name)
+                        .swatch(Some(eg_timeline_color(choice)))
+                        .selected(color == Some(choice)),
+                )
+                .help("CLIP COLOUR", "give this clip its own colour.")
                 .clicked()
             {
                 *clip_action = Some(ClipAction::SetColor {
@@ -176,57 +210,62 @@ pub(super) fn clip_context_menu(
         }
     });
     if let Some(curve) = crossfade_curve {
-        ui.menu_button("crossfade curve", |ui| { eg_menu_body(ui);
+        ui.menu_button("crossfade curve", |ui| {
+            eg_menu_body(ui);
             for (label, choice) in [
                 ("equal power", daw_core::CrossfadeCurve::EqualPower),
                 ("linear", daw_core::CrossfadeCurve::Linear),
             ] {
-                let selected = curve == choice;
-                if ui.add(egui::Button::new(label).selected(selected)).help("CROSSFADE CURVE",
-                    "equal power uses sin/cos and boosts correlated material up to +3 dB; linear sums to unity.").clicked() {
-                    *clip_action = Some(ClipAction::SetCrossfadeCurve { track, clip, curve: choice });
+                if ui
+                    .add(EgMenuItem::new(label).selected(curve == choice))
+                    .help(
+                        "CROSSFADE CURVE",
+                        "equal power uses sin/cos and boosts correlated material up to +3 dB; linear sums to unity.",
+                    )
+                    .clicked()
+                {
+                    *clip_action = Some(ClipAction::SetCrossfadeCurve {
+                        track,
+                        clip,
+                        curve: choice,
+                    });
                     ui.close();
                 }
             }
         });
     }
     if kind == TrackKind::Midi {
-        ui.menu_button("stretch", |ui| { eg_menu_body(ui);
+        const STRETCH_HELP: &str =
+            "time-stretch this midi clip: notes play faster or slower. edge-drag only trims.";
+        ui.menu_button("stretch", |ui| {
+            eg_menu_body(ui);
             for (label, factor_num, factor_den) in
                 [("double length ×2", 2, 1), ("half length ×½", 1, 2)]
             {
-                if ui.button(label).help("STRETCH",
-                    "time-stretch this midi clip: notes play faster or slower. edge-drag only trims.")
-                    .clicked() {
-                    *clip_action = Some(ClipAction::Stretch { track, clip, factor_num, factor_den });
+                if ui
+                    .add(EgMenuItem::new(label))
+                    .help("STRETCH", STRETCH_HELP)
+                    .clicked()
+                {
+                    *clip_action = Some(ClipAction::Stretch {
+                        track,
+                        clip,
+                        factor_num,
+                        factor_den,
+                    });
                     ui.close();
                 }
             }
-        }).response.help("STRETCH",
-            "time-stretch this midi clip: notes play faster or slower. edge-drag only trims.");
+        })
+        .response
+        .help("STRETCH", STRETCH_HELP);
     }
-    if ui.button("consolidate selected clips").help("CONSOLIDATE",
-        "render the selected audio clips (lane only) or merge selected midi clips into one clip over the exact range.")
-        .clicked() {
-        *clip_action = Some(ClipAction::Consolidate { track, clip });
-        ui.close();
-    }
+    ui.separator();
     if ui
-        .add_enabled(can_split, egui::Button::new("split clip at playhead"))
-        .help(
-            "SPLIT",
-            "cut into two clips here without modifying the audio source",
-        )
-        .clicked()
-    {
-        *clip_action = Some(ClipAction::SplitAtPlayhead { track, clip });
-        ui.close();
-    }
-    if ui
-        .button("delete clip…")
+        .add(EgMenuItem::new("delete").keys("del"))
         .help(
             "DELETE CLIP",
-            "remove this clip. the audio file stays on disk.",
+            "remove this clip. ctrl+z brings it back, and an audio file stays on disk.",
         )
         .clicked()
     {
@@ -1821,11 +1860,7 @@ impl Studio {
                     self.status = "clip copied. ctrl+v pastes at the playhead.".into();
                 }
             }
-            ClipAction::Delete { track, clip } => {
-                if self.arrangement_tracks_editable([track]) {
-                    self.clip_delete = Some((track, clip));
-                }
-            }
+            ClipAction::Delete { track, clip } => self.delete_clip_from_menu(track, clip),
             ClipAction::ToggleReverse { track, clip } => {
                 // Right-clicking a clip inside a multi-selection reverses them all.
                 let mut targets = self.selected_audio_clips();
@@ -1964,6 +1999,30 @@ impl Studio {
         }
     }
 
+    /// A clip's menu deletes it. The menu asks first, unless the delete
+    /// warnings are off; the Delete key never asks.
+    fn delete_clip_from_menu(&mut self, track: u64, clip: u64) {
+        if !self.arrangement_tracks_editable([track]) {
+            return;
+        }
+        if self.settings.delete_warnings.ask() {
+            self.clip_delete = Some((track, clip));
+        } else {
+            self.delete_clip(track, clip);
+        }
+    }
+
+    /// Remove one clip from the Session grid or from the arrangement.
+    fn delete_clip(&mut self, track: u64, clip: u64) {
+        if self.project.tracks.iter().any(|owner| {
+            owner.id == track && owner.session_slots.values().any(|item| item.id == clip)
+        }) {
+            self.delete_session_clip(track, clip);
+        } else {
+            self.delete_arrangement_clips(&[(track, clip)]);
+        }
+    }
+
     pub(super) fn draw_clip_delete_window(&mut self, ctx: &egui::Context) {
         let Some((track, clip)) = self.clip_delete else {
             return;
@@ -1976,31 +2035,33 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("remove this clip from the project?");
-                ui.weak("the original wav is kept. delete is reversible with ctrl+z.");
+                ui.weak("ctrl+z brings it back. an audio file stays on disk.");
+                delete_question_tick(ui, &mut self.settings.delete_warnings);
                 ui.horizontal(|ui| {
-                    if ui.button("delete clip").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("cancel").clicked() {
-                        cancel = true;
-                    }
+                    confirm = ui
+                        .add(EgMenuItem::new("delete").keys("enter").framed())
+                        .clicked();
+                    cancel = ui
+                        .add(EgMenuItem::new("cancel").keys("esc").framed())
+                        .clicked();
                 });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
+                let typing = ui.ctx().wants_keyboard_input();
+                ui.input_mut(|input| {
+                    confirm |=
+                        !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    cancel |= input.key_pressed(egui::Key::Escape);
+                });
             });
-        if cancel || confirm {
-            self.clip_delete = None;
+        if !(cancel || confirm) {
+            return;
         }
-        if confirm {
-            if self.project.tracks.iter().any(|owner| {
-                owner.id == track && owner.session_slots.values().any(|item| item.id == clip)
-            }) {
-                self.delete_session_clip(track, clip);
-            } else {
-                self.delete_arrangement_clips(&[(track, clip)]);
-            }
+        self.clip_delete = None;
+        // Escape wins over a click in the same frame: nothing goes by accident.
+        let deleted = confirm && !cancel;
+        if deleted {
+            self.delete_clip(track, clip);
         }
+        self.delete_question_answered(deleted);
     }
 }
 

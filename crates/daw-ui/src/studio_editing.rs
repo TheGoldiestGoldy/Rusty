@@ -427,14 +427,17 @@ pub(super) fn grid_menu(
         |ui| {
             eg_menu_body(ui);
             for grid in ARRANGE_GRIDS {
-                if ui.radio(snap && grid == current, grid.label()).clicked() {
+                if ui
+                    .add(EgMenuItem::new(grid.label()).radio(snap && grid == current))
+                    .clicked()
+                {
                     *choice = Some(GridChoice::Spacing(grid));
                     ui.close();
                 }
             }
             ui.separator();
             if ui
-                .radio(!snap, "snap off")
+                .add(EgMenuItem::new("snap off").keys("q").radio(!snap))
                 .help("SNAP OFF", "turn snapping off. key q toggles it.")
                 .clicked()
             {

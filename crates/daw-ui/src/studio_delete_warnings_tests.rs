@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use egui::{Event, PointerButton, RawInput};
+
+const WINDOW: Vec2 = Vec2::new(1200.0, 800.0);
+
+fn clip(id: u64, bar: i64) -> Clip {
+    Clip {
+        id,
+        start: MusicalTime::from_ticks(bar * 4 * PPQ),
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+    }
+}
+
+/// Two channels; `Keys` holds three clips.
+struct Desk {
+    ctx: egui::Context,
+    studio: Studio,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut studio = Studio::with_sample_rate(48_000);
+        let mut keys = Track::new(7, "Keys", TrackKind::Midi);
+        keys.clips = vec![clip(70, 0), clip(71, 1), clip(72, 2)];
+        studio.project.tracks = vec![keys, Track::new(8, "Bass", TrackKind::Midi)];
+        studio.selected_track = Some(7);
+        studio.history = ProjectHistory::new(&studio.project);
+        Self { ctx, studio }
+    }
+
+    fn run(&mut self, events: Vec<Event>, draw: impl FnMut(&mut Studio, &egui::Context)) -> Vec<(String, Rect)> {
+        let mut draw = draw;
+        let studio = &mut self.studio;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run(input, |ctx| draw(studio, ctx));
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => {
+                    Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One frame of the two delete questions.
+    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+        self.run(events, |studio, ctx| {
+            studio.draw_delete_window(ctx);
+            studio.draw_clip_delete_window(ctx);
+        })
+    }
+
+    /// One frame of the EDIT menu row and the Settings group.
+    fn switches(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+        self.run(events, |studio, ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                studio.delete_warnings_menu_row(ui);
+                studio.settings_delete_warnings(ui);
+            });
+        })
+    }
+
+    /// Press and release on the text `label`, drawn by `frame`.
+    fn click(
+        &mut self,
+        label: &str,
+        mut frame: impl FnMut(&mut Self, Vec<Event>) -> Vec<(String, Rect)>,
+    ) {
+        // A window lays itself out in its first frame.
+        frame(self, vec![]);
+        let texts = frame(self, vec![]);
+        let (_, rect) = texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not on screen: {texts:?}"));
+        let pos = rect.center();
+        for pressed in [true, false] {
+            let button = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(self, vec![Event::PointerMoved(pos), button]);
+        }
+    }
+
+    /// Press a key and let it go.
+    fn key(&mut self, key: egui::Key) {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![event(true), event(false)]);
+    }
+
+    fn delete_from_menu(&mut self, clip: u64) {
+        self.studio
+            .apply_clip_action(ClipAction::Delete { track: 7, clip });
+    }
+
+    fn clips(&self) -> Vec<u64> {
+        let clips = self.studio.project.tracks[0].clips.iter();
+        clips.map(|clip| clip.id).collect()
+    }
+
+    fn channels(&self) -> Vec<u64> {
+        let tracks = self.studio.project.tracks.iter();
+        tracks.map(|track| track.id).collect()
+    }
+
+    /// Record what changed so far as one undo step, as every frame does.
+    fn observe(&mut self) {
+        let selection = self.studio.editor_selection();
+        let history = &mut self.studio.history;
+        history.observe(&mut self.studio.project, selection, false);
+    }
+
+    fn undo(&mut self) {
+        self.observe();
+        self.studio.history_step(false);
+    }
+}
+
+fn temp_config(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rustie-delete-warnings-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn a_ticked_box_stops_the_question_for_the_session_once_the_delete_went_ahead() {
+    let config = temp_config("tick");
+    let mut desk = Desk::new();
+    desk.studio.settings.config_dir = Some(config.clone());
+    let before = desk.studio.project.clone();
+
+    // Ticked, then cancelled: nothing goes, and the menu still asks.
+    desk.delete_from_menu(70);
+    assert_eq!(desk.studio.clip_delete, Some((7, 70)), "a menu asks first");
+    desk.click("don't ask again this session", Desk::frame);
+    desk.key(egui::Key::Escape);
+    assert_eq!(desk.studio.clip_delete, None);
+    assert!(desk.studio.project == before);
+    desk.delete_from_menu(70);
+    assert_eq!(
+        desk.studio.clip_delete,
+        Some((7, 70)),
+        "backing out left the question on, with an empty box"
+    );
+
+    // Ticked, then deleted: this clip goes, and the next one goes unasked.
+    desk.click("don't ask again this session", Desk::frame);
+    desk.click("delete", Desk::frame);
+    assert_eq!(desk.studio.clip_delete, None);
+    assert_eq!(desk.clips(), [71, 72]);
+    let status = &desk.studio.status;
+    assert!(
+        status.contains("ctrl+z") && status.contains("until rusty closes"),
+        "{status}"
+    );
+    desk.observe();
+    desk.delete_from_menu(71);
+    assert_eq!(desk.studio.clip_delete, None, "no question in this session");
+    assert_eq!(desk.clips(), [72]);
+    desk.undo();
+    assert_eq!(desk.clips(), [71, 72], "one undo step per delete");
+
+    // The channel question is off as well, and nothing was saved: the next
+    // start of Rusty asks again.
+    desk.studio.apply_track_action(TrackAction::Remove(8));
+    assert!(desk.studio.track_delete.is_empty());
+    assert_eq!(desk.channels(), [7]);
+    assert!(!config.join("delete-warnings").exists());
+    assert!(AppSettings::load(Some(config)).delete_warnings.ask());
+}
+
+#[test]
+fn enter_deletes_the_clip_and_escape_keeps_it() {
+    let mut desk = Desk::new();
+    desk.delete_from_menu(71);
+    desk.frame(vec![]);
+    desk.key(egui::Key::Escape);
+    assert_eq!(desk.clips(), [70, 71, 72]);
+    assert_eq!(desk.studio.clip_delete, None);
+
+    desk.delete_from_menu(71);
+    desk.frame(vec![]);
+    desk.key(egui::Key::Enter);
+    assert_eq!(desk.clips(), [70, 72]);
+    assert!(
+        desk.studio.settings.delete_warnings.ask(),
+        "an empty box keeps the question"
+    );
+}
+
+#[test]
+fn a_channel_menu_asks_until_the_warnings_are_off_for_good() {
+    let config = temp_config("channel");
+    let mut desk = Desk::new();
+    desk.studio.settings.config_dir = Some(config.clone());
+    let before = desk.studio.project.clone();
+
+    desk.studio.apply_track_action(TrackAction::Remove(8));
+    assert_eq!(desk.studio.track_delete, [8], "a menu asks first");
+    desk.frame(vec![]);
+    let question = desk.frame(vec![]);
+    assert!(
+        question
+            .iter()
+            .any(|(text, _)| text == "don't ask again this session"),
+        "the channel question has the tick box too: {question:?}"
+    );
+    desk.key(egui::Key::Escape);
+    assert!(desk.studio.track_delete.is_empty() && desk.studio.project == before);
+
+    desk.studio.set_delete_warnings(false);
+    let saved = |config: &Path| std::fs::read_to_string(config.join("delete-warnings")).unwrap();
+    assert_eq!(saved(&config).trim(), "off");
+    desk.studio.apply_track_action(TrackAction::Remove(8));
+    assert!(desk.studio.track_delete.is_empty(), "no question");
+    assert_eq!(desk.channels(), [7]);
+    assert!(desk.studio.status.contains("‘Bass’"));
+    desk.undo();
+    assert!(desk.studio.project == before, "undo brings the channel back");
+    assert!(
+        !AppSettings::load(Some(config.clone())).delete_warnings.ask(),
+        "off survives a restart"
+    );
+
+    // A take still holds its channel, asked or not.
+    desk.studio.midi_take = Some(MidiTake::new(8, 0, 48_000, daw_core::TempoMap::default()));
+    desk.studio.apply_track_action(TrackAction::Remove(8));
+    assert!(desk.studio.project == before);
+    assert!(desk.studio.error.take().unwrap().contains("take"));
+    desk.studio.midi_take = None;
+
+    desk.studio.set_delete_warnings(true);
+    assert_eq!(saved(&config).trim(), "on");
+    assert!(AppSettings::load(Some(config.clone())).delete_warnings.ask());
+    desk.studio.apply_track_action(TrackAction::Remove(8));
+    assert_eq!(desk.studio.track_delete, [8], "it asks again");
+    let _ = std::fs::remove_dir_all(&config);
+}
+
+#[test]
+fn the_edit_menu_row_and_the_settings_keys_show_and_switch_the_state() {
+    let mut desk = Desk::new();
+    let state = |desk: &mut Desk| -> String {
+        let texts = desk.switches(vec![]);
+        let row = texts
+            .iter()
+            .position(|(text, _)| text == "ask before deleting")
+            .expect("the edit menu row");
+        texts[row + 1].0.clone()
+    };
+    assert_eq!(state(&mut desk), "on");
+
+    desk.click("ask before deleting", Desk::switches);
+    assert_eq!(state(&mut desk), "off");
+    assert!(!desk.studio.settings.delete_warnings.ask());
+
+    desk.click("ON", Desk::switches);
+    assert_eq!(state(&mut desk), "on");
+
+    // Paused by a tick box: the row says so, and a click asks again at once.
+    desk.studio.settings.delete_warnings.paused = true;
+    assert_eq!(state(&mut desk), "paused");
+    desk.click("ask before deleting", Desk::switches);
+    assert_eq!(state(&mut desk), "on");
+    assert!(desk.studio.settings.delete_warnings.ask());
+
+    desk.click("OFF", Desk::switches);
+    assert_eq!(state(&mut desk), "off");
+}

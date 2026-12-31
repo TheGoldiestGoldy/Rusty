@@ -58,14 +58,24 @@ impl Strip {
         }
     }
 
+    /// Press a key and let it go, as a tap on a keyboard does. egui calls a
+    /// press of a key that is still down a repeat.
     fn key(&mut self, key: egui::Key) {
-        self.frame(vec![Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        self.frame(vec![key_event(key, true), key_event(key, false)]);
+    }
+
+    /// Press a key without letting go. Each further call is the key repeating.
+    fn hold(&mut self, key: egui::Key) {
+        self.frame(vec![key_event(key, true)]);
+    }
+
+    fn release(&mut self, key: egui::Key) {
+        self.frame(vec![key_event(key, false)]);
+    }
+
+    fn channels(&self) -> Vec<u64> {
+        let tracks = self.studio.project.tracks.iter();
+        tracks.map(|track| track.id).collect()
     }
 
     /// Record what changed as one undo step, then undo it.
@@ -91,6 +101,16 @@ fn button(pos: Pos2, pressed: bool) -> Event {
         pos,
         button: PointerButton::Primary,
         pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn key_event(key: egui::Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
         modifiers: egui::Modifiers::NONE,
     }
 }
@@ -754,6 +774,56 @@ fn delete_leaves_devices_alone_when_they_are_locked_hidden_or_not_in_focus() {
     assert!(strip.effects().is_empty());
 }
 
+/// The Devices window edits the channel whose strip is below it. An orange
+/// box there still goes with the key; nothing else behind a window does.
+#[test]
+fn delete_reaches_a_selected_device_beside_the_devices_window_and_nothing_else() {
+    let mut strip = Strip::new(
+        TrackKind::Audio,
+        420.0,
+        effects(&[BuiltinEffectKind::Compressor]),
+    );
+    strip
+        .studio
+        .project
+        .tracks
+        .push(Track::new(8, "Other", TrackKind::Audio));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let before = strip.studio.project.clone();
+    let frame = boxes(&strip.frame(vec![]))[1];
+
+    strip.studio.show_devices = true;
+    strip.studio.click_track_header(8, false);
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        strip.key(key);
+        assert!(
+            strip.studio.project == before && strip.studio.track_delete.is_empty(),
+            "{key:?}: a channel behind the window stays, unasked"
+        );
+    }
+    strip.studio.click_track_header(7, false);
+    // The strip shows this channel again from the next frame.
+    strip.frame(vec![]);
+    strip.pick(frame);
+    assert!(strip.studio.edit_focus.is_device_of(7));
+    assert!(orange(&strip.frame(vec![])).contains(&true));
+    strip.key(egui::Key::Backspace);
+    assert!(strip.effects().is_empty(), "the orange box goes");
+    strip.undo();
+    assert!(strip.studio.project == before);
+
+    // Settings covers the strip: nothing goes while it is open.
+    strip.studio.show_devices = false;
+    strip.studio.settings.open = true;
+    strip.pick(frame);
+    assert!(strip.studio.edit_focus.is_device_of(7));
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project == before, "settings keeps the device");
+    strip.studio.settings.open = false;
+    strip.key(egui::Key::Delete);
+    assert!(strip.effects().is_empty());
+}
+
 #[test]
 fn a_master_effect_goes_with_its_x_or_the_delete_key() {
     let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
@@ -842,6 +912,78 @@ fn delete_asks_before_it_removes_the_selected_channels() {
         strip.studio.track_delete.is_empty(),
         "a take holds its channels"
     );
+}
+
+/// With the delete questions off the keys remove the highlighted channels at
+/// once, and undo brings each back with its clips.
+#[test]
+fn with_the_questions_off_delete_and_backspace_remove_the_highlighted_channels_at_once() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    let mut song = Track::new(8, "Song", TrackKind::Midi);
+    song.clips.push(Clip {
+        id: 80,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+    });
+    strip.studio.project.tracks.push(song);
+    strip
+        .studio
+        .project
+        .tracks
+        .push(Track::new(9, "Last", TrackKind::Audio));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let before = strip.studio.project.clone();
+    strip.studio.set_delete_warnings(false);
+
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        strip.studio.click_track_header(8, false);
+        strip.key(key);
+        assert!(strip.studio.track_delete.is_empty(), "{key:?} asks nothing");
+        assert_eq!(strip.channels(), [7, 9], "{key:?}");
+        let status = &strip.studio.status;
+        assert!(
+            status.contains("‘Song’") && status.contains("ctrl+z"),
+            "{status}"
+        );
+        assert_eq!(
+            strip.studio.selected_track,
+            Some(9),
+            "the channel that moved up is selected, not the first one"
+        );
+        strip.undo();
+        assert!(strip.studio.project == before, "undo restores its clips");
+    }
+
+    strip.studio.click_track_header(9, false);
+    strip.studio.click_track_header(8, true);
+    strip.key(egui::Key::Delete);
+    assert_eq!(strip.channels(), [7]);
+    assert!(strip.studio.status.contains("2 channels"));
+    strip.undo();
+    assert!(strip.studio.project == before);
+
+    // A key that stays down repeats. It must not go on to the next channel.
+    strip.studio.click_track_header(8, false);
+    for _ in 0..3 {
+        strip.hold(egui::Key::Delete);
+    }
+    assert_eq!(strip.channels(), [7, 9], "a held key removes one selection");
+    strip.release(egui::Key::Delete);
+    strip.undo();
+    assert!(strip.studio.project == before);
+
+    strip.studio.click_track_header(8, false);
+    strip.studio.midi_take = Some(MidiTake::new(8, 0, 48_000, daw_core::TempoMap::default()));
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project == before, "a take holds its channels");
+    assert!(strip.studio.error.take().unwrap().contains("take"));
 }
 
 /// A click beside a mixer strip's controls selects that channel alone.
