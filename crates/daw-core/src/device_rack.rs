@@ -77,6 +77,32 @@ pub enum RackDevice {
     Rack(Box<DeviceRack>),
 }
 
+impl RackDevice {
+    pub fn uid(&self) -> u64 {
+        match self {
+            Self::Builtin(device) => device.uid,
+            Self::Plugin(device) => device.uid,
+            Self::Rack(rack) => rack.uid,
+        }
+    }
+}
+
+/// A part of a rack that can be removed by itself. Its id is unique on its
+/// track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RackPart {
+    /// A chain with everything in it.
+    Chain(u64),
+    /// The instrument of the chain with this id. The chain plays the sine
+    /// again.
+    Instrument(u64),
+    /// An effect, a plug-in or a rack in a chain.
+    Device(u64),
+}
+
+/// Why the only chain of a rack can't be removed.
+pub const LAST_RACK_CHAIN: &str = "a rack keeps one chain. remove the rack with its x.";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RackMacro {
     pub value: f32,
@@ -185,6 +211,22 @@ impl DeviceRack {
                 }
             }
         }
+    }
+
+    /// Whether `part` is one of this rack's own chains, or sits in one. A
+    /// chain that plays the sine has no instrument to remove.
+    pub fn holds_part(&self, part: RackPart) -> bool {
+        self.chains.iter().any(|chain| match part {
+            RackPart::Chain(uid) => chain.uid == uid,
+            RackPart::Instrument(uid) => {
+                chain.uid == uid
+                    && chain
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|instrument| *instrument != RackInstrument::Sine)
+            }
+            RackPart::Device(uid) => chain.devices.iter().any(|device| device.uid() == uid),
+        })
     }
 
     pub fn nested_racks(&self) -> impl Iterator<Item = &DeviceRack> {
@@ -852,6 +894,59 @@ impl Project {
             Ok(())
         })?;
         Ok(uid)
+    }
+
+    /// The track as it is without `part` of one of its racks. Macro
+    /// destinations inside the part go with it. Nothing changes here: the
+    /// caller reads what goes and puts the track in place.
+    pub fn without_rack_part(
+        &self,
+        track_id: u64,
+        part: RackPart,
+    ) -> Result<Track, &'static str> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .ok_or("track not found")?;
+        if track.frozen.is_some() {
+            return Err("unfreeze the track before editing its rack");
+        }
+        let mut candidate = track.clone();
+        let rack = candidate
+            .racks
+            .iter_mut()
+            .find(|rack| rack.holds_part(part))
+            .ok_or("rack part not found")?;
+        match part {
+            RackPart::Chain(uid) => {
+                if rack.chains.len() == 1 {
+                    return Err(LAST_RACK_CHAIN);
+                }
+                rack.chains.retain(|chain| chain.uid != uid);
+            }
+            RackPart::Instrument(uid) => {
+                for chain in &mut rack.chains {
+                    if chain.uid == uid {
+                        chain.instrument = Some(RackInstrument::Sine);
+                    }
+                }
+            }
+            RackPart::Device(uid) => {
+                for chain in &mut rack.chains {
+                    chain.devices.retain(|device| device.uid() != uid);
+                }
+            }
+        }
+        let mut macros = std::mem::take(&mut rack.macros);
+        for control in &mut macros {
+            control
+                .mappings
+                .retain(|mapping| rack.has_target(mapping.target));
+        }
+        rack.macros = macros;
+        self.validate_rack_edit(&candidate)?;
+        Ok(candidate)
     }
 
     /// Add one default sine branch in an empty MIDI instrument position.
@@ -1627,5 +1722,151 @@ mod tests {
                 param_id: 31
             }
         );
+    }
+
+    fn cutoff(uid: u64) -> MacroMapping {
+        MacroMapping {
+            target: MacroTarget::Native {
+                uid,
+                param: crate::params::EffectParam::Cutoff as u16,
+            },
+            min: 0.0,
+            max: 1.0,
+        }
+    }
+
+    /// Track 1 holds rack 10. Chain 11: filters 12 and 13. Chain 14: rack 15
+    /// with filter 17. Macros 1 and 2 move 12 and 13; macro 4 moves macro 1 of
+    /// rack 15, which moves 17.
+    fn parts_project() -> Project {
+        let mut project = Project::new("Parts", Tempo::default());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        let mut rack = DeviceRack::new(10, 11, RackKind::Audio);
+        for uid in [12, 13] {
+            rack.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(effect(uid))));
+        }
+        let mut inner = DeviceRack::new(15, 16, RackKind::Audio);
+        inner.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(effect(17))));
+        inner.macros[0].mappings.push(cutoff(17));
+        let mut second = RackChain::new(14);
+        second.name = "Chain 2".into();
+        second.devices.push(RackDevice::Rack(Box::new(inner)));
+        rack.chains.push(second);
+        rack.macros[0].mappings.push(cutoff(12));
+        rack.macros[1].mappings.push(cutoff(13));
+        rack.macros[3].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 15, param: 0 },
+            min: 0.0,
+            max: 1.0,
+        });
+        track.device_chain = Some(crate::TrackDeviceChain {
+            effects: vec![TrackEffectRef::Rack(10)],
+            ..Default::default()
+        });
+        track.racks.push(rack);
+        project.tracks.push(track);
+        project.validate_racks().unwrap();
+        project
+    }
+
+    fn without(project: &Project, part: RackPart) -> DeviceRack {
+        let track = project.without_rack_part(1, part).unwrap();
+        let mut after = project.clone();
+        after.tracks[0] = track;
+        after.validate_racks().unwrap();
+        after.tracks.remove(0).racks.remove(0)
+    }
+
+    #[test]
+    fn removing_a_chain_device_takes_its_macro_mappings_along() {
+        let project = parts_project();
+        let before = project.tracks[0].racks[0].clone();
+        let rack = without(&project, RackPart::Device(12));
+        let left = |rack: &DeviceRack| -> Vec<u64> {
+            let devices = rack.chains[0].devices.iter();
+            devices.map(RackDevice::uid).collect()
+        };
+        assert_eq!(left(&rack), [13]);
+        assert!(rack.macros[0].mappings.is_empty());
+        assert_eq!(rack.macros[1..], before.macros[1..]);
+        assert_eq!(rack.chains[1], before.chains[1]);
+        assert_eq!(project.tracks[0].racks[0], before, "only a copy changes");
+    }
+
+    #[test]
+    fn a_rack_inside_takes_the_outer_mappings_to_it_along() {
+        let project = parts_project();
+        let before = project.tracks[0].racks[0].clone();
+        let rack = without(&project, RackPart::Device(15));
+        assert!(rack.chains[1].devices.is_empty());
+        assert!(rack.macros[3].mappings.is_empty());
+        assert_eq!(rack.macros[..3], before.macros[..3]);
+        assert_eq!(rack.chains[0], before.chains[0]);
+    }
+
+    #[test]
+    fn a_chain_goes_with_all_that_is_in_it_and_the_last_chain_stays() {
+        let project = parts_project();
+        let before = project.tracks[0].racks[0].clone();
+        let rack = without(&project, RackPart::Chain(11));
+        assert_eq!(rack.chains, [before.chains[1].clone()]);
+        assert!(rack.macros[0].mappings.is_empty() && rack.macros[1].mappings.is_empty());
+        assert_eq!(rack.macros[3], before.macros[3]);
+
+        let mut one = project.clone();
+        one.tracks[0] = project.without_rack_part(1, RackPart::Chain(11)).unwrap();
+        assert_eq!(
+            one.without_rack_part(1, RackPart::Chain(14)),
+            Err(LAST_RACK_CHAIN)
+        );
+        assert!(project.without_rack_part(1, RackPart::Chain(99)).is_err());
+        assert!(project.without_rack_part(1, RackPart::Device(17)).is_err());
+    }
+
+    #[test]
+    fn a_chain_instrument_leaves_the_sine() {
+        let mut project = Project::new("Synths", Tempo::default());
+        project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        let uid = project.create_instrument_rack(1).unwrap();
+        let chain = project.tracks[0].racks[0].chains[0].uid;
+        assert!(
+            project
+                .without_rack_part(1, RackPart::Instrument(chain))
+                .is_err(),
+            "the sine is no instrument to remove"
+        );
+        let piano = BuiltinInstrument::native(crate::instruments::PNO1_BANK, "Grand", vec![0.5]);
+        let piano_uid = piano.uid;
+        project
+            .edit_rack(1, uid, |rack| {
+                rack.chains[0].instrument = Some(RackInstrument::Native(Box::new(piano)));
+                rack.macros[0].mappings.push(MacroMapping {
+                    target: MacroTarget::Native {
+                        uid: piano_uid,
+                        param: 0,
+                    },
+                    min: 0.0,
+                    max: 1.0,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let rack = without(&project, RackPart::Instrument(chain));
+        assert_eq!(rack.chains[0].instrument, Some(RackInstrument::Sine));
+        assert!(rack.macros[0].mappings.is_empty());
+    }
+
+    #[test]
+    fn a_frozen_track_keeps_its_rack() {
+        let mut project = parts_project();
+        project.tracks[0].frozen = Some(crate::FrozenRender {
+            path: "frozen.wav".into(),
+            frames: 100,
+        });
+        assert!(project.without_rack_part(1, RackPart::Device(12)).is_err());
     }
 }
