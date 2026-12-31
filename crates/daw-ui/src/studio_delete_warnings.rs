@@ -80,6 +80,8 @@ impl DeleteWarnings {
 /// The tick box of a delete question, below its buttons, and where the
 /// lasting switch is.
 pub(super) fn delete_question_tick(ui: &mut egui::Ui, warnings: &mut DeleteWarnings) {
+    // In line with the text above, not indented like a menu.
+    ui.spacing_mut().button_padding.x = 0.0;
     ui.separator();
     if ui
         .add(EgMenuItem::new("don't ask again this session").tick(warnings.tick))

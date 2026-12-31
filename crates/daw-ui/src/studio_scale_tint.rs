@@ -124,7 +124,7 @@ impl Studio {
 
     /// The group on the GENERAL page of Settings.
     pub(super) fn settings_scale_tint(&mut self, ui: &mut egui::Ui) {
-        eg_group_row(ui, "highlight colour", None);
+        eg_group_row(ui, "chord highlight", None);
         ui.add_space(4.0);
         let row = ui.horizontal(|ui| {
             for color in daw_core::TimelineColor::ALL {
@@ -137,7 +137,7 @@ impl Studio {
                     self.settings.scale_tint == color,
                     EgKeyStyle::Toggle,
                 )
-                .help("HIGHLIGHT COLOUR", HELP);
+                .help("CHORD HIGHLIGHT", HELP);
                 // The colour itself: its name alone says little.
                 let chip = Rect::from_center_size(
                     key.rect.left_center() + Vec2::new(11.0, 0.0),
@@ -150,7 +150,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "highlight colour", row.response.rect);
+        self.settings_anchor(ui, "chord highlight", row.response.rect);
     }
 }
 
