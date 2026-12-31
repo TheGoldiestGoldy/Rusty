@@ -285,7 +285,7 @@ fn a_failed_save_stays_visible_and_is_not_repeated_for_ever() {
     studio.save_project(false);
     first.end(&ctx, &mut studio);
     assert!(studio.save_job.is_some(), "the second press still counts");
-    assert!(status_line(&ctx, &mut studio).contains("Permission denied"));
+    assert!(status_line(&ctx, &mut studio).contains("not allowed to write there"));
     hold(&mut studio).end(&ctx, &mut studio);
     for _ in 0..3 {
         studio.poll_save(&ctx);
@@ -296,7 +296,7 @@ fn a_failed_save_stays_visible_and_is_not_repeated_for_ever() {
     for error in [studio.error.clone(), None] {
         studio.error = error;
         let line = status_line(&ctx, &mut studio);
-        assert!(line.contains("Permission denied"), "{line}");
+        assert!(line.contains("not allowed to write there"), "{line}");
         assert!(line.contains("song.rusty is not saved"), "{line}");
     }
 

@@ -1,5 +1,15 @@
 # Rusty changelog
 
+## Unreleased · Saving
+
+- A save counts whenever you press it: Ctrl+S, the SAVE button or File > save. While Rusty is still saving, one more save follows by itself and holds everything up to your last press. During a take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
+- "saved" appears only while the file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
+- A failed save says which song is not saved and why, in plain words, until you save again. It is tried once more only if you pressed save again meanwhile.
+- Save As during a save opens its window as soon as the saves you asked for have the song. A save after it goes to the new file.
+- Holding S cuts a clip once. Ctrl+S never cuts one, also when you let go of Ctrl first.
+- After Ctrl+O, no key reaches the song until the file window is closed, even when Rusty was busy.
+- In the drum sequencer, Shift with an arrow key changes a drum's volume finely also when Rusty was busy.
+
 ## Unreleased · Deleting, menus, quick keys and the scale highlight
 
 - The questions before a channel is removed and before a clip's menu deletes the clip can be switched off. Tick "don't ask again this session" in the question to stop them until Rusty closes, or turn off "ask before deleting" in the Edit menu or in Settings > General to stop them for good. Delete and Backspace then remove the highlighted channel at once, and Ctrl+Z brings it back.

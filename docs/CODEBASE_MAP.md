@@ -26,7 +26,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | --- | --- |
 | Project fields | `daw-core/src/model.rs` |
 | Opening old or damaged projects | `daw-core/src/migrate.rs`, `daw-core/tests/hostile_files.rs` |
-| Saving | `daw-core/src/snapshot.rs`, `daw-ui/src/studio_persistence.rs` |
+| Saving | `daw-core/src/snapshot.rs`, `daw-ui/src/studio_persistence.rs`; which save runs when: `studio_saving.rs` |
 | Autosave, session lock, recovery offers | `daw-ui/src/studio_recovery.rs` |
 | Closing with unsaved work | `daw-ui/src/studio_close.rs` |
 | Project file held or changed by others, backup before a format change | `daw-ui/src/studio_project_file.rs` |

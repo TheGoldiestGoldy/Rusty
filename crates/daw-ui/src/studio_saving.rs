@@ -47,6 +47,19 @@ pub(super) struct SaveList {
     quitting: bool,
 }
 
+/// What went wrong with a save, in words a musician can act on.
+fn plain_error(error: String) -> String {
+    // Messages from several modules end with the code of the system.
+    let says = |codes: &[&str]| codes.iter().any(|code| error.contains(code));
+    if says(&["(os error 28)", "(os error 122)"]) {
+        "the disk is full. free some space first.".into()
+    } else if says(&["(os error 13)", "(os error 30)"]) {
+        "rusty is not allowed to write there. use save as for another folder.".into()
+    } else {
+        error
+    }
+}
+
 impl SaveList {
     /// `path` is being written now.
     pub(super) fn started(&mut self, status: &mut String, copied_media: bool) {
@@ -56,8 +69,11 @@ impl SaveList {
         }
     }
 
-    pub(super) fn failed(&mut self, path: PathBuf, error: String) {
-        self.failed = Some((path, error));
+    /// `path` was not written. Returns what to tell the user.
+    pub(super) fn failed(&mut self, path: PathBuf, error: String) -> String {
+        let error = plain_error(error);
+        self.failed = Some((path, error.clone()));
+        error
     }
 
     fn is_saved_line(&self, status: &str) -> bool {
@@ -407,7 +423,7 @@ impl Studio {
         let why = if self.error.as_ref() == Some(error) {
             String::new()
         } else {
-            format!(" {error}.")
+            format!(" {}.", error.trim_end_matches('.'))
         };
         Some(format!(
             "{} is not saved.{why} ctrl+s tries again.",

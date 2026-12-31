@@ -1513,8 +1513,7 @@ impl Studio {
             }
             Err(error) => {
                 self.pending_after_save = None;
-                self.recovery.saves.failed(job.path, error.clone());
-                self.error = Some(error);
+                self.error = Some(self.recovery.saves.failed(job.path, error));
                 self.start_next_save();
             }
         }
