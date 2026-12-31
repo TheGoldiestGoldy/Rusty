@@ -8191,6 +8191,8 @@ impl Studio {
                         ready_since: Instant::now(),
                         ..intent
                     });
+                    // Before the next take, so that a save waits for this one only.
+                    self.start_next_save();
                     self.status = "record queued • preparing playback media…".into();
                     if self.publication_rebuild_job.is_none() {
                         let _ = self.schedule_queued_media_preparation();
@@ -8558,6 +8560,21 @@ impl Studio {
         })
     }
 
+    /// A save gave the song its file, or another one. It is the same song.
+    pub(super) fn queued_take_follows_save(&mut self, path: &Path) {
+        let before = &self.project_path;
+        let follow = |intent: &mut QueuedRecordIntent| {
+            if intent.project_path == *before {
+                intent.project_path = Some(path.to_path_buf());
+            }
+        };
+        if let Some(recording) = &self.recorder {
+            let mut control = recording.preview.control.lock().unwrap();
+            control.queued.iter_mut().for_each(follow);
+        }
+        self.pending_queued_resume.iter_mut().for_each(follow);
+    }
+
     fn cancel_queued_recording(&mut self, message: impl Into<String>) -> bool {
         self.error = Some(message.into());
         self.status = "queued recording canceled".into();
@@ -8630,7 +8647,8 @@ impl Studio {
                 "queued recording canceled: the audio output is not available.",
             );
         }
-        if let Some(previous) = self.error.take() {
+        let saves = &self.recovery.saves;
+        if let Some(previous) = self.error.take_if(|error| !saves.complained(error)) {
             return self.cancel_queued_recording(format!("{previous} queued recording canceled."));
         }
         if self.recording_context_generation != intent.context_generation

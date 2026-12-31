@@ -82,6 +82,8 @@ pub(super) struct RecoveryState {
     recovered_from: Option<StaleSession>,
     values_compared: Instant,
     closing: Closing,
+    /// Saves that were asked for and have not started.
+    pub(super) saves: SaveList,
 }
 
 impl Default for RecoveryState {
@@ -107,6 +109,7 @@ impl Default for RecoveryState {
             recovered_from: None,
             values_compared: Instant::now(),
             closing: Closing::No,
+            saves: SaveList::default(),
         }
     }
 }
@@ -126,6 +129,7 @@ impl RecoveryState {
         self.values_in_autosave.clear();
         self.recovered_from = None;
         self.closing = Closing::No;
+        self.saves = SaveList::default();
     }
 
     /// Folder holding every project's autosaves and session locks.

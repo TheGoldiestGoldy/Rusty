@@ -169,13 +169,17 @@ impl Studio {
             Answer::Confirmed(_) => {
                 // Only the version asked about: a newer write asks again.
                 self.recovery.file_seen(Some(now));
-                self.save_project_to(path, copy_media);
+                self.replace_changed_file(path, copy_media);
             }
             Answer::Cancelled => {
+                self.keep_changed_file(&path);
                 self.status =
                     "not saved: the changed file was kept. use save as to keep both.".into();
             }
-            Answer::Failed(error) => self.error = Some(error),
+            Answer::Failed(error) => {
+                self.keep_changed_file(&path);
+                self.error = Some(error);
+            }
         }
     }
 }

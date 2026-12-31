@@ -9,6 +9,20 @@
 - With normalizing on, silence is measured against the loudest sample of each file. A quiet song or stem no longer loses its ending when it is turned up.
 - Before the first render, Rusty checks that the chosen folder has room for the export, and says how much it needs at least if it cannot fit. If the disk fills up later all the same, Rusty says that too and leaves nothing half-finished behind. An export at another sample rate takes less space while it runs.
 
+## Unreleased · Saving
+
+- Ctrl+S, the SAVE button and File > save count while Rusty is still saving. One more save follows by itself and holds everything up to your last press. During an audio take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
+- A save asked for before a take starts does not wait for that take. Stop, Ctrl+S, Record puts the finished take in the file while the next one runs.
+- "saved" with the name of the song's file appears only while that file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
+- A failed save says which file is not saved and why, in plain words, until another save starts. Ctrl+S tries that file again, also after a failed Save As. Without a new press nothing is repeated.
+- Save As during a save opens its window at once, or, when another save already waits, as soon as that one has started. While you choose the new place, what you change does not reach the first file. If you cancel Save As, a save you pressed goes to the song's own file with everything in it, and so it does when Rusty is closed from outside before you answer. Ctrl+S after Save As means the new file.
+- A first save or Save As during a take asks for the place when the take ends, so that no window covers the take.
+- A failed or finished save no longer cancels a waiting Record press, and the status line shows both.
+- Holding S cuts a clip once. Ctrl+S never cuts one, also when you let go of Ctrl first.
+- After Ctrl+O, no key reaches the song until the file window is closed, even when Rusty was busy.
+- In the drum sequencer, Shift with an arrow key changes a drum's volume finely also when Rusty was busy.
+- A click anywhere in a device's box highlights the device: on its name, on its format or on one of its controls. Delete then removes that device. Before, a click on the name of an outside plug-in left the channel highlighted, and Delete asked to remove the whole channel.
+
 ## Unreleased · Recording
 
 - Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so short hold-ups during a take no longer cut pieces out of it.

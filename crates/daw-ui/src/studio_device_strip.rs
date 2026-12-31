@@ -199,6 +199,50 @@ pub(super) fn device_box<R>(
     (response, result)
 }
 
+/// What the user clicked in a device's box.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoxClick {
+    /// Its name or a place beside its controls. With shift it selects a range.
+    Face,
+    /// One of its controls, which also had its own effect.
+    Control,
+}
+
+/// Whether the box `frame` of a device was clicked. `name` is a name in it
+/// that takes clicks itself. A control counts from the press, because a knob
+/// is dragged. The X is not part of the device: it removes it.
+pub(super) fn box_click(
+    ui: &egui::Ui,
+    frame: &egui::Response,
+    name: Option<&egui::Response>,
+) -> Option<BoxClick> {
+    let on_face = |found: fn(&egui::Response) -> bool| found(frame) || name.is_some_and(found);
+    if on_face(egui::Response::clicked) {
+        return Some(BoxClick::Face);
+    }
+    if on_face(egui::Response::is_pointer_button_down_on) {
+        return None;
+    }
+    let pressed = ui.input(|input| {
+        let press = input.pointer.primary_pressed();
+        press.then(|| input.pointer.interact_pos()).flatten()
+    })?;
+    let at = from_screen(ui, pressed);
+    let shown = frame.rect.intersect(ui.clip_rect());
+    let inside = shown.contains(at)
+        && !close_place(frame.rect).contains(at)
+        // Not through a menu or a window in front of the box.
+        && ui.ctx().layer_id_at(pressed) == Some(ui.layer_id());
+    inside.then_some(BoxClick::Control)
+}
+
+fn close_place(frame: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(frame.right() - 30.0, frame.top() + 5.0),
+        Vec2::splat(HEADER_ROW),
+    )
+}
+
 /// The X at the top right of a device's box. Returns whether it was clicked.
 /// `lock` says why the device has to stay for now.
 pub(super) fn device_close(
@@ -207,10 +251,7 @@ pub(super) fn device_close(
     frame: Rect,
     lock: Option<&str>,
 ) -> bool {
-    let place = Rect::from_min_size(
-        Pos2::new(frame.right() - 30.0, frame.top() + 5.0),
-        Vec2::splat(HEADER_ROW),
-    );
+    let place = close_place(frame);
     let sense = if lock.is_some() {
         Sense::hover()
     } else {

@@ -201,7 +201,7 @@ fn library(kit: &KitDef) -> ContentLibrary {
     }
 }
 
-fn audio_take(track_id: u64) -> ActiveRecording {
+pub(in crate::studio) fn audio_take(track_id: u64) -> ActiveRecording {
     ActiveRecording {
         input_stream: None,
         #[cfg(feature = "native-pipewire")]
