@@ -40,12 +40,10 @@ impl ScaleTint {
 }
 
 /// How strongly the rows of the scale are filled, and the thin lines at their
-/// top and bottom, as a share of the full yellow. The other colours come out
-/// as bright as yellow does. Lines as strong as the fill are no lines.
-const SCALE_FILL: f32 = 0.19;
-const SCALE_LINE: f32 = 0.52;
-/// The lines of the root row, as a share of ember.
-const ROOT_LINE: f32 = 0.6;
+/// top and bottom, as a share of the full colour. Blue and teal come out as
+/// bright as yellow does. Lines as strong as the fill are no lines.
+const SCALE_FILL: f32 = 0.105;
+const SCALE_LINE: f32 = 0.40;
 /// Space on the right edge of a key for its mark.
 pub(super) const SCALE_MARK_W: f32 = 9.0;
 
@@ -93,7 +91,7 @@ pub(super) fn paint_scale_row_lines(
     tint: Color32,
 ) {
     let color = match degree {
-        ScaleDegree::Root => share_of(EG_EMBER, ROOT_LINE),
+        ScaleDegree::Root => share_of(EG_EMBER, SCALE_LINE),
         ScaleDegree::InScale => as_bright_as_yellow(tint, SCALE_LINE),
         ScaleDegree::Outside => return,
     };

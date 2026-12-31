@@ -10,7 +10,7 @@ fn luma(color: Color32) -> f32 {
 #[test]
 fn the_scale_fills_its_rows_and_the_root_row_stays_ember() {
     let yellow = scale_row_fill(Some(ScaleTint::Yellow.color()), ScaleDegree::InScale, false);
-    assert_eq!(yellow, Color32::from_rgb(48, 37, 9));
+    assert_eq!(yellow, Color32::from_rgb(27, 21, 5));
     for color in ScaleTint::ALL {
         let tint = Some(color.color());
         assert_eq!(scale_row_fill(tint, ScaleDegree::Root, false), EG_EMBER_LO);
@@ -67,8 +67,8 @@ fn a_row_of_the_scale_has_thin_crisp_lines_and_shares_them_with_its_neighbour() 
         lines.collect::<Vec<_>>()
     };
     use ScaleDegree::{InScale, Outside, Root};
-    let yellow = Color32::from_rgb(133, 102, 24);
-    let ember = Color32::from_rgb(153, 54, 19);
+    let yellow = Color32::from_rgb(102, 78, 18);
+    let ember = Color32::from_rgb(102, 36, 12);
     let colors = |degrees: &[ScaleDegree]| -> Vec<Color32> {
         let lines = lines(1.0, 100.0, 18.0, degrees);
         lines.into_iter().map(|(_, color)| color).collect()

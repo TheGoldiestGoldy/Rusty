@@ -14,7 +14,7 @@
 - Quick keys work while Rusty is busy. Before, Ctrl+S could cut the selected clip instead of saving, and Ctrl+Z could zoom. Keys pressed in quick succession now run one after the other, each with the Ctrl or Shift it was pressed with.
 - Every right-click menu has one look. It names what it acts on, and shows the key of each action that has one as key caps. File, Edit, View and Plugins match.
 - The clip menu is in groups: copy, duplicate, split, reverse and consolidate, then colour, crossfade and stretch, then delete, then the channel's menu. Colour choices show their colour. The channel menu says "channel" throughout.
-- The piano roll's scale highlight is easier to see and has its own colour: yellow, or blue or teal in Settings > General. The rows of the scale have thin lines at their edges, and each of their keys has a small lamp. The root row stays orange.
+- The piano roll's scale highlight is easier to see and has its own colour: yellow, or blue or teal in Settings > General. The scale shows as quiet rows with thin lines, and each of their keys has a small lamp. The root row stays orange.
 
 ## Unreleased · Arrangement
 
