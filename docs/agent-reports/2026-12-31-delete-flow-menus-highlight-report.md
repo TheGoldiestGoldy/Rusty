@@ -46,14 +46,17 @@ Design rubric, dense editor and menus (rows 4, 5 and 7 not applicable): 1 colour
 | Check | Procedure | Result |
 | --- | --- | --- |
 | New tests, first run | the dialog, plug-in-after-stop, unanswering plug-in and quick Ctrl+Z tests before their fixes | Failed as expected |
-| Interface tests | see the pull request for the final counts | see section 4 for the three that fail on this computer |
+| Whole workspace | `python3 scripts/test-local.py`, run through the launch run's `fits.py` | 4003 passed, 0 failed. Storage 55.6 GB, highest 55.7, line 68. |
+| Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| Real-time audio | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 101 passed, 0 failed, 1 ignored |
+| Format, layout, licences, scripts | the commands in `AGENTS.md` | Passed; 101 script tests |
 | App | tick box, second delete unasked, restart asks again; Edit switch off, restart, still off; mint, restart, still mint; Delete and Backspace with undo on a channel, clip, note, effect and instrument | Verified |
 | Plug-in delete and undo | real worker with the test CLAP, playing and stopped | Automated only |
 | Listening, real sound card | none | Not tested |
 
 ## 4. Known issues and limitations
 
-- Three tests fail on this computer, and fail the same way on an unchanged checkout of `956b1d7`: `i2_the_four_arm_and_mon_states_keep_prior_playback`, `an_armed_sampler_keeps_its_sound_until_the_clicked_sample_is_ready` and `staged_pad_waits_for_tap_or_latch_to_end_then_undoes_separately`.
+- Eight timing tests failed in earlier runs, seven of them also on an unchanged `956b1d7`. The cause was the shell, not the code: it still pointed at the private sound server used for the screenshots, and another job was loading the processor. In a clean shell all of them pass.
 - A right-click does not select what it opens on, as decided in #439. The key on a row therefore acts on the highlighted item, which can be another one. The menu's head names the item the rows act on.
 - An effect box in the channel strip has no right-click menu, and a right-click on a note deletes the note. Neither changed.
 - Drop-down lists that open with a left click, such as + AUTOMATION, keep their plain rows.
