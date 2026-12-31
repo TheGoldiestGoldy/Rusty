@@ -62,10 +62,10 @@ Design rubric, dense editor and menus (rows 4, 5 and 7 not applicable): 1 colour
 | --- | --- | --- |
 | New tests, first run | one or more per review finding and per owner request, before the fix | Failed as expected. Four guards were written after their fix: a song opened, and Play pressed, during the wait; the fit of the longest menu; the mixer name. |
 | Longest wait of one frame when a channel is removed whose plug-ins never answer | test CLAP in its real worker, debug build | Before: 1.20 s with one plug-in, 3.60 s with three, playing or stopped. After: below 0.4 ms in all four cases; the question comes after 1.21 s. |
-| Whole workspace | `python3 scripts/test-local.py`, run through the launch run's `fits.py` | @@TEST@@ |
+| Whole workspace | `python3 scripts/test-local.py`, run through the launch run's `fits.py` | 4022 passed, 0 failed. Storage 55.8 GB, highest 55.9, line 68. |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Real-time audio | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | @@RT@@ |
-| Format, layout, licences, scripts | the commands in `AGENTS.md` | @@SCRIPTS@@ |
+| Real-time audio | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 101 passed, 0 failed, 1 ignored |
+| Format, layout, licences, scripts | the commands in `AGENTS.md` | Passed; 101 script tests |
 | App, `88f35f7` | tick box, second delete unasked, restart asks again; Edit switch off, restart, still off; Delete and Backspace with undo on a channel, clip, note, effect and instrument | Verified |
 | App, this version | right-click on a clip and a channel, the channel menu inside the clip menu, a marker added, removed with Delete and its menu, the delete question, the three colours, clip and channel menus in a 1280x720 window | Verified |
 | Plug-in delete and undo | real worker with the test CLAP, playing and stopped | Automated only |
