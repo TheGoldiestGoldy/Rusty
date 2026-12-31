@@ -94,3 +94,57 @@ fn sound_after_a_real_device_pause_is_placed_later_again() {
     }
     assert_eq!(placed, 0);
 }
+
+/// Ten minutes of 10 ms buffers from a source that loses time, then a 300 ms
+/// hold-up. `slip_ns` is how much later than on time buffer `at` is recorded.
+/// Returns the greatest lateness before the hold-up, and the largest error in
+/// placing a buffer before it and from it on.
+fn slow_source(slip_ns: impl Fn(i64) -> i64) -> (i64, i64, i64) {
+    const HELD: i64 = 60_000;
+    let arrival = SoundArrival::default();
+    let (mut late, mut before, mut after) = (0, 0, 0);
+    let complete = |at: i64| EPOCH + at * 10 * MS + slip_ns(at);
+    for at in 0..HELD + 60 {
+        let arrives = if (HELD..HELD + 30).contains(&at) {
+            complete(HELD + 30) + (at - HELD) * 50_000
+        } else {
+            complete(at) + if at == HELD + 30 { 2 * MS } else { 0 }
+        };
+        let delivery = arrival.note(arrives as u64, 10 * MS as u64);
+        let error = (delivery.placed_ns as i64 - complete(at)).abs();
+        if at < HELD {
+            late = late.max(delivery.late_ns as i64);
+            before = before.max(error);
+        } else {
+            after = after.max(error);
+        }
+    }
+    (late, before, after)
+}
+
+#[test]
+fn small_delays_do_not_add_up() {
+    for (what, (late, before, after)) in [
+        ("5 ms every 2 s", slow_source(|at| at / 200 * 5 * MS)),
+        ("0.2% slow", slow_source(|at| at * 20_000)),
+    ] {
+        assert!(late < 25 * MS, "{what}: {} ms late", late / MS);
+        assert!(before < 17 * MS, "{what}: {} ms off", before / MS);
+        assert!(after < 17 * MS, "{what}: {} ms off after", after / MS);
+    }
+}
+
+#[test]
+fn a_reader_that_is_late_now_and_then_misplaces_nothing() {
+    // Every buffer up to 8 ms late, one in fifty 30 ms late, for ten minutes.
+    let mut last = 0;
+    let buffers: Vec<_> = (1..60_000_i64)
+        .map(|at| {
+            let uneven = at * 7_919 % 9 * MS + if at % 50 == 0 { 30 * MS } else { 0 };
+            last = (at * 10 * MS + uneven).max(last + 30_000);
+            (at * 10 * MS, last)
+        })
+        .collect();
+    let worst = worst_place(10 * MS, buffers);
+    assert!(worst < 12 * MS, "{} ms off", worst / MS);
+}

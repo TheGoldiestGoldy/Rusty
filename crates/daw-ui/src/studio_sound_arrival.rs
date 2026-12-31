@@ -46,8 +46,10 @@ impl SoundArrival {
         };
         let late = arrived_ns - on_time;
         let mut held = self.held_ns.load(Ordering::Relaxed);
-        if late > self.late_ns.load(Ordering::Relaxed) + USUAL_NS {
-            // Held up, or held up again before the last time was read out.
+        let jump = late > self.late_ns.load(Ordering::Relaxed) + USUAL_NS;
+        if jump || (held == 0 && late > USUAL_NS) {
+            // Held up, held up again before the last time was read out, or
+            // small delays that have added up.
             held = late;
             self.since_ns.store(0, Ordering::Relaxed);
         } else if held != 0 {

@@ -292,12 +292,21 @@ fn a_track_tap_starts_while_another_tracks_meter_opens() {
     studio.project.tracks[0].armed = false;
     studio.project.tracks[1].input_tap = Some(AudioInputTap::Master);
     studio.history = ProjectHistory::new(&studio.project);
+    install_private_alsa_driver(&mut studio);
     let _meter = slow_idle_input(&mut studio, 1);
-    assert!(!studio.queue_recording_behind_input(&[2], None));
+    studio.toggle_recording();
     assert!(studio.error.is_none(), "{:?}", studio.error);
     assert!(!studio.recorder_has_queued_intent());
-    // The same press on the ordinary track waits.
-    assert!(studio.queue_recording_behind_input(&[1], Some(1)));
+    let recording = studio.recorder.as_ref().expect("the tap records at once");
+    assert_eq!(recording.track_id, 2);
+    assert!(recording.tap.is_some());
+    studio.stop_playback();
+    studio.wait_for_recording_finalization();
+    // The same press for the ordinary track waits.
+    studio.project.tracks[1].armed = false;
+    studio.project.tracks[0].armed = true;
+    studio.toggle_recording();
+    assert!(studio.recorder_has_queued_intent(), "{:?}", studio.error);
 }
 
 #[test]

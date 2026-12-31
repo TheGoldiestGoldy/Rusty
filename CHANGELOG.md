@@ -2,9 +2,9 @@
 
 ## Unreleased · Recording
 
-- Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so a busy computer no longer costs you part of a take.
+- Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so short hold-ups during a take no longer cut pieces out of it.
 - When recorded sound reaches Rusty late around Record, a count-in or a punch-in, the take still starts at the right place.
-- Press Record while the last take is being saved or the input is still opening, and Rusty keeps the press and starts when it is ready. The Record key stays lit while it waits. Stop or Escape cancels it. If the input does not open within two seconds, Rusty says so and records nothing.
+- Press Record while the last take is being saved or the input is still opening, and Rusty keeps the press and starts when it is ready. The Record key stays lit while it waits. Stop or Escape cancels it. If the input does not open within two seconds, Rusty says so and the new take does not start. Session slots do not keep the press yet.
 
 ## Unreleased · Arrangement
 
