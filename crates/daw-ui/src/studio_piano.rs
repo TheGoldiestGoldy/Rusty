@@ -1283,7 +1283,7 @@ impl Studio {
                 // The highlight colour, or None while the highlight is off.
                 let scale_tint = self
                     .scale_highlight
-                    .then(|| eg_timeline_color(self.settings.scale_tint));
+                    .then(|| self.settings.scale_tint.color());
                 for (i, &pitch) in rows.iter().enumerate() {
                     let y = rect.top() + PIANO_RULER_H + i as f32 * row_height;
                     if y + row_height < visible.top() || y > visible.bottom() {
@@ -1321,14 +1321,14 @@ impl Studio {
                         painter.rect_filled(key_rect, 0.0, Color32::from_rgb(247, 246, 242));
                     }
                     if let Some(tint) = scale_tint {
-                        paint_scale_key_lamp(&painter, key_rect, degree, tint);
+                        paint_scale_key_mark(&painter, key_rect, degree, tint);
                     }
                      let label = piano_note_name(pitch);
                     let label_color = if key == 0 { EG_CHASSIS_INK }
                         else { Color32::from_rgb(160, 157, 150) };
                     if !is_black && pad_label.is_none() {
-                        // The lamps take the edge of the keys, and the name moves in.
-                        let edge = if scale_tint.is_some() { SCALE_RAIL_W + 4.0 } else { 7.0 };
+                        // The marks take the edge of the keys, and the name moves in.
+                        let edge = if scale_tint.is_some() { SCALE_MARK_W + 3.0 } else { 7.0 };
                         painter.text(Pos2::new(key_rect.right() - edge, y + row_height * 0.5),
                             egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
                     }

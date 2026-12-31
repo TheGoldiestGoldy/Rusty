@@ -65,7 +65,7 @@ pub(super) fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Op
             ui.close();
         }
     }
-    eg_submenu(ui, EgMenuItem::new("render track"), |ui| {
+    eg_submenu(ui, EgMenuItem::new("render channel"), |ui| {
         if ui
             .add(EgMenuItem::new("bounce to new audio track"))
             .help(

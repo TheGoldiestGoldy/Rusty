@@ -172,7 +172,7 @@ pub(super) fn clip_context_menu(
     eg_submenu(ui, EgMenuItem::new("colour"), |ui| {
         if ui
             .add(
-                EgMenuItem::new("track colour")
+                EgMenuItem::new("channel colour")
                     .swatch(None)
                     .selected(color.is_none()),
             )
@@ -269,16 +269,19 @@ pub(super) fn clip_context_menu(
     eg_menu_rule(ui);
     // Track-wide operations stay reachable from the clip, but as a submenu:
     // the right-clicked clip owns the first level.
-    eg_submenu(ui, EgMenuItem::new("track"), |ui| {
-        track_context_menu(
-            ui,
-            track,
-            kind,
-            parent,
-            groups,
-            can_paste_channel,
-            track_action,
-        );
+    // The keys act on the clip, so the rows of the channel show none.
+    eg_submenu(ui, EgMenuItem::new("channel"), |ui| {
+        eg_menu_without_keys(ui, |ui| {
+            track_context_menu(
+                ui,
+                track,
+                kind,
+                parent,
+                groups,
+                can_paste_channel,
+                track_action,
+            );
+        });
     });
 }
 

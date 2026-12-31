@@ -255,3 +255,93 @@ fn split_shows_its_key_only_where_the_key_works() {
         assert_eq!(shown.iter().any(|(text, _)| text == "S"), can_split);
     }
 }
+
+/// The rows of a clip's track submenu act on the channel, while the keys act
+/// on the highlighted clip. So that submenu shows none.
+#[test]
+fn a_channel_menu_inside_a_clip_menu_shows_no_keys() {
+    let menu = |without: bool| {
+        let ctx = eg_test_context();
+        let mut action = None;
+        let shapes = frame(&ctx, vec![], |ui| {
+            let mut rows = |ui: &mut egui::Ui| {
+                track_context_menu(ui, 1, TrackKind::Midi, None, &[], true, &mut action);
+            };
+            if without {
+                eg_menu_without_keys(ui, rows);
+            } else {
+                rows(ui);
+            }
+        });
+        let texts = texts(&shapes);
+        texts
+            .iter()
+            .any(|(text, _)| text == "CTRL" || text == "DEL")
+    };
+    assert!(menu(false));
+    assert!(!menu(true));
+}
+
+/// The longest channel menu, opened in the bottom right corner of a small
+/// window: every row is in the window, whole, and clear of its own keys.
+#[test]
+fn the_longest_menu_fits_a_small_window_and_no_row_runs_into_its_keys() {
+    let ctx = eg_test_context();
+    install_midnight_ember_theme(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+    let mut track = Track::new(1, "A channel with a rather long name", TrackKind::Audio);
+    track.group_id = Some(2);
+    let groups = [2, 3].map(|id| GroupMenuEntry {
+        id,
+        name: "Group".into(),
+        ancestors: Vec::new(),
+    });
+    let draw = |events: Vec<Event>| {
+        let mut action = None;
+        let input = RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.interact(screen, egui::Id::new("target"), Sense::click());
+                eg_context_menu(&response, "channel", &track.name, |ui| {
+                    track_print_menu(ui, &track, &mut action);
+                    track_context_menu(
+                        ui,
+                        1,
+                        TrackKind::Audio,
+                        Some(2),
+                        &groups,
+                        true,
+                        &mut action,
+                    );
+                });
+            });
+        });
+        let row = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some((
+                text.galley.text().to_owned(),
+                text.visual_bounding_rect(),
+                shape.clip_rect,
+            )),
+            _ => None,
+        };
+        output.shapes.iter().filter_map(row).collect::<Vec<_>>()
+    };
+    draw(vec![]);
+    draw(click(Pos2::new(1270.0, 710.0), PointerButton::Secondary));
+    draw(vec![]);
+    let rows = draw(vec![]);
+    let longest = "group this channel into new bus";
+    assert!(rows.iter().any(|(text, ..)| text == longest), "{rows:?}");
+    for (index, (text, place, clip)) in rows.iter().enumerate() {
+        assert!(screen.contains_rect(*place), "{text} {place:?}");
+        assert!(clip.contains_rect(*place), "{text} {place:?} in {clip:?}");
+        for (other, beside, _) in &rows[..index] {
+            assert!(!place.intersects(*beside), "{text} runs into {other}");
+        }
+    }
+}

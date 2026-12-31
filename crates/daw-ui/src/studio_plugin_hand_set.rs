@@ -10,21 +10,24 @@
 use super::*;
 use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
+use std::task::Poll;
 
-/// All the bridges receive their request before the graph is retired. The
-/// replies share one deadline, independent of how many tracks are closing.
-struct ClosingRequest {
+/// A plug-in asked what it sounds like now.
+pub(super) struct StateRequest {
     request: daw_engine::live_plugin::PluginStateRequest,
     control: LivePluginControl,
     insert: ClapLiveInsert,
     class_id: String,
     instrument: bool,
     untaken: BTreeSet<u32>,
+    continues: Option<daw_core::plugin_state::PluginStateBlob>,
 }
 
-struct ClosingReply {
+pub(super) struct StateReply {
     before: Option<daw_core::plugin_state::PluginStateBlob>,
+    continues: Option<daw_core::plugin_state::PluginStateBlob>,
     untaken: BTreeSet<u32>,
+    pub(super) plugin: u64,
     result: Result<ClapLiveInsert, String>,
 }
 
@@ -33,59 +36,86 @@ struct ReplayCheck {
     reply: std::sync::mpsc::SyncSender<Result<(), String>>,
 }
 
-pub(super) struct ClosingPlugins {
-    project: u64,
+/// What plug-ins sound like, collected on a thread of its own so that no frame
+/// waits. All of them were asked at once and share one deadline, however many
+/// there are. Dropping it lets go of the plug-ins, which can then be asked
+/// again.
+pub(super) struct StateCollection {
+    pub(super) project: u64,
     checks: std::sync::mpsc::Receiver<ReplayCheck>,
-    replies: std::sync::mpsc::Receiver<HashMap<usize, ClosingReply>>,
+    replies: std::sync::mpsc::Receiver<HashMap<usize, StateReply>>,
+    dropped: Arc<AtomicBool>,
 }
 
-impl ClosingPlugins {
-    fn start(project: u64, rate: u32, requests: Vec<ClosingRequest>) -> Result<Self, String> {
+impl Drop for StateCollection {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl StateCollection {
+    pub(super) fn start(
+        project: u64,
+        rate: u32,
+        requests: Vec<StateRequest>,
+    ) -> Result<Self, String> {
         let (sender, replies) = std::sync::mpsc::sync_channel(1);
         let (ask, checks) = std::sync::mpsc::channel();
         #[cfg(test)]
         let host = studio_plugin_start::plugin_host_path().ok();
         let deadline = Instant::now() + STATE_TIMEOUT;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let given_up = Arc::clone(&dropped);
         std::thread::Builder::new()
-            .name("rusty-closing-presets".into())
+            .name("rusty-plugin-states".into())
             .spawn(move || {
                 #[cfg(test)]
                 studio_plugin_start::use_test_host(host);
                 let mut answers = HashMap::with_capacity(requests.len());
                 for request in requests {
+                    const STEP: Duration = Duration::from_millis(20);
+                    loop {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if given_up.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if request.request.answered(left.min(STEP)) || left.is_zero() {
+                            break;
+                        }
+                    }
                     let mut insert = request.insert;
+                    let plugin = insert.uid;
                     let before = insert.state.clone();
-                    let result = request
-                        .request
-                        .wait(deadline.saturating_duration_since(Instant::now()))
-                        .and_then(|bytes| {
-                            store_plugin_snapshot(
-                                &mut insert,
-                                rate,
-                                &request.control,
-                                &request.class_id,
-                                request.instrument,
-                                bytes,
-                                |bundle| {
-                                    // Ask only now. A cached policy from the time the stream
-                                    // closed could start a plug-in after its permission was revoked.
-                                    let (reply, answer) = std::sync::mpsc::sync_channel(1);
-                                    ask.send(ReplayCheck {
-                                        bundle: bundle.to_owned(),
-                                        reply,
-                                    })
-                                    .map_err(|_| "project closed")?;
-                                    answer
-                                        .recv_timeout(STATE_TIMEOUT)
-                                        .map_err(|_| "plug-in permission check timed out")?
-                                },
-                            )?;
-                            Ok(insert)
-                        });
+                    let result = request.request.wait(Duration::ZERO).and_then(|bytes| {
+                        store_plugin_snapshot(
+                            &mut insert,
+                            rate,
+                            &request.control,
+                            &request.class_id,
+                            request.instrument,
+                            bytes,
+                            |bundle| {
+                                // Ask only now. A cached policy from the time the stream
+                                // closed could start a plug-in after its permission was revoked.
+                                let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                                ask.send(ReplayCheck {
+                                    bundle: bundle.to_owned(),
+                                    reply,
+                                })
+                                .map_err(|_| "project closed")?;
+                                answer
+                                    .recv_timeout(STATE_TIMEOUT)
+                                    .map_err(|_| "plug-in permission check timed out")?
+                            },
+                        )?;
+                        Ok(insert)
+                    });
                     answers.insert(
                         request.control.worker_id(),
-                        ClosingReply {
+                        StateReply {
                             before,
+                            continues: request.continues,
+                            plugin,
                             untaken: request.untaken,
                             result,
                         },
@@ -98,7 +128,21 @@ impl ClosingPlugins {
             project,
             checks,
             replies,
+            dropped,
         })
+    }
+
+    /// Never waits. Ready with None when the collecting stopped early.
+    pub(super) fn poll(&self, manager: &PluginManager) -> Poll<Option<HashMap<usize, StateReply>>> {
+        use std::sync::mpsc::TryRecvError;
+        if let Ok(check) = self.checks.try_recv() {
+            let _ = check.reply.try_send(manager.check_replay(&check.bundle));
+        }
+        match self.replies.try_recv() {
+            Ok(replies) => Poll::Ready(Some(replies)),
+            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Disconnected) => Poll::Ready(None),
+        }
     }
 }
 
@@ -133,6 +177,47 @@ impl HandSet {
 }
 
 impl LivePluginRuntime {
+    /// Ask for the state without waiting for it.
+    pub(super) fn request_state(&self, insert: &ClapLiveInsert) -> Result<StateRequest, String> {
+        if self.bridge.is_finished() {
+            return Err("worker stopped".into());
+        }
+        self.note_unsaved_values();
+        let untaken = self.control.untaken_params();
+        let request = self.control.request_state()?;
+        self.control.take_params_dirty();
+        Ok(StateRequest {
+            request,
+            control: self.control.clone(),
+            insert: insert.clone(),
+            class_id: self.class_id.clone(),
+            instrument: self.instrument,
+            untaken,
+            continues: self.continues.borrow().clone(),
+        })
+    }
+
+    /// Store an answer in the insert it came from. Undo or a newer preset wins
+    /// the race: then the project already holds what counts.
+    pub(super) fn store_state(
+        &self,
+        insert: &mut ClapLiveInsert,
+        reply: StateReply,
+    ) -> Result<(), String> {
+        if insert.state != reply.before || *self.continues.borrow() != reply.continues {
+            return Ok(());
+        }
+        let snapshot = reply.result?;
+        insert.class_id = snapshot.class_id;
+        insert.state = snapshot.state;
+        self.continues.replace(insert.state.clone());
+        self.state_stored();
+        if insert.state.is_some() {
+            self.values_saved_except(&reply.untaken);
+        }
+        Ok(())
+    }
+
     fn note_unsaved_values(&self) {
         let now = self.control.manual_parameter_values().unwrap_or_default();
         let mut hand_set = self.hand_set.borrow_mut();
@@ -504,29 +589,14 @@ impl Studio {
                     {
                         return Ok(());
                     }
-                    if runtime.bridge.is_finished() {
-                        return Err("worker stopped".into());
-                    }
-                    runtime.note_unsaved_values();
-                    let control = &runtime.control;
-                    let untaken = control.untaken_params();
-                    let request = control.request_state()?;
-                    control.take_params_dirty();
-                    requests.push(ClosingRequest {
-                        request,
-                        control: control.clone(),
-                        insert: insert.clone(),
-                        class_id: runtime.class_id.clone(),
-                        instrument: runtime.instrument,
-                        untaken,
-                    });
+                    requests.push(runtime.request_state(insert)?);
                     Ok(())
                 },
             );
             self.audio_health.unkept_plugins.extend(unkept);
         }
         if !requests.is_empty() {
-            match ClosingPlugins::start(self.project_generation, self.sample_rate, requests) {
+            match StateCollection::start(self.project_generation, self.sample_rate, requests) {
                 Ok(closing) => self.plugin_starts.begin_closing(closing),
                 Err(error) => self.audio_health.unkept_plugins.push(error),
             }
@@ -543,19 +613,15 @@ impl Studio {
             self.plugin_starts.closing = None;
             return true;
         }
-        if let Ok(check) = closing.checks.try_recv() {
-            let _ = check
-                .reply
-                .try_send(self.plugin_manager.check_replay(&check.bundle));
-        }
-        let mut replies = match closing.replies.try_recv() {
-            Ok(replies) => replies,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
+        let mut replies = match closing.poll(&self.plugin_manager) {
+            Poll::Ready(Some(replies)) => replies,
+            Poll::Pending => {
                 repaint::after(ctx, repaint::MOTION);
                 return false;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Poll::Ready(None) => {
                 self.plugin_starts.closing = None;
+                self.plugin_starts.removals.closing_lost(None);
                 self.audio_health.unkept_plugins.push(
                     "could not read the closing plug-ins. kept their previous settings.".into(),
                 );
@@ -563,6 +629,13 @@ impl Studio {
             }
         };
         self.plugin_starts.closing = None;
+        // A waiting removal must stay one undo step.
+        let removing = self.plugin_starts.removals.waiting();
+        if removing {
+            let selection = self.editor_selection();
+            self.history.observe(&mut self.project, selection, false);
+        }
+        let mut lost = Vec::new();
         for track in &mut self.project.tracks {
             let unkept = studio_plugin_start::visit_worker_inserts(
                 track,
@@ -572,22 +645,21 @@ impl Studio {
                     let Some(reply) = replies.remove(&runtime.control.worker_id()) else {
                         return Ok(());
                     };
-                    if insert.state != reply.before || *runtime.continues.borrow() != reply.before {
-                        return Ok(());
+                    let before = insert.state.clone();
+                    let stored = runtime.store_state(insert, reply);
+                    if stored.is_err() {
+                        lost.push(insert.uid);
                     }
-                    let snapshot = reply.result?;
-                    self.dirty |= insert.state != snapshot.state;
-                    insert.class_id = snapshot.class_id;
-                    insert.state = snapshot.state;
-                    runtime.continues.replace(insert.state.clone());
-                    runtime.state_stored();
-                    if insert.state.is_some() {
-                        runtime.values_saved_except(&reply.untaken);
-                    }
-                    Ok(())
+                    self.dirty |= insert.state != before;
+                    stored
                 },
             );
             self.audio_health.unkept_plugins.extend(unkept);
+        }
+        lost.extend(replies.values().map(|reply| reply.plugin));
+        self.plugin_starts.removals.closing_lost(Some(&lost));
+        if removing {
+            self.history.absorb(&mut self.project);
         }
         true
     }
@@ -604,7 +676,11 @@ impl Studio {
     pub(super) fn capture_handed_over_values(&mut self) {
         let callback = self.running_callback();
         // A publication job is valid only for the project it was made from.
-        if callback.is_none() || self.publication_rebuild_job.is_some() {
+        // A plug-in can say only once at a time what it sounds like.
+        if callback.is_none()
+            || self.publication_rebuild_job.is_some()
+            || self.plugin_starts.removals.waiting()
+        {
             return;
         }
         for runtime in self.live_plugin_runtimes.values() {

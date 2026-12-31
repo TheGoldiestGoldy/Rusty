@@ -259,7 +259,7 @@ pub(super) struct AppSettings {
     /// Whether Rusty asks before it removes a channel or a menu deletes a clip.
     pub(super) delete_warnings: DeleteWarnings,
     /// Colour of the piano roll's scale highlight.
-    pub(super) scale_tint: daw_core::TimelineColor,
+    pub(super) scale_tint: ScaleTint,
     pub(super) query: String,
     pub(super) results: Vec<usize>,
     focus_search: bool,
@@ -288,7 +288,7 @@ impl Default for AppSettings {
             library_side: LibrarySide::default(),
             automation_record_mode: AutomationRecordMode::default(),
             delete_warnings: DeleteWarnings::default(),
-            scale_tint: daw_core::TimelineColor::default(),
+            scale_tint: ScaleTint::default(),
             query: String::new(),
             results: Vec::new(),
             focus_search: false,

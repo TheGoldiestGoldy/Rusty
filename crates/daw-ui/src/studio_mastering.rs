@@ -1238,7 +1238,7 @@ impl Studio {
         if add || row.double_clicked() {
             return Some(RowTrigger::ApplyRecipe(recipe));
         }
-        if row.clicked() {
+        if row.clicked() || row.secondary_clicked() {
             ui.ctx()
                 .memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
             return Some(RowTrigger::Select(id));
@@ -1359,7 +1359,7 @@ impl Studio {
         if row.double_clicked() {
             return Some(RowTrigger::ApplyEffect(kind));
         }
-        if row.clicked() {
+        if row.clicked() || row.secondary_clicked() {
             ui.ctx()
                 .memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
             return Some(RowTrigger::Select(id));

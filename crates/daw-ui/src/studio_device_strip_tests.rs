@@ -1144,6 +1144,8 @@ fn a_channel_stays_while_a_take_runs_on_it() {
     strip.studio.midi_take = None;
     strip.studio.apply_track_action(TrackAction::Remove(7));
     assert_eq!(strip.studio.track_delete, [7]);
+    // Enter answers only a question that is on screen.
+    strip.frame(vec![]);
     strip.studio.midi_take = Some(take());
     strip.key(egui::Key::Enter);
     assert!(strip.studio.project == before, "a take started meanwhile");

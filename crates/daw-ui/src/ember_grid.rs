@@ -612,7 +612,7 @@ pub(super) fn eg_toolbar_legend(text: &str) -> egui::RichText {
     egui::RichText::new(text).font(eg_legend_font(12.0))
 }
 
-fn eg_legend_font(size: f32) -> FontId {
+pub(super) fn eg_legend_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(EG_FONT_LEGEND.into()))
 }
 

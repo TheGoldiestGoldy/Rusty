@@ -232,7 +232,9 @@ impl Studio {
                 row.scroll_to_me(Some(egui::Align::Center));
             }
             visible.push((device_id.clone(), LibraryItem::Device(kind, 0)));
-            if row.clicked() {
+            if row.secondary_clicked() {
+                *select = Some(device_id);
+            } else if row.clicked() {
                 *select = Some(device_id);
                 *preview = Some((kind, 0));
             }
@@ -268,7 +270,9 @@ impl Studio {
                         preset.scroll_to_me(Some(egui::Align::Center));
                     }
                     visible.push((preset_id.clone(), LibraryItem::Device(kind, index)));
-                    if preset.clicked() {
+                    if preset.secondary_clicked() {
+                        *select = Some(preset_id);
+                    } else if preset.clicked() {
                         *select = Some(preset_id);
                         *preview = Some((kind, index));
                     }

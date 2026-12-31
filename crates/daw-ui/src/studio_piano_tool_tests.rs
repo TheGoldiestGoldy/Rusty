@@ -3537,6 +3537,14 @@ fn velocity_select_all_clears_obsolete_band_span() {
         };
     let _ = menu_frame(&mut studio, &ctx, vec![]);
     let output = menu_frame(&mut studio, &ctx, vec![]);
+    assert!(
+        text_shape_center(
+            &output,
+            &format!("{} selected notes", studio.piano_selection.len())
+        )
+        .is_some(),
+        "the menu says how many notes it changes"
+    );
     let button = text_shape_center(&output, "select all notes")
         .expect("velocity select-all button is visible");
     for events in [

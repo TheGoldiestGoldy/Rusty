@@ -1069,14 +1069,14 @@ fn clip_context_menu_orders_its_rows_and_shows_the_key_of_every_row_that_has_one
     assert!(at("duplicate") < at("split at playhead"));
     assert!(at("split at playhead") < at("delete"));
     assert!(
-        at("delete") < at("track"),
+        at("delete") < at("channel"),
         "track operations are a submenu after clip actions"
     );
     assert_eq!(caps("copy", 2), ["CTRL", "C"]);
     assert_eq!(caps("duplicate", 2), ["CTRL", "D"]);
     assert_eq!(caps("split at playhead", 1), ["S"]);
     assert_eq!(caps("delete", 1), ["DEL"]);
-    for row in ["consolidate", "colour", "stretch", "track"] {
+    for row in ["consolidate", "colour", "stretch", "channel"] {
         // A cap's legend is in capitals; the next row's name is not.
         let cap = labels
             .get(at(row) + 1)

@@ -112,6 +112,21 @@ fn menu_head(ui: &mut egui::Ui, kind: &str, name: &str) {
     eg_menu_rule(ui);
 }
 
+const WITHOUT_KEYS: &str = "menu without keys";
+
+/// Rows without their keys, for a menu inside the menu of something else: the
+/// keys act on that other thing.
+pub(super) fn eg_menu_without_keys(ui: &mut egui::Ui, rows: impl FnOnce(&mut egui::Ui)) {
+    let stack = egui::UiStackInfo::default().with_tag(WITHOUT_KEYS);
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(stack), rows);
+}
+
+fn keys_are_hidden(ui: &egui::Ui) -> bool {
+    ui.stack()
+        .iter()
+        .any(|stack| stack.tags().contains(WITHOUT_KEYS))
+}
+
 /// The line between two groups of rows.
 pub(super) fn eg_menu_rule(ui: &mut egui::Ui) {
     ui.add(egui::Separator::default().spacing(EG_GRID));
@@ -246,6 +261,11 @@ impl<'a> EgMenuItem<'a> {
     }
 }
 
+/// The type of every row's name, in the menu bar and in right-click menus.
+fn menu_row_font() -> FontId {
+    eg_legend_font(12.0)
+}
+
 impl egui::Widget for EgMenuItem<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let Self {
@@ -259,11 +279,13 @@ impl egui::Widget for EgMenuItem<'_> {
             framed,
             opens,
         } = self;
+        let keys = if keys_are_hidden(ui) { "" } else { keys };
         let padding = ui.spacing().button_padding;
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let name =
-            ui.painter()
-                .layout_no_wrap(label.as_ref().to_owned(), font, Color32::PLACEHOLDER);
+        let name = ui.painter().layout_no_wrap(
+            label.as_ref().to_owned(),
+            menu_row_font(),
+            Color32::PLACEHOLDER,
+        );
         let state = value.map(|(text, lit)| {
             let color = if lit { EG_EMBER } else { EG_ASH };
             ui.painter()

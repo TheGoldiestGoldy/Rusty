@@ -491,3 +491,72 @@ fn a_quick_ctrl_z_within_one_frame_brings_the_clip_back() {
     assert_eq!(desk.clips(), [70, 71, 72]);
     assert_eq!(desk.studio.zoom, zoom, "no zoom to fit");
 }
+
+/// Enter answers a question the musician can have read: a new press, after
+/// the question was on screen. A held key or an earlier press answers nothing.
+#[test]
+fn enter_answers_only_a_question_that_was_on_screen() {
+    let enter = |pressed, repeat| Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut desk = Desk::new();
+    desk.delete_from_menu(71);
+    // Pressed before the question was drawn, and still held.
+    desk.frame(vec![enter(true, false)]);
+    for _ in 0..3 {
+        desk.frame(vec![enter(true, true)]);
+    }
+    assert_eq!(desk.clips(), [70, 71, 72], "not asked yet, or held");
+    assert_eq!(desk.studio.clip_delete, Some((7, 71)));
+    desk.frame(vec![enter(false, false)]);
+    desk.frame(vec![enter(true, false)]);
+    assert_eq!(desk.clips(), [70, 72]);
+
+    // The next question starts again.
+    desk.frame(vec![enter(false, false)]);
+    desk.delete_from_menu(70);
+    desk.frame(vec![enter(true, false)]);
+    assert_eq!(desk.clips(), [70, 72]);
+}
+
+/// Folding a group hides its channels. A key removes none of them.
+#[test]
+fn the_keys_never_remove_a_channel_hidden_in_a_folded_group() {
+    let mut desk = Desk::new();
+    let mut child = Track::new(21, "Hidden", TrackKind::Audio);
+    child.group_id = Some(20);
+    desk.studio.project.tracks.extend([
+        Track::new(20, "Group", TrackKind::Group),
+        child,
+        Track::new(22, "Last", TrackKind::Audio),
+    ]);
+    desk.studio.folded_arrangement_groups.insert(20);
+    desk.studio.set_delete_warnings(false);
+    desk.studio.click_track_header(22, false);
+    let press = |desk: &mut Desk| {
+        desk.run(delete_key(), |studio, ctx| studio.editor_shortcuts(ctx));
+    };
+    press(&mut desk);
+    assert_eq!(desk.channels(), [7, 8, 20, 21]);
+    assert_eq!(
+        desk.studio.selected_channels(),
+        [20],
+        "the nearest channel on screen"
+    );
+    desk.studio.click_track_header(21, false);
+    press(&mut desk);
+    assert_eq!(desk.channels(), [7, 8, 20, 21]);
+    desk.studio.click_track_header(8, false);
+    desk.studio.click_track_header(21, true);
+    press(&mut desk);
+    assert_eq!(desk.channels(), [7, 20, 21], "only the one on screen");
+    // The mixer shows every channel.
+    desk.studio.click_track_header(21, false);
+    desk.studio.detail = Detail::Mixer;
+    press(&mut desk);
+    assert_eq!(desk.channels(), [7, 20]);
+}

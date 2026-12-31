@@ -621,6 +621,19 @@ pub struct PluginStateRequest {
 }
 
 impl PluginStateRequest {
+    /// Whether the answer is in, waiting for it up to `timeout`. A caller that
+    /// may be cancelled waits in short steps with this, then takes the answer
+    /// with `wait`.
+    pub fn answered(&self, timeout: Duration) -> bool {
+        let (slot, ready) = &*self.slot;
+        let Ok(capture) = slot.lock() else {
+            return true;
+        };
+        ready
+            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
+            .map_or(true, |(capture, _)| capture.answer.is_some())
+    }
+
     pub fn wait(self, timeout: Duration) -> Result<Vec<u8>, String> {
         let (slot, ready) = &*self.slot;
         let capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;

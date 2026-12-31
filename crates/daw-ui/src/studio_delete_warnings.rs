@@ -5,25 +5,16 @@
 // or for good from the EDIT menu and from SETTINGS > GENERAL. Everything they
 // cover comes back with undo. Clips, notes, points and devices deleted with a
 // key never asked. Questions about files on disk are not covered and stay.
-//
-// One question can't be switched off: a plug-in did not hand over its latest
-// sound, so undo could not bring back what is removed as it sounds now.
 
 use super::*;
 
 /// Preference file. `off` stops the questions for good.
 const PREF: &str = "delete-warnings";
+pub(super) const NO_MORE_QUESTIONS: &str = " no more delete questions until rusty closes.";
 const HELP: &str = "ask before a channel is removed and before a menu deletes a clip. off deletes at once. ctrl+z brings back what was deleted.";
 
-/// A delete that undo cannot fully bring back. It waits for an answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LossyDelete {
-    Channels(Vec<u64>),
-    Devices(u64, Vec<StripDevice>),
-}
-
 /// Whether Rusty asks before it removes a channel or a clip from its menu.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DeleteWarnings {
     /// The saved choice.
     saved: bool,
@@ -31,7 +22,6 @@ pub(super) struct DeleteWarnings {
     paused: bool,
     /// The tick box of the open question. It counts once the delete goes ahead.
     tick: bool,
-    lossy: Option<LossyDelete>,
 }
 
 impl Default for DeleteWarnings {
@@ -40,7 +30,6 @@ impl Default for DeleteWarnings {
             saved: true,
             paused: false,
             tick: false,
-            lossy: None,
         }
     }
 }
@@ -105,11 +94,39 @@ pub(super) fn delete_answer(ui: &mut egui::Ui, verb: &str) -> Option<bool> {
             (button(verb, "enter"), button("cancel", "esc"))
         })
         .inner;
+    // Enter counts when the musician can have read the question: a new press,
+    // later than the frame that first showed it.
+    let id = ui.id().with("delete question");
+    let now = ui.ctx().cumulative_frame_nr();
+    let shown = ui.data_mut(|data| {
+        let shown = data.get_temp_mut_or(id, (now, now));
+        if shown.1 + 1 < now {
+            shown.0 = now;
+        }
+        shown.1 = now;
+        shown.0
+    });
     let typing = ui.ctx().wants_keyboard_input();
     ui.input_mut(|input| {
-        confirm |= !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        let fresh = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        });
+        // Taken in any case, so that it does nothing behind the question.
+        let enter = !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        confirm |= enter && fresh && now > shown;
         cancel |= input.key_pressed(egui::Key::Escape);
     });
+    if confirm || cancel {
+        ui.data_mut(|data| data.remove_temp::<(u64, u64)>(id));
+    }
     (confirm || cancel).then_some(!cancel)
 }
 
@@ -135,78 +152,8 @@ impl Studio {
 
     /// A delete question was answered, after any delete it led to.
     pub(super) fn delete_question_answered(&mut self, deleted: bool) {
-        if self.settings.delete_warnings.answered(deleted) {
-            self.status
-                .push_str(" no more delete questions until rusty closes.");
-        }
-    }
-
-    /// Whether a delete waits for an answer.
-    pub(super) fn delete_question_open(&self) -> bool {
-        self.clip_delete.is_some()
-            || !self.track_delete.is_empty()
-            || self.settings.delete_warnings.lossy.is_some()
-    }
-
-    pub(super) fn ask_despite_loss(&mut self, delete: LossyDelete) {
-        self.settings.delete_warnings.lossy = Some(delete);
-    }
-
-    /// The project was replaced, and its ids mean something else now.
-    pub(super) fn forget_lossy_delete(&mut self) {
-        self.settings.delete_warnings.lossy = None;
-    }
-
-    /// The question no setting switches off.
-    pub(super) fn draw_lossy_delete_window(&mut self, ctx: &egui::Context) {
-        let tracks = &self.project.tracks;
-        let name = match &self.settings.delete_warnings.lossy {
-            None => return,
-            Some(LossyDelete::Channels(ids)) if ids.len() > 1 => {
-                Some(format!("{} channels", ids.len()))
-            }
-            Some(LossyDelete::Channels(ids)) => tracks
-                .iter()
-                .find(|track| ids.contains(&track.id))
-                .map(|track| format!("‘{}’", track.name)),
-            Some(LossyDelete::Devices(_, devices)) if devices.len() > 1 => {
-                Some(format!("{} devices", devices.len()))
-            }
-            Some(LossyDelete::Devices(owner, devices)) => devices
-                .first()
-                .and_then(|device| self.device_name(*owner, *device)),
-        };
-        let Some(name) = name else {
-            // It went another way meanwhile, such as by undo.
-            self.settings.delete_warnings.lossy = None;
-            return;
-        };
-        let mut answer = None;
-        eg_window("can't undo fully")
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(format!("remove {name}?"));
-                ui.weak(
-                    "a plug-in did not hand over its latest sound. ctrl+z brings it back with the settings it had before.",
-                );
-                answer = delete_answer(ui, "remove");
-            });
-        let Some(deleted) = answer else { return };
-        let Some(delete) = self.settings.delete_warnings.lossy.take() else {
-            return;
-        };
-        if !deleted {
-            return;
-        }
-        match delete {
-            LossyDelete::Channels(ids) => {
-                if self.channels_can_go() {
-                    self.take_out_tracks(&ids);
-                }
-            }
-            LossyDelete::Devices(owner, devices) => self.take_out_devices(owner, &devices),
+        if self.settings.delete_warnings.answered(deleted) && !self.quiet_after_removal() {
+            self.status.push_str(NO_MORE_QUESTIONS);
         }
     }
 

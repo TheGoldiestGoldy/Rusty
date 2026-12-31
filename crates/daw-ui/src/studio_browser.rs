@@ -482,6 +482,7 @@ impl Studio {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Native(device.bank)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::Native(device.bank));
@@ -534,6 +535,7 @@ impl Studio {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Effect(kind)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::Effect(kind));
@@ -560,6 +562,7 @@ impl Studio {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::MidiEffect(kind)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::MidiEffect(kind));
@@ -595,6 +598,7 @@ impl Studio {
                                 if usable {
                                     visible_rows.push((id.clone(), LibraryItem::Plugin(path.clone())));
                                 }
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     if usable {
@@ -649,6 +653,7 @@ impl Studio {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Sample(path.clone())));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     if self.library.auto_preview {
                                         audition_sample = Some(path.clone());
@@ -725,6 +730,7 @@ impl Studio {
                                         row.scroll_to_me(Some(egui::Align::Center));
                                     }
                                     visible_rows.push((id.clone(), LibraryItem::Midi(path.clone())));
+                                    if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                     if row.clicked() {
                                         selected_row = Some(id.clone());
                                         clicked_item = Some(LibraryItem::Midi(path.clone()));

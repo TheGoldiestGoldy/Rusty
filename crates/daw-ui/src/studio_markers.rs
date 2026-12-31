@@ -959,8 +959,8 @@ impl MarkerUiState {
                                     ui.close();
                                 }
                         if ui.add_enabled(row.editable,
-                                        EgMenuItem::new(format!("delete “{name}”")).keys("ctrl+del"))
-                                    .help("DELETE MARKER", "remove this marker. undo brings it back with the same ID, name and position. key: ctrl+delete removes the selected marker.")
+                                        EgMenuItem::new(format!("delete “{name}”")).keys("del"))
+                                    .help("DELETE MARKER", "remove this marker. undo brings it back with the same ID, name and position. key: delete removes the selected marker.")
                                     .clicked() {
                                     actions.pending_marker_delete = Some(id);
                                     ui.close();

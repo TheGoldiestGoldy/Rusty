@@ -68,6 +68,8 @@ pub(super) struct LoopDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum AutomationEdit {
+    /// The keys act on the selected points from now on.
+    Focus,
     /// `hold` keeps dragging the new point (it was dropped by a drag).
     Add {
         track: u64,
@@ -307,6 +309,9 @@ pub(super) fn automation_lane_ui(
         eg_mono(11.0),
         EG_ASH,
     );
+    if menu.secondary_clicked() && !selected.is_empty() {
+        edit = Some(AutomationEdit::Focus);
+    }
     eg_context_menu(&menu, "automation", label, |ui| {
         if ui
             .add(EgMenuItem::new("select all points"))
@@ -349,7 +354,11 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .add(EgMenuItem::new("copy points").keys("ctrl+c"))
+            .add(EgMenuItem::new("copy points").keys(if selected.is_empty() {
+                ""
+            } else {
+                "ctrl+c"
+            }))
             .help(
                 "COPY POINTS",
                 "copy the selected points, or the whole lane when nothing is selected.",
@@ -363,7 +372,13 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .add(EgMenuItem::new("paste at playhead").keys("ctrl+v"))
+            .add(
+                EgMenuItem::new("paste at playhead").keys(if selected.is_empty() {
+                    ""
+                } else {
+                    "ctrl+v"
+                }),
+            )
             .help(
                 "PASTE POINTS",
                 "paste the copied points starting at the playhead.",
@@ -2151,6 +2166,7 @@ impl Studio {
         }
         let refresh = match edit {
             AutomationEdit::Commit => true,
+            AutomationEdit::Focus => false,
             AutomationEdit::Add {
                 track,
                 lane,

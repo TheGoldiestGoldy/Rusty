@@ -787,12 +787,7 @@ impl Studio {
                         }
                     }
                 }
-                let scope = if self.piano_selection.is_empty() {
-                    "all notes"
-                } else {
-                    "selected notes"
-                };
-                eg_context_menu(&response, "velocity", scope, |ui| {
+                eg_context_menu(&response, "velocity", "", |ui| {
                     if let Some(menu_edit) = self.velocity_menu(ui, notes) {
                         edit = Some(menu_edit);
                         ui.close();
@@ -1341,6 +1336,14 @@ impl Studio {
         notes: &BTreeMap<PianoNoteId, MidiNote>,
     ) -> Option<PianoEdit> {
         let targets = self.velocity_targets(notes);
+        eg_menu_note(
+            ui,
+            &match (targets.len(), self.piano_selection.is_empty()) {
+                (1, _) => "1 note".to_owned(),
+                (count, true) => format!("all {count} notes"),
+                (count, false) => format!("{count} selected notes"),
+            },
+        );
         let mut values = None;
         eg_menu_fields(ui, |ui| {
             ui.add(

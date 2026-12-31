@@ -400,12 +400,16 @@ mod studio_plugin_render;
 
 #[path = "studio_plugin_hand_set.rs"]
 mod studio_plugin_hand_set;
+#[path = "studio_plugin_removal.rs"]
+mod studio_plugin_removal;
 use studio_plugin_hand_set::*;
+use studio_plugin_removal::*;
 
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
     PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+    visit_worker_inserts,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -4091,6 +4095,9 @@ impl Studio {
             self.status = "still saving…".into();
             return;
         }
+        if self.save_follows_removal(move |studio| studio.save_project(save_as)) {
+            return;
+        }
         if !save_as
             && self.project_path.is_some()
             && let Some(reason) = &self.read_only
@@ -4143,6 +4150,10 @@ impl Studio {
     /// when saving the current file again. A take or another save may have
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.plugin_starts.removals.waiting() {
+            self.save_follows_removal(move |studio| studio.save_project_to(path, copy_media));
+            return;
+        }
         if self.plugin_starts.closing.is_some() {
             self.error = Some(
                 "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
@@ -4418,7 +4429,7 @@ impl Studio {
         self.seek_preview_frame = None;
         self.pending_empty_lane_seek = None;
         self.track_delete.clear();
-        self.forget_lossy_delete();
+        self.forget_removals();
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
         // A finished plug-in render would call add_audio on whatever project

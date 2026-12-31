@@ -878,7 +878,7 @@ impl Studio {
                         button.scroll_to_me(Some(egui::Align::Center));
                     }
                     visible.push((preset_id.clone(), LibraryItem::Instrument(preset)));
-                    if button.clicked() {
+                    if button.clicked() || button.secondary_clicked() {
                         *select = Some(preset_id);
                     }
                 }

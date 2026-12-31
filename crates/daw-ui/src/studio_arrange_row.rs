@@ -399,6 +399,7 @@ fn draw_row_lane(
         },
     );
     if lane_response.secondary_clicked() {
+        actions.menu_open = Some((id, None));
         *state.pending_seek = None;
         if let Some(pos) = lane_response.interact_pointer_pos() {
             ui.ctx().data_mut(|data| {
@@ -421,7 +422,7 @@ fn draw_row_lane(
             }) {
                 if ui
                     .add(
-                        EgMenuItem::new("create midi clip here").keys("ctrl+i"),
+                        EgMenuItem::new("create midi clip here"),
                     )
                     .help(
                         "CREATE MIDI CLIP",
@@ -636,6 +637,9 @@ fn draw_row_header(
     }
     if header.double_clicked() {
         actions.open_channel = Some(track.id);
+    }
+    if header.secondary_clicked() {
+        actions.menu_open = Some((track.id, None));
     }
     eg_context_menu(&header, "channel", &track.name, |ui| {
         track_print_menu(ui, track, &mut actions.track_action);
@@ -1312,6 +1316,9 @@ fn draw_row_clips(
                 ClipRelease::Trim(trim) => actions.drop_trim = trim,
                 ClipRelease::Move(moved) => actions.drop_move = moved,
             }
+        }
+        if response.secondary_clicked() {
+            actions.menu_open = Some((track.id, Some(clip.id)));
         }
         // The clip itself covers most of the lane. Give it
         // the same track menu without swallowing left drags.

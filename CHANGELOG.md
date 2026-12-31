@@ -3,13 +3,17 @@
 ## Unreleased · Deleting, menus and the chord highlight
 
 - The questions before a channel is removed and before a clip's menu deletes the clip can be switched off. Tick "don't ask again this session" in the question to stop them until Rusty closes, or turn off "ask before deleting" in the Edit menu or in Settings > General to stop them for good. Delete and Backspace then remove the highlighted channel at once, and Ctrl+Z brings it back.
-- Rusty still asks, whatever the setting, when a plug-in does not hand over its latest sound, because undo could then only bring back an older one.
-- Undo after a delete also restores what you changed in a plug-in's own window while Rusty was stopped. Before, that sound was lost.
+- Rusty still asks, whatever the setting, when a plug-in you remove does not hand over its latest sound, because undo could then only bring back an older one.
+- Removing a plug-in, or a channel with plug-ins, no longer freezes the window when a plug-in does not answer. Ctrl+Z during the short wait takes the delete back.
+- Delete and Backspace remove a highlighted marker, on the timeline and from the marker list. They never remove a channel hidden inside a folded group.
+- A right-click highlights the clip, channel or library row it opens on, so the key shown beside an action means that thing. If it is part of a selection of several, the selection stays. The open panel below does not change.
+- Enter answers a delete question only when you press it after the question has appeared.
+- Undo after a delete also restores what you changed in a plug-in's own window while Rusty was stopped, and after "remove insert" in the plug-in tools. Before, that sound was lost.
 - Delete and Backspace do nothing to the song while a menu or a dialog is open. They remove a device selected in the channel strip while the Devices window is open. Holding the key does not go on to the next channel.
 - A quick Ctrl+Z is no longer taken for Z, which zooms.
 - Every right-click menu has one look. It names what it acts on, and shows the key of each action that has one as key caps. File, Edit, View and Plugins match.
-- The clip menu is in groups: copy, duplicate, split, reverse and consolidate, then colour, crossfade and stretch, then delete, then the track's menu. Colour choices show their colour.
-- The piano roll's highlight is easier to see. Each key of the scale has a lamp, a long one on the root. Choose the highlight's colour in Settings > General.
+- The clip menu is in groups: copy, duplicate, split, reverse and consolidate, then colour, crossfade and stretch, then delete, then the channel's menu. Colour choices show their colour. The channel menu says "channel" throughout.
+- The piano roll's highlight is easier to see and has its own colour: yellow, or blue or teal in Settings > General. Each key of the scale has a small mark. The root row stays orange.
 
 ## Unreleased · Arrangement
 

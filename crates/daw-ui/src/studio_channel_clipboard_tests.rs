@@ -489,6 +489,6 @@ fn double_click_header_selects_and_opens_channel_tab() {
 fn channel_menu_lists_copy_duplicate_paste_before_rename() {
     let source = include_str!("studio_track_management.rs");
     let menu = source.find("channel_clipboard_menu(ui, track_id").unwrap();
-    let rename = source.find("rename track…").unwrap();
+    let rename = source.find("rename channel…").unwrap();
     assert!(menu < rename);
 }

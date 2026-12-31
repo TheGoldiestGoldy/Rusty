@@ -665,6 +665,16 @@ impl Studio {
         self.automation_selected.clear();
     }
 
+    /// A menu opened on this channel. It is now the channel the keys act on. A
+    /// selection of several it belongs to stays whole.
+    pub(super) fn focus_menu_channel(&mut self, id: u64) {
+        let several = self.selected_channels();
+        self.click_track_header(id, false);
+        if several.len() > 1 && several.contains(&id) {
+            self.selected_tracks = several;
+        }
+    }
+
     #[cfg(test)]
     fn track_is_selected(&self, id: u64) -> bool {
         self.selected_track == Some(id) || self.selected_tracks.contains(&id)

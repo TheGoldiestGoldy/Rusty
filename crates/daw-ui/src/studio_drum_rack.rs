@@ -1664,6 +1664,9 @@ impl Studio {
                         }
                     }
                     if !library_drag_active {
+                        if response.secondary_clicked() {
+                            select = Some(pad);
+                        }
                         eg_context_menu(&response, "pad", &name, |ui| {
                             if ui.add(EgMenuItem::new("clear pad")).on_hover_text("remove this pad's sample.").clicked() {
                                 new_sample = Some((pad, None));
