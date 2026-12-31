@@ -12,8 +12,8 @@
 | Deliberate off | `studio_settings.rs` | The box is saved as `export-ending` beside the other settings. A missing or damaged file means on. | Working |
 | Warning | `studio_export_dialog.rs` | Each render listens 10 s past its limit without writing. Sound there means that the limit cut it off. The export window then names up to three files and counts the rest; the status line says it too. | Working |
 | Stems | `studio_export_formats.rs` | A stem whose own limit came sooner is silent up to the shared end. Before, the job stopped with "short pcm input". | Working |
-| Shown limit | `studio_export.rs`, `studio_export_dialog.rs` | The box shows the limit of this song, for example "max 17 s" with a plate or hall. It is worked out once per edit from a graph without clips and plug-in programs. | Working |
-| Free space | `studio_export_formats.rs` | One check before the first render, on the render thread. It counts the first render at its own limit, the others at 10 s, and what is deleted before the last file is written. | Working |
+| Box | `studio_export_dialog.rs` | The box reads "keep the ending until it is silent (max 10 s, longer if a device needs it)". Round two showed the song's own limit there. Round three took that out: see "The limit in the box" below. | Working |
+| Free space | `studio_export_formats.rs` | One check before the first render, on the render thread. It counts the first render at its own limit, the others at 10 s, and what is deleted before the last file is written. The refusal says "needs at least", because that sum is the least an export can need. | Working |
 | Disk use | `studio_export_formats.rs` | A converted render is deleted as soon as its file is encoded. A disk that fills up later gives a plain message. | Working |
 | Loop and range | `studio_export_dialog.rs` | Exact as before. Their box now shows off instead of a grey tick. | Working |
 | Cue test | `studio_factory_tests.rs` | Its fixture names the old tail explicitly. Its assertions are unchanged. | Working |
@@ -45,6 +45,20 @@ Ten stems of a four-minute song and the other round-two measurements in the app 
 
 **Tests before the change.** Round one: nine of ten new tests failed. One of them, on cancel and a full disk, failed through a mistake in the test. Round two, after the review: six failed on the old code (stems on a disk of exactly the right size, one long LDR-3 first, normalizing, the shown limit, the names in the warning, the full-disk message). The tests for padded 16 and 24 bit, FLAC and MP3 stems and for a settings folder that cannot be written passed at once and guard what works.
 
+Round three, after the second review: one new test, `the_window_builds_no_graph_and_waits_for_no_loader`, failed on the old code with "the window waited for the loader" (`round3/before-fix.log` in the evidence folder). `the_box_shows_the_limit_of_this_song` went with the feature it tested.
+
+**The limit in the box.** Round two worked out the song's own limit when the window opened and after each edit, by building the song's graph without clips on the interface thread. That build waited for samples that were still loading and read a custom response file of a convolution reverb. Both break the rule that the interface thread never waits, so the window now builds nothing. One such build, mean of ten at 48 kHz in an optimized test build (`check/timing-release.log`; the test is `check/timing-test.diff`, the unoptimized numbers `check/timing.log`):
+
+| Song | One build |
+| --- | --- |
+| Demo song, no reverb | 0.025 ms |
+| One convolution hall at its longest | 7.4 ms |
+| 27 tracks, 24 plate halls, one convolution hall | 16.8 ms |
+| The same with five convolution halls | 65 ms |
+| One convolution reverb with the longest custom response allowed (1,536,000 frames at 192 kHz) | 54 ms |
+
+The build that each edit already runs on the interface thread while Rusty plays (`studio_live_edit.rs:273`, `studio.rs:3363`) took the same time in the same songs: 57 ms and 53 ms in the last two rows. That is board item B15: work out a reverb's length without preparing it. With it the box can show the song's own limit again.
+
 The gates run on the final commit. Their counts are in the handoff `N1.md`, because they come after this report.
 
 **Audio output:** nobody has listened yet. The null output of the private sound server does not show how it sounds. **Plug-ins:** not tested in the app.
@@ -55,13 +69,14 @@ The gates run on the final commit. Their counts are in the handoff `N1.md`, beca
 - A stem that reaches its own limit while still sounding is cut there, even if the shared file is longer. The warning names it.
 - Each file renders up to 20 s more. The four-bar song took 0.2 s. With slow plug-ins this is not measured.
 - Stems are staged together, 8 bytes per frame each. The free-space check counts the least an export can need, so it never refuses one that fits. It cannot foresee the length of the ending, the size of FLAC and MP3 files, or a further stem with a limit above 10 s. Then the disk can still fill up; the export stops and removes its files.
-- The shown limit leaves out a plug-in that is not running.
+- The box does not show this song's own limit, only the rule. The limit itself is unchanged and the warning after an export names what it cut off. The number comes back with B15.
 - Songs that end in a bounced track include the bounce's own silence, as before.
 
 ## 5. What remains: next priorities
 
 - P1: the owner listens to the last echo of a song he exported.
 - P2: board item B07: bounce and freeze, folders without hard links, the rate before the first Play and leftovers of a killed export.
+- P2: board item B15: a reverb's length without preparing it, for the limit in the box and for the build that every edit runs.
 
 ## 6. Git state and deliverables
 

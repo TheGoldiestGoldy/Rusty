@@ -307,33 +307,79 @@ fn the_warning_names_up_to_three_files() {
     }
 }
 
-/// The box shows the limit that the export will use.
-#[test]
-fn the_box_shows_the_limit_of_this_song() {
-    fn shown(studio: &mut Studio) -> String {
-        let ctx = eg_test_context();
-        studio.open_arrangement_export();
-        draw(&ctx, studio, Vec::new());
-        let texts = draw(&ctx, studio, Vec::new());
-        studio.export_dialog = None;
-        let label = texts.into_iter().find(|(text, _)| text.contains("max "));
-        label.unwrap().0
-    }
-    let folder = Folder::new("shown");
-    let mut studio = echo(&folder, 48_000, vec![delay(DelaySync::Bar, 0.6)]);
-    let before = studio.project.clone();
-    assert!(shown(&mut studio).ends_with("(max 10 s)"));
-    assert!(studio.project == before);
+const LABEL: &str = "keep the ending until it is silent (max 10 s, longer if a device needs it)";
 
-    let hall = BuiltinEffect::new(BuiltinEffectKind::PlateHall);
-    let mut hall = echo(&folder, 48_000, vec![hall]);
-    for studio in [&mut hall, &mut ladder(&folder)] {
-        let before = studio.project.clone();
-        let tail = studio.compiled_plugin_export_graph().unwrap().tail_frames;
-        assert!(tail > 480_000, "{tail}");
-        let label = format!("(max {} s)", tail.div_ceil(48_000));
-        assert!(shown(studio).ends_with(&label), "{label}");
-        assert!(studio.project == before);
+/// A loader that is still at work. The second value lets it finish and says
+/// whether it had to finish by itself, because the interface waited for it.
+fn held<T: Send + 'static>(result: T) -> (std::sync::mpsc::Receiver<T>, impl FnOnce() -> bool) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let loader = std::thread::spawn(move || {
+        let waited = released.recv_timeout(Duration::from_secs(10)).is_err();
+        let _ = sender.send(result);
+        waited
+    });
+    (receiver, move || {
+        let _ = release.send(());
+        loader.join().unwrap()
+    })
+}
+
+/// The export window builds no graph and waits for no loader, neither when
+/// it opens nor after an edit while it is open.
+#[test]
+fn the_window_builds_no_graph_and_waits_for_no_loader() {
+    let folder = Folder::new("loading");
+    for multi in [false, true] {
+        let ctx = eg_test_context();
+        let hall = BuiltinEffect::new(BuiltinEffectKind::PlateHall);
+        let mut studio = echo(&folder, 48_000, vec![hall.clone()]);
+        let sample = SampleRef::File {
+            path: folder.0.join("keys"),
+        };
+        let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+        let loaded: Box<dyn FnOnce() -> bool> = if multi {
+            keys.instrument = Some(BuiltinInstrument::multisampler(MultiSamplerState {
+                sfz: Some(sample.clone()),
+                ..Default::default()
+            }));
+            let (receiver, loaded) = held(Ok(Default::default()));
+            let slot = MultiSlot::Loading(receiver, Default::default());
+            studio.multi_samples.slots.insert(sample, slot);
+            Box::new(loaded)
+        } else {
+            keys.instrument = Some(BuiltinInstrument::sampler(daw_core::SamplerState {
+                sample: Some(sample.clone()),
+                ..Default::default()
+            }));
+            let frames: Arc<[StereoFrame]> = vec![StereoFrame::ZERO; 64].into();
+            let (receiver, loaded) = held(Ok(NativeSample {
+                peaks: native_sample_peaks(&frames),
+                frames,
+            }));
+            studio.native_samples.set_rate(48_000);
+            let slot = NativeSampleSlot::Loading(receiver);
+            studio.native_samples.slots.insert(sample, slot);
+            Box::new(loaded)
+        };
+        studio.project.tracks.push(keys);
+
+        let builds = studio.precision_graph_builds;
+        studio.open_arrangement_export();
+        draw(&ctx, &mut studio, Vec::new());
+        draw(&ctx, &mut studio, Vec::new());
+        studio.project.tracks[0].effects.push(hall);
+        let selection = EditorSelection::default();
+        let revision = studio.history.revision();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        assert_ne!(studio.history.revision(), revision, "an edit");
+        draw(&ctx, &mut studio, Vec::new());
+        let texts = draw(&ctx, &mut studio, Vec::new());
+        assert!(!loaded(), "the window waited for the loader");
+        assert_eq!(studio.precision_graph_builds, builds, "a graph was built");
+        assert!(texts.iter().any(|(text, _)| text == LABEL), "{texts:?}");
     }
 }
 
@@ -721,7 +767,6 @@ fn a_cancelled_or_failed_export_leaves_the_folder_as_it_was() {
 
 #[test]
 fn a_deliberate_choice_is_kept_and_a_range_does_not_change_it() {
-    const LABEL: &str = "keep the ending until it is silent (max 10 s)";
     let folder = Folder::new("choice");
     let config = folder.sub("config");
     let ctx = eg_test_context();

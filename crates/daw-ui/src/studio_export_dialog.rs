@@ -43,9 +43,6 @@ pub(super) struct ExportOptions {
     /// Explicit acknowledgement that normalization after an active master
     /// chain can exceed a mastered ceiling. Session-only; never saved.
     pub(super) confirm_master_normalize: bool,
-    /// The song's limit in seconds, as the box shows it, and the state of the
-    /// project it was worked out for.
-    pub(super) ending_limit: Option<((u64, u64, u32), u64)>,
 }
 
 impl Default for ExportOptions {
@@ -63,7 +60,6 @@ impl Default for ExportOptions {
             mp3_bitrate: 320,
             until_silence: true,
             confirm_master_normalize: false,
-            ending_limit: None,
         }
     }
 }
@@ -299,22 +295,6 @@ impl Studio {
         let Some(mut options) = self.export_dialog.take() else {
             return;
         };
-        let state = (
-            self.project_generation,
-            self.history.revision(),
-            self.sample_rate,
-        );
-        let limit = match options.ending_limit {
-            Some((known, limit)) if known == state => limit,
-            _ => {
-                let limit = self
-                    .song_tail_frames()
-                    .div_ceil(u64::from(self.sample_rate))
-                    .max(ENDING_LIMIT_SECONDS);
-                options.ending_limit = Some((state, limit));
-                limit
-            }
-        };
         let mut open = true;
         let mut export = false;
         eg_window("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
@@ -361,7 +341,7 @@ impl Studio {
                 let whole_song = options.range == ExportRange::Song;
                 let mut ending = whole_song && options.until_silence;
                 if ui.add_enabled(whole_song,
-                    egui::Checkbox::new(&mut ending, format!("keep the ending until it is silent (max {limit} s)")))
+                    egui::Checkbox::new(&mut ending, format!("keep the ending until it is silent (max {ENDING_LIMIT_SECONDS} s, longer if a device needs it)")))
                     .help("KEEP THE ENDING", "add what rings on after the last clip, up to ten seconds or as long as a device asks for. stems share the longest ending. a loop bracket or clip range keeps its exact length.")
                     .changed() {
                     options.until_silence = ending;
