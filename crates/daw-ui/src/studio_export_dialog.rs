@@ -341,7 +341,7 @@ impl Studio {
                 let whole_song = options.range == ExportRange::Song;
                 let mut ending = whole_song && options.until_silence;
                 if ui.add_enabled(whole_song,
-                    egui::Checkbox::new(&mut ending, format!("keep the ending until it is silent (max {ENDING_LIMIT_SECONDS} s, longer if a device needs it)")))
+                    egui::Checkbox::new(&mut ending, format!("keep the ending until it is silent\n(max {ENDING_LIMIT_SECONDS} s, more if a device needs it)")))
                     .help("KEEP THE ENDING", "add what rings on after the last clip, up to ten seconds or as long as a device asks for. stems share the longest ending. a loop bracket or clip range keeps its exact length.")
                     .changed() {
                     options.until_silence = ending;

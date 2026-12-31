@@ -12,7 +12,7 @@
 | Deliberate off | `studio_settings.rs` | The box is saved as `export-ending` beside the other settings. A missing or damaged file means on. | Working |
 | Warning | `studio_export_dialog.rs` | Each render listens 10 s past its limit without writing. Sound there means that the limit cut it off. The export window then names up to three files and counts the rest; the status line says it too. | Working |
 | Stems | `studio_export_formats.rs` | A stem whose own limit came sooner is silent up to the shared end. Before, the job stopped with "short pcm input". | Working |
-| Box | `studio_export_dialog.rs` | The box reads "keep the ending until it is silent (max 10 s, longer if a device needs it)". Round two showed the song's own limit there. Round three took that out: see "The limit in the box" below. | Working |
+| Box | `studio_export_dialog.rs` | The box reads "keep the ending until it is silent (max 10 s, more if a device needs it)", with the part in brackets on a line of its own. Round two showed the song's own limit there. Round three took that out: see "The limit in the box" below. | Working |
 | Free space | `studio_export_formats.rs` | One check before the first render, on the render thread. It counts the first render at its own limit, the others at 10 s, and what is deleted before the last file is written. The refusal says "needs at least", because that sum is the least an export can need. | Working |
 | Disk use | `studio_export_formats.rs` | A converted render is deleted as soon as its file is encoded. A disk that fills up later gives a plain message. | Working |
 | Loop and range | `studio_export_dialog.rs` | Exact as before. Their box now shows off instead of a grey tick. | Working |

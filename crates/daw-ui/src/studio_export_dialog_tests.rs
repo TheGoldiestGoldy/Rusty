@@ -307,7 +307,7 @@ fn the_warning_names_up_to_three_files() {
     }
 }
 
-const LABEL: &str = "keep the ending until it is silent (max 10 s, longer if a device needs it)";
+const LABEL: &str = "keep the ending until it is silent\n(max 10 s, more if a device needs it)";
 
 /// A loader that is still at work. The second value lets it finish and says
 /// whether it had to finish by itself, because the interface waited for it.
