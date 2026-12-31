@@ -53,6 +53,9 @@ pub(super) struct RowFrame<'a> {
     pub(super) selected_tracks: &'a [u64],
     pub(super) selected_clip: Option<u64>,
     pub(super) arrangement_selection: &'a [u64],
+    /// The highlighted channels and clips when there are several.
+    pub(super) several_channels: &'a [u64],
+    pub(super) several_clips: &'a [u64],
     pub(super) folded_groups: &'a HashSet<u64>,
     pub(super) groups: &'a [GroupMenuEntry],
     pub(super) can_paste: bool,
@@ -330,7 +333,6 @@ fn draw_row_lane(
     );
     let id = track.id;
     let kind = track.kind;
-    let parent = track.group_id;
     if lane_response.drag_started_by(egui::PointerButton::Primary) {
         *state.pending_seek = None;
         let press = ui.input(|input| input.pointer.press_origin());
@@ -399,6 +401,7 @@ fn draw_row_lane(
         },
     );
     if lane_response.secondary_clicked() {
+        actions.menu_open = Some((id, None));
         *state.pending_seek = None;
         if let Some(pos) = lane_response.interact_pointer_pos() {
             ui.ctx().data_mut(|data| {
@@ -409,20 +412,21 @@ fn draw_row_lane(
             });
         }
     }
-    lane_response.context_menu(|ui| { eg_menu_body(ui);
+    let target = ChannelMenuTarget::new(track, frame.several_channels);
+    let (what, who) = target.head();
+    eg_context_menu(&lane_response, what, &who, |ui| {
         if kind == TrackKind::Midi {
-            let remembered = ui.ctx().data(|data| {
-                data.get_temp::<f32>(midi_lane_menu_x_id(id))
-            });
+            let remembered = ui
+                .ctx()
+                .data(|data| data.get_temp::<f32>(midi_lane_menu_x_id(id)));
             if let Some(x_offset) = remembered.or_else(|| {
-                ui.ctx().input(|input| input.pointer.latest_pos()).map(|pos| {
-                    pos.x - (canvas.left() + TRACK_HEADER_W)
-                })
+                ui.ctx()
+                    .input(|input| input.pointer.latest_pos())
+                    .map(|pos| pos.x - (canvas.left() + TRACK_HEADER_W))
             }) {
                 if ui
                     .add(
-                        egui::Button::new("create midi clip here")
-                            .shortcut_text("ctrl+i"),
+                        EgMenuItem::new("create midi clip here"),
                     )
                     .help(
                         "CREATE MIDI CLIP",
@@ -433,10 +437,16 @@ fn draw_row_lane(
                     actions.midi_clip_request = Some((id, x_offset));
                     ui.close();
                 }
-                ui.separator();
+                eg_menu_rule(ui);
             }
         }
-        track_context_menu(ui, id, kind, parent, frame.groups, frame.can_paste, &mut actions.track_action);
+        track_context_menu(
+            ui,
+            target,
+            frame.groups,
+            frame.can_paste,
+            &mut actions.track_action,
+        );
         grid_menu(ui, frame.grid, frame.snap, &mut actions.grid_choice);
     });
     if lane_response.clicked() {
@@ -630,14 +640,16 @@ fn draw_row_header(
     if header.double_clicked() {
         actions.open_channel = Some(track.id);
     }
-    header.context_menu(|ui| {
-        eg_menu_body(ui);
-        track_print_menu(ui, track, &mut actions.track_action);
+    if header.secondary_clicked() {
+        actions.menu_open = Some((track.id, None));
+    }
+    let target = ChannelMenuTarget::new(track, frame.several_channels);
+    let (what, who) = target.head();
+    eg_context_menu(&header, what, &who, |ui| {
+        track_print_menu(ui, track, target.several, &mut actions.track_action);
         track_context_menu(
             ui,
-            track.id,
-            track.kind,
-            track.group_id,
+            target,
             frame.groups,
             frame.can_paste,
             &mut actions.track_action,
@@ -1307,15 +1319,21 @@ fn draw_row_clips(
                 ClipRelease::Move(moved) => actions.drop_move = moved,
             }
         }
+        if response.secondary_clicked() {
+            actions.menu_open = Some((track.id, Some(clip.id)));
+        }
         // The clip itself covers most of the lane. Give it
         // the same track menu without swallowing left drags.
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
+        let several = several_with(frame.several_clips, clip.id);
+        let (what, who) = menu_subject("clip", &track.name, several);
+        eg_context_menu(&response, what, &who, |ui| {
             clip_context_menu(
                 ui,
                 ClipMenuTarget {
                     track: id,
                     clip: clip.id,
+                    name: &track.name,
+                    several,
                     kind,
                     parent,
                     can_split: true,

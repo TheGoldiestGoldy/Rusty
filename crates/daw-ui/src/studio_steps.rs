@@ -991,7 +991,7 @@ impl Studio {
     ) {
         let Some((id, pitch, tick)) = self.step_ui.performance_cell.filter(|cell| cell.0 == clip)
         else {
-            ui.label("add a hit before editing its probability or timing");
+            eg_menu_note(ui, "add a hit before editing its probability or timing.");
             return;
         };
         let Some(note) = notes
@@ -1009,13 +1009,13 @@ impl Studio {
             .map_or(0, |clip| clip.duration.ticks());
         if repeatable_step(notes, pitch, tick, step_ticks, clip_ticks).is_some() {
             let mut repeat = None;
-            ui.horizontal(|ui| {
+            eg_menu_fields(ui, |ui| {
                 ui.label("repeat");
                 for count in 2..=4 {
                     if ui
                         .add_enabled(
                             clip_ticks - tick >= count,
-                            egui::Button::new(format!("{count}×")),
+                            EgMenuItem::new(format!("{count}×")).framed(),
                         )
                         .clicked()
                     {
@@ -1034,14 +1034,16 @@ impl Studio {
         }
         let mut performance = self.step_ui.performance_draft.unwrap_or(note.step);
         let mut percent = f64::from(performance.offset_ticks) * 100.0 / step_ticks as f64;
-        ui.add(
-            egui::DragValue::new(&mut performance.probability)
-                .range(0..=100)
-                .prefix("probability ")
-                .suffix(" %"),
-        );
-        if ui
-            .add(
+        eg_menu_fields(ui, |ui| {
+            ui.add(
+                egui::DragValue::new(&mut performance.probability)
+                    .range(0..=100)
+                    .prefix("probability ")
+                    .suffix(" %"),
+            );
+        });
+        let timing = eg_menu_fields(ui, |ui| {
+            ui.add(
                 egui::DragValue::new(&mut percent)
                     .range(-49.0..=49.0)
                     .clamp_existing_to_range(false)
@@ -1050,12 +1052,12 @@ impl Studio {
                     .prefix("timing ")
                     .suffix(" % of step"),
             )
-            .changed()
-        {
+        });
+        if timing.changed() {
             performance.offset_ticks = (percent * step_ticks as f64 / 100.0).round() as i16;
         }
-        let apply = ui.button("apply").clicked();
-        let reset = ui.button("reset").clicked();
+        let apply = ui.add(EgMenuItem::new("apply")).clicked();
+        let reset = ui.add(EgMenuItem::new("reset")).clicked();
         if apply || reset {
             let performance = if reset {
                 Default::default()
@@ -1596,7 +1598,7 @@ impl Studio {
                                     .map(|note| (clip.id, pitch, note.start.ticks()))
                             });
                     }
-                    response.context_menu(|ui| self.step_performance_menu(ui, clip.id, &notes, step_ticks));
+                    eg_context_menu(&response, "step", "", |ui| self.step_performance_menu(ui, clip.id, &notes, step_ticks));
                 }
                 let events = ui.input(|input| input.events.clone());
                 let press_rect = rect.intersect(visible);

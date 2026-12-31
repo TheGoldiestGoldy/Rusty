@@ -156,6 +156,16 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
             "autosave keep",
             "keep 3, 5, 10 or 20 recent autosaves per project. file > recover lists them.",
         ),
+        (
+            General,
+            "delete warnings",
+            "ask before a channel is removed and before a menu deletes a clip, or delete at once. ctrl+z brings back what was deleted.",
+        ),
+        (
+            General,
+            "scale highlight",
+            "colour of the piano roll's highlight: the rows a scale and its chords use, and the lamps on their keys.",
+        ),
     ]
 };
 
@@ -180,7 +190,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "S / Delete / Backspace",
-        "split the selected arrangement clip at the playhead / delete the selected clip or note.",
+        "split the selected arrangement clip at the playhead / delete what is selected: clips, notes, automation points, devices or channels.",
     ),
     (
         "Q / L / R",

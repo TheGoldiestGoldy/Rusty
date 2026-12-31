@@ -199,12 +199,21 @@ pub(super) fn channel_move_target(
 }
 
 impl Studio {
+    /// Keep the strip of `shown` open beside another chosen row.
+    pub(super) fn hold_dashboard(&mut self, shown: Option<u64>) {
+        if let Some(channel) = shown {
+            self.arrange_drag.held_channel = self
+                .selected_track
+                .filter(|&row| row != channel)
+                .map(|row| (row, channel));
+        }
+    }
+
     /// Only the open strip follows the last double-click. Editing, recording
     /// and keyboard commands still use the chosen Arrangement row.
     pub(super) fn displayed_channel(&self) -> Option<u64> {
         let selected = self.chain_owner();
-        if self.view == View::Arrangement
-            && self.detail == Detail::Channel
+        if self.detail == Detail::Channel
             && let Some((row, channel)) = self.arrange_drag.held_channel
             && selected == Some(row)
             && (channel == MASTER_CHANNEL_KEY

@@ -10,6 +10,8 @@ pub(super) struct ArrangementActions {
     pub(super) toggle_markers_visibility: bool,
     pub(super) tempo_edit: Option<TempoLaneEdit>,
     pub(super) clip_click: Option<(u64, u64, bool)>,
+    /// A menu opened on this channel, or on this clip of it.
+    pub(super) menu_open: Option<(u64, Option<u64>)>,
     pub(super) drag_selection: Option<(u64, u64, bool)>,
     pub(super) clicked_empty_lane: bool,
     /// Double-click on empty MIDI lane space: (track, x in the lane).
@@ -130,6 +132,7 @@ impl Studio {
             toggle_markers_visibility,
             tempo_edit,
             clip_click,
+            menu_open,
             drag_selection,
             clicked_empty_lane,
             midi_clip_request,
@@ -333,6 +336,7 @@ impl Studio {
             || header_click.is_some()
             || header_drag.is_some()
             || clip_click.is_some()
+            || menu_open.is_some()
             || drag_selection.is_some()
             || track_action.is_some()
             || matches!(gesture_done, Some(GestureDone::Band(..)));
@@ -346,6 +350,18 @@ impl Studio {
             self.selected_track = Some(id);
             self.selected_tracks.retain(|track| *track == id);
             self.edit_focus = EditFocus::Clips;
+        }
+        match menu_open {
+            Some((track, Some(clip))) => {
+                self.pending_empty_lane_seek = None;
+                self.master_focus = None;
+                let grouped = self.arrangement_clip_selected(clip);
+                self.select_arrangement_clip(track, clip, false, grouped);
+                // Only the clip's own channel stays lit beside it.
+                self.selected_tracks.retain(|id| *id == track);
+            }
+            Some((track, None)) => self.focus_menu_channel(track),
+            None => {}
         }
         if let Some((track, start, end)) = midi_clip_span_request {
             self.pending_empty_lane_seek = None;
@@ -550,12 +566,7 @@ impl Studio {
         if let Some(action) = track_action {
             self.apply_track_action(action);
         }
-        if let Some(channel) = keep_channel {
-            self.arrange_drag.held_channel = self
-                .selected_track
-                .filter(|&row| row != channel)
-                .map(|row| (row, channel));
-        }
+        self.hold_dashboard(keep_channel);
         if let Some((track, take, start, end)) = take_comp
             && let Err(error) = self.comp_select(track, take, start, end)
         {

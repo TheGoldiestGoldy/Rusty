@@ -963,7 +963,7 @@ impl Studio {
             ui.add_space(EG_GRID);
             let key = Vec2::new(78.0, 24.0);
             if eg_key(ui, "piano-highlight", key, "HIGHLIGHT", self.scale_highlight, EgKeyStyle::Toggle)
-                .help("SCALE TINT", "tint the rows in the scale. the root row is ember.").clicked() {
+                .help("SCALE TINT", "tint the rows in the scale and light their keys; the root has the long lamp. settings > general sets the colour.").clicked() {
                 self.scale_highlight = !self.scale_highlight;
             }
             if eg_key(ui, "piano-fold", Vec2::new(54.0, 24.0), "FOLD", self.fold, EgKeyStyle::Toggle)
@@ -1280,6 +1280,10 @@ impl Studio {
                  let paint_stride = grid_paint_stride(quantum, px_beat);
                  let grid_dots = grid_ticks_in_range(
                      view_first.saturating_sub(quantum), view_last.saturating_add(quantum), quantum, paint_stride);
+                // The highlight colour, or None while the highlight is off.
+                let scale_tint = self
+                    .scale_highlight
+                    .then(|| self.settings.scale_tint.color());
                 for (i, &pitch) in rows.iter().enumerate() {
                     let y = rect.top() + PIANO_RULER_H + i as f32 * row_height;
                     if y + row_height < visible.top() || y > visible.bottom() {
@@ -1287,24 +1291,21 @@ impl Studio {
                     }
                     let key = (pitch % 12) as usize;
                     let is_black = matches!(key, 1 | 3 | 6 | 8 | 10);
-                    let in_key = scale.contains_midi_note(pitch);
-                    let root_note = (pitch % 12) == scale.root.semitone();
-                    // Black is a material: rows differ by hairlines and a
-                    // barely lifted carbon for black keys, not grey soup.
-                    let row_color = if self.scale_highlight && root_note {
-                        EG_EMBER_LO
-                    } else if self.scale_highlight && in_key {
-                        Color32::from_rgb(17, 13, 11)
-                    } else if is_black {
-                        EG_CARBON
-                    } else {
-                        EG_VOID
+                    let degree_of = |pitch: u8| {
+                        let root = pitch % 12 == scale.root.semitone();
+                        ScaleDegree::of(root, scale.contains_midi_note(pitch))
                     };
+                    let degree = degree_of(pitch);
+                    let row_color = scale_row_fill(scale_tint, degree, is_black);
                     let row_rect = Rect::from_min_size(
                         Pos2::new(rect.left() + PIANO_KEY_W, y),
                         Vec2::new(width - PIANO_KEY_W, row_height)
                     );
                     painter.rect_filled(row_rect, 0.0, row_color);
+                    if let Some(tint) = scale_tint {
+                        let above = i.checked_sub(1).map_or(ScaleDegree::Outside, |i| degree_of(rows[i]));
+                        paint_scale_row_lines(&painter, row_rect, degree, above, tint);
+                    }
                     // Light-chassis keyboard, like the native devices.
                     let key_rect = Rect::from_min_size(Pos2::new(rect.left(), y),
                         Vec2::new(PIANO_KEY_W - 1.0, row_height - 1.0));
@@ -1325,16 +1326,16 @@ impl Studio {
                     } else {
                         painter.rect_filled(key_rect, 0.0, Color32::from_rgb(247, 246, 242));
                     }
-                    if root_note && self.scale_highlight {
-                        painter.rect_filled(Rect::from_min_size(
-                            Pos2::new(key_rect.right() - 4.0, key_rect.top()),
-                            Vec2::new(3.0, key_rect.height())), 0.0, EG_EMBER);
+                    if let Some(tint) = scale_tint {
+                        paint_scale_key_mark(&painter, key_rect, degree, tint);
                     }
                      let label = piano_note_name(pitch);
                     let label_color = if key == 0 { EG_CHASSIS_INK }
                         else { Color32::from_rgb(160, 157, 150) };
                     if !is_black && pad_label.is_none() {
-                        painter.text(Pos2::new(key_rect.right() - 7.0, y + row_height * 0.5),
+                        // The marks take the edge of the keys, and the name moves in.
+                        let edge = if scale_tint.is_some() { SCALE_MARK_W + 3.0 } else { 7.0 };
+                        painter.text(Pos2::new(key_rect.right() - edge, y + row_height * 0.5),
                             egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
                     }
                     // Octave boundary gets the stronger hairline.

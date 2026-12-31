@@ -476,12 +476,13 @@ impl Studio {
                                     .on_hover_text(format!("{} select it, then drag it onto a midi track or empty space to load it.", device.summary))
                                     .on_disabled_hover_text("finish the active take to change instruments.");
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
-                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
+                                eg_context_menu(&row, "instrument", device.name, |ui| {mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
                                 if is_selected && self.library.scroll_to_selected {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Native(device.bank)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::Native(device.bank));
@@ -529,11 +530,12 @@ impl Studio {
                                     row.help(kind.label(), format!("{} select it, then drag it onto a track, the fx chain or a mixer strip.", effect_description(kind)))
                                 };
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
-                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
+                                eg_context_menu(&row, "effect", kind.label(), |ui| {mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 if is_selected && self.library.scroll_to_selected {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Effect(kind)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::Effect(kind));
@@ -554,12 +556,13 @@ impl Studio {
                                     .help(kind.label(), "midi processor. drag it before a midi instrument.")
                                     .on_disabled_hover_text("finish the active take to add midi effects.");
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
-                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
+                                eg_context_menu(&row, "midi effect", kind.label(), |ui| {mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
                                 if is_selected && self.library.scroll_to_selected {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::MidiEffect(kind)));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::MidiEffect(kind));
@@ -585,7 +588,7 @@ impl Studio {
                                     .help("PLUG-IN", format!("{hint}."))
                                     .on_disabled_hover_text(hint);
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
-                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
+                                eg_context_menu(&row, "plug-in", &label, |ui| {mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 if usable {
                                     row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
                                 }
@@ -595,6 +598,7 @@ impl Studio {
                                 if usable {
                                     visible_rows.push((id.clone(), LibraryItem::Plugin(path.clone())));
                                 }
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
                                     if usable {
@@ -649,6 +653,7 @@ impl Studio {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
                                 visible_rows.push((id.clone(), LibraryItem::Sample(path.clone())));
+                                if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                 if row.clicked() {
                                     if self.library.auto_preview {
                                         audition_sample = Some(path.clone());
@@ -656,24 +661,24 @@ impl Studio {
                                     selected_row = Some(id.clone());
                                     clicked_item = Some(LibraryItem::Sample(path.clone()));
                                 }
-                                row.context_menu(|ui| { eg_menu_body(ui);
+                                eg_context_menu(&row, "sample", &name, |ui| {
                                     mark_menu(ui, &self.library.marks, &id, true, &mut mark);
-                                    ui.separator();
-                                    if ui.button("open in sampler")
+                                    eg_menu_rule(ui);
+                                    if ui.add(EgMenuItem::new("open in sampler"))
                                         .on_hover_text("make a new midi track with a SAMPLER playing this file.")
                                         .clicked()
                                     {
                                         open_in_sampler = Some(path.clone());
                                         ui.close();
                                     }
-                                    if ui.button("slice to drum rack…")
+                                    if ui.add(EgMenuItem::new("slice to drum rack…"))
                                         .on_hover_text("cut this sample into pads on a new DRUM RACK track, with a midi clip that plays it back.")
                                         .clicked()
                                     {
                                         slice_sample = Some(path.clone());
                                         ui.close();
                                     }
-                                    if ui.button("import to an audio track")
+                                    if ui.add(EgMenuItem::new("import to an audio track"))
                                         .on_hover_text("place this file on an audio track.")
                                         .clicked()
                                     {
@@ -719,12 +724,13 @@ impl Studio {
                                     let row = eg_list_row(ui, EgGlyph::Note, &marked_name(&self.library.marks, &id, &name), "MID", is_selected, true)
                                         .on_hover_text(format!("select it, then drag {} onto a midi track or empty space to import it.", path.display()));
                                     paint_row_marks(ui, &row, &self.library.marks, &id);
-                                    row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
+                                    eg_context_menu(&row, "midi file", &name, |ui| {mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
                                     if is_selected && self.library.scroll_to_selected {
                                         row.scroll_to_me(Some(egui::Align::Center));
                                     }
                                     visible_rows.push((id.clone(), LibraryItem::Midi(path.clone())));
+                                    if row.secondary_clicked() { selected_row = Some(id.clone()); }
                                     if row.clicked() {
                                         selected_row = Some(id.clone());
                                         clicked_item = Some(LibraryItem::Midi(path.clone()));
@@ -757,8 +763,8 @@ impl Studio {
                                     })
                                     .help("FOLDER", format!("indexed folder: {}.", path.display()));
                                     if added {
-                                        row.context_menu(|ui| { eg_menu_body(ui);
-                                            if ui.button("remove from library").clicked() {
+                                        eg_context_menu(&row, "folder", &name, |ui| {
+                                            if ui.add(EgMenuItem::new("remove from library")).clicked() {
                                                 remove_place = Some(path.clone());
                                                 ui.close();
                                             }

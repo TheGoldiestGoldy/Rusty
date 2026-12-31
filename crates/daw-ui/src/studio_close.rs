@@ -83,7 +83,7 @@ impl Studio {
     /// Work that no project file holds yet.
     pub(super) fn has_unsaved_work(&self) -> bool {
         self.dirty
-            || self.plugin_starts.closing.is_some()
+            || self.plugin_starts.keeps_settings()
             || self.pending_plugin_values() != self.recovery.values_in_file()
     }
 
@@ -101,7 +101,7 @@ impl Studio {
     fn close_blocked(&self) -> Option<&'static str> {
         if self.audio_take_active() {
             Some("stop recording, then close rusty.")
-        } else if self.plugin_starts.closing.is_some() {
+        } else if self.plugin_starts.keeps_settings() {
             Some("rusty is keeping your plug-in settings. wait a moment, then close rusty.")
         } else if self.export_job.is_some() {
             Some("an export is still running. wait for it or cancel it, then close rusty.")

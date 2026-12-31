@@ -163,6 +163,18 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_keys.rs"]
+mod studio_keys;
+use studio_keys::*;
+#[path = "studio_menu.rs"]
+mod studio_menu;
+use studio_menu::*;
+#[path = "studio_delete_warnings.rs"]
+mod studio_delete_warnings;
+use studio_delete_warnings::*;
+#[path = "studio_scale_tint.rs"]
+mod studio_scale_tint;
+use studio_scale_tint::*;
 
 #[path = "studio_rack_editor.rs"]
 mod studio_rack_editor;
@@ -391,12 +403,16 @@ mod studio_plugin_render;
 
 #[path = "studio_plugin_hand_set.rs"]
 mod studio_plugin_hand_set;
+#[path = "studio_plugin_removal.rs"]
+mod studio_plugin_removal;
 use studio_plugin_hand_set::*;
+use studio_plugin_removal::*;
 
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
     PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+    visit_worker_inserts,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -1196,7 +1212,7 @@ pub struct Studio {
     /// (scroll offset, visible width). The overview strip reads it next frame.
     arrangement_viewport: Option<(f32, f32)>,
     track_delete: Vec<u64>,
-    clip_delete: Option<(u64, u64)>,
+    clip_delete: Vec<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
     slice_dialog: Option<SliceDialog>,
     fold: bool,
@@ -1305,7 +1321,7 @@ pub struct Studio {
     queued_piano_zoom: Option<(f32, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
     /// A copied channel (track). Paste always makes a new channel.
-    channel_clipboard: Option<ChannelClipboard>,
+    channel_clipboard: Option<Vec<ChannelClipboard>>,
     /// Whether Ctrl+C / Ctrl+V / Ctrl+D act on clips or on the channel.
     edit_focus: EditFocus,
     /// Arrangement notes and automation the engine's sequencer plays now.
@@ -2164,7 +2180,7 @@ impl Studio {
             follow_playhead: false,
             arrangement_viewport: None,
             track_delete: Vec::new(),
-            clip_delete: None,
+            clip_delete: Vec::new(),
             slice_dialog: None,
             fold: false,
             scale_highlight: true,
@@ -4044,6 +4060,7 @@ impl Studio {
         }
     }
 
+    /// Returns what could not be captured. Its earlier state is kept.
     fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) -> Vec<String> {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
@@ -4081,6 +4098,9 @@ impl Studio {
         }
         if self.save_job.is_some() {
             self.status = "still saving…".into();
+            return;
+        }
+        if self.save_follows_removal(move |studio| studio.save_project(save_as)) {
             return;
         }
         if !save_as
@@ -4135,6 +4155,10 @@ impl Studio {
     /// when saving the current file again. A take or another save may have
     /// started while a file window was open, so both are checked here.
     fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
+        if self.plugin_starts.removals.waiting() {
+            self.save_follows_removal(move |studio| studio.save_project_to(path, copy_media));
+            return;
+        }
         if self.plugin_starts.closing.is_some() {
             self.error = Some(
                 "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
@@ -4410,6 +4434,7 @@ impl Studio {
         self.seek_preview_frame = None;
         self.pending_empty_lane_seek = None;
         self.track_delete.clear();
+        self.forget_removals();
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
         // A finished plug-in render would call add_audio on whatever project
@@ -4515,7 +4540,7 @@ impl Studio {
         if self.clip_clipboard.len() > 1 {
             self.clip_clipboard.clear();
         }
-        self.clip_delete = None;
+        self.clip_delete.clear();
         self.project_path = path;
         // Pad and sampler drop hit geometry may be from the previous project.
         self.drum_ui = DrumRackUi::default();
@@ -4911,6 +4936,10 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        each_key_press(ctx, |ctx| self.editor_shortcut(ctx));
+    }
+
+    fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
             return;
         }
@@ -5050,7 +5079,7 @@ impl Studio {
                 }
             } else {
                 if key_delete && !midi_owns_keys {
-                    self.delete_edit_selection(ctx);
+                    self.delete_key(ctx);
                 }
                 if key_s
                     && !steps_own_keys

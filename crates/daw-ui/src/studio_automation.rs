@@ -68,6 +68,8 @@ pub(super) struct LoopDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum AutomationEdit {
+    /// The keys act on the selected points from now on.
+    Focus,
     /// `hold` keeps dragging the new point (it was dropped by a drag).
     Add {
         track: u64,
@@ -307,10 +309,12 @@ pub(super) fn automation_lane_ui(
         eg_mono(11.0),
         EG_ASH,
     );
-    menu.context_menu(|ui| {
-        eg_menu_body(ui);
+    if menu.secondary_clicked() && !selected.is_empty() {
+        edit = Some(AutomationEdit::Focus);
+    }
+    eg_context_menu(&menu, "automation", label, |ui| {
         if ui
-            .button("select all points")
+            .add(EgMenuItem::new("select all points"))
             .help("BOX SELECT", "select every point of this lane.")
             .clicked()
         {
@@ -322,7 +326,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("clear lane")
+            .add(EgMenuItem::new("clear lane"))
             .help(
                 "CLEAR LANE",
                 "delete every point. the lane stays and keeps playing the manual value.",
@@ -336,7 +340,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("simplify")
+            .add(EgMenuItem::new("simplify"))
             .help(
                 "SIMPLIFY",
                 "drop points the curve can imply within 0.5% of the parameter range.",
@@ -350,7 +354,11 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("copy points")
+            .add(EgMenuItem::new("copy points").keys(if selected.is_empty() {
+                ""
+            } else {
+                "ctrl+c"
+            }))
             .help(
                 "COPY POINTS",
                 "copy the selected points, or the whole lane when nothing is selected.",
@@ -364,7 +372,13 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("paste at playhead")
+            .add(
+                EgMenuItem::new("paste at playhead").keys(if selected.is_empty() {
+                    ""
+                } else {
+                    "ctrl+v"
+                }),
+            )
             .help(
                 "PASTE POINTS",
                 "paste the copied points starting at the playhead.",
@@ -378,7 +392,11 @@ pub(super) fn automation_lane_ui(
             });
             ui.close();
         }
-        if !selected.is_empty() && ui.button("delete selected points").clicked() {
+        if !selected.is_empty()
+            && ui
+                .add(EgMenuItem::new("delete selected points").keys("del"))
+                .clicked()
+        {
             edit = Some(AutomationEdit::DeleteSelection {
                 track: owner,
                 lane: lane_index,
@@ -722,21 +740,16 @@ pub(super) fn automation_lane_ui(
         ui.data_mut(|data| data.insert_temp(menu_key, index));
     }
     if let Some(Some(index)) = ui.data(|data| data.get_temp::<Option<usize>>(menu_key)) {
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&response, "automation curve", "", |ui| {
             for (label, shape) in [
                 ("linear", AutomationSegment::Linear),
                 ("hold", AutomationSegment::Hold),
             ] {
-                if ui
-                    .selectable_label(
-                        lane.points
-                            .get(index)
-                            .is_some_and(|point| point.segment == shape),
-                        label,
-                    )
-                    .clicked()
-                {
+                let chosen = lane
+                    .points
+                    .get(index)
+                    .is_some_and(|point| point.segment == shape);
+                if ui.add(EgMenuItem::new(label).radio(chosen)).clicked() {
                     edit = Some(AutomationEdit::Segment {
                         track: owner,
                         lane: lane_index,
@@ -2153,6 +2166,7 @@ impl Studio {
         }
         let refresh = match edit {
             AutomationEdit::Commit => true,
+            AutomationEdit::Focus => false,
             AutomationEdit::Add {
                 track,
                 lane,

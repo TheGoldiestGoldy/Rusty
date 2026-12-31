@@ -1225,8 +1225,7 @@ impl Studio {
             recipe_effects_label(recipe),
         )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
-        row.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&row, "chain", def.name, |ui| {
             mark_menu(ui, &self.library.marks, &id, true, mark);
         });
         if idle {
@@ -1239,7 +1238,7 @@ impl Studio {
         if add || row.double_clicked() {
             return Some(RowTrigger::ApplyRecipe(recipe));
         }
-        if row.clicked() {
+        if row.clicked() || row.secondary_clicked() {
             ui.ctx()
                 .memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
             return Some(RowTrigger::Select(id));
@@ -1347,8 +1346,7 @@ impl Studio {
             }
         )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
-        row.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&row, "effect", kind.label(), |ui| {
             mark_menu(ui, &self.library.marks, &id, true, mark);
         });
         if idle {
@@ -1361,7 +1359,7 @@ impl Studio {
         if row.double_clicked() {
             return Some(RowTrigger::ApplyEffect(kind));
         }
-        if row.clicked() {
+        if row.clicked() || row.secondary_clicked() {
             ui.ctx()
                 .memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
             return Some(RowTrigger::Select(id));
@@ -1582,7 +1580,7 @@ impl Studio {
                 .unwrap_or(Pos2::new(-1.0, -1.0)),
         );
         let enter = ctx.input(|input| {
-            input.key_pressed(egui::Key::Enter) && (input.modifiers.command || over_library)
+            pressed_with(input, egui::Key::Enter, |with| with.command || over_library)
         });
         if !enter {
             return;
@@ -1607,8 +1605,8 @@ impl Studio {
         };
         if let Some(action) = action {
             let consumed = ctx.input_mut(|input| {
-                let modifiers = input.modifiers;
-                input.consume_key(modifiers, egui::Key::Enter)
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
             });
             if consumed {
                 self.apply_browser_trigger(action);

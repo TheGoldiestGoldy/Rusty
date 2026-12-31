@@ -6,6 +6,22 @@
 - When recorded sound reaches Rusty late around Record, a count-in or a punch-in, the take still starts at the right place.
 - Press Record while the last take is being saved or the input is still opening, and Rusty keeps the press and starts when it is ready. The Record key stays lit while it waits. Stop or Escape cancels it. If the input does not open within two seconds, Rusty says so and the new take does not start. Session slots do not keep the press yet.
 
+## Unreleased · Deleting, menus, quick keys and the scale highlight
+
+- The questions before a channel is removed and before a clip's menu deletes the clip can be switched off. Tick "don't ask again this session" in the question to stop them until Rusty closes, or turn off "ask before deleting" in the Edit menu or in Settings > General to stop them for good. Delete and Backspace then remove the highlighted channel at once, and Ctrl+Z brings it back.
+- Rusty still asks, whatever the setting, when a plug-in you remove does not hand over its latest sound, because undo could then only bring back an older one.
+- Removing a plug-in, or a channel with plug-ins, no longer freezes the window when a plug-in does not answer. Ctrl+Z during the short wait takes the delete back, and what you change in the other plug-ins meanwhile is kept.
+- Delete and Backspace remove a highlighted marker, on the timeline and from the marker list. They never remove a channel hidden inside a folded group.
+- A right-click highlights the clip, channel or drum pad it opens on, and in the Library an instrument, effect, MIDI effect, plug-in, sample, MIDI file or chain. The key shown beside an action means that thing. The open channel strip stays, and the clip editor follows the highlighted clip, as it does on a left click.
+- When you right-click one of several highlighted clips or channels, the menu acts on all of them, as its keys do, and says how many: "3 clips". Actions that fit only one, such as rename, name that one. Copy, paste and duplicate now also take several channels.
+- Enter answers a delete question only when you press it after the question has appeared.
+- Undo after a delete also restores what you changed in a plug-in's own window while Rusty was stopped, and after "remove insert" in the plug-in tools. Before, that sound was lost.
+- Delete and Backspace do nothing to the song while a menu or a dialog is open. They remove a device selected in the channel strip while the Devices window is open. Holding the key does not go on to the next channel.
+- Quick keys work while Rusty is busy. Before, Ctrl+S could cut the selected clip instead of saving, and Ctrl+Z could zoom. Keys pressed in quick succession now run one after the other, each with the Ctrl or Shift it was pressed with.
+- Every right-click menu has one look. It names what it acts on, and shows the key of each action that has one as key caps. File, Edit, View and Plugins match.
+- The clip menu is in groups: copy, duplicate, split, reverse and consolidate, then colour, crossfade and stretch, then delete, then the channel's menu. Colour choices show their colour. The channel menu says "channel" throughout.
+- The piano roll's scale highlight is easier to see and has its own colour: yellow, or blue or teal in Settings > General. The scale shows as quiet rows with thin lines, and each of their keys has a small lamp. The root row stays orange.
+
 ## Unreleased · Arrangement
 
 - Right-click the track header or its name for track actions. Moving across tracks no longer changes the selection. Click to select a track for editing, or double-click its header to show its channel.

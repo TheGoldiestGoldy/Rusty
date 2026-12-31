@@ -1,7 +1,7 @@
 # Rusty agent report: 31 December 2026 / Queue 01, lost sound and refused restarts
 
 > **Status:** Implemented. Hosted checks and the merge are recorded in the pull request.
-> **Workspace:** branch `claude/q01-closeout`, from `956b1d708`
+> **Workspace:** branch `claude/q01-closeout`, from `956b1d708`, with main at `6a860d237` merged
 > **Agent and date:** launch-run writer for Queue 01, 31 December 2026
 
 ## 1. What I implemented
@@ -30,19 +30,19 @@ The release build ran on a private display with a private PulseAudio 17 server. 
 | Record within 0.2 s after Stop, twelve armed tracks | refused in 5 of 12 presses, up to 0.25 s after Stop | started every time |
 | Record pressed twice while a take is being saved | the queued take was refused | one take, 5 of 5 in each of two runs |
 
-"Right" means: every sample there, no older sound, both tracks alike, and the start within 20 ms of a take without a hold-up. Ordinary takes differ by up to 7 ms from run to run. The largest move after a hold-up was 16.4 ms, once, while a build was running. Twelve repeats of that case stayed between 3.5 and 6.3 ms. One set, two tracks at the punch-in with two hold-ups, stopped after two takes without a hold-up because the test's own listener ended. Those takes were right, and the whole set was run again.
+"Right" means: every sample there, no older sound, both tracks alike, and the start within 20 ms of a take without a hold-up. Ordinary takes differ by up to 7 ms from run to run. The table is from the version before the last repair. On the repaired version all 108 hold-up cases ran once more, while other work loaded the computer: every sample there, both tracks alike, 107 starts within 16 ms and one 22.4 ms off. Twenty repeats of that case stayed within 12 ms, the same as with the version before. In two sets the test's song listener dropped out or the song itself stuttered in a take. Those sets were run again or judged from the clean takes; two moves, of 21 and 55 ms, were the playback stuttering, not the recording. One set, two tracks at the punch-in with two hold-ups, stopped after two takes without a hold-up because the test's own listener ended. Those takes were right, and the whole set was run again.
 
-In two of the test runs the song file missed a Ctrl+S, in one of them four in a row. Two older faults can do that. Neither comes from this change, and both are being followed up separately:
+In three of the test runs the song file missed a Ctrl+S, in one of them four in a row. Two older faults can do that, and neither comes from this change:
 
 - Rusty ignores Ctrl+S while an earlier save still waits for the disk. It shows "still saving", the song stays marked unsaved, and closing asks.
-- When the window is busy for a moment while the keys arrive, Rusty takes Ctrl+S as S. It does not save and splits the selected clip at the playhead. With the window paused for a quarter of a second this happened in 10 of 10 tries, on the installed version too. This is what happened in the second run. Which of the two caused the first run is not known.
+- When the window was busy for a moment while the keys arrived, Rusty took Ctrl+S as S. It did not save and split the selected clip at the playhead. This is what happened in the second run. Pull request 440, now merged into this branch, fixes it.
 
 ## 3. Verification
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all -- --check` | Passed |
-| Rust tests | `python3 scripts/test-local.py` | 4,000 passed, 0 failed. `discarded_prepared_work_keeps_admission_until_destruction_finishes` passed on its automatic second run; it does the same on code without this change. |
+| Rust tests | `python3 scripts/test-local.py`, after merging main at `6a860d237` | All passed. The number is in the pull request. `discarded_prepared_work_keeps_admission_until_destruction_finishes` needs its automatic second run, with and without this change. |
 | Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Audio thread | `cargo test -p daw-engine --release --locked --test rt_no_alloc` | 101 passed, 1 ignored. It covers the engine crate. The input callback is covered by the recording rehearsal in `studio_record_start_tests.rs`. |
 | Scripts, layout, licences | the three commands in `AGENTS.md` | 101 passed; both checks passed |
@@ -62,7 +62,7 @@ In two of the test runs the song file missed a Ctrl+S, in one of them four in a 
 - If the song is rolling, a queued take restarts from where Record was pressed, as it already did while a take was being saved.
 - Recording into a Session slot still refuses a press while the input opens. This is being followed up separately.
 - The two-second limit for a waiting press covers only the input. If the song or a plug-in is still being prepared, the take can start later.
-- A source that loses time in small steps is followed, but a start can then be up to about 15 ms off.
+- A source that loses time in small steps is followed, but a start near a hold-up can then be off by more: in a simulation with a pause of up to 8 ms in one of a hundred pieces, 21 of 4,000 starts were more than 20 ms off, the worst 35 ms.
 
 ## 5. What remains: next priorities
 

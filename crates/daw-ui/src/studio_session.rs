@@ -96,6 +96,7 @@ impl Studio {
         }
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.view = next;
+        self.arrange_drag.held_channel = None;
         self.detail = if next == View::Session {
             Detail::Mixer
         } else {
@@ -554,7 +555,7 @@ impl Studio {
                 input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::Enter),
                 input.key_down(egui::Key::Enter),
-                input.modifiers.shift,
+                pressed_with(input, egui::Key::Enter, |with| with.shift),
             )
         });
         // A digit remapped to a computer-MIDI note is a performance key, not
@@ -1041,6 +1042,8 @@ impl Studio {
         let mut launch_clip = None;
         let mut stop_track = None;
         let mut select = None;
+        // A menu opened on this channel, or on this clip of it in a scene.
+        let mut menu_open: Option<(u64, Option<(u64, u64)>)> = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
@@ -1059,6 +1062,7 @@ impl Studio {
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
         let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
+        let several_channels = self.several_channels();
         let mut header_click = None;
         let mut open_channel = None;
         let mut focus_slot: Option<(u64, u64)> = None;
@@ -1195,7 +1199,7 @@ impl Studio {
             .auto_shrink([false, false]).show(ui, |ui| {
                 let (rect, background_response) = ui.allocate_exact_size(
                     Vec2::new(width, height), Sense::click());
-                background_response.context_menu(|ui| empty_track_context_menu(
+                eg_context_menu(&background_response, "session", "", |ui| empty_track_context_menu(
                     ui, &mut track_action));
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, EG_VOID);
@@ -1225,18 +1229,20 @@ impl Studio {
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
-                        .help("TRACK", "click selects, double-click opens its channel. drag library items here; right-click for track actions.");
+                        .help("TRACK", "click selects, double-click opens its channel. drag library items here; right-click for channel actions.");
                     if header_response.clicked() { header_click = Some(track.id); }
                     if header_response.double_clicked() { open_channel = Some(track.id); }
+                    if header_response.secondary_clicked() { menu_open = Some((track.id, None)); }
                     let id = track.id;
                     let kind = track.kind;
+                    let target = ChannelMenuTarget::new(track, &several_channels);
+                    let (what, who) = target.head();
                     note_file_drop_zone(ui, header, Some(id), None);
                     if let Some(item) = library_drop_on(ui, header, Some(kind)) {
                         library_drop = Some((id, None, item));
                     }
-                    let parent = track.group_id;
-                    header_response.context_menu(|ui| track_context_menu(
-                        ui, id, kind, parent, &groups, can_paste, &mut track_action));
+                    eg_context_menu(&header_response, what, &who, |ui| track_context_menu(
+                        ui, target, &groups, can_paste, &mut track_action));
                     let name = egui::WidgetText::from(egui::RichText::new(name).font(eg_display(13.5)));
                     let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate),
                         header.width() - 24.0, eg_display(13.5));
@@ -1366,15 +1372,20 @@ impl Studio {
                         if lane_response.clicked() {
                             focus_slot = Some((track.id, scene_id));
                         }
+                        if lane_response.secondary_clicked() {
+                            menu_open = Some((track.id, None));
+                        }
                         let id = track.id;
                         let slot_id = (id, scene_id);
                         let taking = recording_slot == Some(slot_id);
                         let empty = !track.session_slots.contains_key(&scene_id);
                         let can_record = taking || (recording_slot.is_none() && track.armed &&
                             (empty || track.kind == TrackKind::Midi && self.midi_overdub));
-                        help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for track actions.");
-                        lane_response.context_menu(|ui| track_context_menu(
-                            ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
+                        help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for channel actions.");
+                        let target = ChannelMenuTarget::new(track, &several_channels);
+                        let (what, who) = target.head();
+                        eg_context_menu(&lane_response, what, &who, |ui| track_context_menu(
+                            ui, target, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
                             painter.rect_filled(slot, 2.0, EG_CARBON);
                             eg_hatch(&painter, slot, 7.0, Color32::from_white_alpha(10));
@@ -1489,9 +1500,13 @@ impl Studio {
                             if clip_response.clicked() {
                                 select = Some((track.id, clip.id, scene_id));
                             }
+                            if clip_response.secondary_clicked() {
+                                menu_open = Some((track.id, Some((clip.id, scene_id))));
+                            }
                             let id = track.id;
-                            clip_response.context_menu(|ui| clip_context_menu(
-                                ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
+                            eg_context_menu(&clip_response, "clip", &track.name, |ui| clip_context_menu(
+                                ui, ClipMenuTarget { track: id, clip: clip.id, name: &track.name,
+                                    several: 1, kind: track.kind,
                                     parent: track.group_id, can_split: false,
                                     can_paste_channel: can_paste,
                                     audio_reversed: audio_reversed(&clip.kind),
@@ -1577,6 +1592,26 @@ impl Studio {
                     master_rect.min + Vec2::new(11.0, 42.0), Vec2::new(scene_w - 28.0, 4.0)),
                     master_meter, 16, false);
             });
+        if let Some((channel, clip)) = menu_open {
+            // A menu highlights what it is about. The dashboard stays.
+            let shown = (self.detail == Detail::Channel)
+                .then(|| self.displayed_channel())
+                .flatten();
+            if let Some((clip, scene)) = clip {
+                self.selected_track = Some(channel);
+                self.selected_tracks.retain(|id| *id == channel);
+                self.selected_clip = Some(clip);
+                self.session_slot = Some((channel, scene));
+                self.edit_focus = EditFocus::Clips;
+                self.piano_keyboard_focus = false;
+                self.piano_note_owned = false;
+            } else {
+                self.focus_menu_channel(channel);
+            }
+            self.hold_dashboard(shown);
+        } else if select.is_some() || focus_slot.is_some() || header_click.is_some() {
+            self.arrange_drag.held_channel = None;
+        }
         if let Some((track, clip, scene)) = select {
             self.selected_track = Some(track);
             self.selected_clip = Some(clip);

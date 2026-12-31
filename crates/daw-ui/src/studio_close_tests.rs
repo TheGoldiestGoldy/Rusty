@@ -353,7 +353,7 @@ fn a_copied_channel_keeps_the_plugin_values_of_the_moment_it_was_copied() {
     let mut values = with_a_stopped_plugin(&mut studio);
     let id = studio.project.tracks[0].id;
     let copied = values[0].values.clone();
-    studio.duplicate_channel(id);
+    studio.duplicate_channels(&[id]);
     assert_eq!(
         values_of_other_channels(&studio, id),
         std::slice::from_ref(&copied)
@@ -361,7 +361,7 @@ fn a_copied_channel_keeps_the_plugin_values_of_the_moment_it_was_copied() {
 
     let mut studio = unsaved_studio(&dir);
     with_a_stopped_plugin(&mut studio);
-    studio.copy_channel(id);
+    studio.copy_channels(&[id]);
     // Turned after the copy: the original's business.
     values[0].values = vec![(7, 0.1)];
     studio.plugin_starts.kept.restore(values.clone());
@@ -379,7 +379,7 @@ fn a_channel_pasted_into_another_song_takes_none_of_its_plugin_values() {
     let id = studio.project.tracks[0].id;
     // Copied while its state holds everything.
     studio.plugin_starts.kept.restore(Vec::new());
-    studio.copy_channel(id);
+    studio.copy_channels(&[id]);
     // Another version of the song: same ids, and a knob turned there.
     let other = studio.project.clone();
     assert!(studio.install_unsaved_project(other));

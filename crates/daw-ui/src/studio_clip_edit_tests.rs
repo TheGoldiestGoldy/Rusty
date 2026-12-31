@@ -1011,8 +1011,8 @@ fn frame_tick_conversion_round_trips_within_one_tick() {
     }
 }
 
-#[test]
-fn clip_context_menu_puts_clip_actions_before_the_track_submenu() {
+/// The text a clip's menu paints, in order. A key cap follows its row.
+fn clip_menu_texts(kind: TrackKind, audio_reversed: Option<bool>) -> Vec<String> {
     let ctx = eg_test_context();
     install_midnight_ember_theme(&ctx);
     let mut track_action = None;
@@ -1029,11 +1029,13 @@ fn clip_context_menu_puts_clip_actions_before_the_track_submenu() {
                     ClipMenuTarget {
                         track: 1,
                         clip: 2,
-                        kind: TrackKind::Midi,
+                        name: "Keys",
+                        several: 1,
+                        kind,
                         parent: None,
                         can_split: true,
                         can_paste_channel: false,
-                        audio_reversed: None,
+                        audio_reversed,
                         color: None,
                         crossfade_curve: None,
                     },
@@ -1044,27 +1046,53 @@ fn clip_context_menu_puts_clip_actions_before_the_track_submenu() {
             });
         },
     );
-    let labels = output
+    output
         .shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
             _ => None,
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+#[test]
+fn clip_context_menu_orders_its_rows_and_shows_the_key_of_every_row_that_has_one() {
+    let labels = clip_menu_texts(TrackKind::Midi, None);
     let at = |label: &str| {
         labels
             .iter()
             .position(|text| text == label)
             .unwrap_or_else(|| panic!("{label} missing from {labels:?}"))
     };
-    assert!(at("CLIP ACTIONS") < at("copy clip"));
-    assert!(at("copy clip") < at("duplicate clip"));
-    assert!(at("duplicate clip") < at("delete clip…"));
+    // The caps painted right after a row: one per key of its shortcut.
+    let caps = |label: &str, keys: usize| labels[at(label) + 1..][..keys].to_vec();
+    assert!(at("copy") < at("duplicate"));
+    assert!(at("duplicate") < at("split at playhead"));
+    assert!(at("split at playhead") < at("delete"));
     assert!(
-        at("delete clip…") < at("track"),
+        at("delete") < at("channel"),
         "track operations are a submenu after clip actions"
     );
+    assert_eq!(caps("copy", 2), ["CTRL", "C"]);
+    assert_eq!(caps("duplicate", 2), ["CTRL", "D"]);
+    assert_eq!(caps("split at playhead", 1), ["S"]);
+    assert_eq!(caps("delete", 1), ["DEL"]);
+    for row in ["consolidate", "colour", "stretch", "channel"] {
+        // A cap's legend is in capitals; the next row's name is not.
+        let cap = labels
+            .get(at(row) + 1)
+            .filter(|next| !next.chars().any(char::is_lowercase));
+        assert_eq!(cap, None, "{row} has no key, so no cap follows it");
+    }
+    assert!(
+        !labels.iter().any(|text| text == "CLIP ACTIONS"),
+        "copy is lowercase: {labels:?}"
+    );
+
+    let audio = clip_menu_texts(TrackKind::Audio, Some(false));
+    let reverse = audio.iter().position(|text| text == "reverse").unwrap();
+    assert_eq!(audio[reverse + 1], "R");
 }
 
 #[test]

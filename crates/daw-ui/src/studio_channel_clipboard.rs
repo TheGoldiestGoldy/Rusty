@@ -44,16 +44,20 @@ pub(super) fn channel_clipboard_menu(
     ui: &mut egui::Ui,
     track_id: u64,
     kind: TrackKind,
+    many: bool,
     can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
-    let copy_help = if kind == TrackKind::Group {
+    let named = |one, all| EgMenuItem::new(if many { all } else { one });
+    let copy_help = if many {
+        "copy these channels with their clips, instruments, effects, plug-in settings, mixer settings, sends and automation. groups copy as an empty bus."
+    } else if kind == TrackKind::Group {
         "copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation. groups copy as an empty bus."
     } else {
         "copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation."
     };
     if ui
-        .add(egui::Button::new("copy channel").shortcut_text("ctrl+c"))
+        .add(named("copy channel", "copy channels").keys("ctrl+c"))
         .help("COPY CHANNEL", copy_help)
         .clicked()
     {
@@ -61,20 +65,21 @@ pub(super) fn channel_clipboard_menu(
         ui.close();
     }
     if ui
-        .add(egui::Button::new("duplicate channel").shortcut_text("ctrl+d"))
+        .add(named("duplicate channel", "duplicate channels").keys("ctrl+d"))
         .help(
             "DUPLICATE CHANNEL",
-            "add an independent copy of this channel right below it.",
+            if many {
+                "add an independent copy of each of these channels right below it."
+            } else {
+                "add an independent copy of this channel right below it."
+            },
         )
         .clicked()
     {
         *action = Some(TrackAction::DuplicateChannel(track_id));
         ui.close();
     }
-    let paste = ui.add_enabled(
-        can_paste,
-        egui::Button::new("paste channel").shortcut_text("ctrl+v"),
-    );
+    let paste = ui.add_enabled(can_paste, EgMenuItem::new("paste channel").keys("ctrl+v"));
     let paste = if can_paste {
         paste.help(
             "PASTE CHANNEL",
@@ -93,7 +98,8 @@ pub(super) fn channel_clipboard_menu(
 
 impl Studio {
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
-    /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
+    /// on the highlighted channels (Ctrl+X does nothing there); otherwise on
+    /// clips.
     pub(super) fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
         // Automation focus owns Copy/Cut/Paste until a clip, channel or text
         // editor takes focus, even after the last selected point was deleted.
@@ -123,14 +129,19 @@ impl Studio {
             else {
                 return;
             };
+            let ids = if self.edit_focus == EditFocus::Channel {
+                self.highlighted_with(id)
+            } else {
+                vec![id]
+            };
             if copy {
-                self.copy_channel(id);
+                self.copy_channels(&ids);
             }
             if paste {
                 self.paste_channel(Some(id));
             }
             if duplicate {
-                self.duplicate_channel(id);
+                self.duplicate_channels(&ids);
             }
             return;
         }
@@ -184,77 +195,109 @@ impl Studio {
         self.status = format!("{name}: channel");
     }
 
-    pub(super) fn copy_channel(&mut self, id: u64) {
-        self.edit_focus = EditFocus::Channel;
-        let Some(track) = self.track_with_running_states(id) else {
-            return;
-        };
-        self.status = format!(
-            "copied channel {}. ctrl+v pastes it as a new channel.",
-            track.name
-        );
-        let values = self.values_beside_states(&track);
-        self.channel_clipboard = Some(ChannelClipboard { track, values });
+    /// Copies of channels as they sound now.
+    fn copied_channels(&mut self, ids: &[u64]) -> Vec<ChannelClipboard> {
+        let copied = ids.iter().filter_map(|&id| {
+            let track = self.track_with_running_states(id)?;
+            let values = self.values_beside_states(&track);
+            Some(ChannelClipboard { track, values })
+        });
+        copied.collect()
     }
 
-    pub(super) fn duplicate_channel(&mut self, id: u64) {
+    pub(super) fn copy_channels(&mut self, ids: &[u64]) {
         self.edit_focus = EditFocus::Channel;
-        let Some(source) = self.track_with_running_states(id) else {
-            return;
+        let copied = self.copied_channels(ids);
+        self.status = match copied.as_slice() {
+            [] => return,
+            [only] => format!(
+                "copied channel {}. ctrl+v pastes it as a new channel.",
+                only.track.name
+            ),
+            several => format!(
+                "copied {} channels. ctrl+v pastes them as new channels.",
+                several.len()
+            ),
         };
-        if !self.can_add_channel(&source) {
+        self.channel_clipboard = Some(copied);
+    }
+
+    pub(super) fn duplicate_channels(&mut self, ids: &[u64]) {
+        self.edit_focus = EditFocus::Channel;
+        let sources = self.copied_channels(ids);
+        if sources.is_empty() || !self.can_add_channels(&sources) {
             return;
         }
-        let values = self.values_beside_states(&source);
-        let copy = self.duplicate_of(&source, &values);
-        let copy_id = copy.id;
-        let name = copy.name.clone();
-        let index = self.channel_insert_index(Some(id), &copy);
-        self.insert_channel(index, copy);
-        self.selected_track = Some(copy_id);
-        self.selected_tracks = vec![copy_id];
+        let mut copies = Vec::with_capacity(sources.len());
+        let mut name = String::new();
+        for ChannelClipboard { track, values } in &sources {
+            let copy = self.duplicate_of(track, values);
+            copies.push(copy.id);
+            name.clone_from(&copy.name);
+            let index = self.channel_insert_index(Some(track.id), &copy);
+            self.insert_channel(index, copy);
+        }
+        self.restart_for_edit();
+        self.selected_track = copies.last().copied();
         self.selected_clip = None;
         self.arrangement_selection.clear();
         self.piano_selected = None;
-        self.status = format!("duplicated channel as {name}");
+        self.status = if copies.len() == 1 {
+            format!("duplicated channel as {name}")
+        } else {
+            format!("duplicated {} channels", copies.len())
+        };
+        self.selected_tracks = copies;
     }
 
-    /// Add the copied channel as a new channel after `after` (else at the
+    /// Add the copied channels as new channels after `after` (else at the
     /// end). The selection stays where it was.
-    pub(super) fn paste_channel(&mut self, after: Option<u64>) {
+    pub(super) fn paste_channel(&mut self, mut after: Option<u64>) {
         self.edit_focus = EditFocus::Channel;
-        let Some(ChannelClipboard {
-            track: source,
-            values,
-        }) = self.channel_clipboard.clone()
-        else {
+        let Some(copied) = self.channel_clipboard.clone() else {
             self.status = "copy a channel first.".into();
             return;
         };
-        if !self.can_add_channel(&source) {
+        if !self.can_add_channels(&copied) {
             return;
         }
-        let copy = self.duplicate_of(&source, &values);
-        let name = copy.name.clone();
-        let index = self.channel_insert_index(after, &copy);
-        self.insert_channel(index, copy);
-        self.status = format!("pasted channel {name}");
+        let mut name = String::new();
+        for ChannelClipboard { track, values } in &copied {
+            let copy = self.duplicate_of(track, values);
+            name.clone_from(&copy.name);
+            let index = self.channel_insert_index(after, &copy);
+            after = Some(copy.id);
+            self.insert_channel(index, copy);
+        }
+        self.restart_for_edit();
+        self.status = if copied.len() == 1 {
+            format!("pasted channel {name}")
+        } else {
+            format!("pasted {} channels", copied.len())
+        };
     }
 
-    fn can_add_channel(&mut self, source: &Track) -> bool {
+    fn can_add_channels(&mut self, sources: &[ChannelClipboard]) -> bool {
+        let tracks = || sources.iter().map(|source| &source.track);
         if self.audio_take_present() || self.midi_take_present() {
             self.status = "finish the take before adding channels".into();
             return false;
         }
-        if self.project.tracks.len() >= MAX_TRACKS {
+        if self.project.tracks.len() + sources.len() > MAX_TRACKS {
             self.status = "track limit reached".into();
             return false;
         }
-        if source.kind == TrackKind::Return && self.project.next_return_name().is_none() {
+        let returns = tracks()
+            .filter(|track| track.kind == TrackKind::Return)
+            .count();
+        if returns > 0
+            && (self.project.next_return_name().is_none()
+                || self.project.returns().count() + returns > daw_core::MAX_RETURNS)
+        {
             self.status = format!("a project has at most {} returns", daw_core::MAX_RETURNS);
             return false;
         }
-        if self.clip_count().saturating_add(source.clips.len()) > MAX_CLIPS {
+        if self.clip_count() + tracks().map(|track| track.clips.len()).sum::<usize>() > MAX_CLIPS {
             self.error = Some(format!("maximum {MAX_CLIPS} clips"));
             return false;
         }
@@ -264,14 +307,20 @@ impl Studio {
             .iter()
             .map(|t| t.session_slots.len())
             .sum();
-        if session_clips.saturating_add(source.session_slots.len()) > MAX_SESSION_SLOTS {
+        if session_clips
+            + tracks()
+                .map(|track| track.session_slots.len())
+                .sum::<usize>()
+            > MAX_SESSION_SLOTS
+        {
             self.error = Some(format!("maximum {MAX_SESSION_SLOTS} session clips"));
             return false;
         }
-        let ids = 1usize
-            .saturating_add(source.clips.len())
-            .saturating_add(source.session_slots.len())
-            .saturating_add(source.take_lanes.len().saturating_mul(2));
+        let ids: usize = tracks()
+            .map(|track| {
+                1 + track.clips.len() + track.session_slots.len() + track.take_lanes.len() * 2
+            })
+            .sum();
         if self.next_id.checked_add(ids as u64).is_none() {
             self.error = Some("no track ids available".into());
             return false;
@@ -430,6 +479,7 @@ impl Studio {
         }
     }
 
+    /// The caller restarts the engine, once for all channels.
     fn insert_channel(&mut self, index: usize, copy: Track) {
         let has_instrument = copy.instrument.is_some();
         let index = index.min(self.project.tracks.len());
@@ -439,7 +489,6 @@ impl Studio {
             // Native devices and SoundFonts get their own handles.
             self.soundfont_rebuild_pending = true;
         }
-        self.restart_for_edit();
     }
 }
 

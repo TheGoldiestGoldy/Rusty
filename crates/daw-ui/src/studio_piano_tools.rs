@@ -922,7 +922,7 @@ impl Studio {
             return false;
         }
         if delete {
-            self.delete_edit_selection(ctx);
+            self.delete_key(ctx);
             return true;
         }
         let Some(clip) = self.piano_editable_clip() else {

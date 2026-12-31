@@ -661,15 +661,9 @@ impl Studio {
                 }
             }
             (Some("remove"), Some(id)) => {
-                self.capture_live_plugin_states(Some(id));
-                if let Some(index) = saved_slot
-                    && let Some(track) = self.project.track_mut(id)
-                {
-                    track.remove_live_insert(index);
-                    self.live_plugin_errors.retain(|(track, _), _| *track != id);
-                    self.dirty = true;
-                    self.status = "live plugin effect removed".into();
-                    self.restart_for_edit();
+                if let Some(uid) = saved.map(|insert| insert.uid) {
+                    let device = StripDevice::Insert(TrackEffectRef::Plugin(uid));
+                    self.remove_devices(id, &[device]);
                 }
             }
             _ => {}

@@ -527,14 +527,13 @@ impl Studio {
                         })
                     })
             };
-            let mut draw_control_menu = |param, response: egui::Response| {
-                response.context_menu(|ui| {
-                    eg_menu_body(ui);
-                    if ui.button("show automation").clicked() {
+            let mut draw_control_menu = |name: &str, param, response: egui::Response| {
+                eg_context_menu(&response, "macro", name, |ui| {
+                    if ui.add(EgMenuItem::new("show automation")).clicked() {
                         automate = Some(param);
                         ui.close();
                     }
-                    if ui.button("midi learn").clicked() {
+                    if ui.add(EgMenuItem::new("midi learn")).clicked() {
                         learn = Some(param);
                         ui.close();
                     }
@@ -574,7 +573,7 @@ impl Studio {
                                 edited = Some((param, value));
                             }
                             if enabled {
-                                draw_control_menu(param, response);
+                                draw_control_menu(info.name, param, response);
                             }
                         },
                     );
@@ -600,7 +599,7 @@ impl Studio {
                 edited = Some((SELECTOR_PARAM, f32::from(selector) / 127.0));
             }
             if selector_enabled {
-                draw_control_menu(SELECTOR_PARAM, response);
+                draw_control_menu("chain selector", SELECTOR_PARAM, response);
             }
             if rack.kind == RackKind::Instrument {
                 let id = ui.id().with(("rack source", track_id, rack_uid));

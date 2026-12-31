@@ -4895,8 +4895,7 @@ impl Studio {
                 && self.computer_key_remap.is_none()
                 && self.piano_tool_dialog.is_none()
                 && !self.asks_about_unsaved_work()
-                && ctx.input(|input| input.key_pressed(egui::Key::K))
-                && !ctx.input(|input| input.modifiers.any())
+                && ctx.input(|input| pressed_with(input, egui::Key::K, |with| !with.any()))
             {
                 self.set_computer_keyboard(true);
                 self.status =
@@ -4933,30 +4932,29 @@ impl Studio {
         {
             self.computer_keyboard_release_all();
         }
-        let command = ctx.input(|input| input.modifiers.command);
-        if ctx.input(|input| input.key_pressed(egui::Key::Z) && !input.modifiers.command) {
+        let plain = |key| ctx.input(|input| pressed_with(input, key, |with| !with.command));
+        if plain(egui::Key::Z) {
             self.computer_keyboard_shift_octave(-1);
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::X) && !input.modifiers.command) {
+        if plain(egui::Key::X) {
             self.computer_keyboard_shift_octave(1);
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::C) && !input.modifiers.command) {
+        if plain(egui::Key::C) {
             self.computer_keyboard_set_velocity(self.computer_velocity.saturating_sub(10).max(1));
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::V) && !input.modifiers.command) {
+        if plain(egui::Key::V) {
             self.computer_keyboard_set_velocity(self.computer_velocity.saturating_add(10).min(127));
         }
         // A modifier means a menu or editor shortcut, not a performance.
-        let performance =
-            !command && !ctx.input(|input| input.modifiers.ctrl || input.modifiers.alt);
+        let performance = |with: egui::Modifiers| !(with.command || with.ctrl || with.alt);
         let base = 60 + i32::from(self.keyboard_octave) * 12;
         for semitone in 0..COMPUTER_KEY_NOTES {
             let key = self.computer_key_map[semitone];
             let note = (base + semitone as i32).clamp(0, 127) as u8;
-            let pressed = ctx.input(|input| input.key_pressed(key));
+            let pressed = ctx.input(|input| pressed_with(input, key, performance));
             let down = ctx.input(|input| input.key_down(key));
             let held = self.computer_keyboard_held.get(&key).copied();
-            if pressed && held.is_none() && down && performance {
+            if pressed && held.is_none() && down {
                 let velocity = self.computer_velocity;
                 if let Some(node) = target {
                     self.go_on_after_engine_loss();

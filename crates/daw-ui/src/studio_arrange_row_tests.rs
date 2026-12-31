@@ -124,13 +124,17 @@ fn the_header_body_name_and_lane_offer_actions_for_the_clicked_track() {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == "rename track…" => {
+                egui::Shape::Text(t) if t.galley.text() == "rename channel…" => {
                     Some(t.visual_bounding_rect().center())
                 }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no track menu at {point:?}"));
-        assert_eq!(rows.studio.selected_track, Some(1));
+        // D013: the menu's keys act on the highlighted channel, so the channel
+        // a menu opens on is highlighted. The dashboard stays.
+        assert_eq!(rows.studio.selected_channels(), [3]);
+        assert_eq!(rows.studio.edit_focus, EditFocus::Channel);
+        assert_eq!(rows.studio.displayed_channel(), Some(1));
         rows.frame(vec![egui::Event::PointerMoved(rename)]);
         for pressed in [true, false] {
             rows.frame_now(vec![button(rename, pressed)]);
@@ -138,6 +142,171 @@ fn the_header_body_name_and_lane_offer_actions_for_the_clicked_track() {
         assert_eq!(rows.studio.track_rename, Some((3, "Vocal".to_owned())));
         assert_eq!(rows.studio.selected_channels(), [3]);
         assert_eq!(rows.studio.displayed_channel(), Some(1));
+    }
+}
+
+fn right_click(rows: &mut Rows, pos: Pos2) {
+    rows.frame(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        rows.frame_now(vec![secondary(pos, pressed)]);
+    }
+}
+
+/// A right-click highlights what it opens on, so the key beside a row means
+/// that thing. Neither the dashboard nor the playhead moves.
+#[test]
+fn a_right_click_highlights_the_clip_and_leaves_the_dashboard() {
+    let mut rows = Rows::new();
+    rows.studio.open_channel(1);
+    rows.studio.select_arrangement_clip(1, 2, false, false);
+    rows.studio.open_channel(1);
+    let playhead = rows.studio.playhead_frame;
+    let on_clip = rows.on_head(3, 300.0, 45.0);
+    right_click(&mut rows, on_clip);
+    assert_eq!(rows.studio.selected_clip, Some(4));
+    assert_eq!(rows.studio.edit_focus, EditFocus::Clips);
+    assert_eq!(rows.studio.displayed_channel(), Some(1));
+    assert_eq!(rows.studio.detail, Detail::Channel);
+    assert_eq!(rows.studio.playhead_frame, playhead);
+}
+
+#[test]
+fn a_right_click_inside_a_selection_of_several_keeps_all_of_it() {
+    let mut rows = Rows::new();
+    rows.studio.select_arrangement_clip(1, 2, false, false);
+    rows.studio.select_arrangement_clip(3, 4, true, false);
+    let on_clip = rows.on_head(3, 300.0, 45.0);
+    right_click(&mut rows, on_clip);
+    let clips: Vec<_> = rows
+        .studio
+        .selected_arrangement_clips()
+        .map(|(_, clip)| clip.id)
+        .collect();
+    assert_eq!(clips, [2, 4]);
+
+    let mut rows = Rows::new();
+    rows.studio.click_track_header(1, false);
+    rows.studio.click_track_header(3, true);
+    let head = rows.on_head(1, 14.0, 25.0);
+    right_click(&mut rows, head);
+    assert_eq!(rows.studio.selected_channels(), [1, 3]);
+    // Outside the selection it is replaced.
+    let mut rows = Rows::new();
+    rows.studio.click_track_header(1, false);
+    let head = rows.on_head(3, 14.0, 25.0);
+    right_click(&mut rows, head);
+    assert_eq!(rows.studio.selected_channels(), [3]);
+}
+
+/// The mixer strip's name is a channel too.
+#[test]
+fn a_right_click_on_a_mixer_name_highlights_its_channel() {
+    let mut rows = Rows::new();
+    rows.studio.click_track_header(1, false);
+    rows.studio.detail = Detail::Mixer;
+    let name = rows.studio.project.tracks[1].name.clone();
+    let id = rows.studio.project.tracks[1].id;
+    let ctx = eg_test_context();
+    let draw = |studio: &mut Studio, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.mixer_editor(ui));
+        })
+    };
+    draw(&mut rows.studio, vec![]);
+    let output = draw(&mut rows.studio, vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == name => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("the strip's name");
+    draw(&mut rows.studio, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(&mut rows.studio, vec![secondary(pos, pressed)]);
+    }
+    assert_eq!(rows.studio.selected_channels(), [id]);
+    assert_eq!(rows.studio.edit_focus, EditFocus::Channel);
+    assert_eq!(rows.studio.detail, Detail::Mixer);
+}
+
+/// The same in Session, where the dashboard shows the selected channel.
+#[test]
+fn a_right_click_in_session_highlights_and_leaves_the_dashboard() {
+    let mut rows = Rows::new();
+    let mut slot = clip(50, 0, 4, ClipKind::Midi(MidiClip::default()));
+    slot.session_capture = None;
+    rows.studio.project.session = Some(daw_core::session::Session {
+        scenes: vec![30],
+        ..Default::default()
+    });
+    rows.studio.project.tracks[0].session_slots.insert(30, slot);
+    rows.studio.change_view(View::Session);
+    let draw = |rows: &mut Rows, events: Vec<egui::Event>| {
+        rows.time += TIME_STEP;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, rows.size)),
+            time: Some(rows.time),
+            events,
+            ..Default::default()
+        };
+        let studio = &mut rows.studio;
+        rows.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+        })
+    };
+    draw(&mut rows, vec![]);
+    draw(&mut rows, vec![]);
+    let place = |rows: &Rows, id: egui::Id| {
+        let rect = rows.ctx.read_response(id).unwrap().rect;
+        rect.left_top() + Vec2::new(8.0, 8.0)
+    };
+    for (id, clip) in [
+        (egui::Id::new(("session_track_header", 1_u64)), None),
+        (egui::Id::new(("session_select", 50_u64)), Some(50)),
+    ] {
+        rows.studio.selected_clip = None;
+        rows.studio.click_track_header(3, false);
+        rows.studio.detail = Detail::Channel;
+        assert_eq!(rows.studio.displayed_channel(), Some(3));
+        let pos = place(&rows, id);
+        for event in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![secondary(pos, true)],
+            vec![secondary(pos, false)],
+        ] {
+            draw(&mut rows, event);
+        }
+        assert_eq!(rows.studio.selected_track, Some(1));
+        if clip.is_some() {
+            assert_eq!(rows.studio.selected_clip, clip);
+            assert_eq!(rows.studio.edit_focus, EditFocus::Clips);
+        } else {
+            assert_eq!(rows.studio.selected_channels(), [1]);
+            assert_eq!(rows.studio.edit_focus, EditFocus::Channel);
+        }
+        assert_eq!(rows.studio.detail, Detail::Channel);
+        assert_eq!(rows.studio.displayed_channel(), Some(3), "{clip:?}");
+        // Close the menu.
+        egui::Popup::close_all(&rows.ctx);
+        draw(&mut rows, vec![]);
+    }
+}
+
+fn secondary(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: egui::Modifiers::NONE,
     }
 }
 
@@ -422,4 +591,110 @@ fn a_crossfade_drag_stores_its_length_in_every_frame() {
     rows.frame(vec![button(handle + Vec2::new(120.0, 0.0), false)]);
     assert_eq!(fade(&rows), Some(500));
     assert!(!rows.studio.arrange_drag.is_dragging());
+}
+
+/// Whether the menu row `name` in this frame shows a key.
+fn row_has_key(output: &egui::FullOutput, name: &str) -> bool {
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some((
+            text.galley.text().to_owned(),
+            text.visual_bounding_rect().center().y,
+        )),
+        _ => None,
+    });
+    let texts: Vec<_> = texts.collect();
+    let row = texts.iter().find(|(text, _)| text == name);
+    let row = row.unwrap_or_else(|| panic!("no {name}: {texts:?}")).1;
+    texts
+        .iter()
+        .any(|(text, y)| text == "CTRL" && (y - row).abs() < 8.0)
+}
+
+/// Ctrl+I creates a clip at the playhead, not where the menu opened.
+#[test]
+fn a_clip_made_here_shows_no_key_that_makes_one_elsewhere() {
+    let mut rows = Rows::new();
+    let lane = rows.on_head(1, 930.0, 45.0);
+    right_click(&mut rows, lane);
+    let menu = rows.frame(vec![]);
+    assert!(!row_has_key(&menu, "create midi clip here"));
+    assert!(row_has_key(&menu, "copy channel"));
+}
+
+/// Ctrl+C copies only selected points, so the row shows it only then. The
+/// right-click makes the points what the keys act on.
+#[test]
+fn an_automation_menu_shows_keys_only_for_selected_points() {
+    for selected in [false, true] {
+        let mut rows = Rows::new();
+        let mut lane = AutomationLane::new(daw_core::AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
+        rows.studio.project.tracks[0].automation.push(lane);
+        if selected {
+            rows.studio.automation_selected.push((1, 0, 0));
+        }
+        rows.studio.selected_track = Some(1);
+        rows.studio.edit_focus = EditFocus::Channel;
+        rows.frame(vec![]);
+        let output = rows.frame(vec![]);
+        let dots = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "…" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        right_click(&mut rows, dots.expect("the lane's menu"));
+        let menu = rows.frame(vec![]);
+        for name in ["copy points", "paste at playhead"] {
+            assert_eq!(row_has_key(&menu, name), selected, "{name}");
+        }
+        assert_eq!(rows.studio.edit_focus == EditFocus::Automation, selected);
+        assert_eq!(rows.studio.automation_selected.len(), usize::from(selected));
+    }
+}
+
+fn shown_texts(output: &egui::FullOutput) -> Vec<String> {
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The head says how many things the rows act on, and a row that can mean only
+/// one of them says which.
+#[test]
+fn a_menu_on_several_things_says_so() {
+    let mut rows = Rows::new();
+    rows.studio.select_arrangement_clip(1, 2, false, false);
+    rows.studio.select_arrangement_clip(3, 4, true, false);
+    let on_clip = rows.on_head(3, 300.0, 45.0);
+    right_click(&mut rows, on_clip);
+    let menu = shown_texts(&rows.frame(vec![]));
+    assert!(menu.contains(&"2 clips".to_owned()), "{menu:?}");
+    assert!(menu.contains(&"channel ‘Vocal’".to_owned()), "{menu:?}");
+
+    let mut rows = Rows::new();
+    rows.studio.click_track_header(1, false);
+    rows.studio.click_track_header(3, true);
+    let head = rows.on_head(1, 14.0, 25.0);
+    right_click(&mut rows, head);
+    let menu = shown_texts(&rows.frame(vec![]));
+    for text in [
+        "2 channels",
+        "copy channels",
+        "duplicate channels",
+        "delete channels",
+        "group these channels into new bus",
+        "rename ‘Keys’…",
+        "render ‘Keys’",
+    ] {
+        assert!(menu.contains(&text.to_owned()), "{text}: {menu:?}");
+    }
+
+    let mut rows = Rows::new();
+    let head = rows.on_head(1, 14.0, 25.0);
+    right_click(&mut rows, head);
+    let menu = shown_texts(&rows.frame(vec![]));
+    assert!(menu.contains(&"channel".to_owned()) && menu.contains(&"rename channel…".to_owned()));
 }

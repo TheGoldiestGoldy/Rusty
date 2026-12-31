@@ -254,7 +254,8 @@ pub(super) fn visit_worker_inserts(
 /// its worker from the bridge thread, never from the interface thread.
 #[derive(Default)]
 pub(super) struct PluginStarts {
-    pub(super) closing: Option<ClosingPlugins>,
+    pub(super) closing: Option<StateCollection>,
+    pub(super) removals: Removals,
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
     /// Inserts whose plug-in said its state changed; true until captured. This
@@ -334,11 +335,15 @@ impl PluginStarts {
 
     /// During a wait: the insert's saved state is no longer the one this worker
     /// continues from. The worker started for it speaks for it soon.
-    fn replaced_state(&self, insert: &ClapLiveInsert, runtime: &LivePluginRuntime) -> bool {
+    pub(super) fn replaced_state(
+        &self,
+        insert: &ClapLiveInsert,
+        runtime: &LivePluginRuntime,
+    ) -> bool {
         self.waiting.is_some() && *runtime.continues.borrow() != insert.state
     }
 
-    fn state_captured(
+    pub(super) fn state_captured(
         &mut self,
         at: InsertAt,
         before: &Option<PluginStateBlob>,
@@ -386,7 +391,12 @@ impl PluginStarts {
         }
     }
 
-    pub(super) fn begin_closing(&mut self, closing: ClosingPlugins) {
+    /// Rusty is reading settings that no file holds yet.
+    pub(super) fn keeps_settings(&self) -> bool {
+        self.closing.is_some() || self.removals.waiting()
+    }
+
+    pub(super) fn begin_closing(&mut self, closing: StateCollection) {
         // Prestarted workers would replay the state before this capture.
         self.clear_slots();
         self.resumed = None;
@@ -743,6 +753,7 @@ impl Studio {
         if !self.poll_closing_plugins(ctx) {
             return;
         }
+        self.poll_removal(ctx);
         if self.plugin_starts.waiting.is_none() {
             self.capture_handed_over_values();
         }
