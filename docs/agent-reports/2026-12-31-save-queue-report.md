@@ -55,6 +55,7 @@ Design rubric, status and transport (rows 1, 4, 5 and 12 not applicable): 2 live
 | --- | --- | --- |
 | New tests before the fix | first version: the save during a save, the word "saved", the held S and the repeats, on the old code; the file window and the step volume with only that part of the fix taken out. After the review: one per finding and three for the device boxes, on the returned code. Save beside Record: with that part of the fix taken out | 6, then 12 failed as expected. Of the 5 tests for Save beside Record, 2 failed and 3 are guards |
 | Tests without a failing run | the rest of the first version's tests for point 3: a take, a MIDI take, a failed save, Save As, the first save, opening and creating songs, the autosave, closing, the changed file; and the two about a second Save As and a forced close during one | They guard the simple orders. They were written with the fix |
+| No file window over a MIDI take or a Session performance | `no_file_window_opens_over_a_midi_take`, `no_file_window_opens_over_a_session_performance`: a first save and Save As in each. Written after the second review, as guards | Both pass. Both failed with the check narrowed to audio takes, which was then put back |
 | Disk flush held for 15 s, takes recorded meanwhile (`takes`) | five takes; Ctrl+S, the SAVE button and File > save during the held save | Before (installed `956b1d7`): the file stayed at 2 takes for 40 s. Now: all 5 takes in the file 14.5 s after the first press, 2 saves in all |
 | A take still runs when the held save ends (`intake`) | Ctrl+S during the take | No save during the take. It is in the file by itself when it ends |
 | Closing during the wait (`close`) | close request with one more save waiting | Rusty closed by itself with all takes in the file and nothing to recover |
@@ -82,6 +83,9 @@ The scripts, logs and pictures are in `~/.local/state/rusty-launch-run/b02-20261
 - A save during a long audio take waits for its end, and so does the autosave. That is launch item B12.
 - When another save already waits, the Save As window opens once that save has started, not at the click. The status line says so.
 - When Rusty is ended while a plug-in hands over its settings, it waits up to 3 s for them. A plug-in that does not answer keeps its earlier settings in the file.
+- When Rusty is closed from outside while the Save As window is still unanswered, a Ctrl+S pressed during a take or after Save As is made into the song's first file, with everything up to then. That is on purpose and tested (`a_forced_close_makes_the_save_that_relied_on_save_as`). The other choice was an autosave only.
+- Ctrl+S, then Save As while plug-ins still hand over their settings, then Save As cancelled: the first file is written without those settings, and no further save follows by itself. The status line says "your newest changes are not in the file yet. ctrl+s saves them." Launch item B14.
+- New Project > save, then Save As, then cancel: the New Project is dropped without a message. Nothing is lost. Launch item B14.
 - An older error that has nothing to do with saving still hides the word "saved", as before. What a save does or waits for shows beside it.
 - Ctrl+Z held, and Ctrl let go first, still repeats as a plain Z and zooms. It changes nothing in the song. Seen, not changed.
 
@@ -91,9 +95,9 @@ Nothing of this item. Actions that wait for a silent plug-in on the interface th
 
 ## 6. Git state and deliverables
 
-- Branch `claude/b02-save-queue`. The cases that changed after the review, and the main ones again, ran on `35a5776`; the autosave, SIGTERM and paused-window cases on `ceab907`. The commit after `35a5776` changes only this report.
+- Branch `claude/b02-save-queue`. The cases that changed after the review, and the main ones again, ran on `35a5776`; the autosave, SIGTERM and paused-window cases on `ceab907`. The commits after `35a5776` change only this report, its pictures, two tests and one line of the changelog.
 - Committed: yes. Pushed: no. It comes after X1 is merged.
-- New files: `studio_saving.rs`, `studio_saving_tests.rs`, this report and its two pictures.
+- New files: `studio_saving.rs`, `studio_saving_tests.rs`, `studio_record_save_tests.rs`, this report and its four pictures.
 - Secret and privacy checks: the pictures show no home folder, project or recording of the owner.
 
 ## 7. Next-agent handoff

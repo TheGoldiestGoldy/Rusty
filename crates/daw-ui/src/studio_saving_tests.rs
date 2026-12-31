@@ -272,6 +272,56 @@ fn a_save_during_a_midi_take_saves_now_and_again_with_the_take() {
     assert!(status_line(&ctx, &mut studio).contains("saved"));
 }
 
+fn start_session_performance(studio: &mut Studio) {
+    let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+    studio.session_performance = Some(SessionPerformanceCapture {
+        ticket: 1,
+        telemetry: Arc::clone(control.telemetry()),
+        graph_swaps: 0,
+        awaiting_fresh_graph: false,
+        interrupted_end: None,
+        tracks: Vec::new(),
+        mix: None,
+        ending: false,
+        return_to_arrangement: false,
+        failure: None,
+    });
+}
+
+/// Neither a first save nor Save As asks for a place while the take that
+/// `start` begins runs: the window would hold the keys that end it.
+fn no_file_window_opens_during(kind: &str, start: fn(&mut Studio)) {
+    for save_as in [false, true] {
+        let folder = Folder::new(&format!("{kind}-{save_as}"));
+        let (ctx, mut studio) = saved_song(&folder);
+        if !save_as {
+            studio.project_path = None;
+        }
+        start(&mut studio);
+        studio.save_project(save_as);
+        for _ in 0..3 {
+            studio.poll_save(&ctx);
+            assert!(studio.file_window.is_none(), "save as: {save_as}");
+        }
+        assert!(studio.save_waits(), "save as: {save_as}");
+        let line = status_line(&ctx, &mut studio);
+        assert!(
+            line.contains("asks where to save when the take ends"),
+            "save as: {save_as}: {line}"
+        );
+    }
+}
+
+#[test]
+fn no_file_window_opens_over_a_midi_take() {
+    no_file_window_opens_during("midi-ask", start_midi_take);
+}
+
+#[test]
+fn no_file_window_opens_over_a_session_performance() {
+    no_file_window_opens_during("session-ask", start_session_performance);
+}
+
 /// Both saves fail: the second press gets one more try, and that is all.
 #[test]
 fn a_failed_save_stays_visible_and_is_not_repeated_for_ever() {

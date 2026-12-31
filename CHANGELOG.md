@@ -6,7 +6,7 @@
 - A save asked for before a take starts does not wait for that take. Stop, Ctrl+S, Record puts the finished take in the file while the next one runs.
 - "saved" with the name of the song's file appears only while that file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
 - A failed save says which file is not saved and why, in plain words, until another save starts. Ctrl+S tries that file again, also after a failed Save As. Without a new press nothing is repeated.
-- Save As during a save opens its window at once, or, when another save already waits, as soon as that one has started. What you change after pressing Save As never reaches the first file. Ctrl+S after it means the new file.
+- Save As during a save opens its window at once, or, when another save already waits, as soon as that one has started. While you choose the new place, what you change does not reach the first file. If you cancel Save As, a save you pressed goes to the song's own file with everything in it, and so it does when Rusty is closed from outside before you answer. Ctrl+S after Save As means the new file.
 - A first save or Save As during a take asks for the place when the take ends, so that no window covers the take.
 - A failed or finished save no longer cancels a waiting Record press, and the status line shows both.
 - Holding S cuts a clip once. Ctrl+S never cuts one, also when you let go of Ctrl first.
