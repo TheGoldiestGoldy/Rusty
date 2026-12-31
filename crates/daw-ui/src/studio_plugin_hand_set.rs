@@ -14,7 +14,7 @@ use std::task::Poll;
 
 /// A plug-in asked what it sounds like now.
 pub(super) struct StateRequest {
-    request: daw_engine::live_plugin::PluginStateRequest,
+    request: daw_engine::plugin_state_request::PluginStateRequest,
     control: LivePluginControl,
     insert: ClapLiveInsert,
     class_id: String,

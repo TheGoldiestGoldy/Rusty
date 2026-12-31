@@ -8,6 +8,7 @@ use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{
     LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamInfo, PluginParamTable, PluginParamValue,
 };
+use crate::plugin_state_request::{PluginStateRequest, StateCapture, StateExchange};
 use daw_core::{PPQ, TempoMap, TimeSignature, meter::MeterTimeline, time::TempoTimeline};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
@@ -602,60 +603,6 @@ impl ParamRamp {
     }
 }
 
-/// Control side of an isolated worker. It is used only by UI/worker threads —
-/// never by the audio callback — so a mutex and condition variable are safe.
-#[derive(Default)]
-struct StateCapture {
-    next_id: u64,
-    active: Option<u64>,
-    answer: Option<Result<Vec<u8>, String>>,
-}
-
-type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
-
-/// A state request claimed before a bridge retires. Only the waiting thread
-/// blocks. Dropping the request also cancels it if that thread cannot start.
-pub struct PluginStateRequest {
-    slot: StateExchange,
-    requested: Arc<AtomicBool>,
-}
-
-impl PluginStateRequest {
-    /// Whether the answer is in, waiting for it up to `timeout`. A caller that
-    /// may be cancelled waits in short steps with this, then takes the answer
-    /// with `wait`.
-    pub fn answered(&self, timeout: Duration) -> bool {
-        let (slot, ready) = &*self.slot;
-        let Ok(capture) = slot.lock() else {
-            return true;
-        };
-        ready
-            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
-            .map_or(true, |(capture, _)| capture.answer.is_some())
-    }
-
-    pub fn wait(self, timeout: Duration) -> Result<Vec<u8>, String> {
-        let (slot, ready) = &*self.slot;
-        let capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
-        let (mut capture, _) = ready
-            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
-            .map_err(|_| "Plugin state channel poisoned")?;
-        capture
-            .answer
-            .take()
-            .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
-    }
-}
-
-impl Drop for PluginStateRequest {
-    fn drop(&mut self) {
-        if let Ok(mut capture) = self.slot.0.lock() {
-            capture.active = None;
-            capture.answer = None;
-            self.requested.store(false, Ordering::Release);
-        }
-    }
-}
 type ManualParamSnapshot = Box<[(u32, f64)]>;
 
 /// Three immutable snapshots. A serialized writer owns one slot, the audio
