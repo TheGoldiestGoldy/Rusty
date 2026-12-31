@@ -283,12 +283,12 @@ impl Studio {
     pub(super) fn draw_native_device(&mut self, ui: &mut egui::Ui) {
         let Some(track_id) = self.displayed_channel() else {
             ui.weak("select a midi track, or pick an instrument below to make one.");
-            self.draw_native_picker(ui);
+            self.draw_native_picker(ui, None);
             return;
         };
         let Some((kind, mut values, preset_name)) = self.native_device_of(track_id) else {
             ui.weak("this track has no built-in instrument. pick one to load it here.");
-            self.draw_native_picker(ui);
+            self.draw_native_picker(ui, Some(track_id));
             return;
         };
         if kind == BuiltinKind::June {
@@ -501,7 +501,7 @@ impl Studio {
     }
 
     /// Device cards for a track with no built-in instrument.
-    fn draw_native_picker(&mut self, ui: &mut egui::Ui) {
+    fn draw_native_picker(&mut self, ui: &mut egui::Ui, target: Option<u64>) {
         ui.add_space(6.0);
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
@@ -559,7 +559,7 @@ impl Studio {
             }
         });
         if let Some(kind) = chosen {
-            self.assign_native_device(kind, 0);
+            self.load_native_device(target, kind.bank());
         }
     }
 }
@@ -749,6 +749,41 @@ mod native_device_tests {
         assert_eq!(values, BuiltinKind::Poly.presets()[3].values);
         assert!(studio.soundfont_rebuild_pending);
         assert_eq!(studio.device_tab, DeviceTab::Native);
+    }
+
+    #[test]
+    fn built_in_picker_loads_the_shown_channel_without_overwriting_the_selected_row() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks = vec![
+            Track::new(1, "empty", TrackKind::Midi),
+            Track::new(2, "keep", TrackKind::Midi),
+        ];
+        studio.selected_track = Some(2);
+        studio.assign_native_device(BuiltinKind::June, 3);
+        let before = studio.project.tracks[1].clone();
+        studio.open_channel(1);
+        studio.click_track_header(2, false);
+        studio.arrange_drag.held_channel = Some((2, 1));
+        let pos = Pos2::new(60.0, 70.0);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.draw_native_device(ui));
+            });
+        }
+        assert_eq!(studio.project.tracks[1], before);
+        assert!(studio.native_device_of(1).is_some());
+        assert_eq!(studio.displayed_channel(), Some(1));
     }
 
     #[test]

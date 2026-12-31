@@ -202,8 +202,7 @@ impl Studio {
             self.ensure_soundfont_loaded(&bank);
         }
         if let Some((track, clip)) = first_selection {
-            self.selected_track = Some(track);
-            self.selected_clip = Some(clip);
+            self.select_imported_clip(track, clip);
         }
         self.detail = Detail::Clip;
         self.dirty = true;

@@ -1167,6 +1167,7 @@ pub(super) struct MidiTempoMeterSnapshot {
 pub(super) struct DropEditorFocus {
     pub(super) view: View,
     pub(super) detail: Detail,
+    channel: Option<u64>,
     pub(super) edit_focus: EditFocus,
     pub(super) master: Option<Option<u64>>,
     pub(super) tracks: Vec<u64>,
@@ -1178,6 +1179,7 @@ impl DropEditorFocus {
     pub(super) fn matches(&self, studio: &Studio) -> bool {
         self.view == studio.view
             && self.detail == studio.detail
+            && self.channel == studio.displayed_channel()
             && self.edit_focus == studio.edit_focus
             && self.master == studio.master_focus
             && self.tracks == studio.selected_tracks
@@ -3782,6 +3784,7 @@ impl Studio {
         DropEditorFocus {
             view: self.view,
             detail: self.detail,
+            channel: self.displayed_channel(),
             edit_focus: self.edit_focus,
             master: self.master_focus,
             tracks: self.selected_tracks.clone(),

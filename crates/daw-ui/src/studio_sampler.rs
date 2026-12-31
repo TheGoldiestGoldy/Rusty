@@ -1280,7 +1280,7 @@ impl Studio {
                 self.stop_audition_note(previous);
             }
             self.sampler_ui.pressed =
-                key_target.and_then(|note| self.start_audition_note_velocity(note, 100));
+                key_target.and_then(|note| self.start_audition_note_velocity(track_id, note, 100));
         }
         if changed {
             self.edit_sampler(track_id, rebuild, |state| {

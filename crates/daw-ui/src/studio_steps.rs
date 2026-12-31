@@ -1331,7 +1331,7 @@ impl Studio {
                     self.step_ui.selected_pad = slot;
                     if self.step_ui.audition.is_none() {
                         self.step_ui.audition =
-                            self.start_audition_note_velocity(*note, STEP_VELOCITY);
+                            self.start_audition_note_velocity(track_id, *note, STEP_VELOCITY);
                     }
                 }
                 let initial_gain = bank_pads[slot].gain;

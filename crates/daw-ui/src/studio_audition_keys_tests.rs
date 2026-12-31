@@ -169,6 +169,32 @@ fn a_held_key_stays_down_in_the_channel_with_devices_closed() {
 }
 
 #[test]
+fn visible_keys_audition_their_own_track_without_retargeting_live_midi() {
+    for (name, instrument) in INSTRUMENTS {
+        let mut keys = Keys::new(instrument);
+        keys.studio
+            .project
+            .tracks
+            .push(Track::new(8, "selected", TrackKind::Midi));
+        keys.studio.click_track_header(8, false);
+        keys.studio.arrange_drag.held_channel = Some((8, 7));
+        let (key, visible) = keys.c4_keys()[0];
+        assert!(visible && keys.hold(key), "{name}");
+        assert_eq!(
+            keys.studio.keyboard_mouse_note,
+            Some((Studio::track_midi_node(7).unwrap(), 60)),
+            "{name}"
+        );
+        assert_eq!(
+            keys.studio.midi_selected_node(),
+            Studio::track_midi_node(8).ok()
+        );
+        keys.pointer(key, false);
+        assert_eq!(keys.held(), None);
+    }
+}
+
+#[test]
 fn a_held_key_is_released_when_nothing_holds_it_any_more() {
     for lose in [
         (|keys: &mut Keys| keys.studio.detail = Detail::Mixer) as fn(&mut Keys),

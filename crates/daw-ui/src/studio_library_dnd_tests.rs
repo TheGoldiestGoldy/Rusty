@@ -4095,6 +4095,64 @@ fn queued_import_focus(view: View, new_track: bool, navigate: bool) {
 }
 
 #[test]
+fn delete_after_a_wav_drop_removes_only_the_imported_clip_after_a_header_click() {
+    let dir = std::env::temp_dir().join(format!("rusty-header-wav-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let original = dir.join("original.wav");
+    let dropped = dir.join("dropped.wav");
+    write_test_wav(&original, 2_400, 48_000);
+    write_test_wav(&dropped, 2_400, 48_000);
+    for view in [View::Arrangement, View::Session] {
+        let ctx = eg_test_context();
+        let (mut studio, target) = audio_drop_studio(view, true);
+        let track = target.unwrap();
+        studio.import_audio(original.clone());
+        studio.click_track_header(track, false);
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            studio.handle_os_drop_at(ctx, vec![dropped.clone()], None);
+        });
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        let sources = |studio: &Studio| match view {
+            View::Arrangement => track_clip_sources(studio, track),
+            View::Session => track_session_sources(studio, track),
+        };
+        assert!(sources(&studio).contains(&dropped));
+        studio.delete_edit_selection(&ctx);
+        assert_eq!(sources(&studio), vec![original.clone()]);
+        assert_eq!(studio.project.tracks.len(), 1);
+    }
+}
+
+#[test]
+fn opening_the_already_selected_channel_while_a_wav_is_pending_keeps_that_channel_open() {
+    let dir = std::env::temp_dir().join(format!("rusty-delayed-header-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let wav = dir.join("delayed.wav");
+    write_test_wav(&wav, 2_400, 48_000);
+    let ctx = eg_test_context();
+    let (mut studio, first) = audio_drop_studio(View::Arrangement, true);
+    studio.add_audio_track();
+    let second = studio.selected_track.unwrap();
+    studio.open_channel(first.unwrap());
+    studio.click_track_header(second, false);
+    studio.arrange_drag.held_channel = Some((second, first.unwrap()));
+    let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+    let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+        studio.handle_os_drop_at(ctx, vec![wav.clone()], None);
+    });
+    assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+    studio.open_channel(second);
+    release.send(()).unwrap();
+    pump_os_drop(&mut studio, &ctx, os_drop_idle);
+    assert_eq!(track_clip_sources(&studio, second), vec![wav]);
+    assert_eq!(studio.detail, Detail::Channel);
+    assert_eq!(studio.displayed_channel(), Some(second));
+    assert_eq!(studio.selected_clip, None);
+}
+
+#[test]
 fn astra2_delayed_existing_audio_preserves_newer_editor_selection() {
     delayed_drop_preserves_focus("existing");
 }

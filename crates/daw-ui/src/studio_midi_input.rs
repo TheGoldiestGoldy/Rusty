@@ -3949,7 +3949,7 @@ impl Studio {
     /// The MIDI track that live notes should reach: the take's track while
     /// recording, otherwise the selected track. When the selection is not a
     /// MIDI track, an explicitly armed MIDI track is the intended instrument.
-    fn midi_selected_track_id(&self) -> Option<u64> {
+    pub(super) fn midi_selected_track_id(&self) -> Option<u64> {
         if let Some(id) = self
             .midi_take
             .as_ref()

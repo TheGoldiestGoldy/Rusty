@@ -2495,8 +2495,7 @@ impl Studio {
         }
 
         self.project.tracks.push(track);
-        self.selected_track = Some(track_id);
-        self.selected_clip = Some(clip_id);
+        self.select_imported_clip(track_id, clip_id);
         self.dirty = true;
         self.status = format!("imported {} ({duration_seconds:.1}s)", path.display());
         self.restart_for_edit();
@@ -2613,7 +2612,7 @@ impl Studio {
             .ok()
             .and_then(|n| n.checked_add(MIDI_OFFSET))
             .filter(|id| *id < MASTER_ID)
-            .ok_or("midi track id out of range".into())
+            .ok_or_else(|| "midi track id out of range".into())
     }
 
     /// The Session lane node of MIDI track `id`: plays every slot clip of

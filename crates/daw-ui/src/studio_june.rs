@@ -642,7 +642,7 @@ impl Editor {
             );
         if resp.is_pointer_button_down_on() && ui.input(|i| i.focused) {
             if let Some(pos) = resp.interact_pointer_pos()
-                && let Some(node) = studio.midi_selected_node()
+                && let Ok(node) = Studio::track_midi_node(self.key.0)
             {
                 let v = (((pos.x - wheel.center().x) / (wheel.width() * 0.4)).clamp(-1.0, 1.0)
                     * 8192.0
@@ -697,7 +697,7 @@ impl Editor {
                 if let Some(i) = self.sounding.iter().position(|&(_, key)| key == n) {
                     studio.stop_audition_note(self.sounding.remove(i));
                 } else if self.sounding.len() < 6
-                    && let Some(key) = studio.start_audition_note(n)
+                    && let Some(key) = studio.start_audition_note_velocity(self.key.0, n, 100)
                 {
                     self.sounding.push(key);
                 }
@@ -846,7 +846,7 @@ impl Studio {
             return;
         };
         let track = e.key.0;
-        if self.selected_track != Some(track) || self.instrument_key(track) != Some(e.key) {
+        if self.displayed_channel() != Some(track) || self.instrument_key(track) != Some(e.key) {
             e.stop(self);
             return;
         }

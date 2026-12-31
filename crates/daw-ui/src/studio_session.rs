@@ -307,7 +307,9 @@ impl Studio {
             color: None,
         };
         if let Some(scene) = scene {
-            self.insert_session_clip(track_id, scene, clip);
+            if self.insert_session_clip(track_id, scene, clip) {
+                self.edit_focus = EditFocus::Clips;
+            }
             return;
         }
         let Some(track) = self.project.track_mut(track_id) else {
@@ -322,10 +324,10 @@ impl Studio {
                 .last()
                 .map_or(0, |c| c.start.ticks().saturating_add(c.duration.ticks())),
         );
-        self.selected_clip = Some(clip.id);
+        let clip_id = clip.id;
         self.next_id += 1;
         track.clips.push(clip);
-        self.selected_track = Some(track_id);
+        self.select_imported_clip(track_id, clip_id);
         self.detail = Detail::Clip;
         self.dirty = true;
         self.restart_for_edit();
