@@ -11,7 +11,7 @@ Paths are relative to `crates/daw-ui/src/`.
 | Area | Files | Change | Status |
 | --- | --- | --- | --- |
 | Every save on one list | `studio_saving.rs` (new; the save commands moved here from `studio.rs`), `studio_persistence.rs`, `studio_recovery.rs`, `studio_project_file.rs` | A save starts when no other save, take or plug-in question is in its way, and takes the song as it is then. Several presses for one file are one save. | Working |
-| Closing and new songs | `studio_close.rs`, `studio_boot.rs`, `studio_persistence.rs` | Closing, New Project and Open wait for, or refuse during, the saves on the list too. When the desktop ends Rusty, the saves on the list are made first. | Working |
+| Closing and new songs | `studio_close.rs`, `studio_boot.rs`, `studio_persistence.rs` | Closing, New Project and Open wait for, or refuse during, the saves on the list too. When Rusty closes, its exit path makes the saves on the list first. A kill runs no exit path (section 4). | Working |
 | Removing plug-ins | `studio_plugin_removal.rs` | Its own "save afterwards" is gone. The list does that. | Working |
 | Status line | `studio.rs`, `studio_saving.rs` | What a save does or waits for has its own place, beside other messages and errors. "saved" goes away with the next change. | Working |
 | Keys | `studio_keys.rs`, `studio.rs` | S ignores key repeats. Repeats join a press only with the same modifiers. | Working |
@@ -58,6 +58,7 @@ Design rubric, status and transport (rows 1, 4, 5 and 12 not applicable): 2 live
 | No file window over a MIDI take or a Session performance | `no_file_window_opens_over_a_midi_take`, `no_file_window_opens_over_a_session_performance`: a first save and Save As in each. Written after the second review, as guards | Both pass. Both failed with the check narrowed to audio takes, which was then put back |
 | Disk flush held for 15 s, takes recorded meanwhile (`takes`) | five takes; Ctrl+S, the SAVE button and File > save during the held save | Before (installed `956b1d7`): the file stayed at 2 takes for 40 s. Now: all 5 takes in the file 14.5 s after the first press, 2 saves in all |
 | A take still runs when the held save ends (`intake`) | Ctrl+S during the take | No save during the take. It is in the file by itself when it ends |
+| Forced close around Save As (`forced-close/rig/fc.py`, 16 runs on build `35a5776` by the launch run's helper, logs in `forced-close/logs/`) | Ctrl+S and Save As during a take. Then a close request from the desktop with the Save As window on screen, during the take, and a second one 38 s later; or SIGTERM at several moments | Every close request was refused and Rusty stayed open. After Esc the song's own file held both clips and the change. SIGTERM ended Rusty at once: the file unchanged, the take's sound files whole, and nothing offered at the next start, unless a periodic autosave had run (after 75 s it was offered). With no Save As pending, the Ctrl+S pressed during the take was in the file 1.5 s after the take |
 | Closing during the wait (`close`) | close request with one more save waiting | Rusty closed by itself with all takes in the file and nothing to recover |
 | Full disk (`full`) | every write to a temporary file refused with "no space left" | Old file whole, 2 tries for 2 presses, message stayed through the next take, one press saved all once there was room |
 | New and open during the wait (`other`) | Ctrl+N, Ctrl+O | Refused, then both presses in the file and Ctrl+N worked |
@@ -78,12 +79,12 @@ The scripts, logs and pictures are in `~/.local/state/rusty-launch-run/b02-20261
 
 ## 4. Known issues and limitations
 
-- A signal that ends Rusty at once (SIGTERM) also ends a save that waits, as before. The file stays whole and the recorded WAV files stay in Rusty Recordings. Work of the last minute may be in no autosave.
+- A kill (SIGTERM) ends Rusty at once and runs no exit path yet, and so does a logout or a shutdown that ends Rusty that way. Nothing is saved then, also no save that waits, as before. The file stays whole, the recorded WAV files stay in Rusty Recordings, and until the next periodic autosave the next start offers nothing. Launch item B16.
 - With a disk that never answers, the saves wait as long as the disk does. Closing a second time after 30 s closes Rusty, as before, and leaves an autosave.
 - A save during a long audio take waits for its end, and so does the autosave. That is launch item B12.
 - When another save already waits, the Save As window opens once that save has started, not at the click. The status line says so.
-- When Rusty is ended while a plug-in hands over its settings, it waits up to 3 s for them. A plug-in that does not answer keeps its earlier settings in the file.
-- When Rusty is closed from outside while the Save As window is still unanswered, a Ctrl+S pressed during a take or after Save As is made into the song's first file, with everything up to then. That is on purpose and tested (`a_forced_close_makes_the_save_that_relied_on_save_as`). The other choice was an autosave only.
+- When Rusty closes while a plug-in hands over its settings, its exit path waits up to 3 s for them. A plug-in that does not answer keeps its earlier settings in the file.
+- While the Save As window is open, a close request from the desktop is refused and Rusty stays open, also a second one 38 s later. After Esc, a Ctrl+S pressed during a take or after Save As is made into the song's own file. The exit path would make that save too if it ran with Save As still to ask (`finish_saves`, tested by `a_forced_close_makes_the_save_that_relied_on_save_as`), but in the app no close request reaches it while the window is open.
 - Ctrl+S, then Save As while plug-ins still hand over their settings, then Save As cancelled: the first file is written without those settings, and no further save follows by itself. The status line says "your newest changes are not in the file yet. ctrl+s saves them." Launch item B14.
 - New Project > save, then Save As, then cancel: the New Project is dropped without a message. Nothing is lost. Launch item B14.
 - An older error that has nothing to do with saving still hides the word "saved", as before. What a save does or waits for shows beside it.
