@@ -1408,8 +1408,7 @@ impl Studio {
                 true,
             );
             paint_row_marks(ui, &row, &self.library.marks, &id);
-            row.context_menu(|ui| {
-                eg_menu_body(ui);
+            eg_context_menu(&row, "preset", &preset.name, |ui| {
                 mark_menu(ui, &self.library.marks, &id, false, &mut mark);
             });
             if row.clicked() {
@@ -1474,8 +1473,7 @@ impl Studio {
                         true,
                     );
                     paint_row_marks(ui, &row, &self.library.marks, &id);
-                    row.context_menu(|ui| {
-                        eg_menu_body(ui);
+                    eg_context_menu(&row, "preset", factory.name, |ui| {
                         mark_menu(ui, &self.library.marks, &id, false, &mut mark);
                     });
                     if row.clicked() {
@@ -1525,8 +1523,7 @@ impl Studio {
             ));
             if let Some(id) = &id {
                 paint_row_marks(ui, &row, &self.library.marks, id);
-                row.context_menu(|ui| {
-                    eg_menu_body(ui);
+                eg_context_menu(&row, "preset", &stored.preset.name, |ui| {
                     mark_menu(ui, &self.library.marks, id, false, &mut mark);
                 });
             }

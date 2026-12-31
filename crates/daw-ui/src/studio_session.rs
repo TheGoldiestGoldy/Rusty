@@ -1195,7 +1195,7 @@ impl Studio {
             .auto_shrink([false, false]).show(ui, |ui| {
                 let (rect, background_response) = ui.allocate_exact_size(
                     Vec2::new(width, height), Sense::click());
-                background_response.context_menu(|ui| empty_track_context_menu(
+                eg_context_menu(&background_response, "session", "", |ui| empty_track_context_menu(
                     ui, &mut track_action));
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, EG_VOID);
@@ -1235,7 +1235,7 @@ impl Studio {
                         library_drop = Some((id, None, item));
                     }
                     let parent = track.group_id;
-                    header_response.context_menu(|ui| track_context_menu(
+                    eg_context_menu(&header_response, "channel", &track.name, |ui| track_context_menu(
                         ui, id, kind, parent, &groups, can_paste, &mut track_action));
                     let name = egui::WidgetText::from(egui::RichText::new(name).font(eg_display(13.5)));
                     let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate),
@@ -1373,7 +1373,7 @@ impl Studio {
                         let can_record = taking || (recording_slot.is_none() && track.armed &&
                             (empty || track.kind == TrackKind::Midi && self.midi_overdub));
                         help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for track actions.");
-                        lane_response.context_menu(|ui| track_context_menu(
+                        eg_context_menu(&lane_response, "channel", &track.name, |ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
                             painter.rect_filled(slot, 2.0, EG_CARBON);
@@ -1490,7 +1490,7 @@ impl Studio {
                                 select = Some((track.id, clip.id, scene_id));
                             }
                             let id = track.id;
-                            clip_response.context_menu(|ui| clip_context_menu(
+                            eg_context_menu(&clip_response, "clip", &track.name, |ui| clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
                                     parent: track.group_id, can_split: false,
                                     can_paste_channel: can_paste,

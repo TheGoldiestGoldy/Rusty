@@ -1225,8 +1225,7 @@ impl Studio {
             recipe_effects_label(recipe),
         )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
-        row.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&row, "chain", def.name, |ui| {
             mark_menu(ui, &self.library.marks, &id, true, mark);
         });
         if idle {
@@ -1347,8 +1346,7 @@ impl Studio {
             }
         )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
-        row.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&row, "effect", kind.label(), |ui| {
             mark_menu(ui, &self.library.marks, &id, true, mark);
         });
         if idle {

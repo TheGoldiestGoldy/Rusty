@@ -218,7 +218,7 @@ impl SettingsSection {
             }
             Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
             Self::General => {
-                "hover help, autosaves, delete warnings, the scale highlight colour and the default template."
+                "hover help, autosaves, delete warnings, the highlight colour and the default template."
             }
         }
     }

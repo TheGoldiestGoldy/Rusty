@@ -40,7 +40,11 @@ impl Desk {
         Self { ctx, studio }
     }
 
-    fn run(&mut self, events: Vec<Event>, draw: impl FnMut(&mut Studio, &egui::Context)) -> Vec<(String, Rect)> {
+    fn run(
+        &mut self,
+        events: Vec<Event>,
+        draw: impl FnMut(&mut Studio, &egui::Context),
+    ) -> Vec<(String, Rect)> {
         let mut draw = draw;
         let studio = &mut self.studio;
         let input = RawInput {
@@ -247,9 +251,14 @@ fn a_channel_menu_asks_until_the_warnings_are_off_for_good() {
     assert_eq!(desk.channels(), [7]);
     assert!(desk.studio.status.contains("‘Bass’"));
     desk.undo();
-    assert!(desk.studio.project == before, "undo brings the channel back");
     assert!(
-        !AppSettings::load(Some(config.clone())).delete_warnings.ask(),
+        desk.studio.project == before,
+        "undo brings the channel back"
+    );
+    assert!(
+        !AppSettings::load(Some(config.clone()))
+            .delete_warnings
+            .ask(),
         "off survives a restart"
     );
 
@@ -262,7 +271,11 @@ fn a_channel_menu_asks_until_the_warnings_are_off_for_good() {
 
     desk.studio.set_delete_warnings(true);
     assert_eq!(saved(&config).trim(), "on");
-    assert!(AppSettings::load(Some(config.clone())).delete_warnings.ask());
+    assert!(
+        AppSettings::load(Some(config.clone()))
+            .delete_warnings
+            .ask()
+    );
     desk.studio.apply_track_action(TrackAction::Remove(8));
     assert_eq!(desk.studio.track_delete, [8], "it asks again");
     let _ = std::fs::remove_dir_all(&config);
@@ -297,4 +310,184 @@ fn the_edit_menu_row_and_the_settings_keys_show_and_switch_the_state() {
 
     desk.click("OFF", Desk::switches);
     assert_eq!(state(&mut desk), "off");
+}
+
+/// What Delete and Backspace may not reach.
+fn assert_keys_remove_nothing(
+    desk: &mut Desk,
+    why: &str,
+    mut draw: impl FnMut(&mut Studio, &egui::Context),
+) {
+    let before = desk.studio.project.clone();
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        desk.run(vec![event(true), event(false)], |studio, ctx| {
+            studio.editor_shortcuts(ctx);
+            draw(studio, ctx);
+        });
+        assert!(desk.studio.project == before, "{key:?} {why}");
+        assert!(desk.studio.track_delete.is_empty(), "{key:?} {why}");
+    }
+}
+
+fn delete_key() -> Vec<Event> {
+    let event = |pressed| Event::Key {
+        key: egui::Key::Delete,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    vec![event(true), event(false)]
+}
+
+/// With the questions off, a clip and a channel in turn: neither goes while
+/// something in front of it has the keyboard, and both go once it is closed.
+#[test]
+fn the_keys_leave_the_song_alone_while_a_dialog_a_menu_or_a_field_is_open() {
+    type Target = (&'static str, fn(&mut Studio));
+    let targets: [Target; 2] = [
+        ("clip", |studio| {
+            studio.select_arrangement_clip(7, 71, false, false);
+        }),
+        ("channel", |studio| studio.click_track_header(8, false)),
+    ];
+    type Cover = (
+        &'static str,
+        fn(&mut Studio),
+        fn(&mut Studio, &egui::Context),
+        fn(&mut Studio),
+    );
+    let covers: [Cover; 5] = [
+        (
+            "while a delete question is open",
+            |studio| studio.clip_delete = Some((7, 70)),
+            |studio, ctx| studio.draw_clip_delete_window(ctx),
+            |studio| studio.clip_delete = None,
+        ),
+        (
+            "while a channel is being renamed",
+            |studio| studio.track_rename = Some((7, "Keys".into())),
+            |studio, ctx| studio.draw_rename_window(ctx),
+            |studio| studio.track_rename = None,
+        ),
+        (
+            "while a menu is open",
+            |_| {},
+            |_, ctx| {
+                egui::Popup::new(
+                    egui::Id::new("a-menu"),
+                    ctx.clone(),
+                    Pos2::new(50.0, 50.0),
+                    egui::LayerId::background(),
+                )
+                .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                .show(|ui| ui.label("rows"));
+            },
+            |_| {},
+        ),
+        (
+            "while a text field has the keyboard",
+            |_| {},
+            |_, ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut text = "Verse".to_owned();
+                    ui.text_edit_singleline(&mut text).request_focus();
+                });
+            },
+            |_| {},
+        ),
+        (
+            "while a number is being typed",
+            |_| {},
+            |_, ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut number = 120.0;
+                    ui.add(egui::DragValue::new(&mut number)).request_focus();
+                });
+            },
+            |_| {},
+        ),
+    ];
+    for (target, select) in targets {
+        for (why, open, draw, close) in &covers {
+            let mut desk = Desk::new();
+            desk.studio.set_delete_warnings(false);
+            select(&mut desk.studio);
+            open(&mut desk.studio);
+            desk.run(vec![], draw);
+            desk.run(vec![], draw);
+            assert_keys_remove_nothing(&mut desk, &format!("{target} {why}"), draw);
+
+            close(&mut desk.studio);
+            desk.ctx.memory_mut(egui::Memory::stop_text_input);
+            egui::Popup::close_all(&desk.ctx);
+            desk.run(vec![], |_, _| {});
+            desk.run(vec![], |_, _| {});
+            let before = desk.studio.project.clone();
+            desk.run(delete_key(), |studio, ctx| studio.editor_shortcuts(ctx));
+            assert!(
+                desk.studio.project != before,
+                "the {target} goes once nothing covers it ({why})"
+            );
+        }
+        // Nothing highlighted: nothing to remove.
+        let mut desk = Desk::new();
+        desk.studio.set_delete_warnings(false);
+        desk.studio.selected_track = None;
+        desk.studio.selected_tracks.clear();
+        desk.studio.clear_arrangement_selection();
+        for focus in [EditFocus::Clips, EditFocus::Channel, EditFocus::Automation] {
+            desk.studio.edit_focus = focus;
+            assert_keys_remove_nothing(&mut desk, "with nothing highlighted", |_, _| {});
+        }
+    }
+}
+
+/// The history and the marker list stand beside the edit and ask nothing.
+#[test]
+fn the_keys_still_work_beside_the_history_window() {
+    let mut desk = Desk::new();
+    desk.studio.select_arrangement_clip(7, 71, false, false);
+    desk.studio.history_panel_open = true;
+    for _ in 0..2 {
+        desk.run(vec![], |studio, ctx| studio.history_panel(ctx));
+    }
+    desk.run(delete_key(), |studio, ctx| {
+        studio.editor_shortcuts(ctx);
+        studio.history_panel(ctx);
+    });
+    assert_eq!(desk.clips(), [70, 72]);
+}
+
+/// A quick Ctrl+Z can press and let go of both keys within one frame. It
+/// still brings the clip back and is not taken for a plain Z.
+#[test]
+fn a_quick_ctrl_z_within_one_frame_brings_the_clip_back() {
+    let mut desk = Desk::new();
+    desk.studio.select_arrangement_clip(7, 71, false, false);
+    let zoom = desk.studio.zoom;
+    desk.run(delete_key(), |studio, ctx| studio.editor_shortcuts(ctx));
+    desk.observe();
+    assert_eq!(desk.clips(), [70, 72]);
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    let event = |pressed| Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: ctrl,
+    };
+    // The frame ends with no key down.
+    desk.run(vec![event(true), event(false)], |studio, ctx| {
+        studio.editor_shortcuts(ctx);
+    });
+    assert_eq!(desk.clips(), [70, 71, 72]);
+    assert_eq!(desk.studio.zoom, zoom, "no zoom to fit");
 }

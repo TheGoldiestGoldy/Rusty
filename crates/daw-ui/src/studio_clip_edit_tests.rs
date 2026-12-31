@@ -1055,7 +1055,7 @@ fn clip_menu_texts(kind: TrackKind, audio_reversed: Option<bool>) -> Vec<String>
 }
 
 #[test]
-fn clip_context_menu_names_its_target_and_shows_the_key_of_every_row_that_has_one() {
+fn clip_context_menu_orders_its_rows_and_shows_the_key_of_every_row_that_has_one() {
     let labels = clip_menu_texts(TrackKind::Midi, None);
     let at = |label: &str| {
         labels
@@ -1065,7 +1065,6 @@ fn clip_context_menu_names_its_target_and_shows_the_key_of_every_row_that_has_on
     };
     // The caps painted right after a row: one per key of its shortcut.
     let caps = |label: &str, keys: usize| labels[at(label) + 1..][..keys].to_vec();
-    assert!(at("clip") < at("copy"), "the menu says what it acts on");
     assert!(at("copy") < at("duplicate"));
     assert!(at("duplicate") < at("split at playhead"));
     assert!(at("split at playhead") < at("delete"));

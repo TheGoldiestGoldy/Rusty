@@ -1327,7 +1327,9 @@ impl Studio {
                     let label_color = if key == 0 { EG_CHASSIS_INK }
                         else { Color32::from_rgb(160, 157, 150) };
                     if !is_black && pad_label.is_none() {
-                        painter.text(Pos2::new(key_rect.right() - 7.0, y + row_height * 0.5),
+                        // The lamps take the edge of the keys, and the name moves in.
+                        let edge = if scale_tint.is_some() { SCALE_RAIL_W + 4.0 } else { 7.0 };
+                        painter.text(Pos2::new(key_rect.right() - edge, y + row_height * 0.5),
                             egui::Align2::RIGHT_CENTER, label, eg_mono(9.0), label_color);
                     }
                     // Octave boundary gets the stronger hairline.

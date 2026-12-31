@@ -2064,6 +2064,113 @@ fn undo_brings_a_removed_plugin_back_with_its_latest_sound() {
     }
 }
 
+/// Stop keeps the plug-ins loaded, and their own windows still change them.
+#[test]
+fn undo_after_stop_brings_a_removed_plugin_back_with_its_latest_sound() {
+    for whole_channel in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let mut studio = playing_pair(&folder, &clap);
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.computer_keyboard = false;
+            studio.project.tracks[1].armed = false;
+            move_level(&studio, 1, 0, 0.6);
+            studio.stop_playback();
+            assert!(studio.driver.is_none() && studio.parked_driver.is_some());
+            if whole_channel {
+                studio.remove_tracks(&[1]);
+            } else {
+                let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
+                studio.remove_devices(1, &[plugin]);
+            }
+            studio.history_step(false);
+            let inserts = &studio.project.tracks[0].live_inserts;
+            assert_level(saved_level(&inserts[0]), 0.6, "the removed plug-in");
+        });
+        assert!(ran);
+    }
+}
+
+/// A plug-in that does not hand over its latest sound cannot come back with
+/// it. Rusty says so and asks, also with the delete warnings off for good.
+#[test]
+fn a_delete_that_undo_cannot_restore_asks_with_the_warnings_off() {
+    for whole_channel in [false, true] {
+        let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+            use_fake_worker();
+            let folder = Folder::new();
+            let mut studio = playing_pair(&folder, &clap);
+            studio.set_delete_warnings(false);
+            let runtime = studio
+                .live_plugin_runtimes
+                .values()
+                .find(|runtime| runtime.uid == 42)
+                .unwrap();
+            let pid = runtime.pid.load(Ordering::Relaxed);
+            // SAFETY: signals the test's own child process.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            wait_until("the bridge outlived its worker", || {
+                runtime.bridge.is_finished()
+            });
+            let ctx = eg_test_context();
+            let plugin = StripDevice::Insert(TrackEffectRef::Plugin(42));
+            let remove = |studio: &mut Studio| {
+                if whole_channel {
+                    studio.ask_to_remove_channels(vec![1]);
+                } else {
+                    studio.remove_devices(1, &[plugin]);
+                }
+            };
+            let answer = |studio: &mut Studio, key: Option<egui::Key>| {
+                let events = key.map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    events: events.into_iter().collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| studio.draw_delete_window(ctx));
+                let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                });
+                texts.collect::<Vec<_>>()
+            };
+            let here = |studio: &Studio| {
+                studio.project.tracks.len() == 2 && studio.project.tracks[0].live_inserts.len() == 2
+            };
+
+            remove(&mut studio);
+            assert!(here(&studio), "nothing goes unasked");
+            answer(&mut studio, None);
+            let question = answer(&mut studio, None);
+            assert!(
+                question.iter().any(|text| text.contains("latest sound")),
+                "{question:?}"
+            );
+            assert!(
+                !question.iter().any(|text| text.contains("don't ask again")),
+                "this question cannot be switched off: {question:?}"
+            );
+            answer(&mut studio, Some(egui::Key::Escape));
+            assert!(here(&studio) && answer(&mut studio, None).is_empty());
+
+            remove(&mut studio);
+            answer(&mut studio, None);
+            answer(&mut studio, Some(egui::Key::Enter));
+            assert!(!here(&studio), "gone once confirmed");
+            studio.stop_playback();
+        });
+        assert!(ran);
+    }
+}
+
 #[test]
 fn saving_after_stop_captures_a_parked_plugins_latest_state() {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {

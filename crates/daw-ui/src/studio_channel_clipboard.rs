@@ -71,10 +71,7 @@ pub(super) fn channel_clipboard_menu(
         *action = Some(TrackAction::DuplicateChannel(track_id));
         ui.close();
     }
-    let paste = ui.add_enabled(
-        can_paste,
-        EgMenuItem::new("paste channel").keys("ctrl+v"),
-    );
+    let paste = ui.add_enabled(can_paste, EgMenuItem::new("paste channel").keys("ctrl+v"));
     let paste = if can_paste {
         paste.help(
             "PASTE CHANNEL",

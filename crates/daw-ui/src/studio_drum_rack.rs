@@ -1664,13 +1664,13 @@ impl Studio {
                         }
                     }
                     if !library_drag_active {
-                        response.context_menu(|ui| { eg_menu_body(ui);
-                            if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
+                        eg_context_menu(&response, "pad", &name, |ui| {
+                            if ui.add(EgMenuItem::new("clear pad")).on_hover_text("remove this pad's sample.").clicked() {
                                 new_sample = Some((pad, None));
                                 ui.close();
                             }
                             let mute = if info.muted { "unmute pad" } else { "mute pad" };
-                            if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
+                            if ui.add(EgMenuItem::new(mute)).on_hover_text("silence or restore this pad.").clicked() {
                                 toggle_mute = Some(pad);
                                 ui.close();
                             }

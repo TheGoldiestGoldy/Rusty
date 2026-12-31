@@ -414,38 +414,45 @@ pub(super) enum GridChoice {
     SnapOff,
 }
 
-/// "Grid" submenu shared by every Arrangement right-click menu.
+/// "grid" submenu shared by every Arrangement right-click menu.
 pub(super) fn grid_menu(
     ui: &mut egui::Ui,
     current: ArrangeGrid,
     snap: bool,
     choice: &mut Option<GridChoice>,
 ) {
-    ui.separator();
-    ui.menu_button(
-        format!("grid · {}", if snap { current.label() } else { "off" }),
-        |ui| {
-            eg_menu_body(ui);
-            for grid in ARRANGE_GRIDS {
-                if ui
-                    .add(EgMenuItem::new(grid.label()).radio(snap && grid == current))
-                    .clicked()
-                {
-                    *choice = Some(GridChoice::Spacing(grid));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui
-                .add(EgMenuItem::new("snap off").keys("q").radio(!snap))
-                .help("SNAP OFF", "turn snapping off. key q toggles it.")
-                .clicked()
-            {
-                *choice = Some(GridChoice::SnapOff);
-                ui.close();
-            }
-        },
-    );
+    eg_menu_rule(ui);
+    let now = if snap { current.label() } else { "off" };
+    eg_submenu(ui, EgMenuItem::new("grid").value(now, snap), |ui| {
+        grid_rows(ui, current, snap, choice);
+    });
+}
+
+/// The grid sizes, and snap off.
+pub(super) fn grid_rows(
+    ui: &mut egui::Ui,
+    current: ArrangeGrid,
+    snap: bool,
+    choice: &mut Option<GridChoice>,
+) {
+    for grid in ARRANGE_GRIDS {
+        if ui
+            .add(EgMenuItem::new(grid.label()).radio(snap && grid == current))
+            .clicked()
+        {
+            *choice = Some(GridChoice::Spacing(grid));
+            ui.close();
+        }
+    }
+    eg_menu_rule(ui);
+    if ui
+        .add(EgMenuItem::new("snap off").keys("q").radio(!snap))
+        .help("SNAP OFF", "turn snapping off. key q toggles it.")
+        .clicked()
+    {
+        *choice = Some(GridChoice::SnapOff);
+        ui.close();
+    }
 }
 
 /// Round to a grid rooted at a nonnegative origin, breaking ties forward.

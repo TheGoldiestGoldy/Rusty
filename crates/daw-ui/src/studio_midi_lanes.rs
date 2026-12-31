@@ -787,8 +787,12 @@ impl Studio {
                         }
                     }
                 }
-                response.context_menu(|ui| {
-                    eg_menu_body(ui);
+                let scope = if self.piano_selection.is_empty() {
+                    "all notes"
+                } else {
+                    "selected notes"
+                };
+                eg_context_menu(&response, "velocity", scope, |ui| {
                     if let Some(menu_edit) = self.velocity_menu(ui, notes) {
                         edit = Some(menu_edit);
                         ui.close();
@@ -1337,25 +1341,15 @@ impl Studio {
         notes: &BTreeMap<PianoNoteId, MidiNote>,
     ) -> Option<PianoEdit> {
         let targets = self.velocity_targets(notes);
-        let scope = if self.piano_selection.is_empty() {
-            "all notes"
-        } else {
-            "selected notes"
-        };
-        ui.label(
-            egui::RichText::new(format!("VELOCITY · {} {scope}", targets.len()))
-                .font(eg_mono(9.0))
-                .color(EG_ASH),
-        );
         let mut values = None;
-        ui.horizontal(|ui| {
+        eg_menu_fields(ui, |ui| {
             ui.add(
                 egui::DragValue::new(&mut self.piano_lanes.vel_set)
                     .range(1..=127)
                     .speed(0.5),
             );
             if ui
-                .button("set")
+                .add(EgMenuItem::new("set").framed())
                 .on_hover_text("set the notes to this velocity")
                 .clicked()
             {
@@ -1368,14 +1362,14 @@ impl Studio {
             }
         });
         if ui
-            .button("+10%")
+            .add(EgMenuItem::new("+10%"))
             .on_hover_text("make the notes 10% harder")
             .clicked()
         {
             values = Some(velocities_scaled(&targets, 1.1));
         }
         if ui
-            .button("−10%")
+            .add(EgMenuItem::new("−10%"))
             .on_hover_text("make the notes 10% softer")
             .clicked()
         {
@@ -1383,7 +1377,7 @@ impl Studio {
         }
         let (lo, hi) = self.piano_lanes.vel_random;
         if ui
-            .button(format!("randomize {lo}–{hi}"))
+            .add(EgMenuItem::new(format!("randomize {lo}–{hi}")))
             .on_hover_text("random velocities in the range set in the lane header")
             .clicked()
         {
@@ -1397,29 +1391,29 @@ impl Studio {
             ));
         }
         if ui
-            .button("ramp first → last")
+            .add(EgMenuItem::new("ramp first → last"))
             .on_hover_text("straight line from the first note's velocity to the last's")
             .clicked()
         {
             values = Some(self.ramp_targets(notes, &targets));
         }
         if ui
-            .button("compress")
+            .add(EgMenuItem::new("compress"))
             .on_hover_text("pull velocities 25% toward their average")
             .clicked()
         {
             values = Some(velocities_contrast(&targets, 0.75));
         }
         if ui
-            .button("expand")
+            .add(EgMenuItem::new("expand"))
             .on_hover_text("push velocities 25% away from their average")
             .clicked()
         {
             values = Some(velocities_contrast(&targets, 1.25));
         }
-        ui.separator();
+        eg_menu_rule(ui);
         if ui
-            .button("select all notes    ctrl+a")
+            .add(EgMenuItem::new("select all notes").keys("ctrl+a"))
             .on_hover_text("select every note in the open clips")
             .clicked()
         {

@@ -409,15 +409,15 @@ fn draw_row_lane(
             });
         }
     }
-    lane_response.context_menu(|ui| { eg_menu_body(ui);
+    eg_context_menu(&lane_response, "channel", &track.name, |ui| {
         if kind == TrackKind::Midi {
-            let remembered = ui.ctx().data(|data| {
-                data.get_temp::<f32>(midi_lane_menu_x_id(id))
-            });
+            let remembered = ui
+                .ctx()
+                .data(|data| data.get_temp::<f32>(midi_lane_menu_x_id(id)));
             if let Some(x_offset) = remembered.or_else(|| {
-                ui.ctx().input(|input| input.pointer.latest_pos()).map(|pos| {
-                    pos.x - (canvas.left() + TRACK_HEADER_W)
-                })
+                ui.ctx()
+                    .input(|input| input.pointer.latest_pos())
+                    .map(|pos| pos.x - (canvas.left() + TRACK_HEADER_W))
             }) {
                 if ui
                     .add(
@@ -432,10 +432,18 @@ fn draw_row_lane(
                     actions.midi_clip_request = Some((id, x_offset));
                     ui.close();
                 }
-                ui.separator();
+                eg_menu_rule(ui);
             }
         }
-        track_context_menu(ui, id, kind, parent, frame.groups, frame.can_paste, &mut actions.track_action);
+        track_context_menu(
+            ui,
+            id,
+            kind,
+            parent,
+            frame.groups,
+            frame.can_paste,
+            &mut actions.track_action,
+        );
         grid_menu(ui, frame.grid, frame.snap, &mut actions.grid_choice);
     });
     if lane_response.clicked() {
@@ -629,8 +637,7 @@ fn draw_row_header(
     if header.double_clicked() {
         actions.open_channel = Some(track.id);
     }
-    header.context_menu(|ui| {
-        eg_menu_body(ui);
+    eg_context_menu(&header, "channel", &track.name, |ui| {
         track_print_menu(ui, track, &mut actions.track_action);
         track_context_menu(
             ui,
@@ -1308,8 +1315,7 @@ fn draw_row_clips(
         }
         // The clip itself covers most of the lane. Give it
         // the same track menu without swallowing left drags.
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&response, "clip", &track.name, |ui| {
             clip_context_menu(
                 ui,
                 ClipMenuTarget {

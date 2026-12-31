@@ -8,16 +8,16 @@ use super::*;
 
 /// Preference file with the colour's name, such as `ember`.
 const PREF: &str = "scale-highlight-colour";
-const HELP: &str = "colour of the scale highlight in the piano roll: the rows of the scale and the lamps on their keys.";
+const HELP: &str = "colour of the piano roll's highlight: the rows a scale and its chords use, and the lamps on their keys.";
 
 /// Share of the colour's full strength on the root row. Ember gives exactly
 /// `EG_EMBER_LO`, the tint the root row always had.
 const ROOT_ROW: f32 = 0.2275;
 /// The other rows of the scale: strong enough to read as bands beside the
 /// black rows, and still far below the notes drawn on them.
-const SCALE_ROW: f32 = 0.13;
+const SCALE_ROW: f32 = 0.15;
 /// The dark rail on the right edge of a key that holds its lamp.
-const RAIL_W: f32 = 5.0;
+pub(super) const SCALE_RAIL_W: f32 = 8.0;
 
 /// Where a pitch stands in the clip's scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,11 @@ fn levelled(color: Color32, share: f32) -> Color32 {
 
 /// Fill of one piano-roll row. `tint` is the highlight colour, or None while
 /// the highlight is off.
-pub(super) fn scale_row_fill(tint: Option<Color32>, degree: ScaleDegree, black_key: bool) -> Color32 {
+pub(super) fn scale_row_fill(
+    tint: Option<Color32>,
+    degree: ScaleDegree,
+    black_key: bool,
+) -> Color32 {
     match (tint, degree) {
         (Some(tint), ScaleDegree::Root) => levelled(tint, ROOT_ROW),
         (Some(tint), ScaleDegree::InScale) => levelled(tint, SCALE_ROW),
@@ -63,12 +67,12 @@ pub(super) fn scale_row_fill(tint: Option<Color32>, degree: ScaleDegree, black_k
 /// short one for the other notes of the scale, none outside the scale.
 pub(super) fn scale_key_lamp(key: Rect, degree: ScaleDegree) -> (Rect, Option<Rect>) {
     let rail = Rect::from_min_max(
-        Pos2::new(key.right() - RAIL_W, key.top()),
+        Pos2::new(key.right() - SCALE_RAIL_W, key.top()),
         key.right_bottom(),
     );
     let height = match degree {
         ScaleDegree::Root => key.height(),
-        ScaleDegree::InScale => (key.height() * 0.5).round().clamp(1.0, 5.0),
+        ScaleDegree::InScale => (key.height() * 0.5).floor().clamp(1.0, 7.0),
         ScaleDegree::Outside => return (rail, None),
     };
     // Whole pixels from the key's own edge, so lamps do not shimmer in a
@@ -76,7 +80,7 @@ pub(super) fn scale_key_lamp(key: Rect, degree: ScaleDegree) -> (Rect, Option<Re
     let top = key.top() + ((key.height() - height) * 0.5).floor();
     let lamp = Rect::from_min_size(
         Pos2::new(rail.left() + 1.0, top),
-        Vec2::new(RAIL_W - 2.0, height),
+        Vec2::new(SCALE_RAIL_W - 2.0, height),
     );
     (rail, Some(lamp))
 }
@@ -114,15 +118,13 @@ impl Studio {
         self.settings.scale_tint = color;
         let name = color.label().to_lowercase();
         if let Err(error) = self.settings.save(PREF, &format!("{name}\n")) {
-            self.error = Some(format!(
-                "could not save the scale highlight colour: {error}"
-            ));
+            self.error = Some(format!("could not save the highlight colour: {error}"));
         }
     }
 
     /// The group on the GENERAL page of Settings.
     pub(super) fn settings_scale_tint(&mut self, ui: &mut egui::Ui) {
-        eg_group_row(ui, "scale highlight colour", None);
+        eg_group_row(ui, "highlight colour", None);
         ui.add_space(4.0);
         let row = ui.horizontal(|ui| {
             for color in daw_core::TimelineColor::ALL {
@@ -135,7 +137,7 @@ impl Studio {
                     self.settings.scale_tint == color,
                     EgKeyStyle::Toggle,
                 )
-                .help("SCALE HIGHLIGHT COLOUR", HELP);
+                .help("HIGHLIGHT COLOUR", HELP);
                 // The colour itself: its name alone says little.
                 let chip = Rect::from_center_size(
                     key.rect.left_center() + Vec2::new(11.0, 0.0),
@@ -148,7 +150,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "scale highlight colour", row.response.rect);
+        self.settings_anchor(ui, "highlight colour", row.response.rect);
     }
 }
 

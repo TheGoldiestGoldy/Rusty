@@ -207,9 +207,9 @@ pub(super) fn live_plugin_format(path: &Path) -> Option<&'static str> {
 impl Studio {
     /// The top-bar Plug-ins menu, next to File, Edit and View.
     pub(super) fn plugins_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(eg_toolbar_legend("PLUGINS"), |ui| { eg_menu_body(ui);
-            if ui
-                .button("rescan")
+        ui.menu_button(eg_toolbar_legend("PLUGINS"), |ui| {
+            eg_menu_rows(ui);
+            if ui.add(EgMenuItem::new("rescan"))
                 .help("RESCAN", "look again for installed clap, vst3, vst2 and lv2 plug-ins.")
                 .clicked()
             {
@@ -219,7 +219,7 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.selected_track.is_some(),
-                    egui::Button::new("insert on track…"),
+                    EgMenuItem::new("insert on track…"),
                 )
                 .help(
                     "INSERT PLUG-IN",
@@ -232,8 +232,7 @@ impl Studio {
                 self.plugin_windows.picker_rack = None;
                 ui.close();
             }
-            if ui
-                .button("render clip through…")
+            if ui.add(EgMenuItem::new("render clip through…"))
                 .help(
                     "RENDER",
                     "process the selected clip offline in an isolated worker and keep the result as a new audio track.",
@@ -246,7 +245,7 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.selected_track.is_some(),
-                    egui::Button::new("show windows"),
+                    EgMenuItem::new("show windows"),
                 )
                 .help(
                     "PLUG-IN WINDOWS",
@@ -258,16 +257,15 @@ impl Studio {
                 self.show_track_plugin_windows();
                 ui.close();
             }
-            ui.separator();
-            if ui
-                .button("folders and scan report…")
+            eg_menu_rule(ui);
+            if ui.add(EgMenuItem::new("folders and scan report…"))
                 .help("SCAN REPORT", "opens settings > PLUG-INS: where rusty looks for plug-ins, your own folders, and what it found.")
                 .clicked()
             {
                 self.open_settings(SettingsSection::Plugins);
                 ui.close();
             }
-            if ui.button("manager…")
+            if ui.add(EgMenuItem::new("manager…"))
                 .help("PLUG-IN MANAGER", "inspect bundles, see worker failures and change bundle availability.")
                 .clicked()
             {

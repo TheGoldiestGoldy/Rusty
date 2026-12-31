@@ -307,10 +307,9 @@ pub(super) fn automation_lane_ui(
         eg_mono(11.0),
         EG_ASH,
     );
-    menu.context_menu(|ui| {
-        eg_menu_body(ui);
+    eg_context_menu(&menu, "automation", label, |ui| {
         if ui
-            .button("select all points")
+            .add(EgMenuItem::new("select all points"))
             .help("BOX SELECT", "select every point of this lane.")
             .clicked()
         {
@@ -322,7 +321,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("clear lane")
+            .add(EgMenuItem::new("clear lane"))
             .help(
                 "CLEAR LANE",
                 "delete every point. the lane stays and keeps playing the manual value.",
@@ -336,7 +335,7 @@ pub(super) fn automation_lane_ui(
             ui.close();
         }
         if ui
-            .button("simplify")
+            .add(EgMenuItem::new("simplify"))
             .help(
                 "SIMPLIFY",
                 "drop points the curve can imply within 0.5% of the parameter range.",
@@ -726,21 +725,16 @@ pub(super) fn automation_lane_ui(
         ui.data_mut(|data| data.insert_temp(menu_key, index));
     }
     if let Some(Some(index)) = ui.data(|data| data.get_temp::<Option<usize>>(menu_key)) {
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&response, "automation curve", "", |ui| {
             for (label, shape) in [
                 ("linear", AutomationSegment::Linear),
                 ("hold", AutomationSegment::Hold),
             ] {
-                if ui
-                    .selectable_label(
-                        lane.points
-                            .get(index)
-                            .is_some_and(|point| point.segment == shape),
-                        label,
-                    )
-                    .clicked()
-                {
+                let chosen = lane
+                    .points
+                    .get(index)
+                    .is_some_and(|point| point.segment == shape);
+                if ui.add(EgMenuItem::new(label).radio(chosen)).clicked() {
                     edit = Some(AutomationEdit::Segment {
                         track: owner,
                         lane: lane_index,

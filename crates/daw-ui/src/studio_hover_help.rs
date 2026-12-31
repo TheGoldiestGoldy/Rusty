@@ -455,21 +455,15 @@ impl Studio {
             "HOVER HELP",
             "explains what the pointer is over. right-click: mode.",
         );
-        response.context_menu(|ui| {
-            eg_menu_body(ui);
+        eg_context_menu(&response, "hover help", "", |ui| {
             self.hover_help_mode_menu(ui);
         });
     }
 
     pub(super) fn hover_help_mode_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("hover help")
-                .font(eg_mono(9.5))
-                .color(EG_ASH),
-        );
         for mode in HoverHelpMode::ALL {
             if ui
-                .radio(self.hover_help.mode == mode, mode.label())
+                .add(EgMenuItem::new(mode.label()).radio(self.hover_help.mode == mode))
                 .clicked()
             {
                 self.hover_help.set_mode(mode);

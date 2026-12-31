@@ -917,57 +917,85 @@ impl MarkerUiState {
                         None => self.clear_marker_context(),
                     }
                 }
-                let context_target = self.context_target;
-                response.context_menu(|ui| { eg_menu_body(ui);
-                            if let Some(id) = context_target
-                                && let Some(marker) = markers.iter().find(|marker| marker.id == id)
-                            {
-                                let name = marker_display_name(marker);
-                                let pos = marker_position_label(marker.at.ticks(), row.initial_meter, row.meter_changes);
-                                ui.label(egui::RichText::new(format!("{name} · {pos}"))
-                                    .font(eg_mono(10.0)).color(EG_ASH));
-                                if ui.add_enabled(row.editable,
-                                        egui::Button::new(format!("rename “{name}”")))
-                                    .help("RENAME MARKER", "change this marker's name. key: F2 for the selected marker.")
-                                    .clicked() {
-                                    actions.pending_marker_rename = Some(id);
-                                    ui.close();
-                                }
-                                if ui.add_enabled(row.editable,
-                                        egui::Button::new(format!("move “{name}” to playhead")))
+                let target = self
+                    .context_target
+                    .and_then(|id| markers.iter().find(|marker| marker.id == id));
+                let head = target.map(|marker| {
+                    let pos = marker_position_label(
+                        marker.at.ticks(),
+                        row.initial_meter,
+                        row.meter_changes,
+                    );
+                    format!("{} · {pos}", marker_display_name(marker))
+                });
+                let kind = if target.is_some() {
+                    "marker"
+                } else {
+                    "markers"
+                };
+                eg_context_menu(response, kind, head.as_deref().unwrap_or_default(), |ui| {
+                    if let Some(marker) = target {
+                        let id = marker.id;
+                        let name = marker_display_name(marker);
+                        if ui
+                            .add_enabled(
+                                row.editable,
+                                EgMenuItem::new(format!("rename “{name}”")).keys("f2"),
+                            )
+                            .help(
+                                "RENAME MARKER",
+                                "change this marker's name. key: F2 for the selected marker.",
+                            )
+                            .clicked()
+                        {
+                            actions.pending_marker_rename = Some(id);
+                            ui.close();
+                        }
+                        if ui.add_enabled(row.editable,
+                                        EgMenuItem::new(format!("move “{name}” to playhead")))
                                     .help("MOVE MARKER", "move this marker to the playhead position, snapped to the grid when snap is on. key: ctrl+left / ctrl+right moves the selected marker one grid step.")
                                     .clicked() {
                                     actions.pending_marker_move_to_playhead = Some(id);
                                     ui.close();
                                 }
-                                if ui.add_enabled(row.editable,
-                                        egui::Button::new(format!("delete “{name}”")))
+                        if ui.add_enabled(row.editable,
+                                        EgMenuItem::new(format!("delete “{name}”")).keys("ctrl+del"))
                                     .help("DELETE MARKER", "remove this marker. undo brings it back with the same ID, name and position. key: ctrl+delete removes the selected marker.")
                                     .clicked() {
                                     actions.pending_marker_delete = Some(id);
                                     ui.close();
                                 }
-                                ui.separator();
-                            }
-                            if ui.add_enabled(row.editable, EgMenuItem::new("add marker at playhead").keys("m"))
-                                .help("ADD MARKER", "add a marker at the playhead. key: m.")
-                                .clicked() {
-                                actions.run_add_marker = true;
-                                ui.close();
-                            }
-                            if ui.button("loop between markers")
+                        eg_menu_rule(ui);
+                    }
+                    if ui
+                        .add_enabled(
+                            row.editable,
+                            EgMenuItem::new("add marker at playhead").keys("m"),
+                        )
+                        .help("ADD MARKER", "add a marker at the playhead. key: m.")
+                        .clicked()
+                    {
+                        actions.run_add_marker = true;
+                        ui.close();
+                    }
+                    if ui.add(EgMenuItem::new("loop between markers"))
                                 .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead. rejected before the first or after the last marker.")
                                 .clicked() {
                                 actions.run_loop_markers = true;
                                 ui.close();
                             }
-                            if ui.add(EgMenuItem::new("marker list").keys("f4"))
-                                .help("MARKER LIST", "show every marker location in order. key: F4.")
-                                .clicked() {
-                                actions.open_markers_list = true;
-                                ui.close();
-                            }
-                        });
+                    if ui
+                        .add(EgMenuItem::new("marker list").keys("f4"))
+                        .help(
+                            "MARKER LIST",
+                            "show every marker location in order. key: F4.",
+                        )
+                        .clicked()
+                    {
+                        actions.open_markers_list = true;
+                        ui.close();
+                    }
+                });
                 if response.double_clicked() {
                     self.pending_jump = None;
                     if let Some(pos) = response.interact_pointer_pos()

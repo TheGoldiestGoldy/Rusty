@@ -95,15 +95,13 @@ pub(super) fn track_context_menu(
     can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
-    eg_menu_body(ui);
     channel_clipboard_menu(ui, track_id, kind, can_paste, action);
-    ui.separator();
-    if ui.button("rename track…").clicked() {
+    eg_menu_rule(ui);
+    if ui.add(EgMenuItem::new("rename track…")).clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
-    ui.menu_button("track colour", |ui| {
-        eg_menu_body(ui);
+    eg_submenu(ui, EgMenuItem::new("track colour"), |ui| {
         for color in daw_core::TimelineColor::ALL {
             let name = color.label().to_lowercase();
             if ui
@@ -114,31 +112,27 @@ pub(super) fn track_context_menu(
                 ui.close();
             }
         }
-        ui.separator();
-        if ui
-            .add(EgMenuItem::new("default").swatch(None))
-            .clicked()
-        {
+        eg_menu_rule(ui);
+        if ui.add(EgMenuItem::new("default").swatch(None)).clicked() {
             *action = Some(TrackAction::SetColor(track_id, None));
             ui.close();
         }
     })
-    .response
     .help(
         "TRACK COLOUR",
         "colour this channel's clips, mixer strip and session column.",
     );
-    ui.separator();
-    if ui.button("new midi track").clicked() {
+    eg_menu_rule(ui);
+    if ui.add(EgMenuItem::new("new midi track")).clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
     }
-    if ui.button("new audio track…").clicked() {
+    if ui.add(EgMenuItem::new("new audio track…")).clicked() {
         *action = Some(TrackAction::AddAudio);
         ui.close();
     }
     if ui
-        .button("add return track")
+        .add(EgMenuItem::new("add return track"))
         .help(
             "ADD RETURN",
             "a shared effect channel with a reverb. feed it with each channel's send knob.",
@@ -148,27 +142,37 @@ pub(super) fn track_context_menu(
         *action = Some(TrackAction::AddReturn);
         ui.close();
     }
-    if kind == TrackKind::Audio && ui.button("import audio clip into this track…").clicked() {
+    if kind == TrackKind::Audio
+        && ui
+            .add(EgMenuItem::new("import audio clip into this track…"))
+            .clicked()
+    {
         *action = Some(TrackAction::ImportAudioToTrack(track_id));
         ui.close();
     }
     if kind == TrackKind::Group {
-        if ui.button("midi track in this group").clicked() {
+        if ui
+            .add(EgMenuItem::new("midi track in this group"))
+            .clicked()
+        {
             *action = Some(TrackAction::AddMidiToGroup(track_id));
             ui.close();
         }
-        if ui.button("audio track in this group…").clicked() {
+        if ui
+            .add(EgMenuItem::new("audio track in this group…"))
+            .clicked()
+        {
             *action = Some(TrackAction::AddAudioToGroup(track_id));
             ui.close();
         }
     }
     if matches!(kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group) {
         if ui
-            .button(if kind == TrackKind::Group {
+            .add(EgMenuItem::new(if kind == TrackKind::Group {
                 "group this bus into new bus"
             } else {
                 "group this track into new bus"
-            })
+            }))
             .help(
                 "NEW GROUP",
                 "route this channel through a new group at its current position.",
@@ -184,11 +188,10 @@ pub(super) fn track_context_menu(
                 && !group.ancestors.contains(&track_id)
         });
         if destinations.clone().next().is_some() {
-            ui.menu_button("move to group", |ui| {
-                eg_menu_body(ui);
+            eg_submenu(ui, EgMenuItem::new("move to group"), |ui| {
                 for group in destinations {
                     if ui
-                        .button(&group.name)
+                        .add(EgMenuItem::new(&group.name))
                         .help(
                             "MOVE TO GROUP",
                             "route this channel into the selected group.",
@@ -203,7 +206,7 @@ pub(super) fn track_context_menu(
         }
         if current_group.is_some()
             && ui
-                .button("remove from group")
+                .add(EgMenuItem::new("remove from group"))
                 .help(
                     "REMOVE FROM GROUP",
                     "route this channel directly to the master.",
@@ -218,10 +221,9 @@ pub(super) fn track_context_menu(
         kind,
         TrackKind::Midi | TrackKind::Audio | TrackKind::Group | TrackKind::Return
     ) {
-        ui.menu_button("automation", |ui| {
-            eg_menu_body(ui);
+        eg_submenu(ui, EgMenuItem::new("automation"), |ui| {
             if ui
-                .button("show last-moved plug-in parameter")
+                .add(EgMenuItem::new("show last-moved plug-in parameter"))
                 .help(
                     "PLUG-IN AUTOMATION",
                     "add a lane for the plug-in parameter you moved last on this track.",
@@ -235,14 +237,14 @@ pub(super) fn track_context_menu(
                 (daw_core::AutomationTarget::Volume, "show volume automation"),
                 (daw_core::AutomationTarget::Pan, "show pan automation"),
             ] {
-                if ui.button(label).clicked() {
+                if ui.add(EgMenuItem::new(label)).clicked() {
                     *action = Some(TrackAction::AddAutomation(track_id, target));
                     ui.close();
                 }
             }
         });
     }
-    ui.separator();
+    eg_menu_rule(ui);
     let delete = match kind {
         TrackKind::Group => "delete group (keep its tracks)",
         TrackKind::Return => "delete return (and the sends to it)",
@@ -262,21 +264,20 @@ pub(super) fn track_context_menu(
 }
 
 pub(super) fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>) {
-    eg_menu_body(ui);
-    if ui.button("new midi track").clicked() {
+    if ui.add(EgMenuItem::new("new midi track")).clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
     }
-    if ui.button("new empty audio track").clicked() {
+    if ui.add(EgMenuItem::new("new empty audio track")).clicked() {
         *action = Some(TrackAction::AddAudio);
         ui.close();
     }
-    if ui.button("new empty group bus").clicked() {
+    if ui.add(EgMenuItem::new("new empty group bus")).clicked() {
         *action = Some(TrackAction::NewGroup(None));
         ui.close();
     }
     if ui
-        .button("add return track")
+        .add(EgMenuItem::new("add return track"))
         .help(
             "ADD RETURN",
             "a shared effect channel with a reverb. feed it with each channel's send knob.",
@@ -421,21 +422,32 @@ impl Studio {
         }
     }
 
-    /// Remove channels in one undo step.
+    /// Remove channels, unless undo could not bring one back as it sounds
+    /// now: then ask first.
     pub(super) fn remove_tracks(&mut self, ids: &[u64]) {
         // A take can have started while the question was open.
         if ids.is_empty() || !self.channels_can_go() {
             return;
         }
+        if self.keep_plugin_sound(ids) {
+            self.take_out_tracks(ids);
+        } else {
+            self.ask_despite_loss(LossyDelete::Channels(ids.to_vec()));
+        }
+    }
+
+    /// Remove channels in one undo step.
+    pub(super) fn take_out_tracks(&mut self, ids: &[u64]) {
         let mut going = self
             .project
             .tracks
             .iter()
             .enumerate()
             .filter(|(_, track)| ids.contains(&track.id));
-        let first = going.next().map(|(place, track)| (place, track.name.clone()));
+        let first = going
+            .next()
+            .map(|(place, track)| (place, track.name.clone()));
         let others = going.count();
-        self.keep_plugin_sound(ids);
         let before = self.project.tracks.len();
         for &id in ids {
             self.remove_track(id);
@@ -451,10 +463,7 @@ impl Studio {
         self.status = if others == 0 {
             format!("removed ‘{name}’. ctrl+z brings it back.")
         } else {
-            format!(
-                "removed {} channels. ctrl+z brings them back.",
-                others + 1
-            )
+            format!("removed {} channels. ctrl+z brings them back.", others + 1)
         };
         self.selected_clip = self
             .project
@@ -503,6 +512,7 @@ impl Studio {
     pub(super) fn draw_delete_window(&mut self, ctx: &egui::Context) {
         // Drawn here so every track prompt shares one call per frame.
         self.draw_audio_input_prompt(ctx);
+        self.draw_lossy_delete_window(ctx);
         let tracks = &self.project.tracks;
         self.track_delete
             .retain(|id| tracks.iter().any(|track| track.id == *id));
@@ -526,9 +536,8 @@ impl Studio {
             }
             _ => "clips, devices and automation go too. undo brings everything back.",
         };
-        let mut confirmed = false;
-        let mut cancelled = false;
-        eg_window("confirm track removal")
+        let mut answer = None;
+        eg_window("remove channel")
             .id(egui::Id::new("slate_delete_track"))
             .collapsible(false)
             .resizable(false)
@@ -537,32 +546,13 @@ impl Studio {
                 ui.set_max_width(420.0);
                 ui.label(question);
                 ui.weak(warning);
+                answer = delete_answer(ui, "remove");
                 delete_question_tick(ui, &mut self.settings.delete_warnings);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(EgMenuItem::new("remove").keys("enter").framed())
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                    if ui
-                        .add(EgMenuItem::new("cancel").keys("esc").framed())
-                        .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-                let typing = ui.ctx().wants_keyboard_input();
-                ui.input_mut(|input| {
-                    confirmed |=
-                        !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                    cancelled |= input.key_pressed(egui::Key::Escape);
-                });
             });
-        if cancelled || confirmed {
+        if let Some(confirmed) = answer {
             let ids = std::mem::take(&mut self.track_delete);
             let before = self.project.tracks.len();
-            if !cancelled {
+            if confirmed {
                 self.remove_tracks(&ids);
             }
             // A take that started meanwhile keeps the channels, and the box.
@@ -888,7 +878,7 @@ impl Studio {
                                                 "{label}. double-click opens its channel. right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
                                     if name.double_clicked() { open_channel = Some(id); }
-                                    name.context_menu(|ui| track_context_menu(
+                                    eg_context_menu(&name, "channel", &label, |ui| track_context_menu(
                                         ui, id, kind, group_id, &groups, can_paste, &mut action));
                                     let mut insert_names: Vec<String> = track.effects.iter()
                                         .map(|effect| effect.kind.label().to_uppercase())

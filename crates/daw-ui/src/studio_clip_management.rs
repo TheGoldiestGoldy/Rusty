@@ -87,7 +87,6 @@ pub(super) fn clip_context_menu(
     track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
-    eg_menu_body(ui);
     let ClipMenuTarget {
         track,
         clip,
@@ -101,7 +100,6 @@ pub(super) fn clip_context_menu(
     } = target;
     // The clip's own actions first, with the key that does the same; then
     // what it looks and sounds like; then the one that removes it.
-    eg_menu_header(ui, "clip");
     if ui
         .add(EgMenuItem::new("copy").keys("ctrl+c"))
         .help(
@@ -124,7 +122,7 @@ pub(super) fn clip_context_menu(
     if ui
         .add_enabled(
             can_split,
-            EgMenuItem::new("split at playhead").keys("s"),
+            EgMenuItem::new("split at playhead").keys(if can_split { "s" } else { "" }),
         )
         .help(
             "SPLIT",
@@ -170,9 +168,8 @@ pub(super) fn clip_context_menu(
         *clip_action = Some(ClipAction::SliceToDrumRack { track, clip });
         ui.close();
     }
-    ui.separator();
-    ui.menu_button("colour", |ui| {
-        eg_menu_body(ui);
+    eg_menu_rule(ui);
+    eg_submenu(ui, EgMenuItem::new("colour"), |ui| {
         if ui
             .add(
                 EgMenuItem::new("track colour")
@@ -210,8 +207,7 @@ pub(super) fn clip_context_menu(
         }
     });
     if let Some(curve) = crossfade_curve {
-        ui.menu_button("crossfade curve", |ui| {
-            eg_menu_body(ui);
+        eg_submenu(ui, EgMenuItem::new("crossfade curve"), |ui| {
             for (label, choice) in [
                 ("equal power", daw_core::CrossfadeCurve::EqualPower),
                 ("linear", daw_core::CrossfadeCurve::Linear),
@@ -237,8 +233,7 @@ pub(super) fn clip_context_menu(
     if kind == TrackKind::Midi {
         const STRETCH_HELP: &str =
             "time-stretch this midi clip: notes play faster or slower. edge-drag only trims.";
-        ui.menu_button("stretch", |ui| {
-            eg_menu_body(ui);
+        eg_submenu(ui, EgMenuItem::new("stretch"), |ui| {
             for (label, factor_num, factor_den) in
                 [("double length ×2", 2, 1), ("half length ×½", 1, 2)]
             {
@@ -257,10 +252,9 @@ pub(super) fn clip_context_menu(
                 }
             }
         })
-        .response
         .help("STRETCH", STRETCH_HELP);
     }
-    ui.separator();
+    eg_menu_rule(ui);
     if ui
         .add(EgMenuItem::new("delete").keys("del"))
         .help(
@@ -272,11 +266,10 @@ pub(super) fn clip_context_menu(
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
     }
-    ui.separator();
+    eg_menu_rule(ui);
     // Track-wide operations stay reachable from the clip, but as a submenu:
     // the right-clicked clip owns the first level.
-    ui.menu_button("track", |ui| {
-        eg_menu_body(ui);
+    eg_submenu(ui, EgMenuItem::new("track"), |ui| {
         track_context_menu(
             ui,
             track,
@@ -2027,37 +2020,20 @@ impl Studio {
         let Some((track, clip)) = self.clip_delete else {
             return;
         };
-        let mut confirm = false;
-        let mut cancel = false;
-        eg_window("delete clip?")
+        let mut answer = None;
+        eg_window("delete clip")
             .id(egui::Id::new("delete_clip_dialog"))
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label("remove this clip from the project?");
+                ui.label("delete this clip?");
                 ui.weak("ctrl+z brings it back. an audio file stays on disk.");
+                answer = delete_answer(ui, "delete");
                 delete_question_tick(ui, &mut self.settings.delete_warnings);
-                ui.horizontal(|ui| {
-                    confirm = ui
-                        .add(EgMenuItem::new("delete").keys("enter").framed())
-                        .clicked();
-                    cancel = ui
-                        .add(EgMenuItem::new("cancel").keys("esc").framed())
-                        .clicked();
-                });
-                let typing = ui.ctx().wants_keyboard_input();
-                ui.input_mut(|input| {
-                    confirm |=
-                        !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                    cancel |= input.key_pressed(egui::Key::Escape);
-                });
             });
-        if !(cancel || confirm) {
-            return;
-        }
+        let Some(deleted) = answer else { return };
         self.clip_delete = None;
-        // Escape wins over a click in the same frame: nothing goes by accident.
-        let deleted = confirm && !cancel;
         if deleted {
             self.delete_clip(track, clip);
         }

@@ -163,6 +163,9 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_menu.rs"]
+mod studio_menu;
+use studio_menu::*;
 #[path = "studio_delete_warnings.rs"]
 mod studio_delete_warnings;
 use studio_delete_warnings::*;
@@ -4048,6 +4051,7 @@ impl Studio {
         }
     }
 
+    /// Returns what could not be captured. Its earlier state is kept.
     fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) -> Vec<String> {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
@@ -4414,6 +4418,7 @@ impl Studio {
         self.seek_preview_frame = None;
         self.pending_empty_lane_seek = None;
         self.track_delete.clear();
+        self.forget_lossy_delete();
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
         // A finished plug-in render would call add_audio on whatever project
@@ -4934,12 +4939,27 @@ impl Studio {
             return;
         }
         let choosing_time_signature = time_signature_popup_open(ctx);
+        // A quick Ctrl+Z can let go of Ctrl before the frame ends. Count the
+        // modifiers that travelled with a key as well as those still down.
+        let modifiers = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .fold(input.modifiers, |held, event| match event {
+                    egui::Event::Key {
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => held | *modifiers,
+                    _ => held,
+                })
+        });
         let shortcuts = ctx.input(|input| {
             (
                 !choosing_time_signature && input.key_pressed(egui::Key::Space),
                 !choosing_time_signature && input.key_pressed(egui::Key::Tab),
-                input.modifiers.shift,
-                input.modifiers.command,
+                modifiers.shift,
+                modifiers.command,
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::O),
                 input.key_pressed(egui::Key::F),
@@ -4957,13 +4977,13 @@ impl Studio {
         let tool_modal = self.piano_tool_dialog.is_some();
         // Ctrl+N works in every editor mode, including the computer MIDI
         // keyboard, but never steals the key from a text field or a modal.
-        let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
+        let command_n = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::N));
         if command_n && !tool_modal && !ctx.wants_keyboard_input() {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
-        let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
-        let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
+        let command_z = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::Z));
+        let command_y = modifiers.command && ctx.input(|i| i.key_pressed(egui::Key::Y));
         if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
@@ -4971,10 +4991,10 @@ impl Studio {
         // Arrangement/editor keyboard map. Plain letters are ignored while a
         // text field or search box owns the keyboard.
         let keys = ctx.input(|input| {
-            let command = input.modifiers.command;
+            let command = modifiers.command;
             (
                 command,
-                input.modifiers.shift,
+                modifiers.shift,
                 input.key_pressed(egui::Key::D),
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Q),
@@ -5054,7 +5074,7 @@ impl Studio {
                 }
             } else {
                 if key_delete && !midi_owns_keys {
-                    self.delete_edit_selection(ctx);
+                    self.delete_key(ctx);
                 }
                 if key_s
                     && !steps_own_keys

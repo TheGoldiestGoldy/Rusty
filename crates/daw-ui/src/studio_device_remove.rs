@@ -112,7 +112,7 @@ fn delete_key_only_repeats(ctx: &egui::Context) -> bool {
 }
 
 impl Studio {
-    fn device_name(&self, owner: u64, device: StripDevice) -> Option<String> {
+    pub(super) fn device_name(&self, owner: u64, device: StripDevice) -> Option<String> {
         if owner == MASTER_CHANNEL_KEY {
             let StripDevice::Insert(TrackEffectRef::Builtin(uid)) = device else {
                 return None;
@@ -200,19 +200,44 @@ impl Studio {
     }
 
     /// Store what running plug-ins sound like now, as part of the state that
-    /// undo goes back to. Call before their inserts are removed.
-    pub(super) fn keep_plugin_sound(&mut self, tracks: &[u64]) {
+    /// undo goes back to. Call before their inserts are removed. Stopped
+    /// plug-ins count too: their own windows still change them. False when one
+    /// did not answer, so undo would bring it back with an older sound.
+    pub(super) fn keep_plugin_sound(&mut self, tracks: &[u64]) -> bool {
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
-        for track in tracks {
-            self.capture_live_plugin_states(Some(*track));
+        let mut kept = true;
+        if self.current_audio_driver().is_some() {
+            for track in tracks {
+                kept &= self.capture_running_plugin_states(Some(*track)).is_empty();
+            }
         }
         self.history.absorb(&mut self.project);
+        kept
+    }
+
+    /// Remove devices, unless undo could not bring one back as it sounds now:
+    /// then ask first.
+    pub(super) fn remove_devices(&mut self, owner: u64, devices: &[StripDevice]) {
+        let holds_plugins = |device: &StripDevice| {
+            matches!(
+                device,
+                StripDevice::Insert(TrackEffectRef::Plugin(_) | TrackEffectRef::Rack(_))
+            )
+        };
+        if self.device_lock(owner).is_none()
+            && devices.iter().any(holds_plugins)
+            && !self.keep_plugin_sound(&[owner])
+        {
+            self.ask_despite_loss(LossyDelete::Devices(owner, devices.to_vec()));
+            return;
+        }
+        self.take_out_devices(owner, devices);
     }
 
     /// Remove devices in one undo step. The focus stays on them, so undo also
     /// brings the selection back, and a held key has nothing more to remove.
-    pub(super) fn remove_devices(&mut self, owner: u64, devices: &[StripDevice]) {
+    pub(super) fn take_out_devices(&mut self, owner: u64, devices: &[StripDevice]) {
         let found: Vec<_> = devices
             .iter()
             .filter_map(|device| Some((*device, self.device_name(owner, *device)?)))
@@ -231,10 +256,6 @@ impl Studio {
         };
         let has = |wanted: fn(&StripDevice) -> bool| found.iter().any(|(device, _)| wanted(device));
         let plugin = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Plugin(_))));
-        let rack = has(|d| matches!(d, StripDevice::Insert(TrackEffectRef::Rack(_))));
-        if plugin || rack {
-            self.keep_plugin_sound(&[owner]);
-        }
         self.edit_project(|project| {
             if owner == MASTER_CHANNEL_KEY {
                 project.master.effects.retain(|effect| {
@@ -337,6 +358,14 @@ impl Studio {
             || self.show_devices && !matches!(self.edit_focus, EditFocus::Device { .. })
     }
 
+    /// Delete or Backspace was pressed outside a text field. While a menu or a
+    /// dialog is open the key is not meant for the song behind it.
+    pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
+        if !self.delete_question_open() && !dialog_or_menu_open(ctx) {
+            self.delete_edit_selection(ctx);
+        }
+    }
+
     /// Edit → Delete and the Delete key must never disagree about the target.
     pub(super) fn delete_edit_selection(&mut self, ctx: &egui::Context) {
         if self.delete_is_blocked() {
@@ -378,7 +407,7 @@ impl Studio {
             && !self.drum_ui.grid_has_focus(ctx)
             && matches!(self.edit_focus, EditFocus::Device { .. })
         {
-            self.delete_edit_selection(ctx);
+            self.delete_key(ctx);
         }
     }
 
@@ -398,7 +427,8 @@ impl Studio {
 
     /// A channel takes its clips along, so Rusty asks first, from the key
     /// and from a menu alike. With the delete warnings off it removes the
-    /// channels at once: undo brings them back whole.
+    /// channels at once: undo brings them back whole. When undo could not,
+    /// it asks all the same.
     pub(super) fn ask_to_remove_channels(&mut self, channels: Vec<u64>) {
         if channels.is_empty() || !self.channels_can_go() {
             return;

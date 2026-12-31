@@ -163,8 +163,8 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         ),
         (
             General,
-            "scale highlight colour",
-            "colour of the scale highlight in the piano roll: the rows of the scale and the lamps on their keys.",
+            "highlight colour",
+            "colour of the piano roll's highlight: the rows a scale and its chords use, and the lamps on their keys.",
         ),
     ]
 };

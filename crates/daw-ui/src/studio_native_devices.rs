@@ -225,8 +225,7 @@ impl Studio {
             .on_disabled_hover_text("finish the active take to change instruments.");
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             paint_row_marks(ui, &row, &self.library.marks, &device_id);
-            row.context_menu(|ui| {
-                eg_menu_body(ui);
+            eg_context_menu(&row, "instrument", device.name, |ui| {
                 mark_menu(ui, &self.library.marks, &device_id, true, mark);
             });
             if selected == Some(device_id.as_str()) && self.library.scroll_to_selected {
@@ -262,8 +261,7 @@ impl Studio {
                     ));
                     preset.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     paint_row_marks(ui, &preset, &self.library.marks, &preset_id);
-                    preset.context_menu(|ui| {
-                        eg_menu_body(ui);
+                    eg_context_menu(&preset, "preset", name, |ui| {
                         mark_menu(ui, &self.library.marks, &preset_id, true, mark);
                     });
                     if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {

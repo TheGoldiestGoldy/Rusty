@@ -871,8 +871,7 @@ impl Studio {
                     ));
                     button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
                     paint_row_marks(ui, &button, &self.library.marks, &preset_id);
-                    button.context_menu(|ui| {
-                        eg_menu_body(ui);
+                    eg_context_menu(&button, "instrument", preset.name, |ui| {
                         mark_menu(ui, &self.library.marks, &preset_id, true, mark);
                     });
                     if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {

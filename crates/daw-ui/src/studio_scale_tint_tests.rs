@@ -59,20 +59,20 @@ fn every_colour_tints_the_rows_as_strongly_as_ember_and_keeps_its_hue() {
 fn a_key_of_the_scale_carries_a_lamp_and_the_root_a_longer_one() {
     // Rows of 12, 18 and 48 px, less their hairline.
     for height in [11.0, 17.0, 47.0] {
-        let key = Rect::from_min_size(
-            Pos2::new(0.0, 40.5),
-            Vec2::new(PIANO_KEY_W - 1.0, height),
-        );
+        let key = Rect::from_min_size(Pos2::new(0.0, 40.5), Vec2::new(PIANO_KEY_W - 1.0, height));
         let (rail, root) = scale_key_lamp(key, ScaleDegree::Root);
         let (_, note) = scale_key_lamp(key, ScaleDegree::InScale);
         let (unlit, none) = scale_key_lamp(key, ScaleDegree::Outside);
         let (root, note) = (root.unwrap(), note.unwrap());
         assert!(none.is_none(), "a key outside the scale stays unlit");
         assert_eq!(unlit, rail, "and still shows where its lamp is");
-        assert_eq!((rail.right(), rail.top(), rail.bottom()), (key.right(), key.top(), key.bottom()));
+        assert_eq!(
+            (rail.right(), rail.top(), rail.bottom()),
+            (key.right(), key.top(), key.bottom())
+        );
         assert!(
-            rail.width() <= 6.0,
-            "the note name ends 7 px from the edge and keeps its room"
+            rail.width() <= 8.0,
+            "a note name still fits between the rail and the black keys"
         );
         for lamp in [root, note] {
             assert!(rail.contains_rect(lamp), "{height}: {lamp:?} in {rail:?}");
@@ -162,7 +162,8 @@ fn the_piano_roll_tints_the_scale_and_lights_its_keys_in_the_chosen_colour() {
     let keys_end = lamps[0].right();
     assert!(
         lamps.iter().all(|lamp| {
-            (lamp.width() - 3.0).abs() < 0.01 && (lamp.right() - keys_end).abs() < 0.01
+            (lamp.width() - (SCALE_RAIL_W - 2.0)).abs() < 0.01
+                && (lamp.right() - keys_end).abs() < 0.01
         }),
         "every lamp sits in the rail on the keys: {lamps:?}"
     );
