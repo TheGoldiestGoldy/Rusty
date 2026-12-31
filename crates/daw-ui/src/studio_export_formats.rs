@@ -82,24 +82,28 @@ pub(super) fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-/// Room an export takes in the chosen folder while it runs.
+/// The room a new export job takes in the chosen folder while it runs.
 pub(super) struct ExportSpace {
-    /// Files still to be written.
     pub(super) files: u64,
-    /// Renders still to be staged before the first of them is encoded.
-    pub(super) staged: u64,
-    pub(super) staged_frames: u64,
-    /// The song without its ending, whose length is not known yet.
-    pub(super) song_frames: u64,
+    /// The least that each file has. The ending is not known yet.
+    pub(super) file_frames: u64,
+    /// The first render, as long as its own limit.
+    pub(super) first_frames: u64,
+    /// The least that each further render has. Its limit is known only later.
+    pub(super) other_frames: u64,
+    /// All renders are staged before the first of them is encoded.
+    pub(super) together: bool,
     pub(super) rate: u32,
 }
 
 impl ExportSpace {
-    /// The least it can take, so that an export that fits is never refused.
+    /// The least the job has on the disk at its fullest moment. An export
+    /// that fits is never refused; one that needs a little more than this may
+    /// still fill the disk.
     pub(super) fn needed(&self, options: &ExportOptions) -> u64 {
         let rate = options.rate.unwrap_or(self.rate);
         let frames =
-            (u128::from(self.song_frames) * u128::from(rate) / u128::from(self.rate)) as u64;
+            (u128::from(self.file_frames) * u128::from(rate) / u128::from(self.rate)) as u64;
         let file = match options.format {
             ExportFormat::Wav16 => frames.saturating_mul(4),
             ExportFormat::Wav24 => frames.saturating_mul(6),
@@ -112,39 +116,79 @@ impl ExportSpace {
         } else {
             frames.saturating_mul(8)
         };
-        let staged = self.staged_frames.saturating_mul(8);
-        // Each staged render goes as soon as its file is written: the peak
-        // comes at the first file or at the last.
-        let first = staged.saturating_mul(self.staged).saturating_add(file);
-        let last = staged.saturating_add(file.saturating_mul(self.files));
-        first.max(last).saturating_add(converted)
+        let others = self.files.saturating_sub(1);
+        let first = self.first_frames.saturating_mul(8);
+        let other = self.other_frames.saturating_mul(8);
+        // Every file is encoded beside its render and its conversion, and both
+        // go before the next one. So the disk is fullest at the first file,
+        // beside the other renders, or at the last, beside the other files.
+        let waiting = if self.together {
+            other.saturating_mul(others)
+        } else {
+            0
+        };
+        let at_first = first.saturating_add(waiting).saturating_add(file);
+        let last = if others == 0 { first } else { other };
+        let at_last = last.saturating_add(file.saturating_mul(self.files));
+        at_first.max(at_last).saturating_add(converted)
     }
 }
 
-/// Refuse an export that cannot fit before it writes anything.
-pub(super) fn check_export_space(folder: &Path, needed: u64) -> Result<(), String> {
+/// The space a program may still use in this folder. Some network folders
+/// don't say.
+pub(super) fn free_space(folder: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-        return Ok(());
-    };
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
     let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: `path` ends with a null byte and both pointers live through the call.
     if unsafe { libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) } != 0 {
-        return Ok(());
+        return None;
     }
     // SAFETY: statvfs returned 0, so it filled in the whole struct.
     let disk = unsafe { disk.assume_init() };
-    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
-    // Some network folders report no size at all. The export then finds out itself.
-    if disk.f_blocks == 0 || needed <= free {
+    (disk.f_blocks != 0).then(|| disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+/// Refuse an export that cannot fit. If the free space is unknown, the export
+/// finds out itself; see [`export_failure`].
+pub(super) fn check_export_space(free: Option<u64>, needed: u64) -> Result<(), String> {
+    let Some(free) = free.filter(|&free| free < needed) else {
         return Ok(());
-    }
+    };
     let gigabytes = |bytes: u64| bytes as f64 / 1e9;
     Err(format!(
         "not enough space: this export needs {:.2} GB and the folder has {:.2} GB free. free some space or choose another folder.",
         gigabytes(needed),
         gigabytes(free)
     ))
+}
+
+/// What to tell the user about a failed export. Its hidden folder is gone by
+/// then, with everything half-finished.
+pub(super) fn export_failure(error: String) -> String {
+    // The writers hand over text only. 28 is ENOSPC and 122 is EDQUOT.
+    if ["(os error 28)", "(os error 122)"]
+        .iter()
+        .any(|code| error.contains(code))
+    {
+        "the disk filled up during the export, so no file was written. free some space or choose another folder.".into()
+    } else {
+        error
+    }
+}
+
+/// Frames up to the last one louder than `silence`, but at least `song`.
+pub(super) fn last_audible_frame(pcm: &Path, song: u64, silence: f32) -> Result<u64, String> {
+    let mut wav = hound::WavReader::open(pcm).map_err(export_error)?;
+    wav.seek(u32::try_from(song).map_err(export_error)?)
+        .map_err(export_error)?;
+    let mut last = song;
+    for (index, sample) in wav.samples::<f32>().enumerate() {
+        if sample.map_err(export_error)?.abs() > silence {
+            last = song + index as u64 / 2 + 1;
+        }
+    }
+    Ok(last)
 }
 
 pub(super) fn write_export_pcm(
@@ -203,6 +247,9 @@ pub(super) fn write_export_pcm(
             )?;
         }
         ExportFormat::Midi => return Err("midi does not use the audio encoder".into()),
+    }
+    if source == converted {
+        fs::remove_file(&converted).map_err(export_error)?;
     }
     let mut loudness = daw_engine::LoudnessMeter::new(rate);
     let mut peak = daw_engine::TruePeakMeter::new(rate);
@@ -444,11 +491,12 @@ mod export_format_tests {
 
     #[test]
     fn stems_staged_together_count_together() {
-        let space = |files, staged| ExportSpace {
+        let space = |files, together| ExportSpace {
             files,
-            staged,
-            staged_frames: 1_500,
-            song_frames: 1_000,
+            file_frames: 1_000,
+            first_frames: 1_500,
+            other_frames: 1_200,
+            together,
             rate: 48_000,
         };
         let needed = |space: ExportSpace, format, rate| {
@@ -458,23 +506,23 @@ mod export_format_tests {
                 ..ExportOptions::default()
             })
         };
-        // Ten renders of 12,000 bytes and the first file of 8,000.
-        assert_eq!(needed(space(10, 10), ExportFormat::WavFloat, None), 128_000);
+        use ExportFormat::{Mp3V0, Wav16, WavFloat};
+        // Renders of 12,000 and nine times 9,600 bytes, and the first file.
+        assert_eq!(needed(space(10, true), WavFloat, None), 106_400);
         // One render at a time: the last one beside all ten files.
-        assert_eq!(needed(space(10, 1), ExportFormat::WavFloat, None), 92_000);
-        assert_eq!(needed(space(1, 1), ExportFormat::Wav16, None), 16_000);
-        assert_eq!(needed(space(10, 10), ExportFormat::Mp3V0, None), 120_000);
-        // 2,000 frames at 96 kHz: ten files of 16,000 and one conversion.
-        assert_eq!(
-            needed(space(10, 10), ExportFormat::WavFloat, Some(96_000)),
-            188_000
-        );
+        assert_eq!(needed(space(10, false), WavFloat, None), 89_600);
+        assert_eq!(needed(space(1, true), Wav16, None), 16_000);
+        assert_eq!(needed(space(10, true), Mp3V0, None), 98_400);
+        // At 96 kHz ten files of 16,000 bytes outweigh the renders. One
+        // conversion of that size lies beside them.
+        assert_eq!(needed(space(10, true), WavFloat, Some(96_000)), 185_600);
 
-        let folder = std::env::temp_dir();
-        assert_eq!(check_export_space(&folder, 0), Ok(()));
-        let error = check_export_space(&folder, u64::MAX).unwrap_err();
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|free| free > 0));
+        assert_eq!(free_space(Path::new("/no/such/folder")), None);
+        assert_eq!(check_export_space(None, u64::MAX), Ok(()));
+        assert_eq!(check_export_space(Some(1), 1), Ok(()));
+        let error = check_export_space(Some(1), 2).unwrap_err();
         assert!(error.starts_with("not enough space"), "{error}");
-        assert_eq!(check_export_space(Path::new("/no/such/folder"), 1), Ok(()));
     }
 
     #[test]

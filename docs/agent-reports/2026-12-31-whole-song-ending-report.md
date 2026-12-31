@@ -8,11 +8,13 @@
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
-| Default | `studio_export_dialog.rs` | A whole-song export renders until the sound is below −80 dBFS, plus 100 ms. The existing limit stays: 10 s after the song, or the tail that devices declare. | Working |
+| Default | `studio_export_dialog.rs` | A whole-song export renders until the sound is below −80 dBFS, plus 100 ms. With normalizing on, 80 dB below the loudest sample of that file. The existing limit stays: 10 s after the song, or the tail that devices declare. | Working |
 | Deliberate off | `studio_settings.rs` | The box is saved as `export-ending` beside the other settings. A missing or damaged file means on. | Working |
-| Warning | `studio_export_dialog.rs` | Each render listens 10 s past its limit without writing. Sound there means that the limit cut it off. The export window and the status line then say so. | Working |
+| Warning | `studio_export_dialog.rs` | Each render listens 10 s past its limit without writing. Sound there means that the limit cut it off. The export window then names up to three files and counts the rest; the status line says it too. | Working |
 | Stems | `studio_export_formats.rs` | A stem whose own limit came sooner is silent up to the shared end. Before, the job stopped with "short pcm input". | Working |
-| Free space | `studio_export_formats.rs` | The render thread compares the free space with the least the export needs, before it writes. | Working |
+| Shown limit | `studio_export.rs`, `studio_export_dialog.rs` | The box shows the limit of this song, for example "max 17 s" with a plate or hall. It is worked out once per edit from a graph without clips and plug-in programs. | Working |
+| Free space | `studio_export_formats.rs` | One check before the first render, on the render thread. It counts the first render at its own limit, the others at 10 s, and what is deleted before the last file is written. | Working |
+| Disk use | `studio_export_formats.rs` | A converted render is deleted as soon as its file is encoded. A disk that fills up later gives a plain message. | Working |
 | Loop and range | `studio_export_dialog.rs` | Exact as before. Their box now shows off instead of a grey tick. | Working |
 | Cue test | `studio_factory_tests.rs` | Its fixture names the old tail explicitly. Its assertions are unchanged. | Working |
 
@@ -20,7 +22,7 @@
 
 ## 2. Current state and real screenshots
 
-From the release build of `898e4fd07264` on a private display, in `~/.local/state/rusty-launch-run/n1-20261231/evidence/new/`: `sheet-default.png`, `sheet-loop.png`, `off-remembered.png`, `warning.png`, `warning-quiet.png`, `ladder-stems.png`, `no-space.png`.
+From release builds on a private display, in `~/.local/state/rusty-launch-run/n1-20261231/evidence/`: `new/` for the first round (`898e4fd07264`), `round2/` for the final code.
 
 Design rubric for the two export windows, applicable rows only: live readout 2, shallow navigation 2, at rest 2, no fuzz 2, palette 2, type and copy 1 (the box needs more than one word). 11 of 12.
 
@@ -39,7 +41,9 @@ Measured in the running app, decoded from the WAVs it wrote. The four-bar song i
 | Loop bracket / clip range | 96,000 / 192,000 | same, byte-identical |
 | Folder with 6 MB free, export of 0.08 GB | rendered until the disk was full | refused before writing, other file unchanged |
 
-Nine of the ten new tests in `studio_export_dialog_tests.rs` failed before the change. The tenth, exact ranges, passed. The failure of the cancel and full-disk test was a mistake in the test, since corrected: that behaviour was right before. It covers cancel, `/dev/full` while rendering and while encoding, and a file of the same name that appears meanwhile.
+Ten stems of a four-minute song and the other round-two measurements in the app are in `accept2.jsonl` beside the pictures.
+
+**Tests before the change.** Round one: nine of ten new tests failed. One of them, on cancel and a full disk, failed through a mistake in the test. Round two, after the review: six failed on the old code (stems on a disk of exactly the right size, one long LDR-3 first, normalizing, the shown limit, the names in the warning, the full-disk message). The tests for padded 16 and 24 bit, FLAC and MP3 stems and for a settings folder that cannot be written passed at once and guard what works.
 
 The gates run on the final commit. Their counts are in the handoff `N1.md`, because they come after this report.
 
@@ -50,7 +54,8 @@ The gates run on the final commit. Their counts are in the handoff `N1.md`, beca
 - An echo that returns more than 10 s after the limit goes unnoticed.
 - A stem that reaches its own limit while still sounding is cut there, even if the shared file is longer. The warning names it.
 - Each file renders up to 20 s more. The four-bar song took 0.2 s. With slow plug-ins this is not measured.
-- Stems are staged together, 8 bytes per frame each. The free-space check counts this. It cannot foresee the size of FLAC and MP3 files or the length of the ending.
+- Stems are staged together, 8 bytes per frame each. The free-space check counts the least an export can need, so it never refuses one that fits. It cannot foresee the length of the ending, the size of FLAC and MP3 files, or a further stem with a limit above 10 s. Then the disk can still fill up; the export stops and removes its files.
+- The shown limit leaves out a plug-in that is not running.
 - Songs that end in a bounced track include the bounce's own silence, as before.
 
 ## 5. What remains: next priorities
@@ -60,10 +65,10 @@ The gates run on the final commit. Their counts are in the handoff `N1.md`, beca
 
 ## 6. Git state and deliverables
 
-- Branch `claude/n1-keep-the-ending`, based on `a0dfb89be8c65221d7551a529958fb75db9767c9` (Queue 01 on main). The head is in the handoff.
+- Branch `claude/n1-keep-the-ending`, based on main `77640e518aebb311a532862773575e917a1d5b61`. The head is in the handoff.
 - Committed: yes. Pushed: no, waiting for the review.
 - Secret and privacy check: read the diff; it holds no private data.
 
 ## 7. Next-agent handoff
 
-Start with `launch_export_output` in `studio_export_dialog.rs`. The measurements can be repeated with `accept.py` in the evidence folder. Merge after Queue 01.
+Start with `launch_export_output` in `studio_export_dialog.rs`. The measurements can be repeated with `accept.py` in the evidence folder.

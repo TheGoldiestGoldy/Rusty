@@ -250,6 +250,109 @@ fn a_limit_in_the_quiet_between_two_repeats_still_warns() {
     assert!(warns(&mut studio), "the repeat at 16 s is lost");
 }
 
+/// Turning a quiet file up must not uncover a missing ending.
+#[test]
+fn normalizing_judges_silence_against_the_loudest_sample() {
+    let folder = Folder::new("normalize");
+    let export_at = |level: f32, feedback: f32, normalize| {
+        let name = format!("{level}-{feedback}-{}", normalize == ExportNormalize::Off);
+        let mut studio = echo(&folder, 48_000, vec![delay(DelaySync::Bar, feedback)]);
+        fixture(&folder.0.join("quiet.wav"), 48_000, 2_400, |_| level);
+        studio.project.tracks[0].clips[0] = printed_clip(2, folder.0.join("quiet.wav"), 0, 4 * PPQ);
+        let options = ExportOptions {
+            normalize,
+            ..sheet(&mut studio)
+        };
+        let folder = folder.sub(&name);
+        export(&mut studio, options, &folder);
+        (frames(&folder.join("song.wav")), warns(&mut studio))
+    };
+    // The second echo, 40 dB further down, is lost only without normalizing.
+    assert_eq!(export_at(0.0025, 0.01, ExportNormalize::Off).0, 199_200);
+    let (quiet, _) = export_at(0.0025, 0.01, ExportNormalize::Peak);
+    let (loud, _) = export_at(0.25, 0.01, ExportNormalize::Peak);
+    assert!(
+        quiet > 384_000 && quiet.abs_diff(loud) <= 2,
+        "{quiet} {loud}"
+    );
+    // The same for the echo that the limit cuts off.
+    assert!(!export_at(0.0005, 0.6, ExportNormalize::Off).1);
+    assert!(export_at(0.0005, 0.6, ExportNormalize::Peak).1);
+}
+
+#[test]
+fn the_warning_names_up_to_three_files() {
+    let warning = |cut: usize| {
+        let files: Vec<_> = (1..=6)
+            .map(|index| {
+                let measured = ExportMeasurement {
+                    peak: 0.0,
+                    lufs: None,
+                    ending_cut: index <= cut,
+                };
+                (format!("{index}.wav"), measured)
+            })
+            .collect();
+        cut_ending_warning(&files)
+    };
+    assert_eq!(warning(0), None);
+    for (cut, names) in [
+        (1, "cut off in 1.wav:"),
+        (2, "cut off in 1.wav and 2.wav:"),
+        (3, "cut off in 1.wav, 2.wav and 3.wav:"),
+        (5, "cut off in 1.wav, 2.wav, 3.wav and 2 more:"),
+    ] {
+        let warning = warning(cut).unwrap();
+        assert!(warning.contains(names), "{warning}");
+    }
+}
+
+/// The box shows the limit that the export will use.
+#[test]
+fn the_box_shows_the_limit_of_this_song() {
+    fn shown(studio: &mut Studio) -> String {
+        let ctx = eg_test_context();
+        studio.open_arrangement_export();
+        draw(&ctx, studio, Vec::new());
+        let texts = draw(&ctx, studio, Vec::new());
+        studio.export_dialog = None;
+        let label = texts.into_iter().find(|(text, _)| text.contains("max "));
+        label.unwrap().0
+    }
+    let folder = Folder::new("shown");
+    let mut studio = echo(&folder, 48_000, vec![delay(DelaySync::Bar, 0.6)]);
+    let before = studio.project.clone();
+    assert!(shown(&mut studio).ends_with("(max 10 s)"));
+    assert!(studio.project == before);
+
+    let hall = BuiltinEffect::new(BuiltinEffectKind::PlateHall);
+    let mut hall = echo(&folder, 48_000, vec![hall]);
+    for studio in [&mut hall, &mut ladder(&folder)] {
+        let before = studio.project.clone();
+        let tail = studio.compiled_plugin_export_graph().unwrap().tail_frames;
+        assert!(tail > 480_000, "{tail}");
+        let label = format!("(max {} s)", tail.div_ceil(48_000));
+        assert!(shown(studio).ends_with(&label), "{label}");
+        assert!(studio.project == before);
+    }
+}
+
+#[test]
+fn a_choice_that_cannot_be_saved_says_so_and_holds_until_rusty_closes() {
+    let folder = Folder::new("unwritable");
+    let file = folder.0.join("a-file");
+    fs::write(&file, b"").unwrap();
+    let ctx = eg_test_context();
+    let mut studio = echo(&folder, 48_000, Vec::new());
+    studio.settings = AppSettings::load(Some(file.join("config")));
+    studio.open_arrangement_export();
+    click(&ctx, &mut studio, "keep the ending");
+    let error = studio.error.take().unwrap();
+    assert!(error.starts_with("could not save"), "{error}");
+    studio.open_arrangement_export();
+    assert!(!studio.export_dialog.as_ref().unwrap().until_silence);
+}
+
 #[test]
 fn the_ending_is_as_long_at_every_rate() {
     for (rate, expected) in [(44_100, 360_300), (48_000, 392_164), (96_000, 784_328)] {
@@ -324,11 +427,10 @@ fn stems_share_the_longest_ending() {
     assert_eq!(lengths, [392_164; 2]);
 }
 
-/// Automation raises the limit of the LDR-3 stem only, so the dry stem is
-/// rendered shorter than the ending they share.
-#[test]
-fn a_stem_with_a_shorter_limit_is_filled_with_silence() {
-    let folder = Folder::new("limits");
+/// One beat of a dry sound and of an LDR-3. Automation raises the limit of
+/// the LDR-3 stem only, so the dry stem is rendered shorter than the ending
+/// they share.
+fn ladder(folder: &Folder) -> Studio {
     let wav = folder.0.join("blip.wav");
     fixture(&wav, 48_000, 2_400, |_| 0.25);
     let mut studio = song(48_000, 120.0);
@@ -361,22 +463,205 @@ fn a_stem_with_a_shorter_limit_is_filled_with_silence() {
     studio
         .project
         .tracks
-        .insert(0, audio_track(600, "Dry", &wav, 1, Vec::new()));
-    let mut options = ExportOptions {
+        .push(audio_track(600, "Dry", &wav, 1, Vec::new()));
+    studio
+}
+
+fn stems(studio: &mut Studio) -> ExportOptions {
+    ExportOptions {
         content: ExportContent::Stems,
-        ..sheet(&mut studio)
-    };
-    for (name, rate, expected) in [("same", None, 753_258), ("other", Some(44_100), 692_056)] {
+        ..sheet(studio)
+    }
+}
+
+#[test]
+fn a_stem_with_a_shorter_limit_is_filled_with_silence() {
+    let folder = Folder::new("limits");
+    let mut studio = ladder(&folder);
+    let mut options = stems(&mut studio);
+    for (index, (format, rate, expected)) in [
+        (ExportFormat::WavFloat, None, 753_258),
+        (ExportFormat::WavFloat, Some(44_100), 692_056),
+        (ExportFormat::Wav16, None, 753_258),
+        (ExportFormat::Wav24, None, 753_258),
+        (ExportFormat::Flac24, None, 753_258),
+        (ExportFormat::Mp3Cbr, None, 753_258),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        options.format = format;
         options.rate = rate;
-        let folder = folder.sub(name);
+        let folder = folder.sub(&index.to_string());
         export(&mut studio, options.clone(), &folder);
-        let [dry, ladder] =
-            ["Dry", "Ladder"].map(|name| samples(&folder.join(format!("song - {name}.wav"))));
-        assert_eq!([dry.len() / 2, ladder.len() / 2], [expected; 2], "{name}");
-        let limit = 2 * expected * 504 / 753;
-        assert!(dry[limit..].iter().all(|sample| sample.abs() < 0.0001));
+        let [dry, ladder] = ["Dry", "Ladder"].map(|name| {
+            let path = folder.join(format!("song - {name}.{}", format.extension()));
+            let mut pcm = Vec::new();
+            let rate = rate.unwrap_or(48_000);
+            daw_engine::audio_file::decode_to_chunks(&path, rate, |frames| {
+                pcm.extend(frames.iter().map(|frame| frame.left.abs()));
+                Ok(())
+            })
+            .unwrap();
+            pcm
+        });
+        let label = format.label();
+        assert_eq!(dry.len(), ladder.len(), "{label}");
+        // MP3 adds a little at both ends.
+        let extra = if format == ExportFormat::Mp3Cbr {
+            4_000
+        } else {
+            0
+        };
+        assert!(
+            (expected..=expected + extra).contains(&dry.len()),
+            "{label}: {}",
+            dry.len()
+        );
+        let limit = expected * 504 / 753;
+        assert!(dry[limit..].iter().all(|&s| s < 0.0001), "{label}");
+        assert!(ladder[limit..].iter().any(|&s| s > 0.0002), "{label}");
         assert!(!warns(&mut studio));
     }
+}
+
+/// Bytes in a folder and below it.
+fn used(folder: &Path) -> u64 {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let data = entry.metadata().unwrap();
+            if data.is_dir() {
+                used(&entry.path())
+            } else {
+                data.len()
+            }
+        })
+        .sum()
+}
+
+/// A disk of the size written in `capacity`, two folders above the stage. It
+/// notes each question in `asked`.
+fn small_disk(stage: &Path) -> Option<u64> {
+    use std::io::Write;
+    let target = stage.parent().unwrap();
+    let folder = target.parent().unwrap();
+    let capacity: u64 = fs::read_to_string(folder.join("capacity"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut asked = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("asked"))
+        .unwrap();
+    asked.write_all(b"?").unwrap();
+    Some(capacity.saturating_sub(used(target)))
+}
+
+/// Run the job step by step and return the most it had on the disk at once.
+fn most_space(studio: &mut Studio, options: &ExportOptions, target: &Path) -> u64 {
+    studio
+        .start_arrangement_export(options.clone(), Some(target.to_path_buf()))
+        .unwrap();
+    let mut job = studio.export_job.take().unwrap();
+    let converts = options.rate.is_some_and(|rate| rate != job.rate);
+    let mut most = 0;
+    while job.completed.len() < job.outputs.len() {
+        let before = used(target);
+        studio.launch_export_output(&mut job).unwrap();
+        match job.result.take().unwrap().recv().unwrap().unwrap() {
+            ExportStep::Rendered(frames, cut) => job.rendered.push((frames, cut)),
+            ExportStep::Encoded(measured) => {
+                let output = &job.outputs[job.completed.len()].name;
+                let file = fs::metadata(job.stage.join(output)).unwrap().len();
+                // The files here are floats, so a conversion is as large. So is
+                // the render if this same step made it.
+                let beside = u64::from(converts) + u64::from(!options.until_silence);
+                most = most.max(before + file * (1 + beside));
+                job.completed.push(measured);
+            }
+        }
+        most = most.max(used(target));
+        let left_over = fs::read_dir(&job.stage).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("converted")
+        });
+        assert!(!left_over, "a converted render stays behind");
+    }
+    most
+}
+
+fn export_on_small_disk(
+    studio: &mut Studio,
+    options: &ExportOptions,
+    folder: &Folder,
+    capacity: u64,
+) -> Option<String> {
+    let target = folder.sub("small");
+    let _ = fs::remove_file(folder.0.join("asked"));
+    fs::write(folder.0.join("capacity"), capacity.to_string()).unwrap();
+    studio
+        .start_arrangement_export(options.clone(), Some(target.clone()))
+        .unwrap();
+    studio.export_job.as_mut().unwrap().free = small_disk;
+    finish(studio);
+    let error = studio.error.take();
+    if error.is_some() {
+        assert_eq!(used(&target), 0);
+    }
+    assert_eq!(fs::read(folder.0.join("asked")).unwrap(), b"?", "{error:?}");
+    fs::remove_dir_all(target).unwrap();
+    error
+}
+
+#[test]
+fn stems_that_fit_are_never_refused_and_the_rest_before_the_first_render() {
+    let folder = Folder::new("ten-stems");
+    let wav = folder.0.join("blip.wav");
+    fixture(&wav, 48_000, 2_400, |_| 0.25);
+    let mut studio = song(48_000, 120.0);
+    for id in 0..10 {
+        let track = audio_track(1 + 2 * id, &format!("Track {id}"), &wav, 2, Vec::new());
+        studio.project.tracks.push(track);
+    }
+    let mut options = stems(&mut studio);
+    for (index, (until_silence, rate)) in [(true, None), (false, None), (true, Some(96_000))]
+        .into_iter()
+        .enumerate()
+    {
+        options.until_silence = until_silence;
+        options.rate = rate;
+        let target = folder.sub(&format!("roomy-{index}"));
+        let most = most_space(&mut studio, &options, &target);
+        // Exactly enough, then a hundredth too little.
+        let error = export_on_small_disk(&mut studio, &options, &folder, most);
+        assert_eq!(error, None, "case {index}, {most} bytes");
+        let error = export_on_small_disk(&mut studio, &options, &folder, most * 99 / 100);
+        assert!(
+            error.is_some_and(|error| error.starts_with("not enough space")),
+            "case {index}, {most} bytes"
+        );
+    }
+}
+
+#[test]
+fn one_stem_with_a_long_limit_does_not_count_for_the_others() {
+    let folder = Folder::new("long-first");
+    let mut studio = ladder(&folder);
+    let wav = folder.0.join("blip.wav");
+    for id in 0..8 {
+        let track = audio_track(700 + 2 * id, &format!("Track {id}"), &wav, 1, Vec::new());
+        studio.project.tracks.push(track);
+    }
+    let options = stems(&mut studio);
+    let target = folder.sub("roomy");
+    let most = most_space(&mut studio, &options, &target);
+    let error = export_on_small_disk(&mut studio, &options, &folder, most);
+    assert_eq!(error, None, "{most} bytes");
 }
 
 fn listing(folder: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
@@ -420,7 +705,7 @@ fn a_cancelled_or_failed_export_leaves_the_folder_as_it_was() {
         std::os::unix::fs::symlink("/dev/full", stage.join(file)).unwrap();
         finish(&mut studio);
         let error = studio.error.take().unwrap();
-        assert!(error.contains("os error 28"), "{file}: {error}");
+        assert!(error.starts_with("the disk filled up"), "{file}: {error}");
         assert!(listing(&target) == before, "{file}");
     }
 

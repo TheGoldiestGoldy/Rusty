@@ -531,6 +531,32 @@ impl Studio {
     }
 }
 
+impl Studio {
+    /// The tail that this song's devices declare, for the export window. It
+    /// is worked out without clips, so no media is read, and without starting
+    /// a plug-in. A plug-in that does not run is not counted.
+    pub(super) fn song_tail_frames(&mut self) -> u64 {
+        let plugins =
+            plugin_export_span(&self.project, &self.live_plugin_runtimes).map_or(0, |span| span.1);
+        let automation = ladder_automation_tail(&self.project, self.sample_rate, None);
+        let mut devices = self.project.clone();
+        for track in &mut devices.tracks {
+            track.clips.clear();
+            track.session_slots.clear();
+            if track.frozen.take().is_some() {
+                *track = Track::new(track.id, "", TrackKind::Audio);
+            }
+        }
+        let project = std::mem::replace(&mut self.project, devices);
+        let view = std::mem::replace(&mut self.view, View::Arrangement);
+        let graph = self.compiled_export_routing(PluginGraphMode::Disabled, false, None);
+        self.view = view;
+        self.project = project;
+        let native = graph.map_or(0, |graph| graph.native_spatial_tail_frames());
+        plugins.saturating_add(native).saturating_add(automation)
+    }
+}
+
 fn export_lanes(track: &Track) -> impl Iterator<Item = &daw_core::AutomationLane> {
     let clips = track
         .clips

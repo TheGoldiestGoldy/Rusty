@@ -2,11 +2,12 @@
 
 ## Unreleased · Export
 
-- A whole-song export keeps the ending: echoes, reverbs and long releases play on until they are silent, at most 10 s after the last clip, or longer when a device asks for it. Before, the file stopped half a second after the song unless you ticked a box. A song without an ending stops exactly with its last clip.
-- If the limit cuts off a sound, Rusty says so after the export and tells you how to keep all of it. It also notices when the limit falls in the quiet before another echo.
+- A whole-song export keeps the ending: echoes, reverbs and long releases play on until they are silent, at most 10 s after the last clip, or longer when a device asks for it. Before, the file stopped half a second after the song unless you ticked a box or a device, such as a hall reverb, had asked for more. The export window shows the limit of your song. A song without an ending stops exactly with its last clip.
+- If the limit cuts off a sound, Rusty names the files after the export and tells you how to keep all of it. It also notices when the limit falls in the quiet before another echo.
 - Untick "keep the ending until it is silent" if you don't want it. Rusty remembers the choice. A loop bracket or clip range always has its exact length.
 - Stems share the longest ending, also when automation makes one LDR-3 ring longer than the other stems. Before, that export could fail with "short pcm input".
-- Rusty checks the free space in the chosen folder before it renders, and says how much an export needs when it cannot fit.
+- With normalizing on, silence is measured against the loudest sample of each file. A quiet song or stem no longer loses its ending when it is turned up.
+- Before the first render, Rusty checks that the chosen folder has room for the export, and says how much it needs if it cannot fit. If the disk fills up later all the same, Rusty says that too and leaves nothing half-finished behind. An export at another sample rate takes less space while it runs.
 
 ## Unreleased · Recording
 
