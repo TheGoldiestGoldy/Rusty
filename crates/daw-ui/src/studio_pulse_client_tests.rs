@@ -117,3 +117,38 @@ fn recorded_audio_survives_any_split_of_the_byte_stream() {
     assert_eq!(received.recv_timeout(PATIENCE).unwrap(), first);
     assert_eq!(received.recv_timeout(PATIENCE).unwrap(), second);
 }
+
+/// PulseAudio keeps recorded sound for a client in a queue of the size the
+/// client asked for. A piece that does not fit is dropped, and nobody is told.
+#[test]
+fn a_busy_sound_server_loses_nothing_from_a_take() {
+    let spec = wire::SampleSpec {
+        format: wire::SampleFormat::Float32Le,
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let asked = studio_recording::pinned_record_params(3, wire::ChannelMap::stereo(), spec);
+    let mut sent = Vec::new();
+    let request = wire::Command::CreateRecordStream(asked);
+    wire::write_command_message(&mut sent, 1, &request, wire::MAX_VERSION).unwrap();
+    let (_, received) =
+        wire::read_command_message(&mut io::Cursor::new(sent), wire::MAX_VERSION).unwrap();
+    let wire::Command::CreateRecordStream(asked) = received else {
+        panic!("not a recording request: {received:?}")
+    };
+    const SERVER_LIMIT: usize = 4 * 1024 * 1024;
+    let queue_limit = (asked.buffer_attr.max_length as usize).min(SERVER_LIMIT);
+
+    // The server is held up for a quarter of a second of 40-frame pieces.
+    let recorded: Vec<u8> = (0..12_000_u32 * 2)
+        .flat_map(|at| (at as f32).to_le_bytes())
+        .collect();
+    let mut queue = Vec::new();
+    for piece in recorded.chunks(40 * 8) {
+        if queue.len() + piece.len() <= queue_limit {
+            queue.extend_from_slice(piece);
+        }
+    }
+    let lost = (recorded.len() - queue.len()) / 8;
+    assert_eq!(lost, 0, "frames missing from the take without a word");
+}

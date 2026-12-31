@@ -1453,6 +1453,7 @@ impl Studio {
 
     fn poll_publication_job(&mut self) {
         self.flush_deferred_retirements();
+        self.expire_queued_take();
         self.observe_clock_adoption();
         if !self.poll_driver_handover() {
             return;
@@ -1527,6 +1528,9 @@ impl Studio {
             }
             self.schedule_pending_publication_refresh();
             self.schedule_deferred_publication_refresh();
+            return;
+        }
+        if self.queued_take_awaits_input() {
             return;
         }
         let result = match self

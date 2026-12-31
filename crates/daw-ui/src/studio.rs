@@ -450,6 +450,8 @@ use studio_export_lame::*;
 mod studio_instruments;
 pub(crate) use studio_instruments::*;
 
+#[path = "studio_sound_arrival.rs"]
+mod studio_sound_arrival;
 #[path = "studio_soundfont_library.rs"]
 mod studio_soundfont_library;
 use studio_soundfont_library::SoundFontLibrary;

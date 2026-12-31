@@ -1069,6 +1069,8 @@ fn delayed_midi_lane_seek_survives_finalization_and_double_click_still_creates()
         project_name: studio.project.name.clone(),
         project_path: studio.project_path.clone(),
         targets: Vec::new(),
+        arm: None,
+        ready_since: Instant::now(),
     });
     studio.recorder = Some(ActiveRecording {
         input_stream: None,

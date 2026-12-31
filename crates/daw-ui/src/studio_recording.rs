@@ -3,6 +3,8 @@
 // separate WAV worker without disk access, locks, or allocations.
 // All files are saved outside the application/repository under ~/Music.
 
+use super::studio_input_open::QUEUED_BEHIND_INPUT;
+use super::studio_sound_arrival::SoundArrival;
 use super::*;
 
 use daw_engine::media::RecordingIndex;
@@ -144,6 +146,11 @@ pub(super) struct QueuedRecordIntent {
     pub(super) project_name: String,
     pub(super) project_path: Option<PathBuf>,
     pub(super) targets: Vec<QueuedCaptureTarget>,
+    /// The track Record was pressed for without arming it first. It is armed
+    /// once the take runs.
+    pub(super) arm: Option<u64>,
+    /// The press, or the moment the last take was saved if that is later.
+    pub(super) ready_since: Instant,
 }
 
 #[derive(Clone)]
@@ -1749,7 +1756,7 @@ pub(super) fn pipewire_track_channels(
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
-const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -2022,6 +2029,9 @@ pub(super) struct CaptureClock {
     pub(super) xruns: AtomicU64,
     pub(super) failed: AtomicBool,
     pub(super) last_buffer_ns: AtomicU64,
+    /// How long the sound server can keep sound for us before it drops some.
+    pub(super) queue_ns: AtomicU64,
+    pub(super) arrival: SoundArrival,
     /// Before the first buffer, measure a stall from readiness, not from
     /// the beginning of a potentially slow sound-server handoff.
     pub(super) ready_at: std::sync::OnceLock<Instant>,
@@ -2062,6 +2072,8 @@ impl Default for CaptureClock {
             xruns: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             last_buffer_ns: AtomicU64::new(u64::MAX),
+            queue_ns: AtomicU64::new(u64::MAX),
+            arrival: SoundArrival::default(),
             ready_at: std::sync::OnceLock::new(),
             meter_peak: AtomicU32::new(0),
             accepted_frames: AtomicU64::new(0),
@@ -2231,6 +2243,23 @@ impl CaptureClock {
         if self.committed_frames() > 0 {
             self.latch_fault(0, CAPTURE_FAULT_DISCONTINUITY);
         }
+    }
+
+    /// Called before a buffer is recorded. Returns when it would have come if
+    /// nothing had held it up. Once sound is as late as the sound server's
+    /// queue is long, the server may have dropped some without saying so, and
+    /// what follows would play early. The take ends with what came before.
+    fn note_delivery(&self, callback_ns: u64, frames: usize) -> u64 {
+        let queue_ns = self.queue_ns.load(Ordering::Relaxed);
+        if queue_ns == u64::MAX {
+            return callback_ns;
+        }
+        let length_ns = frames as u64 * 1_000_000_000 / u64::from(self.sample_rate.max(1));
+        let delivery = self.arrival.note(callback_ns, length_ns);
+        if delivery.late_ns >= queue_ns / 4 * 3 && self.committed_frames() > 0 {
+            self.latch_fault(0, CAPTURE_FAULT_DISCONTINUITY);
+        }
+        delivery.placed_ns
     }
 
     /// Device-loss or backend failure callback. Errors after intentional
@@ -2576,8 +2605,9 @@ impl CaptureSinkCore for CaptureSink {
             return;
         }
         let len = data.len() / stride;
+        let recorded_ns = self.clock.note_delivery(callback_ns, len);
         self.monitor.note_input_buffer(len);
-        let window = capture_window(&self.clock, &mut self.timed_next_frame, len, callback_ns);
+        let window = capture_window(&self.clock, &mut self.timed_next_frame, len, recorded_ns);
         let mut peak = 0.0_f32;
         for (index, bytes) in data.chunks_exact(stride).enumerate() {
             if self.clock.is_stopped() {
@@ -2661,7 +2691,8 @@ impl CaptureSinkCore for CaptureFanoutSink {
             // Publish this callback block's current peak, not a latched max.
             lane.peak.store(0, Ordering::Relaxed);
         }
-        let window = capture_window(&self.clock, &mut self.timed_next_frame, len, callback_ns);
+        let recorded_ns = self.clock.note_delivery(callback_ns, len);
+        let window = capture_window(&self.clock, &mut self.timed_next_frame, len, recorded_ns);
         let mut peak = 0.0_f32;
         for (index, bytes) in data.chunks_exact(stride).enumerate() {
             if self.clock.is_stopped() {
@@ -2717,6 +2748,12 @@ fn update_capture_latency(
         .write_offset
         .saturating_sub(timing.read_offset)
         .max(0) as usize;
+    // A longer queue is a hold-up on our side, not how old new sound is.
+    let fragment = stream.buffer_attr().fragment_size as usize;
+    if bytes > fragment && clock.input_age_ns.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let bytes = bytes.min(fragment);
     let input_age = Duration::from_micros(timing.source_usec)
         .saturating_add(stream.sample_spec().bytes_to_duration(bytes));
     clock.input_age_ns.store(
@@ -2745,6 +2782,38 @@ fn pulse_cookie_path() -> Option<PathBuf> {
         pulseaudio::cookie_path_from_env(),
         std::env::var_os("XDG_CONFIG_HOME"),
     )
+}
+
+/// What Rusty asks PulseAudio for when it opens an input.
+pub(super) fn pinned_record_params(
+    source: u32,
+    channel_map: pulse::ChannelMap,
+    sample_spec: pulse::SampleSpec,
+) -> pulse::RecordStreamParams {
+    // Preserve the source's physical channel order and the bounded
+    // fragment request that avoids stale PulseAudio pre-roll. The queue
+    // behind it keeps the server's maximum: the server drops what does not
+    // fit without telling anyone.
+    let fragment_bytes = CAPTURE_FRAGMENT_FRAMES * u32::from(sample_spec.channels) * 4;
+    pulse::RecordStreamParams {
+        sample_spec,
+        channel_map,
+        source_index: Some(source),
+        buffer_attr: pulse::stream::BufferAttr {
+            fragment_size: fragment_bytes,
+            ..Default::default()
+        },
+        flags: StreamFlags {
+            start_corked: true,
+            adjust_latency: true,
+            no_remap_channels: true,
+            // CPAL sets the source index but leaves it movable. A
+            // server can rescue the stream onto another microphone.
+            no_move: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 pub(super) fn open_pinned_capture<S>(
@@ -2794,35 +2863,12 @@ where
                 if channels != source.sample_spec.channels {
                     return Err("the selected input's channel count changed".into());
                 }
-                let format = pulse::SampleFormat::Float32Le;
                 let spec = pulse::SampleSpec {
-                    format,
+                    format: pulse::SampleFormat::Float32Le,
                     channels,
                     sample_rate: rate,
                 };
-                // Preserve the source's physical channel order and the bounded
-                // fragment request that avoids stale PulseAudio pre-roll.
-                let fragment_bytes = CAPTURE_FRAGMENT_FRAMES * u32::from(channels) * 4;
-                let params = pulse::RecordStreamParams {
-                    sample_spec: spec,
-                    channel_map: source.channel_map,
-                    source_index: Some(source.index),
-                    buffer_attr: pulse::stream::BufferAttr {
-                        max_length: fragment_bytes,
-                        fragment_size: fragment_bytes,
-                        ..Default::default()
-                    },
-                    flags: StreamFlags {
-                        start_corked: true,
-                        adjust_latency: true,
-                        no_remap_channels: true,
-                        // CPAL sets the source index but leaves it movable. A
-                        // server can rescue the stream onto another microphone.
-                        no_move: true,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
+                let params = pinned_record_params(source.index, source.channel_map, spec);
                 let stream = block_on(client.create_record_stream(params, sink))
                     .map_err(|e| e.to_string())?;
                 if stream.sink() != source.index
@@ -2833,6 +2879,12 @@ where
                 }
                 block_on(stream.uncork()).map_err(|e| e.to_string())?;
                 block_on(stream.started()).map_err(|e| e.to_string())?;
+                clock.queue_ns.store(
+                    spec.bytes_to_duration(stream.buffer_attr().max_length as usize)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
                 update_capture_latency(&stream, &clock).map_err(|e| e.to_string())?;
                 if ready.send(Ok(())).is_err() {
                     return Ok(());
@@ -3585,10 +3637,15 @@ pub(super) enum RecordDispatch {
 /// Every armed ordinary audio track in project order. Selection never changes
 /// this set.
 pub(super) fn armed_audio_track_ids(project: &Project) -> Vec<u64> {
+    audio_targets(project, None)
+}
+
+/// The armed audio tracks and `extra`, in project order.
+fn audio_targets(project: &Project, extra: Option<u64>) -> Vec<u64> {
     project
         .tracks
         .iter()
-        .filter(|track| track.kind == TrackKind::Audio && track.armed)
+        .filter(|track| track.kind == TrackKind::Audio && (track.armed || extra == Some(track.id)))
         .map(|track| track.id)
         .collect()
 }
@@ -4498,7 +4555,9 @@ impl Studio {
                 self.isolate_idle_monitor_ring(track_id);
             }
             drop(probe);
-            if self.audio_health.input_opening.is_none()
+            // A waiting take needs the input itself.
+            if self.pending_queued_resume.is_none()
+                && self.audio_health.input_opening.is_none()
                 && let Err(error) = self
                     .check_capture_owner(&source, track_id)
                     .and_then(|()| self.begin_input_open(track_id, &source, channels))
@@ -5876,7 +5935,7 @@ impl Studio {
             TransportRecordControl {
                 icon: "●",
                 on: true,
-                help: "record queued: waiting for playback media preparation. press stop or escape to cancel the queued take.".into(),
+                help: "record queued: the take starts when the input and the song are ready. press stop or escape to cancel the queued take.".into(),
             }
         } else if self.session_performance.is_some() {
             TransportRecordControl {
@@ -6024,16 +6083,14 @@ impl Studio {
             .tracks
             .iter()
             .any(|track| track.id == track_id && track.armed);
-        let targets: Vec<u64> = self
-            .project
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Audio && (track.armed || track.id == track_id))
-            .map(|track| track.id)
-            .collect();
+        let targets = audio_targets(&self.project, Some(track_id));
         if targets.is_empty() {
             self.error = Some("no audio track is available to record.".into());
             self.status = "recording not started".into();
+            return;
+        }
+        let arm = (!target_was_armed).then_some(track_id);
+        if self.queue_recording_behind_input(&targets, arm) {
             return;
         }
         if targets.len() > 1 {
@@ -6073,7 +6130,7 @@ impl Studio {
         } else if self.pending_queued_resume.is_some() {
             (
                 "record queued",
-                "a take is queued while playback media prepares. press stop or escape to cancel the queued take.",
+                "a take is queued until the input and the song are ready. press stop or escape to cancel the queued take.",
                 false,
             )
         } else if !self
@@ -8130,7 +8187,10 @@ impl Studio {
                     self.status = "queued recording canceled".into();
                 } else if self.validate_queued_recording(&intent) {
                     self.clear_publication_failure();
-                    self.pending_queued_resume = Some(intent);
+                    self.pending_queued_resume = Some(QueuedRecordIntent {
+                        ready_since: Instant::now(),
+                        ..intent
+                    });
                     self.status = "record queued • preparing playback media…".into();
                     if self.publication_rebuild_job.is_none() {
                         let _ = self.schedule_queued_media_preparation();
@@ -8453,17 +8513,32 @@ impl Studio {
             return;
         }
         self.capture_devices_now();
-        let targets = match self.capture_target_snapshot(&armed) {
+        let Some(intent) = self.record_intent(&armed, None) else {
+            return;
+        };
+        if let Some(recording) = self.recorder.as_ref() {
+            recording.preview.set_queued(Some(intent));
+        }
+        self.status = "record queued • stop or escape to cancel".into();
+    }
+
+    /// Everything a waiting Record press must find unchanged when it starts.
+    pub(super) fn record_intent(
+        &mut self,
+        tracks: &[u64],
+        arm: Option<u64>,
+    ) -> Option<QueuedRecordIntent> {
+        let targets = match self.capture_target_snapshot(tracks) {
             Ok(targets) => targets,
             Err(error) => {
                 self.error = Some(format!("cannot queue recording: {error}"));
-                return;
+                return None;
             }
         };
         let cursor_frame = self.playhead_frame;
         let resolved_cursor_frame = self.recording_cursor_on_saved_map(cursor_frame);
         let plan = self.recording_plan_for_saved_cursor(resolved_cursor_frame);
-        let intent = QueuedRecordIntent {
+        Some(QueuedRecordIntent {
             context_generation: self.recording_context_generation,
             cursor_frame,
             resolved_cursor_frame,
@@ -8478,11 +8553,9 @@ impl Studio {
             project_name: self.project.name.clone(),
             project_path: self.project_path.clone(),
             targets,
-        };
-        if let Some(recording) = self.recorder.as_ref() {
-            recording.preview.set_queued(Some(intent));
-        }
-        self.status = "record queued • stop or escape to cancel".into();
+            arm,
+            ready_since: Instant::now(),
+        })
     }
 
     fn cancel_queued_recording(&mut self, message: impl Into<String>) -> bool {
@@ -8599,7 +8672,7 @@ impl Studio {
                 "queued recording canceled: a MIDI track became armed while audio finalization drained.",
             );
         }
-        let armed = armed_audio_track_ids(&self.project);
+        let armed = audio_targets(&self.project, intent.arm);
         let expected = intent
             .targets
             .iter()
@@ -8752,7 +8825,16 @@ impl Studio {
             intent.plan.start,
             expected
         );
-        self.start_audio_take_for(None, None, Some(intent.plan));
+        if expected.len() > 1 {
+            self.start_multi_audio_take_with_plan(expected, Some(intent.plan));
+        } else {
+            self.start_audio_take_for(None, expected.first().copied(), Some(intent.plan));
+        }
+        if self.recorder.is_some()
+            && let Some(track_id) = intent.arm
+        {
+            self.arm_track_after_recording_start(track_id);
+        }
         if self.recorder.is_none() {
             if self.error.is_none() {
                 self.error = Some("queued recording could not start; nothing was recorded.".into());
@@ -8851,7 +8933,12 @@ impl Studio {
             && self.recorder.is_none()
             && self.midi_take.is_none()
         {
-            self.status = "record queued • preparing playback media…".into();
+            self.status = if self.queued_take_awaits_input() {
+                QUEUED_BEHIND_INPUT
+            } else {
+                "record queued • preparing playback media…"
+            }
+            .into();
             return;
         }
         if self.midi_take.is_some() {
@@ -8901,9 +8988,13 @@ impl Studio {
                 }
                 RecordDispatch::Audio {
                     targets,
-                    arm_selected: _,
+                    arm_selected,
                 } => {
                     if !self.arrangement_tracks_unfrozen(targets.iter().copied()) {
+                        return;
+                    }
+                    let arm = targets.first().copied().filter(|_| arm_selected);
+                    if self.queue_recording_behind_input(&targets, arm) {
                         return;
                     }
                     // Arm only after a successful start, whether the target
