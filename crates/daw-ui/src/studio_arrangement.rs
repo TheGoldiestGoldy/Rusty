@@ -70,8 +70,6 @@ pub(super) struct ArrangementFrame {
     pub(super) marker_lane_rect: Option<Rect>,
     /// Horizontal offset and width of the scrolled view.
     pub(super) last_viewport: Option<(f32, f32)>,
-    /// Track id, top and bottom of each row.
-    pub(super) row_spans: Vec<(u64, f32, f32)>,
     pub(super) keyboard_clip_request: Option<(u64, f32)>,
     pub(super) grid_now: ArrangeGrid,
     pub(super) snap_now: bool,
@@ -184,7 +182,6 @@ impl Studio {
             marker_press,
             marker_lane_rect,
             last_viewport,
-            row_spans,
             keyboard_clip_request,
             grid_now,
             snap_now,
@@ -331,31 +328,24 @@ impl Studio {
             self.show_automation_target(ui.ctx(), owner, target);
         }
 
+        // Choosing material to edit must not switch an already open device strip.
+        let row_edit = selected_track.is_some()
+            || header_click.is_some()
+            || header_drag.is_some()
+            || clip_click.is_some()
+            || drag_selection.is_some()
+            || track_action.is_some()
+            || matches!(gesture_done, Some(GestureDone::Band(..)));
+        let mut keep_channel = if row_edit && self.detail == Detail::Channel {
+            self.displayed_channel()
+        } else {
+            None
+        };
         if let Some(id) = selected_track {
             self.master_focus = None;
             self.selected_track = Some(id);
             self.selected_tracks.retain(|track| *track == id);
             self.edit_focus = EditFocus::Clips;
-        }
-        // Moving onto a lane selects that channel, but never while a gesture,
-        // take, menu, text field or floating window owns the pointer. The row
-        // (not each control) is the target, so crossing its widgets cannot
-        // flicker the selection.
-        if let Some(pointer) = ui.ctx().input(|input| input.pointer.hover_pos())
-            && ui.max_rect().contains(pointer)
-            && hover_channel_selection_allowed(self, ui.ctx())
-            && ui
-                .ctx()
-                .layer_id_at(pointer)
-                .is_none_or(|layer| layer.order == egui::Order::Background)
-            && let Some((track_id, _, _)) = row_spans
-                .iter()
-                .find(|(_, top, bottom)| pointer.y >= *top && pointer.y < *bottom)
-                .copied()
-            && self.selected_track != Some(track_id)
-        {
-            self.select_hovered_arrangement_track(ui.ctx(), track_id);
-            ui.ctx().request_repaint();
         }
         if let Some((track, start, end)) = midi_clip_span_request {
             self.pending_empty_lane_seek = None;
@@ -411,10 +401,23 @@ impl Studio {
         }
         if let Some((id, add)) = header_click {
             self.pending_empty_lane_seek = None;
-            self.click_track_header(id, add);
-        }
-        if let Some(id) = open_channel {
-            self.open_channel(id);
+            let pos = ui.input(|input| input.pointer.interact_pos());
+            let previous = self.arrange_drag.header_click;
+            self.arrange_drag.header_click = pos.map(|pos| (id, pos));
+            if open_channel == Some(id)
+                && let (Some((last, at)), Some(pos)) = (previous, pos)
+                && last == id
+                && at.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
+            {
+                self.open_channel(id);
+                keep_channel = None;
+            } else {
+                self.click_track_header(id, add);
+            }
+        } else if self.arrange_drag.header_click.is_some()
+            && ui.input(|input| input.pointer.any_released())
+        {
+            self.arrange_drag.header_click = None;
         }
         match gesture_done {
             Some(GestureDone::Move(ids, index)) => {
@@ -546,6 +549,12 @@ impl Studio {
         }
         if let Some(action) = track_action {
             self.apply_track_action(action);
+        }
+        if let Some(channel) = keep_channel {
+            self.arrange_drag.held_channel = self
+                .selected_track
+                .filter(|&row| row != channel)
+                .map(|row| (row, channel));
         }
         if let Some((track, take, start, end)) = take_comp
             && let Err(error) = self.comp_select(track, take, start, end)

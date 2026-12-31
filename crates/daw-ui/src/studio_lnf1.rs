@@ -18,7 +18,7 @@ const LNF_DISPLAY_WIDTH: f32 = 448.0;
 
 impl Studio {
     pub(super) fn draw_lnf1_device(&mut self, ui: &mut egui::Ui) {
-        let selected = self.selected_track.and_then(|id| {
+        let selected = self.displayed_channel().and_then(|id| {
             self.project
                 .tracks
                 .iter()

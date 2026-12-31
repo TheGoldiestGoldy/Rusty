@@ -647,6 +647,7 @@ impl Studio {
                 self.select_master();
             }
             RecipeTarget::Track(id) => {
+                self.arrange_drag.held_channel = None;
                 self.selected_track = Some(id);
                 self.selected_tracks = vec![id];
                 self.master_focus = None;
@@ -978,25 +979,6 @@ impl Studio {
                 "gain reduction in the latest audio block and this bus chain's intrinsic delay.",
             );
         }
-    }
-
-    pub(super) fn editing_recipe_bus(&self) -> bool {
-        self.mastering.active.as_ref().is_some_and(|active| {
-            matches!(active.target, RecipeTarget::Track(id) if self.selected_track == Some(id))
-                && self
-                    .recipe_target_effects(active.target)
-                    .is_some_and(|effects| {
-                        active
-                            .module_ids
-                            .iter()
-                            .zip(active.recipe.def().modules)
-                            .all(|(uid, module)| {
-                                effects
-                                    .iter()
-                                    .any(|fx| fx.uid == *uid && fx.kind == module.kind)
-                            })
-                    })
-        })
     }
 
     fn recipe_signal_order(&self, active: &ActiveMasteringRecipe) -> String {

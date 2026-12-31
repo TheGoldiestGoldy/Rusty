@@ -412,13 +412,38 @@ fn explicit_add_opens_master_and_crossing_an_arrangement_lane_keeps_it_open() {
     }
     assert_eq!(studio.project.master.effects.len(), 3);
     assert!(studio.master_selected());
-    assert!(!hover_channel_selection_allowed(&studio, &ctx));
-    studio.master_focus = None;
-    assert!(hover_channel_selection_allowed(&studio, &ctx));
+    studio
+        .project
+        .tracks
+        .push(Track::new(5, "Keys", TrackKind::Midi));
+    let cross_keys = |studio: &mut Studio| {
+        let draw = |studio: &mut Studio, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+                },
+            );
+        };
+        draw(studio, vec![egui::Event::PointerGone]);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 5_u64)))
+            .unwrap();
+        let pos = Pos2::new(700.0, lane.rect.center().y);
+        draw(studio, vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(studio.detail, Detail::Channel);
+        assert_eq!(studio.selected_track, Some(4));
+    };
+    cross_keys(&mut studio);
+    assert_eq!(studio.displayed_channel(), Some(MASTER_CHANNEL_KEY));
     studio.request_recipe(MasteringRecipe::DrumGlue, Some(RecipeTarget::Track(4)));
-    assert!(!hover_channel_selection_allowed(&studio, &ctx));
-    studio.project.tracks[0].effects.clear();
-    assert!(hover_channel_selection_allowed(&studio, &ctx));
+    cross_keys(&mut studio);
+    assert_eq!(studio.displayed_channel(), Some(4));
+    assert!(studio.recipe_panel_shown(RecipeTarget::Track(4)));
 }
 
 #[test]

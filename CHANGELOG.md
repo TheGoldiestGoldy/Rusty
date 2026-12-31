@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## Unreleased · Arrangement
+
+- Right-click the track header or its name for track actions. Moving across tracks no longer changes the selection. Click to select a track for editing, or double-click its header to show its channel.
+
 ## Unreleased · Time signatures
 
 - Choose the opening time signature from the transport dropdown. Show the separate beats-per-bar and beat-value controls from the View menu.

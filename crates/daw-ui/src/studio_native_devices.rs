@@ -133,6 +133,7 @@ impl Studio {
             .insert(track_id, NativePanelState::default());
         self.soundfont_rebuild_pending = true;
         self.dirty = true;
+        self.arrange_drag.held_channel = None;
         self.device_tab = DeviceTab::Native;
         self.show_devices = true;
         self.status = format!(
@@ -280,7 +281,7 @@ impl Studio {
 
     /// The Built-in device tab.
     pub(super) fn draw_native_device(&mut self, ui: &mut egui::Ui) {
-        let Some(track_id) = self.selected_track else {
+        let Some(track_id) = self.displayed_channel() else {
             ui.weak("select a midi track, or pick an instrument below to make one.");
             self.draw_native_picker(ui);
             return;

@@ -353,7 +353,7 @@ impl Studio {
     }
 
     pub(super) fn instrument_device_editor(&mut self, ui: &mut egui::Ui) {
-        let Some(track_id) = self.selected_track.filter(|id| {
+        let Some(track_id) = self.displayed_channel().filter(|id| {
             self.project
                 .tracks
                 .iter()

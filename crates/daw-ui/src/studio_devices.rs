@@ -188,6 +188,7 @@ impl Studio {
             }
             self.dirty = true;
             self.fx_rebuild_pending = true;
+            self.arrange_drag.held_channel = None;
             self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "select a track first, or drag the effect onto one".into();
@@ -218,6 +219,7 @@ impl Studio {
             track.midi_effects.push(effect);
             self.dirty = true;
             self.fx_rebuild_pending = true;
+            self.arrange_drag.held_channel = None;
             self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
             self.status = "select a midi track first, or drag the effect onto one".into();
@@ -233,7 +235,7 @@ impl Studio {
             return window.id(id).default_size(Vec2::new(720., 450.));
         }
         let kind = self
-            .selected_track
+            .displayed_channel()
             .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
             .and_then(|t| t.instrument.as_ref())
             .and_then(|device| BuiltinKind::from_bank(&device.bank));
@@ -278,14 +280,16 @@ impl Studio {
             self.device_track_selector(ui);
         }
         if matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1)
-            && let Some(track) = self.selected_track
+            && let Some(track) = self
+                .displayed_channel()
+                .filter(|&id| id != MASTER_CHANNEL_KEY)
         {
             self.native_instrument_automation_menu(ui, track);
         }
         let native = matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1);
         let ladder = self.device_tab == DeviceTab::Native
             && self
-                .selected_track
+                .displayed_channel()
                 .and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
                 .and_then(|t| t.instrument.as_ref())
                 .is_some_and(|device| device.bank == daw_core::LDR3_BANK);
@@ -596,11 +600,12 @@ impl Studio {
     pub(super) fn device_track_selector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
-            let master = self.master_selected();
+            let channel = self.displayed_channel();
+            let master = channel == Some(MASTER_CHANNEL_KEY);
             let title = if master {
                 "Master"
             } else {
-                self.selected_track
+                channel
                     .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
                     .map_or("choose a track", |track| track.name.as_str())
             };
@@ -614,7 +619,7 @@ impl Studio {
                         selected = Some(RecipeTarget::Master);
                     }
                     for track in &self.project.tracks {
-                        let current = !master && self.selected_track == Some(track.id);
+                        let current = channel == Some(track.id);
                         if ui.selectable_label(current, &track.name).clicked() {
                             selected = Some(RecipeTarget::Track(track.id));
                         }
@@ -628,13 +633,16 @@ impl Studio {
             match selected {
                 Some(RecipeTarget::Master) => self.select_master(),
                 Some(RecipeTarget::Track(id)) => {
+                    self.arrange_drag.held_channel = None;
                     self.selected_track = Some(id);
                     self.selected_tracks = vec![id];
                     self.master_focus = None;
                 }
                 None => {}
             }
-            if self.master_selected() && !self.project.master.effects.is_empty() {
+            if self.displayed_channel() == Some(MASTER_CHANNEL_KEY)
+                && !self.project.master.effects.is_empty()
+            {
                 for (devices, label) in [(false, "audition"), (true, "devices")] {
                     if ui
                         .small_button(label)
@@ -653,7 +661,7 @@ impl Studio {
 
     /// Master's effects, with their gaps, as part of a device strip.
     pub(super) fn draw_effect_chain(&mut self, ui: &mut egui::Ui, height: f32) {
-        let Some(id) = self.chain_owner() else {
+        let Some(id) = self.displayed_channel() else {
             ui.weak("select a track to add audio effects.");
             return;
         };

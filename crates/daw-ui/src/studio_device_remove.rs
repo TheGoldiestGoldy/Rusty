@@ -114,7 +114,7 @@ impl Studio {
         let EditFocus::Device { owner, device } = self.edit_focus else {
             return (0, Vec::new());
         };
-        if self.detail != Detail::Channel || self.chain_owner() != Some(owner) {
+        if self.detail != Detail::Channel || self.displayed_channel() != Some(owner) {
             return (owner, Vec::new());
         }
         let range = RackCardSelection::read(ctx, owner).devices;
@@ -162,6 +162,16 @@ impl Studio {
             _ => range = RackCardSelection::default(),
         }
         range.write(ctx, owner);
+        // Picking a device gives its actual owner keyboard focus, even if a
+        // different row was last selected for editing.
+        if self.arrange_drag.held_channel.is_some() && self.displayed_channel() == Some(owner) {
+            if owner == MASTER_CHANNEL_KEY {
+                self.select_master();
+            } else {
+                self.click_track_header(owner, false);
+            }
+            self.arrange_drag.held_channel = None;
+        }
         self.focus_detail();
         self.edit_focus = EditFocus::Device { owner, device };
     }
@@ -280,7 +290,7 @@ impl Studio {
             EditFocus::Channel => (
                 "delete channel…",
                 "remove the selected channel. rusty asks first.",
-                !self.selected_channels(ctx).is_empty(),
+                !self.selected_channels().is_empty(),
             ),
         }
     }
@@ -296,7 +306,7 @@ impl Studio {
                 self.remove_devices(owner, &devices);
             }
             EditFocus::Channel => {
-                let channels = self.selected_channels(ctx);
+                let channels = self.selected_channels();
                 self.ask_to_remove_channels(channels);
             }
             EditFocus::Automation => self.delete_selected_automation_points(),
@@ -325,33 +335,12 @@ impl Studio {
         }
     }
 
-    /// Pointing at an Arrangement row shows its channel below. That is not a
-    /// choice, so remember what was chosen before it.
-    pub(super) fn note_hovered_channel(&self, ctx: &egui::Context, track: u64) {
-        let chosen = self.selected_channels(ctx);
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                hovered_channel_id(),
-                (self.project_generation, track, chosen),
-            )
-        });
-    }
-
     /// The channels that Delete would remove, in track order. Never the master.
-    pub(super) fn selected_channels(&self, ctx: &egui::Context) -> Vec<u64> {
+    pub(super) fn selected_channels(&self) -> Vec<u64> {
         let Some(selected) = self.selected_track.filter(|_| !self.master_selected()) else {
             return Vec::new();
         };
         let several = self.selected_tracks.contains(&selected);
-        let hovered = ctx.data(|data| data.get_temp::<(u64, u64, Vec<u64>)>(hovered_channel_id()));
-        if !several
-            && let Some((generation, track, mut chosen)) = hovered
-            && generation == self.project_generation
-            && track == selected
-        {
-            chosen.retain(|id| self.project.tracks.iter().any(|track| track.id == *id));
-            return chosen;
-        }
         self.project
             .tracks
             .iter()
@@ -384,8 +373,4 @@ impl Studio {
         self.piano_note_owned = false;
         self.piano_keyboard_focus = false;
     }
-}
-
-fn hovered_channel_id() -> egui::Id {
-    egui::Id::new("hovered_channel")
 }

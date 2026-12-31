@@ -160,6 +160,7 @@ impl Studio {
         else {
             return;
         };
+        self.arrange_drag.held_channel = None;
         self.click_track_header(id, false);
         self.detail = Detail::Channel;
         // The CHANNEL tab picks the editor from the track. Keep the Devices

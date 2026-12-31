@@ -894,15 +894,6 @@ pub(super) struct ContextPinTokens {
     pub(super) sampler: Option<SamplerPinToken>,
 }
 
-/// Recorded before Arrangement lays out this pass. The lane under the
-/// pointer may not exist until the import has been painted.
-pub(super) struct DropHoverPaint {
-    pub(super) pass: u64,
-    pub(super) generation: u64,
-    pub(super) pos: Pos2,
-    stationary: bool,
-}
-
 #[derive(Default)]
 pub(super) struct PadLoadManager {
     pub(super) worker: Option<PadLoadWorker>,
@@ -916,7 +907,6 @@ pub(super) struct PadLoadManager {
     observed_selection: Option<PadSelectionSnapshot>,
     editor_nav: u64,
     observed_editor: Option<DropEditorFocus>,
-    hover_paint: Option<DropHoverPaint>,
 }
 
 impl PadLoadManager {
@@ -2933,7 +2923,7 @@ impl Studio {
             && let Some(geometry) = self.drum_ui.pad_drop_geometry.as_ref()
             && geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
             && geometry.generation == generation
-            && self.selected_track == Some(geometry.track)
+            && self.displayed_channel() == Some(geometry.track)
             && self.drum_ui.track == Some(geometry.track)
             && self.drum_ui.bank as u8 == geometry.bank
             && self
@@ -2964,7 +2954,7 @@ impl Studio {
                 .is_some_and(|geometry| {
                     geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
                         && geometry.generation == generation
-                        && self.selected_track == Some(geometry.track)
+                        && self.displayed_channel() == Some(geometry.track)
                         && self
                             .project
                             .tracks
@@ -3064,7 +3054,7 @@ impl Studio {
     fn os_drag_sampler_rect(&self, ctx: &egui::Context, at: Pos2) -> Option<Rect> {
         let geometry = self.sampler_ui.drop_geometry.as_ref()?;
         if self.detail != Detail::Channel
-            || self.selected_track != Some(geometry.track)
+            || self.displayed_channel() != Some(geometry.track)
             || self.arrangement_frozen_track(geometry.track)
             || geometry.pass_nr.checked_add(1) != Some(ctx.cumulative_pass_nr())
             || !geometry.clip_rect.contains(at)
@@ -3093,7 +3083,7 @@ impl Studio {
             self.drum_ui.clear_pad_drop_geometry();
             return None;
         }
-        let Some(track_id) = self.selected_track else {
+        let Some(track_id) = self.displayed_channel() else {
             self.drum_ui.clear_pad_drop_geometry();
             return None;
         };
@@ -3179,7 +3169,7 @@ impl Studio {
     ) -> Option<SamplerDropTarget> {
         let pointer = pointer?;
         let geometry = self.sampler_ui.drop_geometry.clone()?;
-        let track_id = self.selected_track?;
+        let track_id = self.displayed_channel()?;
         if self.detail != Detail::Channel
             || self.master_selected()
             || self.native_kind(track_id) != Some(NativeKind::Sampler)
@@ -3782,81 +3772,10 @@ impl Studio {
             self.prune_idle_lineage();
         }
         if self.library.pad_load.drop_classify.outstanding > 0 {
-            self.library.pad_load.hover_paint = self.drop_hover_paint(ctx);
             repaint::poll(ctx, Duration::from_millis(30));
         } else {
             self.library.pad_load.observed_editor = None;
-            self.library.pad_load.hover_paint = None;
         }
-    }
-
-    fn drop_hover_paint(&self, ctx: &egui::Context) -> Option<DropHoverPaint> {
-        if self.view != View::Arrangement {
-            return None;
-        }
-        let pass = ctx.cumulative_pass_nr();
-        let generation = self.factory.previewer.clear_generation;
-        let previous = self
-            .library
-            .pad_load
-            .hover_paint
-            .as_ref()
-            .filter(|paint| {
-                paint.pass.checked_add(1) == Some(pass) && paint.generation == generation
-            })
-            .map(|paint| paint.pos);
-        ctx.input(|i| {
-            let pos = i.pointer.hover_pos()?;
-            // egui gives both pointer entry and a repeated position a
-            // zero delta. Only the latter is a stationary observation.
-            let stationary = i.pointer.delta() == Vec2::ZERO
-                && i.raw_scroll_delta == Vec2::ZERO
-                && !i.events.iter().any(|event| match event {
-                    egui::Event::PointerMoved(at) => Some(*at) != previous,
-                    egui::Event::PointerButton { .. }
-                    | egui::Event::Touch { .. }
-                    | egui::Event::PointerGone => true,
-                    // Keyboard commands run before polling. Their actual
-                    // selection changes are observed independently.
-                    _ => false,
-                });
-            Some(DropHoverPaint {
-                pass,
-                generation,
-                pos,
-                stationary,
-            })
-        })
-    }
-
-    /// Only the actual Arrangement hover assignment can identify a track
-    /// change caused by repaint, including rows with no visible widgets.
-    /// Observe earlier edits first, then carry just this track change into
-    /// both snapshots. Pointer entry, movement and clicks remain navigation.
-    pub(super) fn select_hovered_arrangement_track(&mut self, ctx: &egui::Context, track: u64) {
-        if self
-            .library
-            .pad_load
-            .hover_paint
-            .as_ref()
-            .is_some_and(|paint| {
-                paint.stationary
-                    && paint.pass == ctx.cumulative_pass_nr()
-                    && paint.generation == self.factory.previewer.clear_generation
-            })
-        {
-            self.sync_pad_selection_navigation();
-            self.sync_drop_editor_navigation();
-            let manager = &mut self.library.pad_load;
-            if let Some(pad) = &mut manager.observed_selection {
-                pad.selected_track = Some(track);
-            }
-            if let Some(editor) = &mut manager.observed_editor {
-                editor.selection.track = Some(track);
-            }
-        }
-        self.note_hovered_channel(ctx, track);
-        self.selected_track = Some(track);
     }
 
     fn drop_editor_focus(&self) -> DropEditorFocus {
@@ -4339,6 +4258,7 @@ impl Studio {
                             track.all_clips().any(|candidate| candidate.id == clip)
                         })
                 });
+            self.arrange_drag.held_channel = None;
             self.selected_track = Some(id);
             self.master_focus = None;
             if !keep_clip {

@@ -9,8 +9,8 @@
 
 use super::*;
 
-/// Largest distance between the two clicks that create a MIDI clip.
-const MIDI_LANE_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
+/// Two nearby clicks on the same row target constitute one double-click.
+pub(super) const ROW_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 
 /// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
 type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, Option<u32>);
@@ -173,9 +173,9 @@ pub(super) fn draw_rows(
             }
             continue;
         }
-        draw_row_ground(ui, painter, frame, state, row, actions);
+        let head = draw_row_ground(ui, painter, frame, state, row, actions);
         draw_row_lane(ui, frame, state, row, actions);
-        let muted = draw_row_header(ui, painter, frame, row, actions);
+        let muted = draw_row_header(ui, painter, frame, row, head, actions);
         note_file_drop_zone(ui, row_seen, Some(track.id), None);
         if let Some(item) = library_drop_on(ui, row.rect, Some(track.kind)) {
             actions.library_drop = Some((Some(track.id), item));
@@ -204,7 +204,7 @@ fn draw_row_ground(
     state: &mut RowState<'_>,
     row: Row<'_>,
     actions: &mut ArrangementActions,
-) {
+) -> egui::Response {
     let &RowFrame {
         canvas,
         zoom,
@@ -265,17 +265,8 @@ fn draw_row_ground(
         ui,
         head_rect,
         "TRACK",
-        "click selects, shift adds, drag reorders. double-click opens its channel.",
+        "click selects, shift adds, drag reorders. double-click opens the channel. right-click for actions.",
     );
-    if head_response.clicked() {
-        actions.header_click = Some((
-            track.id,
-            ui.input(|input| input.modifiers.shift || input.modifiers.command),
-        ));
-    }
-    if head_response.double_clicked() {
-        actions.open_channel = Some(track.id);
-    }
     if head_response.drag_started_by(egui::PointerButton::Primary) {
         *state.pending_seek = None;
         actions.header_drag = Some(track.id);
@@ -294,6 +285,7 @@ fn draw_row_ground(
         ],
         Stroke::new(1.0_f32, EG_LINE2),
     );
+    head_response
 }
 
 /// The timeline lane: seeking, MIDI clip creation, band select and its menu.
@@ -476,7 +468,7 @@ fn draw_row_lane(
                     && state.pending_seek.is_some_and(|pending| {
                         pending.track == id
                             && now <= pending.deadline
-                            && pending.position.distance(pos) <= MIDI_LANE_DOUBLE_CLICK_DISTANCE
+                            && pending.position.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
                     });
                 if !plain_click {
                     *state.pending_seek = None;
@@ -528,6 +520,7 @@ fn draw_row_header(
     painter: &egui::Painter,
     frame: &RowFrame<'_>,
     row: Row<'_>,
+    head: egui::Response,
     actions: &mut ArrangementActions,
 ) -> bool {
     let Row {
@@ -624,28 +617,27 @@ fn draw_row_header(
     });
     let title_response = title_response.help(
         "TRACK NAME",
-        "Click selects, double-click opens its channel. Right-click to copy, rename or group.",
+        "click selects, double-click opens its channel. right-click to copy, rename or group.",
     );
-    if title_response.clicked() {
+    // One menu for the whole header. The controls above the body keep their own hits.
+    let header = head.union(title_response);
+    if header.clicked() {
         actions.header_click = Some((
             track.id,
             ui.input(|input| input.modifiers.shift || input.modifiers.command),
         ));
     }
-    if title_response.double_clicked() {
+    if header.double_clicked() {
         actions.open_channel = Some(track.id);
     }
-    let id = track.id;
-    let kind = track.kind;
-    let parent = track.group_id;
-    title_response.context_menu(|ui| {
+    header.context_menu(|ui| {
         eg_menu_body(ui);
         track_print_menu(ui, track, &mut actions.track_action);
         track_context_menu(
             ui,
-            id,
-            kind,
-            parent,
+            track.id,
+            track.kind,
+            track.group_id,
             frame.groups,
             frame.can_paste,
             &mut actions.track_action,

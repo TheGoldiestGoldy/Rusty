@@ -1309,7 +1309,7 @@ impl Studio {
 
     /// Bottom-editor DEVICE tab: the selected MIDI track's native device.
     pub(super) fn native_device_panel(&mut self, ui: &mut egui::Ui) {
-        let track = self.selected_track.and_then(|id| {
+        let track = self.displayed_channel().and_then(|id| {
             self.project
                 .tracks
                 .iter()
