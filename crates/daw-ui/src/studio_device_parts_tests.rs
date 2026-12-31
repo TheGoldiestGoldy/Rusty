@@ -95,18 +95,7 @@ fn ctrl_z_brings_the_pad_back_while_the_pads_have_the_keyboard() {
     strip.key(egui::Key::Delete);
     assert!(pads(&strip)[2].sample.is_none());
     assert!(strip.studio.drum_ui.keyboard_focus, "the pads have the keys");
-    let selection = strip.studio.editor_selection();
-    let history = &mut strip.studio.history;
-    history.observe(&mut strip.studio.project, selection, false);
-    let z = |pressed| Event::Key {
-        key: egui::Key::Z,
-        physical_key: None,
-        pressed,
-        repeat: false,
-        modifiers: egui::Modifiers::COMMAND,
-    };
-    strip.modifiers = egui::Modifiers::COMMAND;
-    strip.frame(vec![z(true), z(false)]);
+    strip.ctrl_z();
     assert!(strip.studio.project == before, "ctrl+z did nothing");
 }
 

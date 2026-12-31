@@ -93,6 +93,23 @@ impl Strip {
         self.studio.history_step(false);
     }
 
+    /// Press Ctrl+Z on the keyboard, after what changed became one undo step.
+    pub(in crate::studio) fn ctrl_z(&mut self) {
+        let selection = self.studio.editor_selection();
+        let history = &mut self.studio.history;
+        history.observe(&mut self.studio.project, selection, false);
+        let z = |pressed| Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        self.modifiers = egui::Modifiers::COMMAND;
+        self.frame(vec![z(true), z(false)]);
+        self.modifiers = egui::Modifiers::NONE;
+    }
+
     /// Click a box beside its controls.
     pub(in crate::studio) fn pick(&mut self, frame: Rect) {
         self.click(frame.left_center() + Vec2::new(4.0, 0.0));
@@ -1110,6 +1127,26 @@ fn a_mixer_strip_is_selected_by_a_click_anywhere_on_it() {
     assert_eq!(strip.studio.edit_focus, EditFocus::Channel);
     strip.key(egui::Key::Delete);
     assert_eq!(strip.studio.track_delete, [8]);
+}
+
+/// The grip keeps the keyboard for its arrow keys. Ctrl+Z is not one of them.
+#[test]
+fn ctrl_z_reaches_the_song_while_a_grip_has_the_keyboard() {
+    let kinds = [BuiltinEffectKind::Eq3, BuiltinEffectKind::Compressor];
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&kinds));
+    let before = strip.studio.project.clone();
+    let frame = boxes(&strip.frame(vec![]))[2];
+    let zoom = frame.height() / DEVICE_HEIGHT;
+    strip.click(frame.left_top() + Vec2::new(17.0, 17.0) * zoom);
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    strip.studio.project.tracks[0].volume = 0.5;
+    strip.frame(vec![]);
+    assert!(
+        strip.ctx.wants_keyboard_input(),
+        "the grip has the keyboard"
+    );
+    strip.ctrl_z();
+    assert!(strip.studio.project == before, "ctrl+z did nothing");
 }
 
 /// The grip takes the keyboard for its arrow keys, and Delete must still work.
