@@ -110,6 +110,14 @@ fn effect_name(effects: &[BuiltinEffect], uid: u64) -> Option<String> {
     Some(effect.kind.label().into())
 }
 
+/// Whether a text field has the keyboard. It keeps Delete, Backspace and undo
+/// for itself. Another widget that has it, such as a grip or the drum pads,
+/// does not.
+pub(super) fn text_field_has_keyboard(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|memory| memory.focused());
+    focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
 /// Whether Delete or Backspace arrived in this frame only as repeats of a key
 /// that is still held down.
 fn delete_key_only_repeats(ctx: &egui::Context) -> bool {
@@ -539,9 +547,7 @@ impl Studio {
     /// pads have the keyboard the key means the lit pad: whoever just played
     /// one does not mean the whole rack.
     pub(super) fn delete_device_key(&mut self, ctx: &egui::Context) {
-        let focused = ctx.memory(|memory| memory.focused());
-        let typing = |id| egui::text_edit::TextEditState::load(ctx, id).is_some();
-        if !focused.is_some_and(|id| !typing(id)) {
+        if ctx.memory(|memory| memory.focused()).is_none() || text_field_has_keyboard(ctx) {
             return;
         }
         if self.drum_ui.grid_has_focus(ctx)

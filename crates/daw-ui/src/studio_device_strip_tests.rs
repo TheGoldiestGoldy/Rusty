@@ -9,7 +9,7 @@ pub(in crate::studio) struct Strip {
     ctx: egui::Context,
     pub(in crate::studio) studio: Studio,
     track: u64,
-    modifiers: egui::Modifiers,
+    pub(in crate::studio) modifiers: egui::Modifiers,
 }
 
 impl Strip {

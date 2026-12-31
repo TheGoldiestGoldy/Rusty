@@ -4912,7 +4912,9 @@ impl Studio {
         }
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
-        if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
+        // A grip or the drum pads can have the keyboard after a Delete. Only
+        // a text field undoes for itself.
+        if !tool_modal && !text_field_has_keyboard(ctx) && (command_z || command_y) {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
         }
