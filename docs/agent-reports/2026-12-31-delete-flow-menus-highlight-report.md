@@ -20,6 +20,7 @@ Decisions:
 
 - "Chord highlighting" is the piano roll's HIGHLIGHT key: it lights the rows of the scale. Nothing else in Rusty highlights chords.
 - The colours are the five timeline colours, so the palette does not grow.
+- The keys, and a Ctrl+Z, act on what was highlighted last. A channel and a clip can both look highlighted, as before.
 - The tick counts when the delete goes ahead. Cancel leaves the questions on.
 - History, the marker list, MIDI mappings, the Devices window and JUNE-6's window stand beside the edit, so they don't hold the Delete key. Every other window does, including ones added later.
 
