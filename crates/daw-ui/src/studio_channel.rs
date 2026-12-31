@@ -199,8 +199,24 @@ pub(super) fn channel_move_target(
 }
 
 impl Studio {
+    /// Only the open strip follows the last double-click. Editing, recording
+    /// and keyboard commands still use the chosen Arrangement row.
+    pub(super) fn displayed_channel(&self) -> Option<u64> {
+        let selected = self.chain_owner();
+        if self.view == View::Arrangement
+            && self.detail == Detail::Channel
+            && let Some((row, channel)) = self.arrange_drag.held_channel
+            && selected == Some(row)
+            && (channel == MASTER_CHANNEL_KEY
+                || self.project.tracks.iter().any(|track| track.id == channel))
+        {
+            return Some(channel);
+        }
+        selected
+    }
+
     pub(super) fn channel_panel(&mut self, ui: &mut egui::Ui) {
-        if self.master_selected() {
+        if self.displayed_channel() == Some(MASTER_CHANNEL_KEY) {
             self.master_channel_panel(ui);
         } else {
             self.track_channel_panel(ui);
@@ -224,14 +240,14 @@ impl Studio {
 
     /// Keys for the strip, in the tab row so the boxes get the whole panel.
     pub(super) fn channel_strip_tools(&mut self, ui: &mut egui::Ui) {
-        let has_effects = self
-            .chain_owner()
+        let channel = self.displayed_channel();
+        let has_effects = channel
             .and_then(|owner| self.effect_chain(owner))
             .is_some_and(|effects| !effects.is_empty());
         if has_effects && let Some(reason) = self.insert_lock_reason() {
             ui.label(egui::RichText::new(reason).color(EG_AMBER));
         }
-        let Some(track_id) = self.selected_track.filter(|_| !self.master_selected()) else {
+        let Some(track_id) = channel.filter(|&id| id != MASTER_CHANNEL_KEY) else {
             return;
         };
         let id = ChannelStrip::id(track_id);
@@ -295,7 +311,7 @@ impl Studio {
 
     fn track_channel_panel(&mut self, ui: &mut egui::Ui) {
         let Some((track_id, kind, cards, has_instrument, devices)) = self
-            .selected_track
+            .displayed_channel()
             .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
             .map(|track| {
                 let cards = channel_cards(track)

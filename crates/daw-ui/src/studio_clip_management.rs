@@ -886,6 +886,14 @@ impl Studio {
                 && self.arrangement_selection.contains(&id))
     }
 
+    /// Used for both Arrangement and Session. Queued imports may restore a
+    /// newer edit selection after routing all files in the batch.
+    pub(super) fn select_imported_clip(&mut self, track: u64, clip: u64) {
+        self.selected_track = Some(track);
+        self.selected_clip = Some(clip);
+        self.edit_focus = EditFocus::Clips;
+    }
+
     pub(super) fn select_arrangement_clip(
         &mut self,
         track: u64,

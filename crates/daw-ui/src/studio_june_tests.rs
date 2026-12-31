@@ -65,6 +65,11 @@ fn june_expanded_editor_closes_on_track_change() {
             },
         )
     });
+    studio.add_midi_track();
+    let other = studio.selected_track.unwrap();
+    studio.open_channel(key.0);
+    studio.click_track_header(other, false);
+    studio.arrange_drag.held_channel = Some((other, key.0));
     for width in [1560., 1280., 1024.] {
         let run = ctx.run(
             egui::RawInput {
@@ -79,7 +84,7 @@ fn june_expanded_editor_closes_on_track_change() {
         assert!(!run.shapes.is_empty());
         assert!(ctx.data(|d| d.get_temp::<Editor>(id)).is_some());
     }
-    studio.selected_track = None;
+    studio.open_channel(other);
     studio.june_window(&ctx);
     assert!(ctx.data(|d| d.get_temp::<Editor>(id)).is_none());
 }

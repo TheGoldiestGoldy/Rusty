@@ -1008,8 +1008,7 @@ fn a_channel_stays_while_a_take_runs_on_it() {
     assert!(strip.studio.error.take().unwrap().contains("take"));
 }
 
-/// Pointing at another Arrangement row shows its channel, but Delete still
-/// means the channels that were clicked.
+/// Moving across another row must not redirect a multitrack deletion.
 #[test]
 fn delete_means_the_clicked_channels_after_the_pointer_crossed_another() {
     let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
@@ -1017,29 +1016,37 @@ fn delete_means_the_clicked_channels_after_the_pointer_crossed_another() {
         let track = Track::new(id, "Other", TrackKind::Audio);
         strip.studio.project.tracks.push(track);
     }
-    let ctx = strip.ctx.clone();
     strip.studio.click_track_header(7, false);
     strip.studio.click_track_header(8, true);
-    strip.studio.select_hovered_arrangement_track(&ctx, 9);
-    assert_eq!(strip.studio.selected_track, Some(9));
-    assert_eq!(strip.studio.selected_channels(&ctx), [7, 8]);
-    strip.studio.select_hovered_arrangement_track(&ctx, 8);
-    strip.studio.select_hovered_arrangement_track(&ctx, 9);
-    assert_eq!(strip.studio.selected_channels(&ctx), [7, 8]);
-    // A click on the row under the pointer is a choice.
+    let mut arrange = |events| {
+        let _ = strip.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| strip.studio.studio_arrangement(ui));
+            },
+        );
+    };
+    arrange(vec![]);
+    for id in [9_u64, 8, 9] {
+        let head = strip
+            .ctx
+            .read_response(egui::Id::new(("arrangement_track_head", id)))
+            .unwrap();
+        arrange(vec![Event::PointerMoved(head.rect.center())]);
+    }
+    assert_eq!(strip.studio.selected_track, Some(8));
+    strip.key(egui::Key::Delete);
+    assert_eq!(strip.studio.track_delete, [7, 8]);
+    strip.key(egui::Key::Escape);
     strip.studio.click_track_header(9, false);
-    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
-    // So is opening the panel that shows it.
-    strip.studio.select_hovered_arrangement_track(&ctx, 7);
-    strip.studio.detail = Detail::Clip;
+    assert_eq!(strip.studio.selected_channels(), [9]);
+    strip.studio.selected_track = Some(7);
     strip.studio.select_detail_tab(Detail::Mixer, false);
-    assert_eq!(strip.studio.selected_channels(&ctx), [7]);
-
-    // Hover data from an old project must not target matching IDs in a new one.
-    strip.studio.select_hovered_arrangement_track(&ctx, 9);
-    strip.studio.project_generation = strip.studio.project_generation.wrapping_add(1);
-    strip.studio.selected_tracks.clear();
-    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
+    assert_eq!(strip.studio.selected_channels(), [7]);
 }
 
 /// A channel's menu chooses that channel, for Delete as for the other keys.
@@ -1050,14 +1057,12 @@ fn delete_means_the_channel_whose_menu_was_used_last() {
         let track = Track::new(id, "Other", TrackKind::Audio);
         strip.studio.project.tracks.push(track);
     }
-    let ctx = strip.ctx.clone();
     strip.studio.click_track_header(7, false);
-    strip.studio.select_hovered_arrangement_track(&ctx, 9);
     strip.studio.apply_track_action(TrackAction::CopyChannel(9));
-    assert_eq!(strip.studio.selected_channels(&ctx), [9]);
+    assert_eq!(strip.studio.selected_channels(), [9]);
     strip.studio.click_track_header(8, true);
     strip.studio.apply_track_action(TrackAction::CopyChannel(9));
-    assert_eq!(strip.studio.selected_channels(&ctx), [8, 9], "both stay");
+    assert_eq!(strip.studio.selected_channels(), [8, 9], "both stay");
 }
 
 /// Creating a channel replaces the menu's selection, including after Shift.

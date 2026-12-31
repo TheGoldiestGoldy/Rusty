@@ -722,7 +722,7 @@ impl Studio {
         let mut action = None;
         let groups = group_menu_entries(&self.project);
         let shown = if self.edit_focus == EditFocus::Channel {
-            self.selected_channels(ui.ctx())
+            self.selected_channels()
         } else {
             self.selected_track.into_iter().collect()
         };

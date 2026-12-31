@@ -1180,6 +1180,7 @@ impl Studio {
             }
         }
         self.selected_track = Some(track_id);
+        self.arrange_drag.held_channel = None;
         self.drum_ui = DrumRackUi::default();
         self.detail = Detail::Channel;
         self.dirty = true;
@@ -1309,7 +1310,7 @@ impl Studio {
 
     /// Bottom-editor DEVICE tab: the selected MIDI track's native device.
     pub(super) fn native_device_panel(&mut self, ui: &mut egui::Ui) {
-        let track = self.selected_track.and_then(|id| {
+        let track = self.displayed_channel().and_then(|id| {
             self.project
                 .tracks
                 .iter()
@@ -1786,7 +1787,7 @@ impl Studio {
                     self.note_pad_selection_navigation();
                     self.drum_ui.keyboard_audition = Some((key, pad));
                     self.drum_ui.pressed =
-                        self.start_audition_note_velocity(pads[pad].note, 110);
+                        self.start_audition_note_velocity(track_id, pads[pad].note, 110);
                 }
                 if let Some((key, _)) = self.drum_ui.keyboard_audition
                     && ui.input(|input| input.key_released(key))
@@ -1950,7 +1951,7 @@ impl Studio {
             }
             if self.drum_ui.pressed.is_none() {
                 let note = pads[pad].note;
-                self.drum_ui.pressed = self.start_audition_note_velocity(note, 110);
+                self.drum_ui.pressed = self.start_audition_note_velocity(track_id, note, 110);
             }
         }
         if !ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary)) {

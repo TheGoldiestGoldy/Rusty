@@ -39,7 +39,6 @@ fn a_trim_is_applied_before_a_move_in_the_same_frame() {
                 marker_press: None,
                 marker_lane_rect: None,
                 last_viewport: None,
-                row_spans: Vec::new(),
                 keyboard_clip_request: None,
                 grid_now: studio.effective_arrange_grid(),
                 snap_now: false,

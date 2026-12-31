@@ -104,6 +104,130 @@ fn button(pos: Pos2, pressed: bool) -> egui::Event {
     }
 }
 
+#[test]
+fn the_header_body_name_and_lane_offer_actions_for_the_clicked_track() {
+    for point in [(14.0, 25.0), (50.0, 18.0), (930.0, 45.0)] {
+        let mut rows = Rows::new();
+        rows.studio.open_channel(1);
+        let pos = rows.on_head(3, point.0, point.1);
+        rows.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            rows.frame_now(vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let menu = rows.frame(vec![]);
+        let rename = menu
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "rename track…" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no track menu at {point:?}"));
+        assert_eq!(rows.studio.selected_track, Some(1));
+        rows.frame(vec![egui::Event::PointerMoved(rename)]);
+        for pressed in [true, false] {
+            rows.frame_now(vec![button(rename, pressed)]);
+        }
+        assert_eq!(rows.studio.track_rename, Some((3, "Vocal".to_owned())));
+        assert_eq!(rows.studio.selected_channels(), [3]);
+        assert_eq!(rows.studio.displayed_channel(), Some(1));
+    }
+}
+
+#[test]
+fn only_a_double_click_on_the_same_header_changes_the_open_channel() {
+    for point in [(14.0, 25.0), (50.0, 18.0)] {
+        let mut rows = Rows::new();
+        rows.studio.open_channel(1);
+        let target = rows.on_head(3, point.0, point.1);
+        for at in [
+            rows.on_head(3, 930.0, 45.0),
+            rows.on_head(3, 60.0, 55.0),
+            target,
+        ] {
+            rows.frame(vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(rows.studio.selected_track, Some(1));
+            assert_eq!(rows.studio.displayed_channel(), Some(1));
+        }
+        for pressed in [true, false] {
+            rows.frame_now(vec![button(target, pressed)]);
+        }
+        assert_eq!(rows.studio.selected_track, Some(3));
+        assert_eq!(rows.studio.selected_channels(), [3]);
+        assert_eq!(rows.studio.displayed_channel(), Some(1));
+        for pressed in [true, false] {
+            rows.frame_now(vec![button(target, pressed)]);
+        }
+        assert_eq!(rows.studio.displayed_channel(), Some(3));
+        assert_eq!(rows.studio.detail, Detail::Channel);
+    }
+}
+
+#[test]
+fn quick_clicks_on_different_rows_do_not_open_a_channel() {
+    let mut rows = Rows::new();
+    rows.studio.detail = Detail::Clip;
+    for id in [1, 3] {
+        let pos = rows.on_head(id, 14.0, 25.0);
+        rows.frame_now(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            rows.frame_now(vec![button(pos, pressed)]);
+        }
+        assert_eq!(rows.studio.selected_track, Some(id));
+        assert_eq!(rows.studio.detail, Detail::Clip);
+    }
+}
+
+#[test]
+fn a_clip_or_lane_click_edits_the_row_without_replacing_the_open_channel() {
+    let mut rows = Rows::new();
+    rows.studio.open_channel(1);
+    for (x, clip) in [(300.0, Some(4)), (930.0, None)] {
+        let pos = rows.on_head(3, x, 45.0);
+        rows.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            rows.frame_now(vec![button(pos, pressed)]);
+        }
+        assert_eq!(rows.studio.selected_track, Some(3));
+        assert_eq!(rows.studio.selected_clip, clip);
+        assert_eq!(rows.studio.displayed_channel(), Some(1));
+        assert_eq!(rows.studio.edit_focus, EditFocus::Clips);
+    }
+    rows.studio.select_detail_tab(Detail::Channel, true);
+    assert_eq!(rows.studio.displayed_channel(), Some(3));
+}
+
+#[test]
+fn picking_a_visible_device_after_a_lane_click_edits_its_owner_only() {
+    let mut rows = Rows::new();
+    for track in &mut rows.studio.project.tracks {
+        track
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+    }
+    rows.studio.project.ensure_insert_uids();
+    rows.studio.open_channel(1);
+    let at = rows.on_head(3, 930.0, 45.0);
+    rows.frame(vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        rows.frame_now(vec![button(at, pressed)]);
+    }
+    let effect = TrackEffectRef::Builtin(rows.track(1).effects[0].uid);
+    rows.studio
+        .select_device(&rows.ctx, 1, StripDevice::Insert(effect), &[effect], false);
+    rows.studio.delete_edit_selection(&rows.ctx);
+    assert!(rows.track(1).effects.is_empty());
+    assert_eq!(rows.track(3).effects.len(), 1);
+    assert_eq!(rows.studio.selected_track, Some(1));
+}
+
 /// The text drawn on the left at `at`.
 fn text_at(output: &egui::FullOutput, at: Pos2) -> String {
     output

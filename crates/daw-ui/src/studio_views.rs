@@ -505,43 +505,6 @@ pub(super) fn paint_recording_waveform(
     }
 }
 
-/// Hover may retarget the channel only when no edit owns the pointer or
-/// keyboard: no drag, take, text entry, pop-up, floating window or modal.
-pub(super) fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool {
-    if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
-        return false;
-    }
-    if ctx.input(|input| input.pointer.any_down()) {
-        return false;
-    }
-    // Crossing the Arrangement on the way from the Library to the device
-    // dock must not take an explicitly opened Master or recipe bus away.
-    if studio.detail == Detail::Channel && (studio.master_selected() || studio.editing_recipe_bus())
-    {
-        return false;
-    }
-    if studio.recorder.is_some()
-        || studio.midi_take.is_some()
-        || studio.session_performance.is_some()
-        || studio.settings.open
-        || studio.show_devices
-        || studio.piano_tool_dialog.is_some()
-        || studio.templates.dialog_open()
-        || studio.asks_about_unsaved_work()
-        || studio.recovery.sessions_open()
-        || studio.recovery.recover_list().is_some()
-        || studio.missing_media.is_open()
-        || studio.track_rename.is_some()
-        || studio.marker_rename.is_some()
-    {
-        return false;
-    }
-    !(studio.arrange_drag.is_dragging()
-        || studio.piano_note_drag.is_some()
-        || studio.automation_drag.is_some()
-        || midi_lane_drag_active(ctx))
-}
-
 /// Maps a click in an arrangement lane or ruler to an absolute project frame.
 /// The track-control column is excluded by the caller.
 pub(super) fn timeline_seek_frame(
@@ -1784,7 +1747,6 @@ impl Studio {
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
-        let mut row_spans: Vec<(u64, f32, f32)> = Vec::new();
         let mute_locked = self.routed_mix_locked();
         let gesture = self.arrange_drag.gesture().cloned();
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
@@ -2193,14 +2155,12 @@ impl Studio {
                     error: &mut self.error,
                 };
                 marker_lane_rect = draw_ruler(ui, &ruler, state, &mut actions);
-                row_spans = places.row_spans;
             });
         let frame = ArrangementFrame {
             marker_ui,
             marker_press,
             marker_lane_rect,
             last_viewport,
-            row_spans,
             keyboard_clip_request,
             grid_now,
             snap_now,

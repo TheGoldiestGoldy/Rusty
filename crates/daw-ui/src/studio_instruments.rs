@@ -293,15 +293,18 @@ impl Studio {
     }
 
     pub(super) fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {
-        self.start_audition_note_velocity(note, 100)
+        self.start_audition_note_velocity(self.midi_selected_track_id()?, note, 100)
     }
 
+    /// Device and step previews belong to the instrument being played, not
+    /// the row selected for editing or the destination of incoming MIDI.
     pub(super) fn start_audition_note_velocity(
         &mut self,
+        track: u64,
         note: u8,
         velocity: u8,
     ) -> Option<(u32, u8)> {
-        let node = self.midi_selected_node()?;
+        let node = Self::track_midi_node(track).ok()?;
         self.go_on_after_engine_loss();
         self.start_monitor_driver();
         if self.driver.is_none()
@@ -353,7 +356,7 @@ impl Studio {
     }
 
     pub(super) fn instrument_device_editor(&mut self, ui: &mut egui::Ui) {
-        let Some(track_id) = self.selected_track.filter(|id| {
+        let Some(track_id) = self.displayed_channel().filter(|id| {
             self.project
                 .tracks
                 .iter()

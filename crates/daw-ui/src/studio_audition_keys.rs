@@ -21,11 +21,14 @@ impl Studio {
         if !ctx.input(|input| input.focused) {
             return;
         }
+        let Some(track) = self.displayed_channel() else {
+            return;
+        };
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|data| data.insert_temp(claim(), pass));
-        if self.keyboard_mouse_note.map(|(_, held)| held) != Some(note) {
+        if self.keyboard_mouse_note != Self::track_midi_node(track).ok().map(|node| (node, note)) {
             self.release_audition_key();
-            self.keyboard_mouse_note = self.start_audition_note_velocity(note, velocity);
+            self.keyboard_mouse_note = self.start_audition_note_velocity(track, note, velocity);
         }
     }
 

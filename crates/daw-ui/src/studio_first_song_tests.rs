@@ -1184,7 +1184,7 @@ fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
 }
 
 #[test]
-fn hover_selects_the_lane_channel_but_a_drag_keeps_its_target() {
+fn hovering_lanes_preserves_selection_before_during_and_after_a_drag() {
     let ctx = eg_test_context();
     let mut studio = empty_studio("hover");
     studio
@@ -1196,6 +1196,7 @@ fn hover_selects_the_lane_channel_but_a_drag_keeps_its_target() {
         .tracks
         .push(Track::new(3, "Two", TrackKind::Midi));
     studio.selected_track = Some(1);
+    studio.detail = Detail::Clip;
     timed_frame(&ctx, &mut studio, vec![], 0.0);
     let second = ctx
         .read_response(egui::Id::new(("arrangement_track_lane", 3_u64)))
@@ -1210,7 +1211,9 @@ fn hover_selects_the_lane_channel_but_a_drag_keeps_its_target() {
         vec![egui::Event::PointerMoved(second_point)],
         0.10,
     );
-    assert_eq!(studio.selected_track, Some(3));
+    assert_eq!(studio.selected_track, Some(1));
+    assert_eq!(studio.detail, Detail::Clip);
+    studio.click_track_header(3, false);
     // Press on the second lane, then cross back over the first: the
     // active gesture owns the channel until the button is released.
     timed_frame(
@@ -1237,7 +1240,15 @@ fn hover_selects_the_lane_channel_but_a_drag_keeps_its_target() {
         vec![pointer_button(first_point, false)],
         0.40,
     );
-    // After release, the lane under the pointer is selected again.
+    // Crossing lanes may complete a band selection. A subsequent hover
+    // must not change its result.
+    let selected = studio.selected_track;
     timed_frame(&ctx, &mut studio, vec![], 0.50);
-    assert_eq!(studio.selected_track, Some(1));
+    timed_frame(
+        &ctx,
+        &mut studio,
+        vec![egui::Event::PointerMoved(second_point)],
+        0.60,
+    );
+    assert_eq!(studio.selected_track, selected);
 }

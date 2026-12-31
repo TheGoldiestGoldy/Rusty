@@ -13,6 +13,8 @@ fn every_gesture() -> ArrangeDrag {
         kind: LoopDragKind::Start,
     });
     ArrangeDrag {
+        header_click: Some((1, Pos2::new(14.0, 25.0))),
+        held_channel: Some((1, 3)),
         arrange_gesture: Some(ArrangeGesture::MoveTracks(vec![1])),
         clip_drag_preview: Some((2, 4.0)),
         clip_drag_origin_x: Some(10.0),
@@ -47,6 +49,7 @@ fn cancel_clip_leaves_the_other_gestures_alone() {
 fn a_new_project_forgets_every_gesture() {
     let mut drag = every_gesture();
     drag.reset_for_project();
+    assert!(drag.header_click.is_none() && drag.held_channel.is_none());
     assert!(!drag.is_dragging() && !drag.plain_press());
     assert!(drag.clip_drag_origin_x.is_none() && drag.clip_resize_preview.is_none());
     assert!(drag.loop_drag.is_none() && drag.punch_drag.is_none());
