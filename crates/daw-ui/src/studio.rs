@@ -217,6 +217,9 @@ mod studio_capture_process;
 mod studio_persistence;
 use studio_persistence::*;
 
+#[path = "studio_saving.rs"]
+mod studio_saving;
+use studio_saving::*;
 #[path = "studio_recovery.rs"]
 mod studio_recovery;
 use studio_recovery::*;
@@ -4091,110 +4094,6 @@ impl Studio {
         warnings
     }
 
-    fn save_project(&mut self, save_as: bool) {
-        if self.recorder.is_some() {
-            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
-            return;
-        }
-        if self.save_job.is_some() {
-            self.status = "still saving…".into();
-            return;
-        }
-        if self.save_follows_removal(move |studio| studio.save_project(save_as)) {
-            return;
-        }
-        if !save_as
-            && self.project_path.is_some()
-            && let Some(reason) = &self.read_only
-        {
-            self.error = Some(format!("{reason} save did not overwrite it."));
-            return;
-        }
-        match &self.project_path {
-            Some(path) if !save_as => {
-                let path = path.clone();
-                self.save_project_to(path, None);
-            }
-            _ => {
-                self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
-                    Ok(path) => studio.ask_to_copy_media(path),
-                    Err(error) => studio.error = Some(error),
-                })
-            }
-        }
-    }
-
-    /// A first save or Save As asks whether to copy the media. Projects that
-    /// use template media always copy it.
-    fn ask_to_copy_media(&mut self, path: PathBuf) {
-        if let Err(error) = self.ensure_safe_save_target(&path) {
-            self.error = Some(error);
-        } else if self.must_copy_media(true) {
-            self.save_project_to(path, Some(true));
-        } else {
-            self.open_file_window(
-                &[
-                    "--list",
-                    "--title=save rusty project",
-                    "--width=500",
-                    "--height=220",
-                    "--text=choose how to save referenced media",
-                    "--column=media handling",
-                    "--print-column=1",
-                    "--ok-label=save",
-                    "--cancel-label=cancel",
-                    COPY_MEDIA_CHOICE,
-                    KEEP_EXTERNAL_LINKS_CHOICE,
-                ],
-                |studio, answer| studio.finish_copy_media_choice(path, answer),
-            );
-        }
-    }
-
-    /// Save to `path`. `copy_media` is the answer for a new location, or None
-    /// when saving the current file again. A take or another save may have
-    /// started while a file window was open, so both are checked here.
-    fn save_project_to(&mut self, path: PathBuf, copy_media: Option<bool>) {
-        if self.plugin_starts.removals.waiting() {
-            self.save_follows_removal(move |studio| studio.save_project_to(path, copy_media));
-            return;
-        }
-        if self.plugin_starts.closing.is_some() {
-            self.error = Some(
-                "rusty is keeping your plug-in settings. wait a moment, then save again.".into(),
-            );
-            return;
-        }
-        if self.recorder.is_some() {
-            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
-            return;
-        }
-        if self.save_job.is_some() {
-            self.status = "still saving…".into();
-            return;
-        }
-        if !crate::is_native_project_path(&path) {
-            self.error = Some("save rusty projects with the .rusty extension.".into());
-            return;
-        }
-        if copy_media.is_some()
-            && let Err(error) = self.ensure_safe_save_target(&path)
-        {
-            self.error = Some(error);
-            return;
-        }
-        if let Some(now) = self.changed_on_disk(&path) {
-            self.ask_to_replace_changed_file(path, copy_media, now);
-            return;
-        }
-        let uncaptured = self.capture_plugin_states_for_save();
-        let copy_media = copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
-        self.start_save_with_media(path, copy_media);
-        if let Some(job) = &mut self.save_job {
-            job.uncaptured = uncaptured;
-        }
-    }
-
     fn open_project(&mut self) {
         if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return;
@@ -4890,6 +4789,7 @@ impl Studio {
     }
 
     fn footer(&mut self, ctx: &egui::Context) {
+        self.settle_saved_line();
         self.status_bar(ctx);
         self.loss_notice_panel(ctx);
     }
@@ -4901,9 +4801,21 @@ impl Studio {
                 if self.file_window.is_some() {
                     ui.label(FILE_WINDOW_OPEN);
                 }
-                if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
+                let save = self.save_line();
+                if let Some(line) = &save {
+                    ui.label(line);
+                }
+                let error = self.error.as_ref().filter(|_| !self.loss_notice_covers_error());
+                if let Some(error) = error {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
-                } else if self.file_window.is_none() {
+                }
+                // An error must not hide that a take will start by itself.
+                if self.file_window.is_none()
+                    && (error.is_none() || self.recorder_has_queued_intent())
+                {
+                    if save.is_some() && !self.status.is_empty() {
+                        ui.separator();
+                    }
                     ui.label(egui::RichText::new(&self.status).weak());
                 }
                 ui.separator();
@@ -4936,7 +4848,14 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
-        each_key_press(ctx, |ctx| self.editor_shortcut(ctx));
+        each_key_press(ctx, |ctx| {
+            if self.file_window.is_some() {
+                // A key before this one opened it, in the same slow frame.
+                ctx.input_mut(|input| self.hold_events_for_file_window(&mut input.events));
+            } else {
+                self.editor_shortcut(ctx);
+            }
+        });
     }
 
     fn editor_shortcut(&mut self, ctx: &egui::Context) {
@@ -4965,7 +4884,7 @@ impl Studio {
                 !choosing_time_signature && input.key_pressed(egui::Key::Tab),
                 input.modifiers.shift,
                 input.modifiers.command,
-                input.key_pressed(egui::Key::S),
+                pressed_anew(input, egui::Key::S),
                 input.key_pressed(egui::Key::O),
                 input.key_pressed(egui::Key::F),
             )
@@ -5001,7 +4920,7 @@ impl Studio {
                 command,
                 input.modifiers.shift,
                 input.key_pressed(egui::Key::D),
-                input.key_pressed(egui::Key::S),
+                pressed_anew(input, egui::Key::S),
                 input.key_pressed(egui::Key::Q),
                 input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Plus)

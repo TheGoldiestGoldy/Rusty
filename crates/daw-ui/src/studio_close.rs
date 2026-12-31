@@ -132,11 +132,10 @@ impl Studio {
         if matches!(self.recovery.closing(), Closing::Asking | Closing::Saving) {
             return false;
         }
-        if self.save_job.is_some() {
+        if self.save_unfinished() {
             // Its result decides. A New Project must not start meanwhile.
             self.pending_after_save = None;
             self.recovery.set_closing(Closing::Saving);
-            self.status = "saving. rusty closes when the project is saved.".into();
             return false;
         }
         if !self.has_unsaved_work() {
@@ -151,8 +150,13 @@ impl Studio {
     /// window closes unless `CancelClose` is sent in the same frame.
     pub(super) fn poll_close(&mut self, ctx: &egui::Context) {
         match self.recovery.closing() {
-            // Refused, cancelled or failed. The save has said why.
-            Closing::Saving if self.save_job.is_none() && self.file_window.is_none() => {
+            // Refused, cancelled or failed. The save has said why. One that
+            // follows a take leaves the window open.
+            Closing::Saving
+                if self.save_job.is_none()
+                    && self.file_window.is_none()
+                    && (!self.save_waits() || self.audio_take_active()) =>
+            {
                 self.recovery.set_closing(Closing::No);
             }
             // An edit or a plug-in value came too late for that file.

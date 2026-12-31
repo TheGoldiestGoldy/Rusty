@@ -171,12 +171,18 @@ impl Studio {
     /// was asked for. Escape closes the window. Releases pass, or a held key
     /// or button would stay down.
     pub(super) fn hold_input_for_file_window(&mut self, input: &mut egui::RawInput) {
+        if self.file_window.is_some() {
+            input.dropped_files.clear();
+            input.hovered_files.clear();
+            self.hold_events_for_file_window(&mut input.events);
+        }
+    }
+
+    pub(super) fn hold_events_for_file_window(&mut self, events: &mut Vec<egui::Event>) {
         let Some(open) = &mut self.file_window else {
             return;
         };
-        input.dropped_files.clear();
-        input.hovered_files.clear();
-        input.events.retain(|event| match event {
+        events.retain(|event| match event {
             egui::Event::Key {
                 key: egui::Key::Escape,
                 pressed: true,

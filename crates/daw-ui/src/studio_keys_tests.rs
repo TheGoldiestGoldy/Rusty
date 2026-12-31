@@ -147,3 +147,68 @@ fn a_clipboard_key_and_its_event_are_one_press() {
     });
     assert_eq!(runs, [(3, CTRL), (3, CTRL)]);
 }
+
+fn held_s(modifiers: Modifiers) -> Event {
+    Event::Key {
+        key: Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers,
+    }
+}
+
+/// Ctrl+S, and Ctrl comes up before S: the key goes on repeating as a plain S.
+#[test]
+fn an_s_still_held_after_ctrl_s_cuts_nothing() {
+    let ctx = eg_test_context();
+    let frame = |studio: &mut Studio, events| {
+        let input = egui::RawInput {
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| studio.editor_shortcuts(ctx));
+    };
+    let [down, up] = tap(Key::S, CTRL);
+    // In one long frame, and then in frames of their own.
+    let mut studio = song();
+    studio.read_only = Some("a test".into());
+    studio.project_path = Some(PathBuf::from("/nowhere/song.rusty"));
+    let long = vec![down.clone(), held_s(CTRL), held_s(Modifiers::NONE)];
+    frame(&mut studio, long);
+    assert_eq!(clips(&studio), 1, "in the same frame");
+    assert!(studio.error.take().is_some(), "that was a save");
+    frame(&mut studio, vec![held_s(Modifiers::NONE)]);
+    assert_eq!(clips(&studio), 1, "in the next frame");
+    frame(&mut studio, vec![up]);
+
+    // Holding Ctrl+S is one press.
+    frame(&mut studio, vec![down]);
+    assert!(studio.error.take().is_some());
+    frame(&mut studio, vec![held_s(CTRL)]);
+    assert_eq!(studio.error, None, "a held key asks for no other save");
+}
+
+#[test]
+fn repeats_join_a_press_only_with_the_same_modifiers() {
+    let ctx = egui::Context::default();
+    let [down, _] = tap(Key::S, CTRL);
+    let events = vec![
+        down,
+        held_s(CTRL),
+        held_s(Modifiers::NONE),
+        held_s(Modifiers::NONE),
+    ];
+    let mut runs = Vec::new();
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        each_key_press(ctx, |ctx| {
+            runs.push(ctx.input(|input| (input.events.len(), input.modifiers)));
+        });
+    });
+    assert_eq!(runs, [(2, CTRL), (2, Modifiers::NONE)]);
+}

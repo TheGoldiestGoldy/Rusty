@@ -1223,8 +1223,10 @@ impl Studio {
                         let chosen = Some(selected.contains(&device));
                         let (frame, ()) =
                             device_box(ui, ("insert", id, card_uid), size, chosen, card);
-                        if frame.clicked() {
-                            picked = Some(device);
+                        if let Some(click) = box_click(ui, &frame, None)
+                            && (click == BoxClick::Face || !selected.contains(&device))
+                        {
+                            picked = Some((device, click));
                         }
                         if device_close(ui, device, frame.rect, remove_lock) {
                             removed = Some(device);
@@ -1367,15 +1369,14 @@ impl Studio {
         if let Some((uid, param)) = native_lane {
             self.show_native_effect_lane_index(ui.ctx(), id, uid, param);
         }
-        if let Some(device) = picked {
+        if let Some(picked) = picked {
             let order: Vec<_> = self
                 .effect_chain(id)
                 .into_iter()
                 .flatten()
                 .map(|effect| TrackEffectRef::Builtin(effect.uid))
                 .collect();
-            let range = ui.input(|input| input.modifiers.shift);
-            self.select_device(ui.ctx(), id, device, &order, range);
+            self.click_device(ui.ctx(), id, picked, &order);
         }
         if let Some(device) = removed {
             self.remove_devices(id, &[device]);

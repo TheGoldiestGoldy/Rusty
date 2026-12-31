@@ -14,7 +14,7 @@ fn poll_frame(studio: &mut Studio, ctx: &egui::Context) {
 }
 
 /// An idle meter that is still opening its input until the sender is used.
-fn slow_idle_input(studio: &mut Studio, track: u64) -> std::sync::mpsc::SyncSender<()> {
+pub(super) fn slow_idle_input(studio: &mut Studio, track: u64) -> std::sync::mpsc::SyncSender<()> {
     let (source, channels) = studio.track_capture_settings(Some(track)).unwrap();
     let source = source.clone();
     let (release, gate) = std::sync::mpsc::sync_channel(1);

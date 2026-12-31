@@ -451,13 +451,17 @@ fn a_performance_letter_does_not_split_the_selected_arrangement_clip() {
     let _ = ctx.run(
         egui::RawInput {
             modifiers,
-            events: vec![egui::Event::Key {
-                key: egui::Key::S,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
+            // Down and up again: egui takes a second press without a release for
+            // a held key that repeats, and S ignores those.
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .into(),
             ..Default::default()
         },
         |ctx| studio.editor_shortcuts(ctx),

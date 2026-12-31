@@ -1641,7 +1641,7 @@ impl eframe::App for RustyApp {
                 driver.fade_out();
             }
             // First, so the autosave lands beside the project's final name.
-            studio.wait_for_save();
+            studio.finish_saves();
             studio.close_session(recording);
         }
         if let Some(size) = self.last_size {

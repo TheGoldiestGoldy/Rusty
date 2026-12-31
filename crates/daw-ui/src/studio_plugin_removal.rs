@@ -53,8 +53,6 @@ impl Removal {
     }
 }
 
-type SaveLater = Box<dyn FnOnce(&mut Studio)>;
-
 /// A removal that waits for what its plug-ins sound like now.
 struct Waiting {
     what: Removal,
@@ -73,8 +71,6 @@ struct Waiting {
     cancelled: bool,
     /// The delete questions stopped with this one; say so at the end.
     quiet: bool,
-    /// Save was asked for meanwhile. It follows the removal.
-    save: Option<SaveLater>,
 }
 
 #[derive(Default)]
@@ -166,7 +162,6 @@ impl Studio {
             asked_again: false,
             cancelled: false,
             quiet: false,
-            save: None,
         });
         true
     }
@@ -273,9 +268,6 @@ impl Studio {
                 self.status.push_str(NO_MORE_QUESTIONS);
             }
         }
-        if let Some(save) = waiting.save {
-            save(self);
-        }
     }
 
     /// Put the answers into the project. False when one of `going` is missing.
@@ -377,15 +369,6 @@ impl Studio {
             states.finish();
         }
         self.forget_removals();
-    }
-
-    /// Save after the waiting removal, so that the file matches the screen.
-    /// False when none waits.
-    pub(super) fn save_follows_removal(&mut self, save: impl FnOnce(&mut Self) + 'static) -> bool {
-        let waiting = self.plugin_starts.removals.waiting.as_mut();
-        waiting
-            .map(|waiting| waiting.save = Some(Box::new(save)))
-            .is_some()
     }
 
     /// The questions stopped with a removal that still waits.

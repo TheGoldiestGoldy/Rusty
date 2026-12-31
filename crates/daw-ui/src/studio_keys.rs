@@ -28,6 +28,22 @@ pub(super) fn pressed_with(
     })
 }
 
+/// Whether `key` went down in this frame. A held key that repeats does not
+/// count.
+pub(super) fn pressed_anew(input: &InputState, key: Key) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Key {
+                key: pressed,
+                pressed: true,
+                repeat: false,
+                ..
+            } if *pressed == key
+        )
+    })
+}
+
 /// What one press asks for, as far as it can come in as two events.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Press {
@@ -58,8 +74,9 @@ fn press_of(event: &Event) -> Option<Press> {
 }
 
 /// Whether `next` belongs to the press before it: a clipboard key that also
-/// comes as a clipboard event, or a held key that repeats.
-fn same_press(before: Press, next: Press, event: &Event) -> bool {
+/// comes as a clipboard event, or a held key that repeats with the same
+/// modifiers `with`.
+fn same_press(before: Press, with: Option<Modifiers>, next: Press, event: &Event) -> bool {
     use Press::{Copy, Cut, Paste};
     match (before, next) {
         (Copy { native: a }, Copy { native: b })
@@ -69,7 +86,11 @@ fn same_press(before: Press, next: Press, event: &Event) -> bool {
         {
             true
         }
-        _ => before == next && matches!(event, Event::Key { repeat: true, .. }),
+        _ => {
+            before == next
+                && matches!(event, Event::Key { repeat: true, modifiers, .. }
+                    if with.is_none_or(|with| with == *modifiers))
+        }
     }
 }
 
@@ -112,9 +133,10 @@ pub(super) fn each_key_press(ctx: &egui::Context, mut shortcuts: impl FnMut(&egu
     while events.peek().is_some() {
         let mut group = Vec::new();
         let mut current = None;
+        let mut with = None;
         let mut modifiers = held;
         while let Some(event) = events.next_if(|event| match (current, press_of(event)) {
-            (Some(before), Some(next)) => same_press(before, next, event),
+            (Some(before), Some(next)) => same_press(before, with, next, event),
             _ => true,
         }) {
             if let Some(press) = press_of(&event) {
@@ -123,12 +145,13 @@ pub(super) fn each_key_press(ctx: &egui::Context, mut shortcuts: impl FnMut(&egu
             if let Event::Key {
                 key,
                 pressed,
-                modifiers: with,
+                modifiers: these,
                 ..
             } = &event
             {
                 if *pressed {
-                    modifiers = *with;
+                    with = Some(*these);
+                    modifiers = *these;
                     now.insert(*key);
                 } else {
                     now.remove(key);
