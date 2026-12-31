@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Longest ending a whole-song export adds. A device that declares a longer
+/// tail raises it for that export.
+const ENDING_LIMIT_SECONDS: u64 = 10;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExportRange {
     Song,
@@ -54,7 +58,7 @@ impl Default for ExportOptions {
             normalize: ExportNormalize::Off,
             target_lufs: -14.0,
             mp3_bitrate: 320,
-            until_silence: false,
+            until_silence: true,
             confirm_master_normalize: false,
         }
     }
@@ -69,10 +73,13 @@ pub(super) struct ExportOutput {
 pub(super) struct ExportMeasurement {
     pub(super) peak: f32,
     pub(super) lufs: Option<f64>,
+    /// The ending was still sounding when it reached its limit.
+    pub(super) ending_cut: bool,
 }
 
 pub(super) enum ExportStep {
-    Rendered(u64),
+    /// Frames up to the end of the sound, and whether the limit cut it off.
+    Rendered(u64, bool),
     Encoded(ExportMeasurement),
 }
 
@@ -84,13 +91,15 @@ pub(super) struct ArrangementExportJob {
     pub(super) start: u64,
     pub(super) end: u64,
     pub(super) outputs: Vec<ExportOutput>,
-    pub(super) rendered: Vec<u64>,
+    pub(super) rendered: Vec<(u64, bool)>,
     pub(super) completed: Vec<ExportMeasurement>,
     pub(super) stage: PathBuf,
     pub(super) destination: PathBuf,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) progress: Arc<AtomicU64>,
     pub(super) result: Option<export_mpsc::Receiver<Result<ExportStep, String>>>,
+    /// Free space of a folder, if it says. Tests put a small disk here.
+    pub(super) free: fn(&Path) -> Option<u64>,
 }
 
 impl Drop for ArrangementExportJob {
@@ -139,6 +148,7 @@ impl Studio {
             .filter(|track| track.group_id.is_none());
         self.export_dialog = Some(ExportOptions {
             tracks: direct.map(|track| track.id).collect(),
+            until_silence: self.settings.export_ending,
             ..ExportOptions::default()
         });
     }
@@ -269,6 +279,14 @@ impl Studio {
                                     }
                                 });
                         });
+                    if let Some(warning) = cut_ending_warning(summary) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(warning).color(EG_EMBER_HI).size(12.0),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
             if !open {
                 self.export_summary = None;
@@ -320,9 +338,15 @@ impl Studio {
                         }
                     });
                 }
-                ui.add_enabled(options.range == ExportRange::Song,
-                    egui::Checkbox::new(&mut options.until_silence, "render tail until silence (max 10 s)"))
-                    .help("RENDER TAIL", "keep audio after the whole song up to ten seconds. stems share the longest tail.");
+                let whole_song = options.range == ExportRange::Song;
+                let mut ending = whole_song && options.until_silence;
+                if ui.add_enabled(whole_song,
+                    egui::Checkbox::new(&mut ending, format!("keep the ending until it is silent\n(max {ENDING_LIMIT_SECONDS} s, more if a device needs it)")))
+                    .help("KEEP THE ENDING", "add what rings on after the last clip, up to ten seconds or as long as a device asks for. stems share the longest ending. a loop bracket or clip range keeps its exact length.")
+                    .changed() {
+                    options.until_silence = ending;
+                    self.set_export_ending(ending);
+                }
                 ui.horizontal(|ui| {
                     ui.label("sample rate");
                     egui::ComboBox::from_id_salt("export-rate")
@@ -553,6 +577,7 @@ impl Studio {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(AtomicU64::new(0)),
             result: None,
+            free: free_space,
         });
         Ok(())
     }
@@ -565,8 +590,14 @@ impl Studio {
             match receiver.try_recv() {
                 Ok(Ok(step)) => {
                     match step {
-                        ExportStep::Rendered(frames) => job.rendered.push(frames),
-                        ExportStep::Encoded(summary) => job.completed.push(summary),
+                        ExportStep::Rendered(frames, cut) => job.rendered.push((frames, cut)),
+                        ExportStep::Encoded(mut summary) => {
+                            summary.ending_cut = job
+                                .rendered
+                                .get(job.completed.len())
+                                .is_some_and(|&(_, cut)| cut);
+                            job.completed.push(summary);
+                        }
                     }
                     job.result = None;
                     Ok(())
@@ -598,6 +629,9 @@ impl Studio {
         match result {
             Ok(()) => {
                 self.status = format!("exported {} file(s)", job.outputs.len());
+                if job.completed.iter().any(|file| file.ending_cut) {
+                    self.status += ", but the ending is cut off at the limit";
+                }
                 self.export_summary = Some(
                     job.outputs
                         .iter()
@@ -612,7 +646,7 @@ impl Studio {
                 } else {
                     "export failed".into()
                 };
-                self.error = Some(error);
+                self.error = Some(export_failure(error));
             }
         }
     }
@@ -640,7 +674,7 @@ impl Studio {
             let frames = job
                 .rendered
                 .iter()
-                .copied()
+                .map(|&(frames, _)| frames)
                 .max()
                 .ok_or("missing staged audio")?;
             std::thread::spawn(move || {
@@ -671,7 +705,7 @@ impl Studio {
         self.project = previous;
         let compiled = compiled?;
         let tail = match (tail_mode, options.range) {
-            (true, _) => (u64::from(source_rate) * 10).max(compiled.tail_frames),
+            (true, _) => (u64::from(source_rate) * ENDING_LIMIT_SECONDS).max(compiled.tail_frames),
             (_, ExportRange::Song) => compiled.tail_frames + u64::from(source_rate) / 2,
             _ => 0,
         };
@@ -682,11 +716,45 @@ impl Studio {
             discard_plugin_export(compiled);
             return Err("render exceeds the wav staging size limit".into());
         }
+        // Listen on past the limit without writing. A limit that falls in the
+        // quiet between two repeats still cuts the ending.
+        let heard = frames
+            + if tail_mode {
+                u64::from(source_rate) * ENDING_LIMIT_SECONDS
+            } else {
+                0
+            };
         let progress = Arc::clone(&job.progress);
         let unclamped = output.channel.is_some() || options.normalize != ExportNormalize::Off;
+        // Once, before the first render. Later the job's own files are in the way.
+        let space = (job.rendered.is_empty() && job.completed.is_empty()).then(|| {
+            let least = match (tail_mode, options.range) {
+                (true, _) => u64::from(source_rate) * ENDING_LIMIT_SECONDS,
+                (_, ExportRange::Song) => u64::from(source_rate) / 2,
+                _ => 0,
+            };
+            ExportSpace {
+                files: job.outputs.len() as u64,
+                // Kept until silence, a file may end with the song.
+                file_frames: if tail_mode { nominal } else { nominal + least },
+                first_frames: frames,
+                other_frames: nominal + least,
+                together: tail_mode,
+                rate: source_rate,
+            }
+            .needed(&options)
+        });
+        let stage = job.stage.clone();
+        let free = job.free;
         job.result = Some(receiver);
         std::thread::spawn(move || {
             let result = (|| {
+                if let Some(space) = space
+                    && let Err(error) = check_export_space(free(&stage), space)
+                {
+                    discard_plugin_export(compiled);
+                    return Err(error);
+                }
                 let mut writer =
                     match hound::WavWriter::create(&pcm, export_wav_spec(source_rate, None)) {
                         Ok(writer) => writer,
@@ -696,29 +764,40 @@ impl Studio {
                         }
                     };
                 let mut written = 0;
-                let mut last_audible = nominal;
-                stream_export(compiled, &schedule, start, frames, unclamped, |samples| {
+                // The loudest sample up to the limit, and past it.
+                let mut loudest = 0.0_f32;
+                let mut beyond = 0.0_f32;
+                stream_export(compiled, &schedule, start, heard, unclamped, |samples| {
                     export_cancelled(&cancel)?;
                     for pair in samples.chunks_exact(2) {
+                        written += 1;
+                        let level = pair[0].abs().max(pair[1].abs());
+                        if written > frames {
+                            beyond = beyond.max(level);
+                            continue;
+                        }
+                        loudest = loudest.max(level);
                         writer.write_sample(pair[0]).map_err(export_error)?;
                         writer.write_sample(pair[1]).map_err(export_error)?;
-                        written += 1;
-                        if written > nominal && pair.iter().any(|sample| sample.abs() > 0.0001) {
-                            last_audible = written;
-                        }
                     }
                     let scale = if tail_mode { 1000 } else { 750 };
-                    progress.store(written.saturating_mul(scale) / frames, Ordering::Relaxed);
+                    progress.store(written.saturating_mul(scale) / heard, Ordering::Relaxed);
                     Ok(())
                 })?;
                 writer.finalize().map_err(export_error)?;
                 if tail_mode {
+                    // Normalizing turns a quiet file up, and its ending with it.
+                    let silence = match options.normalize {
+                        ExportNormalize::Off => 0.0001,
+                        _ => loudest * 0.0001,
+                    };
+                    let last_audible = last_audible_frame(&pcm, nominal, silence)?;
                     let end = if last_audible > nominal {
                         (last_audible + u64::from(source_rate) / 10).min(frames)
                     } else {
                         nominal
                     };
-                    Ok(ExportStep::Rendered(end))
+                    Ok(ExportStep::Rendered(end, beyond > silence))
                 } else {
                     let result = write_export_pcm(
                         &pcm,
@@ -737,6 +816,24 @@ impl Studio {
         });
         Ok(())
     }
+}
+
+/// What to say when the limit cut off a sound, and how to keep all of it.
+fn cut_ending_warning(files: &[(String, ExportMeasurement)]) -> Option<String> {
+    let cut: Vec<_> = files
+        .iter()
+        .filter(|(_, file)| file.ending_cut)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let (last, first) = cut.split_last()?;
+    let names = match cut.len() {
+        1 => (*last).to_owned(),
+        2 | 3 => format!("{} and {last}", first.join(", ")),
+        count => format!("{} and {} more", cut[..3].join(", "), count - 3),
+    };
+    Some(format!(
+        "the ending is cut off in {names}: it still sounded at the limit. for all of it, drag the loop bracket from the start of the song to past the last echo, then export the loop bracket."
+    ))
 }
 
 fn publish_export_outputs(job: &ArrangementExportJob) -> Result<(), String> {
@@ -812,6 +909,7 @@ mod export_job_tests {
                 cancel: Arc::clone(&cancel),
                 progress: Arc::new(AtomicU64::new(0)),
                 result: None,
+                free: free_space,
             });
             studio.poll_arrangement_export();
             cancel.store(cancelled, Ordering::Relaxed);
@@ -956,3 +1054,7 @@ mod master_export_guard_tests {
         assert!(!options.confirm_master_normalize);
     }
 }
+
+#[cfg(test)]
+#[path = "studio_export_dialog_tests.rs"]
+mod ending_tests;
