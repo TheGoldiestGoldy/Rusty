@@ -273,4 +273,50 @@ mod tests {
             }
         }
     }
+
+    /// Half a second of sound that waited in the sound server comes at once.
+    #[test]
+    fn monitored_sound_catches_up_after_a_hold_up() {
+        const BLOCK: usize = 512;
+        let ring = RecordingMonitor::new();
+        let mut cursor = ring.clocked_cursor(256);
+        let mut at = 0_u32;
+        let mut feed = |blocks: usize| {
+            for _ in 0..blocks {
+                ring.note_input_buffer(BLOCK);
+                for _ in 0..BLOCK {
+                    at += 1;
+                    ring.write(StereoFrame {
+                        left: at as f32,
+                        right: 0.0,
+                    });
+                }
+            }
+            at as f32
+        };
+        let mut delay = 0.0;
+        for step in 0..400 {
+            let newest = match step {
+                100..147 => feed(0),
+                147 => feed(48),
+                _ => feed(1),
+            };
+            for _ in 0..BLOCK {
+                let heard = ring.take_clocked(&mut cursor).left;
+                if heard > 0.0 {
+                    delay = newest - heard;
+                }
+            }
+            if !(100..147).contains(&step) && step > 10 {
+                assert!(
+                    delay <= 3.0 * 2.0 * BLOCK as f32,
+                    "step {step}: {delay} frames late"
+                );
+            }
+        }
+        assert!(
+            delay <= 2.0 * BLOCK as f32,
+            "{delay} frames late at the end"
+        );
+    }
 }
