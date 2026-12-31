@@ -840,6 +840,16 @@ impl LiveProcessor<'_> {
             .remaining_midi_voice_capacity()
     }
 
+    /// Whether the plug-in's editor reported edits that no block has carried to the processor.
+    /// Never waits: an edit being reported at this moment counts with the next call.
+    pub fn has_editor_edits(&self) -> bool {
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .has_editor_edits()
+    }
+
     /// Process one block without acquiring the host meter lock.
     pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         // Match the normal API's DSP path without taking its audio meter lock.
@@ -892,6 +902,9 @@ pub struct LiveTransportContext {
 
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
+    fn has_editor_edits(&self) -> bool {
+        false
+    }
     fn set_live_transport_context(&mut self, _context: LiveTransportContext) -> Result<()> {
         Err(Error::Other(
             "live transport context is not supported".into(),

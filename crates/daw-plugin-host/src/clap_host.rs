@@ -56,6 +56,8 @@ pub struct HostState {
     waker: Waker,
     callback_requested: AtomicBool,
     pub restart_requested: AtomicBool,
+    /// The plug-in asked for a block. Its window does when a knob is turned.
+    pub process_requested: AtomicBool,
     pub flush_requested: AtomicBool,
     pub rescan_requested: AtomicBool,
     pub tail_changed: AtomicBool,
@@ -74,6 +76,7 @@ impl HostState {
             waker,
             callback_requested: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
+            process_requested: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             rescan_requested: AtomicBool::new(false),
             tail_changed: AtomicBool::new(false),
@@ -101,7 +104,11 @@ impl<'a> SharedHandler<'a> for HostShared {
     fn request_restart(&self) {
         self.0.restart_requested.store(true, Ordering::Release);
     }
-    fn request_process(&self) {}
+    fn request_process(&self) {
+        // The next block of the stream answers it. Without a stream, the
+        // audio thread reads this with the next control packet.
+        self.0.process_requested.store(true, Ordering::Release);
+    }
     fn request_callback(&self) {
         self.0.callback_requested.store(true, Ordering::Release);
         self.0.waker.wake();

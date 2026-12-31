@@ -1227,7 +1227,11 @@ impl GainController {
         } else {
             None
         };
-        ComWrapper::new(SlowView { feedback })
+        // The view turns the gain knob as it opens. Only a block carries
+        // that to the processor, whose state the host saves.
+        let turned = std::env::var_os("RUSTY_VST3_TEST_WINDOW_EDIT")
+            .map(|_| self.handler.borrow().clone().expect("component handler"));
+        ComWrapper::new(SlowView { feedback, turned })
             .to_com_ptr::<IPlugView>()
             .unwrap()
             .into_raw()
@@ -1513,6 +1517,7 @@ impl IEditControllerTrait for GainProcessor {
 
 struct SlowView {
     feedback: Option<(Rc<Cell<f64>>, ComPtr<IComponentHandler>)>,
+    turned: Option<ComPtr<IComponentHandler>>,
 }
 
 impl Class for SlowView {
@@ -1546,6 +1551,13 @@ impl IPlugViewTrait for SlowView {
                 handler.restartComponent(RestartFlags_::kParamValuesChanged),
                 kResultOk
             );
+        }
+        if let Some(handler) = &self.turned {
+            assert_eq!(handler.beginEdit(0), kResultOk);
+            for gain in [0.25, 0.5] {
+                assert_eq!(handler.performEdit(0, gain), kResultOk);
+            }
+            assert_eq!(handler.endEdit(0), kResultOk);
         }
         kResultOk
     }

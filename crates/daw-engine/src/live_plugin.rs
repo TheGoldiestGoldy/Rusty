@@ -991,15 +991,18 @@ impl LivePluginControl {
         let pending = self.editor_baseline_pending.load(Ordering::Acquire);
         let param = pending & ((1_u64 << 33) - 1);
         let generation = (pending >> 33) as u32;
-        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param)
-            && self
-                .editor_baseline_pending
-                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
+        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param) {
             if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
+                let _ = self.editor_baseline_pending.compare_exchange(
+                    pending,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
                 return;
             }
+            // A drag reports its values over many replies, the last one often
+            // after the reply that tells of its end. Each is set by hand.
             if value.value.is_finite() {
                 let manual = value.value.clamp(0.0, 1.0);
                 self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
@@ -1013,29 +1016,28 @@ impl LivePluginControl {
     }
 
     pub fn mark_param_touched(&self, id: u32, report: &[PluginParamValue]) {
+        // From this touch on, `report_params` takes what the plug-in reports
+        // for the parameter as set by hand. Not during automation: a touch
+        // cannot establish whether a later report is a manual edit or a
+        // delayed automation echo.
+        let generation = self.editor_baseline_generation();
+        let pending = if self.is_automated(id) {
+            0
+        } else {
+            (u64::from(generation) << 33) | (u64::from(id) + 1)
+        };
+        self.editor_baseline_pending
+            .store(pending, Ordering::Release);
         if let Some(value) = report.iter().find(|value| value.id == id) {
-            self.editor_baseline_pending.store(0, Ordering::Release);
             if value.value.is_finite() {
                 let value = value.value.clamp(0.0, 1.0);
                 self.update_manual_params(|values| values.insert(id, value) != Some(value));
                 self.observe_editor_param(id, value, ParamChangeOrigin::Editor);
             }
-        } else {
-            // An unpaired touch during automation cannot establish whether a
-            // later report is a manual edit or a delayed automation echo.
-            let generation = self.editor_baseline_generation();
-            let pending = if self.is_automated(id) {
-                0
-            } else {
-                (u64::from(generation) << 33) | (u64::from(id) + 1)
-            };
-            self.editor_baseline_pending
-                .store(pending, Ordering::Release);
-            if let Some(Some(value)) =
-                self.with_params(|table| table.get(id).map(|param| param.value))
-            {
-                self.observe_editor_param(id, value, ParamChangeOrigin::UnconfirmedEditorReport);
-            }
+        } else if let Some(Some(value)) =
+            self.with_params(|table| table.get(id).map(|param| param.value))
+        {
+            self.observe_editor_param(id, value, ParamChangeOrigin::UnconfirmedEditorReport);
         }
         if let Ok(mut notice) = self.touched_notice.lock() {
             *notice = Some((Self::next_touch_sequence(), id));
@@ -3252,3 +3254,7 @@ mod live_param_automation_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "live_plugin_window_tests.rs"]
+mod window_tests;

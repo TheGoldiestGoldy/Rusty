@@ -170,6 +170,11 @@ fn read_sized_message<R: Read + AsRawFd>(
     read_live_block(output, &mut payload, timeout).then_some(payload)
 }
 
+/// How long a worker that plays no export may take to answer a control
+/// packet. A parked plug-in that asked for a block gets it then, and that
+/// block can take as long as the first one of a stream.
+const CONTROL_REPLY: Duration = Duration::from_millis(2_500);
+
 /// The save under way on one worker. Only one can be. Its ID outlives a
 /// caller that timed out, so a late reply cannot complete a later save.
 struct PendingState {
@@ -1084,7 +1089,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                                 | if command.is_some() { OPCODE_COMMAND } else { 0 };
                             encoded[1..1 + command_bytes.len()]
                                 .copy_from_slice(&command_bytes);
-                            let timeout = Duration::from_millis(150);
+                            let timeout = CONTROL_REPLY;
                             if !write_live_block(
                                 &mut input,
                                 &encoded[..1 + command_bytes.len()],
@@ -1190,7 +1195,7 @@ pub(super) fn prepare_live_plugin_with_transport(
                         | if refresh { OPCODE_REFRESH } else { 0 }
                         | if command.is_some() { OPCODE_COMMAND } else { 0 };
                     encoded[1..1 + command_bytes.len()].copy_from_slice(&command_bytes);
-                    let timeout = if offline { Duration::from_secs(5) } else { Duration::from_millis(150) };
+                    let timeout = if offline { Duration::from_secs(5) } else { CONTROL_REPLY };
                     let mut status = [0_u8; 1];
                     if !write_live_block(&mut input, &encoded[..1 + command_bytes.len()], timeout)
                         || !read_live_block(&mut output, &mut status, timeout)

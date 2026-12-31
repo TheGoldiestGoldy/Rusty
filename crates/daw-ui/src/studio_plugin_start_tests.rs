@@ -1357,7 +1357,11 @@ fn turn_knob(studio: &mut Studio, place: Place, levels: &[f64]) {
 /// Stopped after playing once: the card shows knobs, no audio runs, and the
 /// saved project holds Level 0.2. The next start is held.
 fn stopped_with_knobs(folder: &Folder, clap: &Path, place: Place) -> Studio {
-    let mut plugin = insert(held(folder, clap, "knobs"));
+    stopped_with(folder, insert(held(folder, clap, "knobs")), place)
+}
+
+/// `stopped_with_knobs` for a plug-in whose start is held.
+fn stopped_with(folder: &Folder, mut plugin: ClapLiveInsert, place: Place) -> Studio {
     folder.release();
     plugin.uid = 42;
     let mut studio = studio_with(Vec::new());
@@ -1555,6 +1559,149 @@ fn a_knob_turned_while_stopped_is_kept() {
         assert_file_keeps(&file, 0.9);
         assert!(!studio.dirty, "{}", studio.status);
         plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+/// Stopped like `with_stopped`, with a plug-in that has the fixture's own
+/// window without a display, which `turn_in_window` moves the mouse in.
+fn with_window(test: impl Fn(&mut Studio, &Folder)) {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let window = folder.0.join("window");
+        fs::create_dir(&window).unwrap();
+        fs::write(folder.hold(), "").unwrap();
+        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+        let bundle = folder.bundle(
+            "window",
+            &format!(
+                "shift 2; while [ -e '{}' ]; do sleep 0.02; done; RUSTY_TEST_CLAP_WINDOW='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+                folder.hold().display(),
+                window.display(),
+                clap.display()
+            ),
+        );
+        let mut studio = stopped_with(&folder, insert(bundle), Place::Channel);
+        // Nobody reaches a plug-in's window sooner after Stop, and a worker
+        // takes that long to know that no block of its stream follows.
+        std::thread::sleep(Duration::from_millis(400));
+        test(&mut studio, &folder);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// The folder that stands for the window of the plug-in started last.
+fn window_of(folder: &Folder) -> PathBuf {
+    let worker = folder.pids().last().expect("a worker").to_string();
+    folder.0.join("window").join(worker)
+}
+
+/// Leave `name` for the plug-in's window and wait until it has taken it.
+fn window_order(folder: &Folder, name: &str, text: &str) {
+    let window = window_of(folder);
+    let part = window.join(format!("{name}.part"));
+    fs::write(&part, text).unwrap();
+    fs::rename(part, window.join(name)).unwrap();
+    wait_until("the plug-in's window never answered", || {
+        !window.join(name).exists()
+    });
+}
+
+/// Move the mouse in the plug-in's window: Level values, and `end` where the
+/// button is let go. Back once the plug-in has asked Rusty for the block in
+/// which it takes the value.
+fn turn_in_window(folder: &Folder, steps: &str) {
+    window_order(folder, "turn", steps);
+}
+
+/// Level as Rusty's card shows it.
+fn card_shows(control: &LivePluginControl, level: f64) -> bool {
+    let shown = control.with_params(|table| table.get(7).map(|param| param.value));
+    shown
+        .flatten()
+        .is_some_and(|shown| (shown - level).abs() < 0.01)
+}
+
+#[test]
+fn a_knob_turned_in_the_plugins_window_while_stopped_is_in_the_file_saved_at_once() {
+    with_window(|studio, folder| {
+        turn_in_window(folder, "0.2 0.5 0.8 end");
+        let file = saved_file(studio, folder);
+        assert_level(project_level(&file), 0.9, "the file");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+    });
+}
+
+#[test]
+fn a_knob_turned_in_the_plugins_window_while_stopped_is_heard_after_play() {
+    with_window(|studio, folder| {
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        // Its window is open, so Rusty looks at it ten times a second.
+        control.set_editor_state(EditorState::Open);
+        turn_in_window(folder, "0.2 0.5");
+        wait_until("the card never followed the window", || {
+            card_shows(&control, 0.75)
+        });
+        turn_in_window(folder, "0.8 end");
+        wait_until("the card never showed the last value", || {
+            card_shows(&control, 0.9)
+        });
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn a_knob_turned_in_the_plugins_window_while_playing_is_heard_after_stop_and_play() {
+    with_window(|studio, folder| {
+        press_play(studio);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        fs::write(folder.hold(), "").unwrap();
+        let control = studio.plugin_control(1, 0).expect("a playing plug-in");
+        // A drag over many blocks. Each value is on the card before the next,
+        // and the button is let go after the last.
+        for (step, level) in [("-0.4", 0.3), ("0.2", 0.6), ("0.8", 0.9)] {
+            turn_in_window(folder, step);
+            wait_until("the card never followed the window", || {
+                card_shows(&control, level)
+            });
+        }
+        turn_in_window(folder, "end");
+        // The window answers once more after the block that ended the drag.
+        window_order(folder, "count", "");
+        window_order(folder, "count", "");
+        studio.stop_playback();
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn undo_brings_a_removed_plugin_back_as_its_window_left_it_while_stopped() {
+    with_window(|studio, folder| {
+        studio.set_delete_warnings(false);
+        studio.history = ProjectHistory::new(&studio.project);
+        turn_in_window(folder, "0.2 0.5 0.8 end");
+        remove_first(studio, false);
+        until_gone(studio, false);
+        studio.history_step(false);
+        let inserts = &studio.project.tracks[0].live_inserts;
+        assert_level(saved_level(&inserts[0]), 0.9, "the removed plug-in");
+    });
+}
+
+#[test]
+fn a_slow_block_for_a_stopped_plugin_does_not_cost_its_worker() {
+    with_window(|studio, folder| {
+        // Twice as long as Rusty waits for a block of a playing stream.
+        fs::write(window_of(folder).join("slow"), "").unwrap();
+        turn_in_window(folder, "0.8 end");
+        let file = saved_file(studio, folder);
+        fs::remove_file(window_of(folder).join("slow")).unwrap();
+        assert_level(project_level(&file), 0.9, "the file");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.plugin_control(1, 0).is_some(), "the worker is gone");
     });
 }
 

@@ -712,6 +712,9 @@ fn audio_loop(
         2
     };
     let mut buffers = AudioBuffers::new(inputs, 2, BLOCK, f64::from(rate));
+    // A block without samples carries only what the plug-in's window moved.
+    let mut no_samples = AudioBuffers::new(inputs, 2, 0, f64::from(rate));
+    let mut idle = crate::idle_block::IdleBlocks::default();
     let mut audio = [0u8; BYTES];
     let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
@@ -820,6 +823,7 @@ fn audio_loop(
         let audio_block = transport.is_some();
         let mut timing = None;
         if let Some(transport) = transport {
+            idle.played();
             timing = restart.service()?;
             let processor = restart.processor.as_mut().expect("active VST3 processor");
             processor
@@ -938,6 +942,15 @@ fn audio_loop(
                     audio[start..start + 4].copy_from_slice(&safe.to_le_bytes());
                 }
             }
+        } else if let Some(processor) = restart.processor.as_mut()
+            && processor.has_editor_edits()
+            && idle.due(want_state)
+        {
+            // The stream is parked, and the processor learns of a knob turned
+            // in the plug-in's window only in a block. See `idle_block`.
+            processor
+                .process(&mut no_samples)
+                .map_err(|e| format!("Live VST3 block without a stream: {e}"))?;
         }
 
         if want_state {

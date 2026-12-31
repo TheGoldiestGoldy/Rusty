@@ -19,6 +19,10 @@
 //! can prove that opening a window never delays audio. A host timer polls the
 //! window, and a mouse press in it is a gesture on Level. The editor asserts
 //! CLAP's rules for its calls, so a host that breaks one loses its worker.
+//!
+//! `RUSTY_TEST_CLAP_WINDOW` names a folder. The plug-in makes a folder in it,
+//! named after its process, that stands in for its window where there is no
+//! display. See [`Window`].
 #![allow(clippy::missing_safety_doc)]
 
 use clap_sys::{
@@ -59,7 +63,7 @@ use clap_sys::{
 };
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const PLUGIN_ID: &str = "org.rusty.test.dc-param";
 pub const LATENCY_ID: &str = "org.rusty.test.dynamic-latency";
@@ -287,6 +291,102 @@ impl Gui {
     }
 }
 
+/// The plug-in's own window without a display: a test turns Level through
+/// files in `folder`. Like many real editors it keeps a turned knob to itself
+/// until the next `process`, and asks the host for one.
+///
+/// - `turn`: the mouse moved. It holds Level values, of which the next block
+///   takes the last, and `end` where the mouse button is let go. The first
+///   value begins the gesture. The file goes once the window has asked for a
+///   block.
+/// - `asks`: while it exists, the window asks for a block at every tick.
+/// - `slow`: while it exists, a block takes 300 ms.
+/// - `count`: the window writes into `blocks` how many blocks ran and how many
+///   of them were playing, then removes `count`.
+struct Window {
+    folder: std::path::PathBuf,
+    /// The host's timer for `tick`. Zero until `init`.
+    timer: AtomicU32,
+    /// What the next block takes: a value, and whether the gesture ends.
+    moved: std::sync::Mutex<(Option<f64>, bool)>,
+    dragging: AtomicBool,
+    blocks: AtomicU64,
+    playing: AtomicU64,
+}
+
+impl Window {
+    /// Main thread, every 10 ms.
+    fn tick(&self, host: *const clap_host) {
+        let turn = self.folder.join("turn");
+        let steps = std::fs::read_to_string(&turn).ok();
+        let mut waiting = false;
+        if let Ok(mut moved) = self.moved.lock() {
+            for step in steps.iter().flat_map(|text| text.split_whitespace()) {
+                match step.parse::<f64>() {
+                    Ok(level) => moved.0 = Some(level),
+                    Err(_) => moved.1 = true,
+                }
+            }
+            waiting = moved.0.is_some() || moved.1;
+        }
+        if waiting || self.folder.join("asks").exists() {
+            // SAFETY: the host is alive, and any thread may ask for a block.
+            unsafe { (*host).request_process.unwrap()(host) };
+        }
+        if steps.is_some() {
+            let _ = std::fs::remove_file(turn);
+        }
+        let count = self.folder.join("count");
+        if count.exists() {
+            let blocks = self.blocks.load(Ordering::Acquire);
+            let playing = self.playing.load(Ordering::Acquire);
+            let part = self.folder.join("blocks.part");
+            if std::fs::write(&part, format!("{blocks} {playing}")).is_ok()
+                && std::fs::rename(part, self.folder.join("blocks")).is_ok()
+            {
+                let _ = std::fs::remove_file(count);
+            }
+        }
+    }
+
+    /// Audio thread: one block, which takes what the window did since the last.
+    fn block(&self, process: &clap_process, state: &mut State) {
+        use clap_sys::events::*;
+        self.blocks.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: the host's transport, when it gives one, is valid for the call.
+        if unsafe { process.transport.as_ref() }
+            .is_some_and(|transport| transport.flags & CLAP_TRANSPORT_IS_PLAYING != 0)
+        {
+            self.playing.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.folder.join("slow").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let Ok((level, end)) = self
+            .moved
+            .try_lock()
+            .map(|mut moved| std::mem::take(&mut *moved))
+        else {
+            return;
+        };
+        if let Some(level) = level {
+            if !self.dragging.swap(true, Ordering::AcqRel) {
+                push_gesture(process.out_events, CLAP_EVENT_PARAM_GESTURE_BEGIN);
+            }
+            state.level = level.clamp(-1.0, 1.0);
+            state.follower = -state.level;
+            // SAFETY: the host's output list is valid for the call.
+            unsafe {
+                push_value(process.out_events, 0, LEVEL, state.level);
+                push_value(process.out_events, 0, FOLLOWER, state.follower);
+            }
+        }
+        if end && self.dragging.swap(false, Ordering::AcqRel) {
+            push_gesture(process.out_events, CLAP_EVENT_PARAM_GESTURE_END);
+        }
+    }
+}
+
 /// The host's table for `id`, null when the host has none.
 ///
 /// # Safety
@@ -314,6 +414,7 @@ struct Plugin {
     tail: u32,
     /// True for the sidechain test class: output is main + 2 x key.
     sidechain: bool,
+    window: Option<Window>,
 }
 
 #[derive(Clone, Copy)]
@@ -465,7 +566,7 @@ unsafe fn note_events(list: *const clap_input_events, out: &mut Vec<NoteLogRecor
     }
 }
 
-unsafe fn push_follower(out: *const clap_output_events, time: u32, value: f64) {
+unsafe fn push_value(out: *const clap_output_events, time: u32, id: u32, value: f64) {
     let event = clap_event_param_value {
         header: clap_event_header {
             size: std::mem::size_of::<clap_event_param_value>() as u32,
@@ -474,7 +575,7 @@ unsafe fn push_follower(out: *const clap_output_events, time: u32, value: f64) {
             type_: CLAP_EVENT_PARAM_VALUE,
             flags: 0,
         },
-        param_id: FOLLOWER,
+        param_id: id,
         cookie: std::ptr::null_mut(),
         note_id: -1,
         port_index: -1,
@@ -505,6 +606,17 @@ unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
             (*params).rescan.unwrap()(host, clap_sys::ext::params::CLAP_PARAM_RESCAN_INFO);
             (*params).request_flush.unwrap()(host);
             plugin.gesture_due.store(true, Ordering::Release);
+        }
+        if let Some(window) = &plugin.window {
+            let timers: *const clap_host_timer_support =
+                host_extension(plugin.host, CLAP_EXT_TIMER_SUPPORT);
+            let mut timer = 0;
+            assert!((*timers).register_timer.unwrap()(
+                plugin.host,
+                10,
+                &mut timer
+            ));
+            window.timer.store(timer, Ordering::Release);
         }
     }
     true
@@ -588,6 +700,7 @@ unsafe extern "C" fn process(
             &mut (*instance).note_log,
             &mut (*instance).state,
             &(*instance).gesture_due,
+            &(*instance).window,
             &*process,
         )
     };
@@ -603,6 +716,7 @@ unsafe extern "C" fn process(
         note_log,
         state,
         gesture_due,
+        window,
         process,
     ) = fields;
     if let Some(delay) = delay {
@@ -682,6 +796,9 @@ unsafe extern "C" fn process(
         return CLAP_PROCESS_CONTINUE;
     }
     push_due_gesture(process.out_events, gesture_due);
+    if let Some(window) = window {
+        window.block(process, state);
+    }
     let mut events = Vec::new();
     unsafe { param_events(process.in_events, |event| events.push(*event)) };
     if raw_midi {
@@ -700,7 +817,14 @@ unsafe extern "C" fn process(
     for frame in 0..frames {
         while next < events.len() && events[next].header.time as usize <= frame {
             if let Some(follower) = state.apply(&events[next]) {
-                unsafe { push_follower(process.out_events, events[next].header.time, follower) };
+                unsafe {
+                    push_value(
+                        process.out_events,
+                        events[next].header.time,
+                        FOLLOWER,
+                        follower,
+                    )
+                };
             }
             next += 1;
         }
@@ -718,7 +842,14 @@ unsafe extern "C" fn process(
     }
     while next < events.len() {
         if let Some(follower) = state.apply(&events[next]) {
-            unsafe { push_follower(process.out_events, events[next].header.time, follower) };
+            unsafe {
+                push_value(
+                    process.out_events,
+                    events[next].header.time,
+                    FOLLOWER,
+                    follower,
+                )
+            };
         }
         next += 1;
     }
@@ -821,21 +952,26 @@ fn push_due_gesture(output: *const clap_output_events, due: &AtomicBool) {
         return;
     }
     for type_ in [CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END] {
-        let event = clap_event_param_gesture {
-            header: clap_event_header {
-                size: std::mem::size_of::<clap_event_param_gesture>() as u32,
-                time: 0,
-                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                type_,
-                flags: 0,
-            },
-            param_id: LEVEL,
-        };
-        // SAFETY: the host's list is valid for this call, and its callback
-        // consumes the event before returning.
-        unsafe {
-            (*output).try_push.unwrap()(output, &event.header);
-        }
+        push_gesture(output, type_);
+    }
+}
+
+/// The begin or the end of a gesture on Level.
+fn push_gesture(output: *const clap_output_events, type_: u16) {
+    let event = clap_sys::events::clap_event_param_gesture {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_sys::events::clap_event_param_gesture>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_,
+            flags: 0,
+        },
+        param_id: LEVEL,
+    };
+    // SAFETY: the host's list is valid for this call, and its callback
+    // consumes the event before returning.
+    unsafe {
+        (*output).try_push.unwrap()(output, &event.header);
     }
 }
 
@@ -854,7 +990,7 @@ unsafe extern "C" fn params_flush(
     unsafe {
         param_events(input, |event| {
             if let Some(follower) = state.apply(event) {
-                push_follower(output, 0, follower);
+                push_value(output, 0, FOLLOWER, follower);
             }
         })
     };
@@ -1061,14 +1197,20 @@ unsafe extern "C" fn on_timer(plugin: *const clap_plugin, timer: clap_id) {
     use x11rb::connection::Connection;
     // SAFETY: the instance is live and only the main thread, which this
     // asserts, touches the GUI. The host pointer never changes.
-    let (gui, gesture_due, host) = unsafe {
+    let (gui, gesture_due, host, window) = unsafe {
         let instance = (*plugin).plugin_data.cast::<Plugin>();
         (
             &mut (*instance).gui,
             &(*instance).gesture_due,
             (*instance).host,
+            &(*instance).window,
         )
     };
+    if let Some(window) = window
+        && window.timer.load(Ordering::Acquire) == timer
+    {
+        return window.tick(host);
+    }
     assert_eq!(gui.owner, Some(std::thread::current().id()));
     assert_eq!(
         gui.timer,
@@ -1392,6 +1534,18 @@ unsafe extern "C" fn factory_create(
         extra_state: Vec::new(),
         tail: 0,
         sidechain,
+        window: std::env::var_os("RUSTY_TEST_CLAP_WINDOW").map(|folder| Window {
+            folder: {
+                let folder = std::path::Path::new(&folder).join(std::process::id().to_string());
+                std::fs::create_dir_all(&folder).unwrap();
+                folder
+            },
+            timer: AtomicU32::new(0),
+            moved: Default::default(),
+            dragging: AtomicBool::new(false),
+            blocks: AtomicU64::new(0),
+            playing: AtomicU64::new(0),
+        }),
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
     unsafe {

@@ -272,7 +272,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0, large_state=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0, large_state=False, window_edit=False):
     assert not (capture_stderr and full_stderr)
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
@@ -288,6 +288,8 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_TRANSPORT"] = "1"
     if edit_feedback:
         env["RUSTY_VST3_TEST_FEEDBACK"] = "1"
+    if window_edit:
+        env["RUSTY_VST3_TEST_WINDOW_EDIT"] = "1"
     if observe:
         env["RUSTY_VST3_TEST_OBSERVE"] = "1"
         env["RUSTY_DEBUG_WORKER"] = "1"
@@ -1323,6 +1325,22 @@ def check_edit_feedback(executable, bundle, directory):
         print(f"{bundle.stem} editor: dirty state, begin/end gestures and parameter rescan passed", flush=True)
 
 
+def check_window_edit_while_stopped(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, False, window_edit=True) as worker:
+        worker.wet(0.5)
+        assert struct.unpack_from("<d", worker.snapshot()) == (1.0,)
+        # Stop parks the stream. No stream leaves a gap this long between two blocks.
+        time.sleep(0.4)
+        worker.exchange(command=1)
+        wait_for_editor("editor opening with no audio", worker, worker.exchange)
+        # The view turned the gain knob to 0.5 as it opened. The save right after it holds that.
+        gain, = struct.unpack_from("<d", worker.snapshot())
+        assert gain == 0.5, f"the state saved while stopped holds gain {gain}, the window set 0.5"
+        assert worker.substitutions == 0
+        print(f"{bundle.stem} stopped: a knob turned in the editor is in the state saved at once", flush=True)
+
+
 def check_transport(executable, bundle, directory):
     directory.mkdir()
     with start_worker(executable, bundle, directory, False, transport_echo=True) as worker:
@@ -1409,6 +1427,9 @@ def main():
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
             check_edit_feedback(options.worker.resolve(), bundle, root / f"{name}-feedback")
+            check_window_edit_while_stopped(
+                options.worker.resolve(), bundle, root / f"{name}-window-edit"
+            )
 
 
 if __name__ == "__main__":

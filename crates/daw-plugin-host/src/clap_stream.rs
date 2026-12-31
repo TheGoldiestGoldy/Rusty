@@ -1202,6 +1202,8 @@ fn audio_loop(
     let mut touched = Vec::new();
     let mut gestures = Vec::new();
     let mut reply = Vec::with_capacity(BYTES + 64);
+    let mut idle = crate::idle_block::IdleBlocks::default();
+    let mut last_transport: Option<TransportEvent> = None;
     macro_rules! effect_inputs {
         ($ports:expr) => {
             if sidechain_inputs {
@@ -1230,6 +1232,63 @@ fn audio_loop(
         };
     }
 
+    // A parked plug-in asked for a block: silence in, no events, the transport
+    // where it stopped, and the output thrown away. What the block moved is
+    // collected as after any other. See `idle_block`.
+    macro_rules! idle_block {
+        ($wants_state:expr) => {
+            if restart.state.process_requested.load(Ordering::Acquire) && idle.due($wants_state) {
+                restart
+                    .state
+                    .process_requested
+                    .store(false, Ordering::Release);
+                restart
+                    .state
+                    .flush_requested
+                    .store(false, Ordering::Release);
+                for channel in input_buf.iter_mut().chain(&mut sidechain_buf) {
+                    channel.fill(0.0);
+                }
+                in_events.clear();
+                out_events.clear();
+                let stopped = last_transport.map(|mut transport| {
+                    transport
+                        .flags
+                        .remove(TransportFlags::IS_PLAYING | TransportFlags::IS_RECORDING);
+                    transport
+                });
+                let processor = restart.processor();
+                let ins = if instrument {
+                    in_ports.with_input_buffers(std::iter::empty::<
+                        AudioPortBuffer<
+                            std::iter::Empty<InputChannel<'_, f32>>,
+                            std::iter::Empty<InputChannel<'_, f64>>,
+                        >,
+                    >())
+                } else {
+                    effect_inputs!(&mut in_ports)
+                };
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        stopped.as_ref(),
+                    )
+                    .map_err(|e| format!("Live CLAP block without a stream: {e}"))?;
+                collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+            }
+        };
+    }
+
     crate::worker_link::raise_for_playback(shm.is_some());
     if let Some(mut shm) = shm.take() {
         loop {
@@ -1247,6 +1306,7 @@ fn audio_loop(
                         None
                     };
                     touched.clear();
+                    idle_block!(opcode & 1 != 0);
                     out_events.clear();
                     restart.flush(&mut out_events);
                     collect_clap_feedback(&out_events, &mut touched, &mut gestures);
@@ -1311,6 +1371,11 @@ fn audio_loop(
             };
             let timing = restart.service()?;
             restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            restart
+                .state
+                .process_requested
+                .store(false, Ordering::Release);
+            idle.played();
             let processor = restart.processor();
             let flags = job.input_flags();
             let want_state = flags & daw_engine::live_shm::FLAG_WANT_STATE != 0;
@@ -1347,6 +1412,7 @@ fn audio_loop(
                 time_signature_numerator: u16::from(transport.time_signature_numerator),
                 time_signature_denominator: u16::from(transport.time_signature_denominator),
             };
+            last_transport = Some(transport_event);
             let frames = job.input_frames();
             let key = job.input_sidechain_frames();
             for (ch, channel) in sidechain_buf.iter_mut().enumerate() {
@@ -1596,6 +1662,7 @@ fn audio_loop(
                 time_signature_numerator: u16::from(transport.time_signature_numerator),
                 time_signature_denominator: u16::from(transport.time_signature_denominator),
             });
+            last_transport = transport_event;
             if !read_block(&mut input, &mut encoded, "audio")? {
                 break;
             }
@@ -1674,6 +1741,11 @@ fn audio_loop(
 
         if !control {
             restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            restart
+                .state
+                .process_requested
+                .store(false, Ordering::Release);
+            idle.played();
             let processor = restart.processor();
             if instrument {
                 let ins = in_ports.with_input_buffers(std::iter::empty::<
@@ -1732,6 +1804,7 @@ fn audio_loop(
         }
 
         if control {
+            idle_block!(opcode & 1 != 0);
             out_events.clear();
             restart.flush(&mut out_events);
             collect_clap_feedback(&out_events, &mut touched, &mut gestures);
