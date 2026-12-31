@@ -254,4 +254,4 @@ impl Studio {
 
 #[cfg(test)]
 #[path = "studio_drum_kits_tests.rs"]
-mod drum_kits_tests;
+pub(super) mod drum_kits_tests;

@@ -2397,3 +2397,41 @@ fn same_clip_pending_velocity_and_batched_toggle_have_separate_history() {
             .ends_with(" editing")
     );
 }
+
+/// Shift+Up tapped within one slow frame: Shift is up again at its end.
+#[test]
+fn a_volume_key_uses_the_shift_it_was_pressed_with() {
+    let ctx = eg_test_context();
+    let mut gain = 0.5;
+    let mut frame = |events: Vec<Event>, focus: bool| {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.next_auto_id();
+                step_pad_gain_knob(ui, "kick", &mut gain, || 1.0, 20.0);
+                if focus {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                }
+            });
+        });
+        gain
+    };
+    frame(vec![], true);
+    frame(vec![], false);
+    let tap = |modifiers| {
+        [true, false].map(|pressed| Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+    };
+    let fine = frame(tap(egui::Modifiers::SHIFT).into(), false);
+    assert!((fine - 0.51).abs() < 1e-4, "{fine}");
+    let coarse = frame(tap(egui::Modifiers::NONE).into(), false);
+    assert!((coarse - 0.56).abs() < 1e-4, "{coarse}");
+}

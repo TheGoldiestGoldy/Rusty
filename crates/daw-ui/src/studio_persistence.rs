@@ -48,6 +48,8 @@ pub(super) fn atomic_save_project(path: &Path, bytes: &[u8]) -> Result<(), Strin
 /// otherwise.
 pub(super) const AUTOSAVE_KEEP_DEFAULT: usize = 5;
 
+pub(super) const STILL_SAVING: &str = "still saving the project; try again when the save finishes.";
+
 /// A save running on a background thread.
 pub(super) struct SaveJob {
     pub(super) path: PathBuf,
@@ -863,10 +865,10 @@ impl Studio {
     }
 
     pub(super) fn project_save_in_progress(&mut self) -> bool {
-        if self.save_job.is_none() {
+        if !self.save_unfinished() {
             return false;
         }
-        self.error = Some("still saving the project; try again when the save finishes.".into());
+        self.error = Some(STILL_SAVING.into());
         true
     }
 
@@ -1097,8 +1099,8 @@ impl Studio {
         if self.new_project_prompt.is_some() {
             return Err("finish the new project prompt before opening a template.".into());
         }
-        if self.save_job.is_some() {
-            return Err("still saving the project; try again when the save finishes.".into());
+        if self.save_unfinished() {
+            return Err(STILL_SAVING.into());
         }
         let (mut project, read_only, warnings) = Self::read_project_file(&template.project)?;
         if let Some(reason) = read_only {
@@ -1406,7 +1408,7 @@ impl Studio {
                 });
             let _ = tx.send(result);
         });
-        self.status = format!("saving {}…", path.display());
+        self.recovery.saves.started(&mut self.status, collect_media);
         self.save_job = Some(SaveJob {
             path,
             revision: self.history.revision(),
@@ -1430,7 +1432,8 @@ impl Studio {
                 self.history.sync(&mut self.project);
                 self.history
                     .relocate_impulses(&mut self.project, &result.impulse_rewrites);
-                self.status = if result.collected {
+                self.settle_failed_save(&job.path);
+                let saved = if result.collected {
                     format!(
                         "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
                         job.path.display(),
@@ -1448,12 +1451,13 @@ impl Studio {
                         job.started.elapsed().as_millis()
                     )
                 };
-                if let Some(kept) = result.kept_original.as_deref().and_then(Path::file_name) {
-                    self.status.push_str(&format!(
+                let kept = result.kept_original.as_deref().and_then(Path::file_name);
+                let note = kept.map_or_else(String::new, |kept| {
+                    format!(
                         " · the earlier format is kept as backups/{}",
                         kept.to_string_lossy()
-                    ));
-                }
+                    )
+                });
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
@@ -1490,6 +1494,16 @@ impl Studio {
                 self.write_own_lock();
                 if job.uncaptured.is_empty() {
                     self.settle_recovered_session();
+                }
+                let goes_on = self.start_next_save();
+                if self.save_job.is_none() {
+                    self.say_saved(saved, &note);
+                }
+                if goes_on {
+                    // Its end decides what a New Project or closing waits for.
+                    return;
+                }
+                if job.uncaptured.is_empty() {
                     self.complete_pending_new_project();
                 } else {
                     // Keep the recovery copy and the specific plug-in error.
@@ -1499,42 +1513,30 @@ impl Studio {
             }
             Err(error) => {
                 self.pending_after_save = None;
-                self.status = "operation failed".into();
+                self.recovery.saves.failed(job.path, error.clone());
                 self.error = Some(error);
+                self.start_next_save();
             }
         }
     }
 
     pub(super) fn poll_save(&mut self, ctx: &egui::Context) {
         self.flush_deferred_instance_cleanup();
-        let Some(job) = &self.save_job else { return };
-        match job.rx.try_recv() {
-            Ok(result) => {
-                let job = self.save_job.take().expect("checked above");
-                self.finish_save(job, result);
+        if let Some(job) = self.save_job.take() {
+            match job.rx.try_recv() {
+                Ok(result) => self.finish_save(job, result),
+                Err(autosave_mpsc::TryRecvError::Empty) => self.save_job = Some(job),
+                Err(autosave_mpsc::TryRecvError::Disconnected) => {
+                    let error = "save stopped unexpectedly; the previous file is unchanged";
+                    self.finish_save(job, Err(error.into()));
+                }
             }
-            Err(autosave_mpsc::TryRecvError::Empty) => {
-                repaint::poll(ctx, Duration::from_millis(30))
-            }
-            Err(autosave_mpsc::TryRecvError::Disconnected) => {
-                self.save_job = None;
-                self.pending_after_save = None;
-                self.error =
-                    Some("save stopped unexpectedly; the previous file is unchanged".into());
-            }
+        } else {
+            self.start_next_save();
         }
-    }
-
-    /// Block until a running save finishes (quit, tests).
-    pub(super) fn wait_for_save(&mut self) {
-        let Some(job) = self.save_job.take() else {
-            return;
-        };
-        let result = job
-            .rx
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| Err("save did not finish".into()));
-        self.finish_save(job, result);
+        if self.save_job.is_some() {
+            repaint::poll(ctx, Duration::from_millis(30));
+        }
     }
 
     pub(super) fn poll_autosave(&mut self, ctx: &egui::Context) {
@@ -1641,7 +1643,7 @@ impl Studio {
         }
     }
 
-    fn start_autosave(&mut self) {
+    pub(super) fn start_autosave(&mut self) {
         let values = self.pending_plugin_values();
         let snapshot = self
             .history
@@ -2221,34 +2223,11 @@ impl Studio {
         self.templates.open_save(&self.project.name);
     }
 
-    pub(super) fn collect_all_and_save(&mut self) {
-        if self.audio_take_present() {
-            self.error = Some("finish the wav take before collecting project media.".into());
-            return;
-        }
-        if self.save_job.is_some() {
-            self.status = "still saving…".into();
-            return;
-        }
-        match &self.project_path {
-            Some(path) if self.read_only.is_none() => {
-                let path = path.clone();
-                self.save_project_to(path, Some(true));
-            }
-            _ => {
-                self.choose_project_to_save(|studio, chosen| match project_folder_target(&chosen) {
-                    Ok(path) => studio.save_project_to(path, Some(true)),
-                    Err(error) => studio.error = Some(error),
-                })
-            }
-        }
-    }
-
     pub(super) fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
         if !crate::is_native_project_path(path) {
             return Err("save rusty projects with the .rusty extension.".into());
         }
-        if path.exists() && !self.is_current_file(path) {
+        if path.exists() && !self.is_current_file(path) && !self.saves_to(path) {
             return Err(format!(
                 "destination already contains a project: {}. choose a new project folder.",
                 path.display()

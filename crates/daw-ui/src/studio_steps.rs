@@ -274,30 +274,31 @@ fn step_pad_gain_knob(
             )
         });
         ui.input_mut(|input| {
-            let mods = if input.modifiers.shift {
-                egui::Modifiers::SHIFT
-            } else {
-                egui::Modifiers::NONE
-            };
-            let arrow = if mods.shift { 0.01 } else { 0.05 };
-            for (key, delta) in [
-                (egui::Key::ArrowUp, arrow),
-                (egui::Key::ArrowRight, arrow),
-                (egui::Key::ArrowDown, -arrow),
-                (egui::Key::ArrowLeft, -arrow),
-                (egui::Key::PageUp, 0.10),
-                (egui::Key::PageDown, -0.10),
-            ] {
-                if input.consume_key(mods, key) {
-                    next += delta;
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if modifiers.command || modifiers.ctrl {
+                    return true;
                 }
-            }
-            if input.consume_key(mods, egui::Key::Home) {
-                next = 0.0;
-            }
-            if input.consume_key(mods, egui::Key::End) {
-                next = 1.0;
-            }
+                let arrow = if modifiers.shift { 0.01 } else { 0.05 };
+                match key {
+                    egui::Key::ArrowUp | egui::Key::ArrowRight => next += arrow,
+                    egui::Key::ArrowDown | egui::Key::ArrowLeft => next -= arrow,
+                    egui::Key::PageUp => next += 0.10,
+                    egui::Key::PageDown => next -= 0.10,
+                    egui::Key::Home => next = 0.0,
+                    egui::Key::End => next = 1.0,
+                    _ => return true,
+                }
+                false
+            });
         });
     }
     next = eg_wheel_nudge_by(ui, &response, next, 0.02, 0.01);
