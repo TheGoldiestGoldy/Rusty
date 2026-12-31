@@ -1013,6 +1013,10 @@ fn frame_tick_conversion_round_trips_within_one_tick() {
 
 /// The text a clip's menu paints, in order. A key cap follows its row.
 fn clip_menu_texts(kind: TrackKind, audio_reversed: Option<bool>) -> Vec<String> {
+    menu_texts(kind, audio_reversed, false)
+}
+
+fn menu_texts(kind: TrackKind, audio_reversed: Option<bool>, session: bool) -> Vec<String> {
     let ctx = eg_test_context();
     install_midnight_ember_theme(&ctx);
     let mut track_action = None;
@@ -1037,7 +1041,8 @@ fn clip_menu_texts(kind: TrackKind, audio_reversed: Option<bool>) -> Vec<String>
                         can_paste_channel: false,
                         audio_reversed,
                         color: None,
-                        crossfade_curve: None,
+                        crossfade_curve: session.then_some(daw_core::CrossfadeCurve::Linear),
+                        session,
                     },
                     &[],
                     &mut track_action,
@@ -1118,4 +1123,62 @@ fn track_compatibility_separates_audio_and_midi() {
     assert!(track_kind_accepts_clip(TrackKind::Midi, &midi));
     assert!(!track_kind_accepts_clip(TrackKind::Audio, &midi));
     assert!(!track_kind_accepts_clip(TrackKind::Group, &midi));
+}
+
+/// The menu of a Session clip offers neither: both would do nothing there.
+#[test]
+fn a_session_clip_menu_offers_no_colour_and_no_crossfade_curve() {
+    let session = menu_texts(TrackKind::Audio, Some(false), true);
+    for row in ["colour", "crossfade curve"] {
+        assert!(!session.iter().any(|text| text == row), "{session:?}");
+    }
+    assert!(session.iter().any(|text| text == "duplicate"));
+    let arrangement = clip_menu_texts(TrackKind::Audio, Some(false));
+    assert!(arrangement.iter().any(|text| text == "colour"));
+}
+
+/// The Session grid shows no clip colour and has no crossfades. Rusty must
+/// not say that it changed one, nor call the song changed.
+#[test]
+fn a_session_clip_takes_no_colour_or_curve_and_rusty_does_not_say_it_did() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut track = Track::new(1, "Keys", TrackKind::Midi);
+    track.session_slots.insert(
+        1,
+        Clip {
+            id: 50,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        },
+    );
+    studio.project.tracks = vec![track];
+    studio.view = View::Session;
+    studio.dirty = false;
+    let before = studio.project.clone();
+    let color = Some(daw_core::TimelineColor::Mint);
+    for action in [
+        ClipAction::SetColor {
+            track: 1,
+            clip: 50,
+            color,
+        },
+        ClipAction::SetCrossfadeCurve {
+            track: 1,
+            clip: 50,
+            curve: daw_core::CrossfadeCurve::Linear,
+        },
+    ] {
+        studio.status.clear();
+        studio.apply_clip_action(action);
+        assert!(studio.project == before);
+        assert!(!studio.dirty, "nothing changed");
+        assert!(!studio.status.contains("updated"), "{}", studio.status);
+    }
 }

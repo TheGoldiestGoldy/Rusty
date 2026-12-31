@@ -899,11 +899,7 @@ impl Project {
     /// The track as it is without `part` of one of its racks. Macro
     /// destinations inside the part go with it. Nothing changes here: the
     /// caller reads what goes and puts the track in place.
-    pub fn without_rack_part(
-        &self,
-        track_id: u64,
-        part: RackPart,
-    ) -> Result<Track, &'static str> {
+    pub fn without_rack_part(&self, track_id: u64, part: RackPart) -> Result<Track, &'static str> {
         let track = self
             .tracks
             .iter()

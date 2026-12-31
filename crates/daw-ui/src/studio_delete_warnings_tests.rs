@@ -301,9 +301,13 @@ fn the_edit_menu_row_and_the_settings_keys_show_and_switch_the_state() {
     desk.click("ON", Desk::switches);
     assert_eq!(state(&mut desk), "on");
 
-    // Paused by a tick box: the row says so, and a click asks again at once.
+    // Paused by a tick box: the row says so. The question sends him here "for
+    // good", so the first click switches the questions off and the next on.
     desk.studio.settings.delete_warnings.paused = true;
     assert_eq!(state(&mut desk), "paused");
+    desk.click("ask before deleting", Desk::switches);
+    assert_eq!(state(&mut desk), "off");
+    assert!(!desk.studio.settings.delete_warnings.ask());
     desk.click("ask before deleting", Desk::switches);
     assert_eq!(state(&mut desk), "on");
     assert!(desk.studio.settings.delete_warnings.ask());

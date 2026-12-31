@@ -717,6 +717,7 @@ impl Studio {
         let remove_lock = self.device_lock(id);
         let mut picked = None;
         let mut removed = None;
+        let mut menu_row = None;
         let mut master_move = None;
         let mut swap = None;
         let armed_effect = self.armed_effect(id);
@@ -1223,10 +1224,26 @@ impl Studio {
                         let chosen = Some(selected.contains(&device));
                         let (frame, ()) =
                             device_box(ui, ("insert", id, card_uid), size, chosen, card);
+                        let lit = selected.contains(&device);
                         if let Some(click) = box_click(ui, &frame, None)
-                            && (click == BoxClick::Face || !selected.contains(&device))
+                            && (click == BoxClick::Face || !lit)
                         {
                             picked = Some((device, click));
+                        }
+                        // A right-click highlights what its menu is about.
+                        if !lit && frame.secondary_clicked() {
+                            picked = Some((device, BoxClick::Control));
+                        }
+                        let rows = BoxMenuRows {
+                            kind: "effect",
+                            name: card_kind.label(),
+                            several: if lit { selected.len() } else { 1 },
+                            on: Some(effect.enabled),
+                            can_group: false,
+                            lock: remove_lock,
+                        };
+                        if let Some(row) = box_menu(&frame, None, rows) {
+                            menu_row = Some((device, row));
                         }
                         if device_close(ui, device, frame.rect, remove_lock) {
                             removed = Some(device);
@@ -1380,6 +1397,9 @@ impl Studio {
         }
         if let Some(device) = removed {
             self.remove_devices(id, &[device]);
+        }
+        if let Some((device, row)) = menu_row {
+            self.box_menu_action(ui.ctx(), id, device, row);
         }
     }
 

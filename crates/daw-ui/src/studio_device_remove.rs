@@ -55,6 +55,27 @@ impl StripDevice {
         }
     }
 
+    /// What the menu of its box calls it, and whether it is on when it can be
+    /// turned off.
+    pub(super) fn menu_info(self, track: &Track) -> (&'static str, String, Option<bool>) {
+        match self {
+            Self::Instrument => ("instrument", String::new(), None),
+            Self::MidiEffect(_) => ("midi effect", self.name(track).unwrap_or_default(), None),
+            Self::Insert(TrackEffectRef::Builtin(uid)) => {
+                let effect = track.effects.iter().find(|effect| effect.uid == uid);
+                let name = effect.map(|effect| effect.kind.label().to_owned());
+                let on = effect.map(|effect| effect.enabled);
+                ("effect", name.unwrap_or_default(), on)
+            }
+            Self::Insert(TrackEffectRef::Plugin(uid)) => {
+                let insert = track.live_inserts.iter().find(|insert| insert.uid == uid);
+                let on = insert.map(|insert| insert.enabled);
+                ("plug-in", self.name(track).unwrap_or_default(), on)
+            }
+            Self::Insert(TrackEffectRef::Rack(_)) => ("rack", String::new(), None),
+        }
+    }
+
     fn take_from(self, track: &mut Track) {
         match self {
             Self::Instrument => track.instrument = None,
@@ -183,6 +204,67 @@ impl Studio {
                 self.select_device(ctx, owner, device, order, range);
             }
             BoxClick::Control => self.highlight_device(ctx, owner, device, order, false),
+        }
+    }
+
+    /// A row of a box's menu was clicked. Like the keys, it means every
+    /// highlighted device when its own is one of them.
+    pub(super) fn box_menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        owner: u64,
+        device: StripDevice,
+        action: BoxMenu,
+    ) {
+        match action {
+            BoxMenu::Remove => {
+                let (lit_on, lit) = self.selected_devices(ctx);
+                if lit_on == owner && lit.contains(&device) {
+                    self.remove_devices(owner, &lit);
+                } else {
+                    self.remove_devices(owner, &[device]);
+                }
+            }
+            BoxMenu::Group => self.group_selected_native_devices(ctx, owner),
+            BoxMenu::Power => self.toggle_device_power(owner, device),
+        }
+    }
+
+    fn toggle_device_power(&mut self, owner: u64, device: StripDevice) {
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
+            return;
+        }
+        match device {
+            StripDevice::Insert(TrackEffectRef::Builtin(uid)) => {
+                let found = self
+                    .effect_chain(owner)
+                    .is_some_and(|effects| effects.iter().any(|effect| effect.uid == uid));
+                if found {
+                    self.edit_project(|project| {
+                        let effects = if owner == MASTER_CHANNEL_KEY {
+                            Some(&mut project.master.effects)
+                        } else {
+                            project.track_mut(owner).map(|track| &mut track.effects)
+                        };
+                        let effect = effects.and_then(|e| e.iter_mut().find(|e| e.uid == uid));
+                        if let Some(effect) = effect {
+                            effect.enabled = !effect.enabled;
+                        }
+                    });
+                    // The device no longer is what its preset holds.
+                    self.presets.current.remove(&(owner, uid));
+                    self.fx_rebuild_pending = true;
+                }
+            }
+            StripDevice::Insert(TrackEffectRef::Plugin(uid)) => {
+                let track = self.project.tracks.iter().find(|track| track.id == owner);
+                let index = track.and_then(|t| t.live_inserts.iter().position(|i| i.uid == uid));
+                if let Some(index) = index {
+                    self.toggle_plugin_power(owner, index);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -379,15 +461,40 @@ impl Studio {
     /// Delete or Backspace was pressed outside a text field. While a menu or a
     /// dialog is open the key is not meant for the song behind it.
     pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
-        if !self.delete_question_open() && !dialog_or_menu_open(ctx) {
+        if self.delete_question_open() || dialog_or_menu_open(ctx) {
+            return;
+        }
+        // One press in a frame. After a slow frame two can arrive together,
+        // and nobody has seen what the first one left highlighted.
+        let frame = ctx.cumulative_frame_nr();
+        let id = egui::Id::new("delete key frame");
+        let last = ctx.data_mut(|data| {
+            let last = data.get_temp::<u64>(id);
+            data.insert_temp(id, frame);
+            last
+        });
+        if last != Some(frame) {
             self.delete_edit_selection(ctx);
         }
     }
 
     /// Edit → Delete and the Delete key must never disagree about the target.
     pub(super) fn delete_edit_selection(&mut self, ctx: &egui::Context) {
-        if self.delete_is_blocked() || self.still_removing() {
+        if self.delete_is_blocked() {
             return;
+        }
+        if self.plugin_starts.removals.waiting() {
+            // Another channel, device or part follows the removal that waits.
+            // shortcut: clips, notes, points and markers are held until it is
+            // done; queue them too when a musician meets that.
+            let follows = matches!(
+                self.edit_focus,
+                EditFocus::Channel | EditFocus::Device { .. } | EditFocus::Part { .. }
+            );
+            if !follows || self.marker_is_focused(ctx) {
+                self.still_removing();
+                return;
+            }
         }
         // A key that stays down repeats. It removes one selection, not also
         // what lies behind it or moves into its place.
@@ -418,6 +525,9 @@ impl Studio {
                     let roll = self.piano_roll(clip);
                     self.sync_piano_selection(&roll);
                     self.apply_piano_edit(&roll, PianoEdit::Delete(self.piano_selection.clone()));
+                } else if self.displayed_detail() == Detail::DrumSequencer {
+                    // The step grid has no highlighted step for the key.
+                    self.status = "click a step to remove it.".into();
                 }
             }
             EditFocus::Clips => self.delete_selected_clip(),
@@ -483,10 +593,16 @@ impl Studio {
                 .any(|group| self.folded_arrangement_groups.contains(&group.id))
     }
 
+    fn marker_is_focused(&self, ctx: &egui::Context) -> bool {
+        self.view == View::Arrangement
+            && !marker_shortcuts_blocked(self, ctx)
+            && MarkerUiState::load(ctx).focused_marker().is_some()
+    }
+
     /// A highlighted marker is what Delete means, not the clip or channel that
     /// was selected before it. False when no marker is highlighted.
     fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
-        if self.view != View::Arrangement || marker_shortcuts_blocked(self, ctx) {
+        if !self.marker_is_focused(ctx) {
             return false;
         }
         let mut markers = MarkerUiState::load(ctx);
@@ -505,7 +621,7 @@ impl Studio {
     /// channels at once: undo brings them back whole. When undo could not,
     /// it asks all the same.
     pub(super) fn ask_to_remove_channels(&mut self, channels: Vec<u64>) {
-        if channels.is_empty() || self.still_removing() || !self.channels_can_go() {
+        if channels.is_empty() || !self.channels_can_go() {
             return;
         }
         if self.settings.delete_warnings.ask() {

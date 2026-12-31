@@ -2489,14 +2489,19 @@ fn silent_before_healthy(folder: &Folder, clap: &Path, stopped: bool) -> (Studio
 /// The answers tell how the plug-ins sounded when they were asked. What the
 /// plug-in behind the removed one does after that is newer: a knob turned on
 /// its card, or a preset loaded in its window.
+///
+/// Stopped, the test plug-in takes no value, so it cannot load a preset: it
+/// only says that its sound changed. Rusty then asks it once more and keeps
+/// what it holds, 0.6, and the removal is not held up.
 #[test]
 fn what_a_neighbour_does_during_the_wait_is_kept() {
-    for (stopped, preset) in [(true, false), (false, false), (false, true)] {
+    for (stopped, preset) in [(true, false), (false, false), (false, true), (true, true)] {
         let ran = super::super::plugin_param_tests::with_fixture(|clap| {
             use_fake_worker();
             let folder = Folder::new();
             let (mut studio, hold) = silent_before_healthy(&folder, &clap, stopped);
             let case = format!("stopped {stopped}, preset {preset}");
+            let kept = if stopped && preset { 0.6 } else { 0.9 };
             remove_first(&mut studio, false);
             let ctx = egui::Context::default();
             let control = studio.plugin_control(1, 1).unwrap();
@@ -2534,7 +2539,7 @@ fn what_a_neighbour_does_during_the_wait_is_kept() {
                 &daw_core::load_project_bytes(&fs::read(&path).unwrap())
                     .unwrap()
                     .project,
-                0.9,
+                kept,
             );
             if stopped {
                 press_play(&mut studio);
@@ -2544,12 +2549,121 @@ fn what_a_neighbour_does_during_the_wait_is_kept() {
             assert_eq!(studio.project.tracks[0].live_inserts[0].uid, 43);
             let control = studio.plugin_control(1, 0).unwrap();
             wait_until(&format!("{case}: the next Play is older"), || {
-                (worker_level(&control) - 0.9).abs() < 0.01
+                (worker_level(&control) - kept).abs() < 0.01
             });
             studio.stop_playback();
         });
         assert!(ran);
     }
+}
+
+/// A Delete pressed while another one still waits for its plug-ins is not
+/// lost. It follows when the first is done, as a step of its own. The same
+/// one pressed again is one removal.
+#[test]
+fn a_second_delete_during_the_wait_follows_the_first() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        let before = studio.project.clone();
+        remove_first(&mut studio, false);
+        remove_first(&mut studio, false);
+        assert!(studio.remove_tracks(&[2]), "it goes in its turn");
+        assert!(studio.project == before, "nothing goes meanwhile");
+        fs::remove_file(&hold).unwrap();
+        let ctx = egui::Context::default();
+        wait_until("the second delete never happened", || {
+            studio.poll_plugin_starts(&ctx);
+            studio.project.tracks.iter().all(|track| track.id != 2)
+        });
+        assert!(!first_is_here(&studio), "the first went first");
+        assert_eq!(studio.project.tracks.len(), 1);
+        let selection = studio.editor_selection();
+        let history = &mut studio.history;
+        history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 2, "a step each");
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks.len(), 2, "the channel is back");
+        assert!(!first_is_here(&studio));
+        studio.history_step(false);
+        let insert = &studio.project.tracks[0].live_inserts[0];
+        assert_level(saved_level(insert), 0.6, "the plug-in is back");
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// Undo during the wait takes back what was pressed last: the Delete that
+/// waits its turn. The first one still happens.
+#[test]
+fn undo_during_the_wait_takes_back_the_latest_delete_first() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, true);
+        remove_first(&mut studio, false);
+        studio.remove_tracks(&[2]);
+        studio.history_step(false);
+        assert_eq!(studio.status, "kept ‘Other’.");
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, false);
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            studio.poll_plugin_starts(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(studio.project.tracks.len(), 2, "the channel stays");
+    });
+    assert!(ran);
+}
+
+/// A channel can hold several plug-ins. The question says which of them did
+/// not hand over its sound, and no other.
+#[test]
+fn the_question_names_the_plugin_that_did_not_answer() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_before_healthy(&folder, &clap, false);
+        let name = |studio: &Studio, index: usize| {
+            let bundle = &studio.project.tracks[0].live_inserts[index].bundle;
+            bundle.file_stem().unwrap().to_string_lossy().into_owned()
+        };
+        let (silent, healthy) = (name(&studio, 0), name(&studio, 1));
+        assert_ne!(silent, healthy);
+        studio.remove_tracks(&[1]);
+        let ctx = eg_test_context();
+        let frame = |studio: &mut Studio| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                studio.poll_plugin_starts(ctx);
+                studio.draw_delete_window(ctx);
+            });
+            let mut said = String::new();
+            for shape in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    said.push_str(text.galley.text());
+                    said.push('\n');
+                }
+            }
+            said
+        };
+        wait_until("nothing was asked", || {
+            frame(&mut studio);
+            studio.delete_question_open()
+        });
+        frame(&mut studio);
+        let said = frame(&mut studio);
+        assert!(said.contains(&format!("‘{silent}’")), "{said}");
+        assert!(!said.contains(&healthy), "{said}");
+        studio.stop_playback();
+    });
+    assert!(ran);
 }
 
 /// A plug-in that crashes during the wait takes its latest sound along, so

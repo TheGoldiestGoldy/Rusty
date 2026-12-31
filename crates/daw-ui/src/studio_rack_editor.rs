@@ -272,27 +272,54 @@ pub(super) struct RackRows {
     pub(super) lit: Option<RackPart>,
     /// The innermost part the pointer went for in this frame.
     pub(super) pointed: Option<RackPart>,
+    /// The part whose X or menu asked to remove it.
+    pub(super) remove: Option<RackPart>,
 }
 
-/// One part of a rack: a chain, its instrument or a device in it. `draw`
-/// returns the row with its name. The lit part wears what a selected box
-/// wears, a band behind its name and an edge around all of it.
+/// One part of a rack: a chain, its instrument or a device in it, with what
+/// its menu calls it. `draw` returns the row with its name. That row has the
+/// X and the right-click menu of a box. The lit part wears what a selected
+/// box wears, a band behind its name and an edge around all of it.
 fn rack_block(
     ui: &mut egui::Ui,
-    part: RackPart,
+    (part, kind, name): (RackPart, &str, &str),
+    enabled: bool,
     rows: &mut RackRows,
-    draw: impl FnOnce(&mut egui::Ui, &mut RackRows) -> Rect,
+    draw: impl FnOnce(&mut egui::Ui, &mut RackRows) -> egui::Response,
 ) {
     let band = ui.painter().add(egui::Shape::Noop);
     let right = ui.max_rect().right();
     let block = ui.scope(|ui| draw(ui, rows));
-    let rect = block.response.rect.with_max_x(right);
-    // A part drawn inside this one was asked first.
-    if rows.pointed.is_none() && pointed_in(ui, rect) {
+    let (row, rect) = (block.inner, block.response.rect.with_max_x(right));
+    let help = if enabled {
+        "remove this from the rack. undo restores it. or click it and press delete."
+    } else {
+        "finish the take or unfreeze the track before changing the rack."
+    };
+    let x = Rect::from_center_size(
+        Pos2::new(right - 16.0, row.rect.center().y),
+        Vec2::splat(20.0),
+    );
+    let mut remove = close_at(ui, ("rack part", part), x, help, !enabled);
+    eg_context_menu(&row, kind, name, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let item = EgMenuItem::new("remove").keys("del");
+            if ui.add(item).help("REMOVE", help).clicked() {
+                remove = true;
+                ui.close();
+            }
+        });
+    });
+    if remove {
+        rows.remove = Some(part);
+    }
+    // A right-click highlights what its menu is about. Otherwise a part
+    // drawn inside this one was asked first.
+    if row.secondary_clicked() || rows.pointed.is_none() && pointed_in(ui, rect) {
         rows.pointed = Some(part);
     }
     if rows.lit == Some(part) {
-        let name = rect.with_max_y(block.inner.bottom());
+        let name = rect.with_max_y(row.rect.bottom());
         let ground = egui::Shape::rect_filled(name, 4.0, EG_EMBER_LO);
         ui.painter().set(band, ground);
         let edge = Stroke::new(2.0_f32, EG_EMBER);
@@ -310,115 +337,120 @@ pub(super) fn rack_editor(
 ) -> Option<RackEdit> {
     let mut edit = None;
     for chain in &rack.chains {
-        rack_block(ui, RackPart::Chain(chain.uid), rows, |ui, rows| {
+        let part = (RackPart::Chain(chain.uid), "chain", chain.name.as_str());
+        rack_block(ui, part, enabled, rows, |ui, rows| {
             let chain_rows = egui::CollapsingHeader::new(&chain.name)
-            .id_salt(chain.uid)
-            .show(ui, |ui| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    rack_chain_controls(ui, rack.kind, chain, &mut edit);
-                    ui.menu_button("add effect", |ui| {
-                        eg_menu_body(ui);
-                        if ui.button("plug-in…").clicked() {
-                            edit = Some(RackEdit::ChoosePlugin {
-                                chain: chain.uid,
-                                instrument: false,
-                            });
-                            ui.close();
-                        }
-                        for kind in BUILTIN_EFFECTS {
-                            if ui.button(kind.label()).clicked() {
-                                edit = Some(RackEdit::AddEffect {
+                .id_salt(chain.uid)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        rack_chain_controls(ui, rack.kind, chain, &mut edit);
+                        ui.menu_button("add effect", |ui| {
+                            eg_menu_body(ui);
+                            if ui.button("plug-in…").clicked() {
+                                edit = Some(RackEdit::ChoosePlugin {
                                     chain: chain.uid,
-                                    kind,
+                                    instrument: false,
                                 });
                                 ui.close();
                             }
-                        }
-                    });
-                });
-                if let Some(instrument) = &chain.instrument {
-                    let name = |ui: &mut egui::Ui| {
-                        let name = ui.weak(match instrument {
-                            RackInstrument::Sine => "sine",
-                            RackInstrument::Native(device) => &device.preset,
-                            RackInstrument::Plugin(device) => &device.class_id,
-                            RackInstrument::Rack(_) => "instrument rack",
-                        });
-                        name.rect
-                    };
-                    if matches!(instrument, RackInstrument::Sine) {
-                        name(ui);
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.menu_button("choose instrument", |ui| {
-                                eg_menu_body(ui);
-                                if ui.button("plug-in…").clicked() {
-                                    edit = Some(RackEdit::ChoosePlugin {
+                            for kind in BUILTIN_EFFECTS {
+                                if ui.button(kind.label()).clicked() {
+                                    edit = Some(RackEdit::AddEffect {
                                         chain: chain.uid,
-                                        instrument: true,
+                                        kind,
                                     });
                                     ui.close();
                                 }
-                                let mut choose = |instrument| {
-                                    edit = Some(RackEdit::SetInstrument {
-                                        chain: chain.uid,
-                                        instrument: Box::new(instrument),
-                                    });
-                                };
-                                for kind in daw_engine::NativeKind::ALL {
-                                    if ui.button(kind.code()).clicked() {
-                                        let preset = &kind.presets()[0];
-                                        choose(BuiltinInstrument::native(
-                                            kind.bank(),
-                                            preset.name,
-                                            preset.values.to_vec(),
+                            }
+                        });
+                    });
+                    if let Some(instrument) = &chain.instrument {
+                        let called = match instrument {
+                            RackInstrument::Sine => "sine",
+                            RackInstrument::Native(device) => device.preset.as_str(),
+                            RackInstrument::Plugin(device) => device.class_id.as_str(),
+                            RackInstrument::Rack(_) => "instrument rack",
+                        };
+                        if matches!(instrument, RackInstrument::Sine) {
+                            ui.weak(called);
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.menu_button("choose instrument", |ui| {
+                                    eg_menu_body(ui);
+                                    if ui.button("plug-in…").clicked() {
+                                        edit = Some(RackEdit::ChoosePlugin {
+                                            chain: chain.uid,
+                                            instrument: true,
+                                        });
+                                        ui.close();
+                                    }
+                                    let mut choose = |instrument| {
+                                        edit = Some(RackEdit::SetInstrument {
+                                            chain: chain.uid,
+                                            instrument: Box::new(instrument),
+                                        });
+                                    };
+                                    for kind in daw_engine::NativeKind::ALL {
+                                        if ui.button(kind.code()).clicked() {
+                                            let preset = &kind.presets()[0];
+                                            choose(BuiltinInstrument::native(
+                                                kind.bank(),
+                                                preset.name,
+                                                preset.values.to_vec(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                    if ui.button("LNF-1").clicked() {
+                                        choose(BuiltinInstrument::lnf1(
+                                            *daw_engine::Lnf1Params::default().values(),
                                         ));
                                         ui.close();
                                     }
-                                }
-                                if ui.button("LNF-1").clicked() {
-                                    choose(BuiltinInstrument::lnf1(
-                                        *daw_engine::Lnf1Params::default().values(),
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Drum Rack").clicked() {
-                                    choose(BuiltinInstrument::drum_rack(default_drum_rack()));
-                                    ui.close();
-                                }
+                                    if ui.button("Drum Rack").clicked() {
+                                        choose(BuiltinInstrument::drum_rack(default_drum_rack()));
+                                        ui.close();
+                                    }
+                                });
                             });
-                        });
-                    } else {
-                        // The sine is what a chain plays without an
-                        // instrument, so only another one can be removed.
-                        let part = RackPart::Instrument(chain.uid);
-                        rack_block(ui, part, rows, |ui, _| {
-                            let name = name(ui);
-                            if let RackInstrument::Plugin(plugin) = instrument {
-                                let control = plugin_control(plugin.uid);
-                                rack_plugin_editor(ui, rack, plugin, enabled, control, &mut edit);
+                        } else {
+                            // The sine is what a chain plays without an
+                            // instrument, so only another one can be removed.
+                            let part = (RackPart::Instrument(chain.uid), "instrument", called);
+                            rack_block(ui, part, enabled, rows, |ui, _| {
+                                let name = ui.weak(called).interact(Sense::click());
+                                if let RackInstrument::Plugin(plugin) = instrument {
+                                    let control = plugin_control(plugin.uid);
+                                    rack_plugin_editor(
+                                        ui, rack, plugin, enabled, control, &mut edit,
+                                    );
+                                }
+                                name
+                            });
+                        }
+                    }
+                    for device in &chain.devices {
+                        let (kind, name) = match device {
+                            RackDevice::Builtin(effect) => ("effect", effect.kind.label()),
+                            RackDevice::Plugin(plugin) => ("plug-in", plugin.class_id.as_str()),
+                            RackDevice::Rack(_) => ("rack", ""),
+                        };
+                        let part = (RackPart::Device(device.uid()), kind, name);
+                        rack_block(ui, part, enabled, rows, |ui, _| match device {
+                            RackDevice::Builtin(effect) => {
+                                rack_child_editor(ui, rack, effect, enabled, &mut edit)
                             }
-                            name
+                            RackDevice::Plugin(plugin) => {
+                                let control = plugin_control(plugin.uid);
+                                rack_plugin_editor(ui, rack, plugin, enabled, control, &mut edit)
+                            }
+                            RackDevice::Rack(nested) => {
+                                let name = format!("rack · {} chains", nested.chains.len());
+                                ui.weak(name).interact(Sense::click())
+                            }
                         });
                     }
-                }
-                for device in &chain.devices {
-                    let part = RackPart::Device(device.uid());
-                    rack_block(ui, part, rows, |ui, _| match device {
-                        RackDevice::Builtin(effect) => {
-                            rack_child_editor(ui, rack, effect, enabled, &mut edit)
-                        }
-                        RackDevice::Plugin(plugin) => {
-                            let control = plugin_control(plugin.uid);
-                            rack_plugin_editor(ui, rack, plugin, enabled, control, &mut edit)
-                        }
-                        RackDevice::Rack(nested) => {
-                            let name = format!("rack · {} chains", nested.chains.len());
-                            ui.weak(name).rect
-                        }
-                    });
-                }
-            });
-            chain_rows.header_response.rect
+                });
+            chain_rows.header_response
         });
     }
     if ui
@@ -452,7 +484,7 @@ fn rack_plugin_editor(
     enabled: bool,
     control: Option<LivePluginControl>,
     edit: &mut Option<RackEdit>,
-) -> Rect {
+) -> egui::Response {
     let rows = egui::CollapsingHeader::new(&plugin.class_id)
         .id_salt(plugin.uid)
         .show(ui, |ui| {
@@ -550,7 +582,7 @@ fn rack_plugin_editor(
                     });
                 });
         });
-    rows.header_response.rect
+    rows.header_response
 }
 
 fn rack_chain_controls(
@@ -643,7 +675,7 @@ fn rack_child_editor(
     effect: &BuiltinEffect,
     enabled: bool,
     edit: &mut Option<RackEdit>,
-) -> Rect {
+) -> egui::Response {
     let rows = egui::CollapsingHeader::new(effect.kind.label())
         .id_salt(effect.uid)
         .show(ui, |ui| {
@@ -788,7 +820,7 @@ fn rack_child_editor(
                 }
             });
         });
-    rows.header_response.rect
+    rows.header_response
 }
 
 fn rack_mapping_editor(ui: &mut egui::Ui, rack: &DeviceRack, edit: &mut Option<RackEdit>) {

@@ -3,12 +3,13 @@
 //!
 //! What was set in a plug-in's own window is known only to that plug-in. Rusty
 //! asks for it first and removes the channel or device when the answers are
-//! in, a frame or two later. No frame waits. While one removal waits no other
-//! Delete does anything, undo takes the removal back, and an answer counts
-//! only in the project it was asked in.
+//! in, a frame or two later. No frame waits. While one removal waits, another
+//! channel, device or part that is removed follows it in its turn, undo takes
+//! the latest of them back, and an answer counts only in the project it was
+//! asked in.
 //!
 //! When a plug-in does not answer, undo could bring back only an older sound.
-//! Rusty then asks, whatever the delete warnings are set to.
+//! Rusty then asks, whatever the delete warnings are set to, and names it.
 
 use super::*;
 use std::task::Poll;
@@ -88,8 +89,8 @@ struct Waiting {
     /// None while the plug-ins are being read already because their stream
     /// closed.
     states: Option<StateCollection>,
-    /// None of `going` refused to say so far.
-    kept: bool,
+    /// Those of `going` that did not say what they sound like, so far.
+    lost: HashSet<(u64, u64)>,
     /// Plug-ins that changed after they were asked have been asked once more.
     asked_again: bool,
     /// Undo took it back. It only waits until the plug-ins are free to answer
@@ -102,8 +103,11 @@ struct Waiting {
 #[derive(Default)]
 pub(super) struct Removals {
     waiting: Option<Waiting>,
-    /// Undo can't fully bring this back. It waits for an answer.
-    lossy: Option<Removal>,
+    /// Asked for while another removal waited. They follow in this order.
+    next: std::collections::VecDeque<Removal>,
+    /// Undo can't fully bring this back. It waits for an answer. With it, the
+    /// names of the plug-ins that did not say what they sound like.
+    lossy: Option<(Removal, Vec<String>)>,
 }
 
 impl Removals {
@@ -114,11 +118,11 @@ impl Removals {
     /// The closing plug-ins that did not say what they sound like; None for
     /// all of them.
     pub(super) fn closing_lost(&mut self, plugins: Option<&[(u64, u64)]>) {
-        if let Some(waiting) = &mut self.waiting {
-            waiting.kept &= match plugins {
-                Some(plugins) => !plugins.iter().any(|at| waiting.going.contains(at)),
-                None => waiting.going.is_empty(),
-            };
+        if let Some(Waiting { going, lost, .. }) = &mut self.waiting {
+            match plugins {
+                Some(plugins) => lost.extend(plugins.iter().filter(|at| going.contains(at))),
+                None => lost.extend(going.iter()),
+            }
         }
     }
 }
@@ -141,7 +145,7 @@ impl Studio {
             )
         });
         if !holds_plugins || self.device_lock(owner).is_some() {
-            if !self.still_removing() {
+            if !self.follows(&Removal::Devices(owner, devices.to_vec())) {
                 self.take_out_devices(owner, devices);
             }
             return;
@@ -153,26 +157,27 @@ impl Studio {
 
     /// Ask the plug-ins on `tracks` for their sound, then remove.
     pub(super) fn remove(&mut self, what: Removal, tracks: &[u64]) -> bool {
-        if self.still_removing() {
-            return false;
+        if self.follows(&what) {
+            return true;
         }
         let going = what.plugins(&self.project);
         self.poll_native_plugin_edits();
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
-        let mut kept = true;
+        let mut lost = HashSet::new();
         let mut states = None;
         if self.plugin_starts.closing.is_none() {
-            let (requests, asked) = self.request_plugin_states(tracks, &going);
-            kept = asked;
+            let requests = self.request_plugin_states(tracks, &going, &mut lost);
             if !requests.is_empty() {
                 states =
                     StateCollection::start(self.project_generation, self.sample_rate, requests)
                         .ok();
-                kept &= states.is_some() || going.is_empty();
+                if states.is_none() {
+                    lost.extend(going.iter());
+                }
             }
             if states.is_none() {
-                self.remove_or_ask(what, kept);
+                self.remove_or_ask(what, lost);
                 return true;
             }
         }
@@ -184,7 +189,7 @@ impl Studio {
             going,
             project: self.project_generation,
             states,
-            kept,
+            lost,
             asked_again: false,
             cancelled: false,
             quiet: false,
@@ -192,25 +197,92 @@ impl Studio {
         true
     }
 
-    fn remove_or_ask(&mut self, what: Removal, kept: bool) {
-        if kept {
-            self.take_out(what);
+    /// Another removal is asked for while one waits for its plug-ins. It
+    /// follows in its turn. The same one again is one removal. False when
+    /// nothing waits: the caller removes now.
+    pub(super) fn follows(&mut self, what: &Removal) -> bool {
+        let removals = &self.plugin_starts.removals;
+        let Some(waiting) = &removals.waiting else {
+            return false;
+        };
+        let known = !waiting.cancelled && waiting.what == *what || removals.next.contains(what);
+        let first = if waiting.cancelled {
+            None
         } else {
-            self.plugin_starts.removals.lossy = Some(what);
+            self.removal_name(&waiting.what)
+        };
+        if known {
+            return self.still_removing();
+        }
+        if let Some(second) = self.removal_name(what) {
+            self.status = match first {
+                Some(first) => format!("removing {first}, then {second}…"),
+                None => format!("removing {second}…"),
+            };
+        }
+        self.plugin_starts.removals.next.push_back(what.clone());
+        true
+    }
+
+    /// Start the removal that waited for its turn, now that none is asking
+    /// plug-ins and no question about one is open.
+    fn start_next_removal(&mut self, ctx: &egui::Context) {
+        let removals = &mut self.plugin_starts.removals;
+        if removals.next.is_empty() {
+            return;
+        }
+        repaint::after(ctx, repaint::MOTION);
+        if removals.lossy.is_some() {
+            return;
+        }
+        let Some(what) = removals.next.pop_front() else {
+            return;
+        };
+        // What went before it is an undo step of its own.
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        match what {
+            Removal::Channels(ids) => {
+                self.remove_tracks(&ids);
+            }
+            Removal::Devices(owner, devices) => self.remove_devices(owner, &devices),
+            Removal::Part(owner, part) => self.remove_part(owner, part),
         }
     }
 
-    /// Requests to every running plug-in on these channels, and whether each
-    /// one of `going` could be asked.
+    fn remove_or_ask(&mut self, what: Removal, lost: HashSet<(u64, u64)>) {
+        if lost.is_empty() {
+            self.take_out(what);
+            return;
+        }
+        let mut silent = Vec::new();
+        for track in &self.project.tracks {
+            let mut name = |insert: &ClapLiveInsert| {
+                if lost.contains(&(track.id, insert.uid)) {
+                    let name = insert.bundle.file_stem().unwrap_or_default();
+                    silent.push(name.to_string_lossy().into_owned());
+                }
+            };
+            track.live_inserts.iter().for_each(&mut name);
+            for rack in &track.racks {
+                rack.visit_plugins(&mut |insert, _instrument| name(insert));
+            }
+        }
+        silent.dedup();
+        self.plugin_starts.removals.lossy = Some((what, silent));
+    }
+
+    /// Requests to every running plug-in on these channels. Those of `going`
+    /// that could not be asked are added to `lost`.
     fn request_plugin_states(
         &mut self,
         tracks: &[u64],
         going: &HashSet<(u64, u64)>,
-    ) -> (Vec<StateRequest>, bool) {
+        lost: &mut HashSet<(u64, u64)>,
+    ) -> Vec<StateRequest> {
         let mut requests = Vec::new();
-        let mut kept = true;
         if self.current_audio_driver().is_none() {
-            return (requests, kept);
+            return requests;
         }
         let streams = self.running_callback().is_some();
         for track in &mut self.project.tracks {
@@ -232,18 +304,19 @@ impl Studio {
                     }
                     match runtime.request_state(insert) {
                         Ok(request) => requests.push(request),
-                        Err(_) => kept &= !going.contains(&(id, insert.uid)),
+                        Err(_) => lost.extend(going.get(&(id, insert.uid))),
                     }
                     Ok(())
                 },
             );
         }
-        (requests, kept)
+        requests
     }
 
     /// Once per frame: remove what waited, now that its sound is stored.
     pub(super) fn poll_removal(&mut self, ctx: &egui::Context) {
         let Some(waiting) = &self.plugin_starts.removals.waiting else {
+            self.start_next_removal(ctx);
             return;
         };
         if waiting.project != self.project_generation {
@@ -267,44 +340,47 @@ impl Studio {
             return;
         };
         if !waiting.cancelled {
-            waiting.kept &= match replies {
+            match replies {
                 Some(replies) => {
                     self.poll_native_plugin_edits();
                     let selection = self.editor_selection();
                     self.history.observe(&mut self.project, selection, false);
-                    let (kept, again) =
-                        self.store_plugin_states(replies, &waiting.going, !waiting.asked_again);
+                    let again = self.store_plugin_states(
+                        replies,
+                        &waiting.going,
+                        &mut waiting.lost,
+                        !waiting.asked_again,
+                    );
                     self.history.absorb(&mut self.project);
                     if !again.is_empty()
                         && let Ok(states) =
                             StateCollection::start(waiting.project, self.sample_rate, again)
                     {
-                        waiting.kept &= kept;
                         waiting.asked_again = true;
                         waiting.states = Some(states);
                         self.plugin_starts.removals.waiting = Some(waiting);
                         return;
                     }
-                    kept
                 }
-                None => waiting.going.is_empty(),
-            };
-            self.remove_or_ask(waiting.what, waiting.kept);
+                None => waiting.lost.extend(waiting.going.iter()),
+            }
+            self.remove_or_ask(waiting.what, waiting.lost);
             if waiting.quiet {
                 self.status.push_str(NO_MORE_QUESTIONS);
             }
         }
     }
 
-    /// Put the answers into the project. False when one of `going` is missing.
-    /// With `ask_again`, also new requests to those that changed meanwhile.
+    /// Put the answers into the project. Those of `going` whose answer is
+    /// missing are added to `lost`. With `ask_again`, returns new requests to
+    /// those that changed meanwhile.
     fn store_plugin_states(
         &mut self,
         mut replies: HashMap<usize, StateReply>,
         going: &HashSet<(u64, u64)>,
+        lost: &mut HashSet<(u64, u64)>,
         ask_again: bool,
-    ) -> (bool, Vec<StateRequest>) {
-        let mut kept = true;
+    ) -> Vec<StateRequest> {
         let mut again = Vec::new();
         // A parked plug-in gets no values, so asking again tells nothing new
         // about a knob. The knob stays unsaved.
@@ -322,13 +398,16 @@ impl Studio {
                     let before = insert.state.clone();
                     let unsaved = runtime.unsaved_values();
                     let stored = runtime.store_state(insert, reply);
-                    kept &= stored.is_ok() || !going.contains(&(id, insert.uid));
+                    let mut missing = stored.is_err();
                     let newer = stored == Ok(true) && (streams || runtime.has_announced_state());
                     if ask_again && newer {
                         match runtime.request_state(insert) {
                             Ok(request) => again.push(request),
-                            Err(_) => kept &= !going.contains(&(id, insert.uid)),
+                            Err(_) => missing = true,
                         }
+                    }
+                    if missing {
+                        lost.extend(going.get(&(id, insert.uid)));
                     }
                     if insert.state != before {
                         self.dirty = true;
@@ -344,8 +423,8 @@ impl Studio {
             );
         }
         // A worker that is gone took its sound along.
-        kept &= !replies.values().any(|reply| going.contains(&reply.at));
-        (kept, again)
+        lost.extend(replies.values().filter_map(|reply| going.get(&reply.at)));
+        again
     }
 
     fn take_out(&mut self, what: Removal) {
@@ -371,8 +450,15 @@ impl Studio {
         true
     }
 
-    /// Undo takes a waiting removal back. Nothing has gone yet.
+    /// Undo takes a waiting removal back, the one asked for last first.
+    /// Nothing has gone yet.
     pub(super) fn cancel_removal(&mut self) -> bool {
+        if let Some(what) = self.plugin_starts.removals.next.pop_back() {
+            if let Some(name) = self.removal_name(&what) {
+                self.status = format!("kept {name}.");
+            }
+            return true;
+        }
         let waiting = self.plugin_starts.removals.waiting.as_mut();
         let Some(waiting) = waiting.filter(|waiting| !waiting.cancelled) else {
             return false;
@@ -437,12 +523,22 @@ impl Studio {
 
     /// The question no setting switches off.
     pub(super) fn draw_lossy_delete_window(&mut self, ctx: &egui::Context) {
-        let Some(what) = &self.plugin_starts.removals.lossy else {
+        let Some((what, silent)) = &self.plugin_starts.removals.lossy else {
             return;
         };
         let Some(name) = self.removal_name(what) else {
             self.plugin_starts.removals.lossy = None;
             return;
+        };
+        let why = match silent.as_slice() {
+            [] => "a plug-in did not hand over its latest sound. ctrl+z brings it back with the settings it had before.".to_owned(),
+            [one] => format!(
+                "‘{one}’ did not hand over its latest sound. ctrl+z brings it back with the settings it had before."
+            ),
+            [one, more @ ..] => format!(
+                "‘{one}’ and {} more did not hand over their latest sound. ctrl+z brings them back with the settings they had before.",
+                more.len()
+            ),
         };
         let mut answer = None;
         eg_window("can't undo fully")
@@ -451,14 +547,12 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(format!("remove {name}?"));
-                ui.weak(
-                    "a plug-in did not hand over its latest sound. ctrl+z brings it back with the settings it had before.",
-                );
+                ui.weak(why);
                 answer = delete_answer(ui, "remove");
             });
         let Some(confirmed) = answer else { return };
         let what = self.plugin_starts.removals.lossy.take();
-        if let Some(what) = what.filter(|_| confirmed) {
+        if let Some((what, _)) = what.filter(|_| confirmed) {
             self.take_out(what);
         }
     }

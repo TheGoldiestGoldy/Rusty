@@ -163,15 +163,17 @@ impl Studio {
     }
 
     /// The row in the EDIT menu: the state on the right, a click changes it.
+    /// The question sends the user here to stop it "for good", so a click on
+    /// "paused" switches the questions off, and the next one on.
     pub(super) fn delete_warnings_menu_row(&mut self, ui: &mut egui::Ui) {
         let warnings = &self.settings.delete_warnings;
-        let asks = warnings.ask();
+        let (asks, saved) = (warnings.ask(), warnings.saved);
         if ui
             .add(EgMenuItem::new("ask before deleting").value(warnings.value(), asks))
             .help("DELETE WARNINGS", HELP)
             .clicked()
         {
-            self.set_delete_warnings(!asks);
+            self.set_delete_warnings(!saved);
             ui.close();
         }
     }

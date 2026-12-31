@@ -1672,7 +1672,7 @@ impl Studio {
                             pad_meant = true;
                         }
                         eg_context_menu(&response, "pad", &name, |ui| {
-                            if ui.add(EgMenuItem::new("clear pad")).on_hover_text("remove this pad's sample.").clicked() {
+                            if ui.add(EgMenuItem::new("clear pad").keys("del")).on_hover_text("remove this pad's sample.").clicked() {
                                 new_sample = Some((pad, None));
                                 ui.close();
                             }

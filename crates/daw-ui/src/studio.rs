@@ -5001,7 +5001,8 @@ impl Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete && !midi_owns_keys {
+                // The step grid takes the key too, to say how a step goes.
+                if key_delete && (!midi_owns_keys || steps_own_keys) {
                     self.delete_key(ctx);
                 }
                 if key_s

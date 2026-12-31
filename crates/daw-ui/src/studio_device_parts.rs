@@ -185,7 +185,7 @@ impl Studio {
         let what = Removal::Part(owner, part);
         if !what.plugins(&self.project).is_empty() {
             self.remove(what, &[owner]);
-        } else if !self.still_removing() {
+        } else if !self.follows(&what) {
             self.take_out_part(owner, part);
         }
     }

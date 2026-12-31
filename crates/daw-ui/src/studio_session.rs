@@ -1514,7 +1514,7 @@ impl Studio {
                                     crossfade_curve: match &clip.kind {
                                         ClipKind::Audio(audio) => Some(audio.crossfade_curve),
                                         ClipKind::Midi(_) => None,
-                                    } }, &groups,
+                                    }, session: true }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),

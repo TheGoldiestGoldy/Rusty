@@ -3,7 +3,7 @@
 use super::super::studio_device_strip::device_strip_tests::{Strip, boxes, center, orange, texts};
 use super::*;
 use daw_core::device_rack::RackMacro;
-use egui::Event;
+use egui::{Event, PointerButton};
 
 const KEYS: [egui::Key; 2] = [egui::Key::Delete, egui::Key::Backspace];
 
@@ -218,12 +218,25 @@ fn reach(strip: &mut Strip, legend: &str) -> Pos2 {
 /// Whether something smaller than a box that holds `legend` wears the edge of
 /// a selected box. The strip is zoomed, so the edge has no fixed width here.
 fn lit_around(strip: &mut Strip, legend: &str) -> bool {
+    lit_rect(strip, legend).is_some()
+}
+
+/// The lit part that holds `legend`: the innermost one.
+fn lit_rect(strip: &mut Strip, legend: &str) -> Option<Rect> {
     let at = reach(strip, legend);
-    strip.frame(vec![]).iter().any(|clipped| {
-        matches!(&clipped.shape, egui::Shape::Rect(shape)
-            if shape.stroke.color == EG_EMBER && shape.stroke.width > 1.0
-                && shape.rect.contains(at) && shape.rect.height() < 300.0)
-    })
+    let shapes = strip.frame(vec![]);
+    let lit = shapes.iter().filter_map(|clipped| match &clipped.shape {
+        egui::Shape::Rect(shape)
+            if shape.stroke.color == EG_EMBER
+                && shape.stroke.width > 1.0
+                && shape.rect.contains(at)
+                && shape.rect.height() < 300.0 =>
+        {
+            Some(shape.rect)
+        }
+        _ => None,
+    });
+    lit.min_by(|a, b| a.height().total_cmp(&b.height()))
 }
 
 /// A click on a chain lights the chain, not the rack's box, and the keys
@@ -305,10 +318,7 @@ fn the_only_chain_of_a_rack_stays_and_rusty_says_why() {
     for key in KEYS {
         strip.key(key);
         assert!(strip.studio.project == before, "{key:?}");
-        assert_eq!(
-            strip.studio.status,
-            daw_core::device_rack::LAST_RACK_CHAIN
-        );
+        assert_eq!(strip.studio.status, daw_core::device_rack::LAST_RACK_CHAIN);
     }
     let name = center(&strip.frame(vec![]), "rack");
     strip.click(name);
@@ -353,6 +363,80 @@ fn delete_on_a_chain_instrument_leaves_the_sine() {
     assert_eq!(strip.studio.project.tracks[0].racks.len(), 1);
     one_undo(&mut strip);
     assert!(strip.studio.project == before);
+}
+
+fn right_click(strip: &mut Strip, pos: Pos2) {
+    for pressed in [true, false] {
+        let button = Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        strip.frame(vec![Event::PointerMoved(pos), button]);
+    }
+}
+
+fn has_rows(shapes: &[egui::epaint::ClippedShape], rows: &[&str]) {
+    let shown: Vec<_> = texts(shapes).into_iter().map(|(text, ..)| text).collect();
+    for row in rows {
+        assert!(shown.iter().any(|text| text == row), "{row} in {shown:?}");
+    }
+}
+
+/// The pad's menu shows the key that empties it, and its row does the same.
+#[test]
+fn the_pad_menu_shows_the_key_that_empties_the_pad() {
+    let mut strip = drum_strip();
+    strip.frame(vec![]);
+    let geometry = strip.studio.drum_ui.pad_drop_geometry.as_ref();
+    let pad = geometry.unwrap().visible_pad_rects[2].center();
+    right_click(&mut strip, pad);
+    let shapes = strip.frame(vec![]);
+    assert_eq!(orange(&shapes), [false], "the pad is the target");
+    has_rows(&shapes, &["pad", "clear pad", "DEL"]);
+    strip.click(center(&shapes, "clear pad"));
+    assert!(pads(&strip)[2].sample.is_none());
+    assert!(strip.studio.status.starts_with("cleared pad 03"));
+}
+
+/// A chain and a device in it have the menu every other thing has, with the
+/// key, and an X at the end of their row as a box has.
+#[test]
+fn a_rack_part_has_a_menu_with_its_key_and_an_x() {
+    let mut strip = rack_strip(2);
+    let before = strip.studio.project.clone();
+    let at = reach(&mut strip, "Chain 2");
+    right_click(&mut strip, at);
+    let shapes = strip.frame(vec![]);
+    has_rows(&shapes, &["chain", "remove", "DEL"]);
+    assert!(
+        lit_around(&mut strip, "Chain 2"),
+        "a right-click highlights"
+    );
+    assert_eq!(orange(&shapes), [false, false]);
+    strip.click(center(&shapes, "remove"));
+    assert_eq!(rack(&strip).chains.len(), 1);
+    one_undo(&mut strip);
+    assert!(strip.studio.project == before);
+
+    // The X at the end of a row removes that row.
+    let at = reach(&mut strip, "Chain 1");
+    strip.click(at);
+    let at = reach(&mut strip, "DELAY");
+    strip.click(at);
+    let row = reach(&mut strip, "DELAY");
+    let lit = lit_rect(&mut strip, "DELAY").expect("the delay is lit");
+    let frame = boxes(&strip.frame(vec![]))[1];
+    let zoom = frame.height() / DEVICE_HEIGHT;
+    strip.click(Pos2::new(lit.right() - 16.0 * zoom, row.y));
+    let left: Vec<_> = rack(&strip).chains[0]
+        .devices
+        .iter()
+        .map(RackDevice::uid)
+        .collect();
+    assert_eq!(left, [102], "the filter stays");
+    assert_eq!(rack(&strip).chains.len(), 2);
 }
 
 /// A click elsewhere ends the part's turn: Delete then means what was clicked.

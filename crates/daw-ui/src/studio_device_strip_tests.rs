@@ -13,7 +13,11 @@ pub(in crate::studio) struct Strip {
 }
 
 impl Strip {
-    pub(in crate::studio) fn new(kind: TrackKind, height: f32, edit: impl FnOnce(&mut Track)) -> Self {
+    pub(in crate::studio) fn new(
+        kind: TrackKind,
+        height: f32,
+        edit: impl FnOnce(&mut Track),
+    ) -> Self {
         let ctx = eg_test_context();
         // The spacing of the app decides what fits.
         install_midnight_ember_theme(&ctx);
@@ -36,7 +40,10 @@ impl Strip {
         strip
     }
 
-    pub(in crate::studio) fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+    pub(in crate::studio) fn frame(
+        &mut self,
+        events: Vec<Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
             modifiers: self.modifiers,
@@ -984,6 +991,103 @@ fn with_the_questions_off_delete_and_backspace_remove_the_highlighted_channels_a
     strip.key(egui::Key::Delete);
     assert!(strip.studio.project == before, "a take holds its channels");
     assert!(strip.studio.error.take().unwrap().contains("take"));
+}
+
+/// Two presses that arrive in one slow frame: the second came before the
+/// next highlight could be seen, so it removes nothing.
+#[test]
+fn two_deletes_in_one_frame_remove_one_channel() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    for (id, name) in [(8, "Song"), (9, "Last")] {
+        let track = Track::new(id, name, TrackKind::Audio);
+        strip.studio.project.tracks.push(track);
+    }
+    strip.studio.set_delete_warnings(false);
+    strip.studio.click_track_header(8, false);
+    let tap = [egui::Key::Delete, egui::Key::Backspace]
+        .into_iter()
+        .flat_map(|key| [key_event(key, true), key_event(key, false)]);
+    strip.frame(tap.collect());
+    assert_eq!(strip.channels(), [7, 9]);
+    // In the next frame the neighbour is lit, and the key means it.
+    strip.key(egui::Key::Delete);
+    assert_eq!(strip.channels(), [7]);
+}
+
+fn right_click(strip: &mut Strip, pos: Pos2) {
+    for pressed in [true, false] {
+        let button = Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        strip.frame(vec![Event::PointerMoved(pos), button]);
+    }
+}
+
+fn row_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    texts(shapes).into_iter().map(|(text, ..)| text).collect()
+}
+
+/// A box has the right-click menu that a clip and a channel have: it
+/// highlights the box, names it and shows the key beside what a key does.
+#[test]
+fn a_right_click_on_a_box_highlights_it_and_its_menu_removes_it() {
+    use BuiltinEffectKind::{Compressor, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert_eq!(orange(&shapes), [false, false, true]);
+    let rows = row_texts(&shapes);
+    for row in ["effect", "turn off", "remove", "DEL"] {
+        assert!(rows.iter().any(|text| text == row), "{row} in {rows:?}");
+    }
+    strip.click(center(&shapes, "remove"));
+    let left: Vec<_> = strip.effects().iter().map(|effect| effect.kind).collect();
+    assert_eq!(left, [Eq3]);
+    strip.undo();
+    assert_eq!(strip.effects().len(), 2);
+}
+
+/// On one of several highlighted boxes the menu means all of them, as the
+/// keys do. A box alone can be turned off and on from its menu.
+#[test]
+fn the_box_menu_acts_on_every_highlighted_device() {
+    use BuiltinEffectKind::{Compressor, Delay, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor, Delay]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let shown = boxes(&strip.frame(vec![]));
+    strip.pick(shown[1]);
+    strip.modifiers = egui::Modifiers::SHIFT;
+    strip.pick(shown[2]);
+    strip.modifiers = egui::Modifiers::NONE;
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert_eq!(orange(&shapes), [false, true, true, false], "both stay");
+    let rows = row_texts(&shapes);
+    for row in ["2 devices", "group", "remove"] {
+        assert!(rows.iter().any(|text| text == row), "{row} in {rows:?}");
+    }
+    strip.click(center(&shapes, "remove"));
+    let left: Vec<_> = strip.effects().iter().map(|effect| effect.kind).collect();
+    assert_eq!(left, [Delay]);
+    strip.undo();
+    assert_eq!(strip.effects().len(), 3);
+
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[3].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    strip.click(center(&shapes, "turn off"));
+    assert!(!strip.effects()[2].enabled);
+    assert!(strip.effects()[0].enabled && strip.effects()[1].enabled);
+    strip.frame(vec![]);
+    right_click(&mut strip, shown[3].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    strip.click(center(&shapes, "turn on"));
+    assert!(strip.effects()[2].enabled);
 }
 
 /// A click beside a mixer strip's controls selects that channel alone.

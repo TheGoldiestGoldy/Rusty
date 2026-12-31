@@ -251,14 +251,32 @@ pub(super) fn device_close(
     frame: Rect,
     lock: Option<&str>,
 ) -> bool {
-    let place = close_place(frame);
-    let sense = if lock.is_some() {
+    let help = "remove this device. undo restores it. or select it and press delete.";
+    close_at(
+        ui,
+        id,
+        close_place(frame),
+        lock.unwrap_or(help),
+        lock.is_some(),
+    )
+}
+
+/// An X that removes what it belongs to: a box, or a row inside a rack.
+/// `locked` shows it dim and without effect, and `help` then says why.
+pub(super) fn close_at(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    place: Rect,
+    help: &str,
+    locked: bool,
+) -> bool {
+    let sense = if locked {
         Sense::hover()
     } else {
         Sense::click()
     };
     let response = ui.interact(place, ui.id().with(("remove", id)), sense);
-    let ink = if lock.is_some() {
+    let ink = if locked {
         EG_SMOKE
     } else if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(place.shrink(1.0), 3.0, EG_LINE2);
@@ -268,14 +286,78 @@ pub(super) fn device_close(
     };
     eg_glyph_icon(ui.painter(), place.shrink(7.0), EgGlyph::Close, ink);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, lock.is_none(), "remove device")
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, !locked, "remove device")
     });
-    response
-        .help(
-            "REMOVE",
-            lock.unwrap_or("remove this device. undo restores it. or select it and press delete."),
-        )
-        .clicked()
+    response.help("REMOVE", help).clicked()
+}
+
+/// What the right-click menu of a device's box asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoxMenu {
+    /// Turn the device off, or on again.
+    Power,
+    Group,
+    Remove,
+}
+
+/// What the menu of a box shows.
+pub(super) struct BoxMenuRows<'a> {
+    /// What the device is, such as "effect", and its name.
+    pub(super) kind: &'a str,
+    pub(super) name: &'a str,
+    /// How many highlighted devices the rows act on, this one among them.
+    pub(super) several: usize,
+    /// Whether the device is on, when it can be turned off.
+    pub(super) on: Option<bool>,
+    pub(super) can_group: bool,
+    /// Why the device has to stay for now.
+    pub(super) lock: Option<&'a str>,
+}
+
+/// The right-click menu of a device's box: the actions of its header keys,
+/// each with the key that does the same. Returns the row that was clicked.
+pub(super) fn box_menu(
+    frame: &egui::Response,
+    name: Option<&egui::Response>,
+    rows: BoxMenuRows<'_>,
+) -> Option<BoxMenu> {
+    let mut picked = None;
+    let (kind, head) = if rows.several > 1 {
+        menu_subject("device", rows.name, rows.several)
+    } else {
+        (rows.kind, rows.name.into())
+    };
+    let on_box = match name {
+        Some(name) => frame.union(name.clone()),
+        None => frame.clone(),
+    };
+    eg_context_menu(&on_box, kind, &head, |ui| {
+        let mut row = |ui: &mut egui::Ui, item: EgMenuItem<'_>, help: &str, action| {
+            if ui.add(item).help("DEVICE", help).clicked() {
+                picked = Some(action);
+                ui.close();
+            }
+        };
+        if let Some(on) = rows.on.filter(|_| rows.several == 1) {
+            let label = if on { "turn off" } else { "turn on" };
+            let help = "let the sound pass this device unchanged, or use it again.";
+            row(ui, EgMenuItem::new(label), help, BoxMenu::Power);
+        }
+        if rows.can_group {
+            let help = "put the highlighted effects into one rack.";
+            let item = EgMenuItem::new("group").keys("ctrl+g");
+            row(ui, item, help, BoxMenu::Group);
+        }
+        eg_menu_rule(ui);
+        let help = rows
+            .lock
+            .unwrap_or("remove what is highlighted. undo restores it.");
+        ui.add_enabled_ui(rows.lock.is_none(), |ui| {
+            let item = EgMenuItem::new("remove").keys("del");
+            row(ui, item, help, BoxMenu::Remove);
+        });
+    });
+    picked
 }
 
 /// The first row of a box. What follows starts under the header band. `grip`

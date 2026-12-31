@@ -1,5 +1,19 @@
 # Rusty changelog
 
+## Unreleased · Delete for drum pads and the parts of a rack
+
+- Delete and Backspace empty the highlighted drum pad, as its CLEAR key does: the sound, its layers and its trim go, what its knobs are set to stays. A click on a pad, on one of its knobs or keys, or on its sample, output or layers makes that pad the target. Ctrl+Z brings the sound back.
+- A chain of a rack, a chain's instrument and a device inside a chain can be highlighted with a click and removed with Delete or Backspace, with the X at the end of their row, or from their right-click menu. Before, nothing inside a rack could be removed, and an instrument once chosen could not be replaced. A removed instrument leaves the sine, which can be replaced. Macros that moved the removed part go with it, and Ctrl+Z brings all of it back, a plug-in with its latest sound.
+- While a pad or a part of a rack is highlighted, its box is not: only one thing is lit, and that is what Delete removes. Before, a turned knob of a pad or a click on a chain's name highlighted the whole box, and Delete removed the whole drum rack or rack.
+- The only chain of a rack stays. Rusty says "a rack keeps one chain. remove the rack with its x."
+- Effect, instrument and plug-in boxes have a right-click menu: turn off or on, group (Ctrl+G) and remove (Del). On one of several highlighted boxes it acts on all of them. The pad menu shows Del beside "clear pad".
+- In the step grid, Delete and Backspace change nothing, as before. The status line now says how a step goes: "click a step to remove it."
+- A Delete pressed while Rusty still waits for a plug-in of an earlier Delete is no longer dropped: another channel, device or part follows when the first is done. Ctrl+Z during the wait takes back the latest one first.
+- Two Deletes that reach Rusty in the same moment, after it was busy, remove one thing. Before, the second removed the neighbour before it was seen highlighted.
+- The question "can't undo fully" names the plug-in that did not hand over its sound.
+- "ask before deleting · paused" in the Edit menu switches the questions off for good with one click, and on with the next. Before, the first click switched them on.
+- The menu of a Session clip no longer offers "colour" and "crossfade curve", which did nothing there, and Rusty no longer says "updated" when nothing changed.
+
 ## Unreleased · Saving
 
 - Ctrl+S, the SAVE button and File > save count while Rusty is still saving. One more save follows by itself and holds everything up to your last press. During an audio take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
