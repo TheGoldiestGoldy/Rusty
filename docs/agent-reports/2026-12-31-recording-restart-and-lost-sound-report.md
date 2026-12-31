@@ -32,7 +32,10 @@ The release build ran on a private display with a private PulseAudio 17 server. 
 
 "Right" means: every sample there, no older sound, both tracks alike, and the start within 20 ms of a take without a hold-up. Ordinary takes differ by up to 7 ms from run to run. The largest move after a hold-up was 16.4 ms, once, while a build was running. Twelve repeats of that case stayed between 3.5 and 6.3 ms.
 
-In one earlier run the song file missed four saves in a row. The cause is not this change: Rusty ignores Ctrl+S while an earlier save still waits for the disk. It shows "still saving", the song stays marked unsaved, and closing asks. Holding one disk write for 15 seconds gave the same pattern. It is being followed up separately.
+In two of the test runs the song file missed a Ctrl+S, in one of them four in a row. Two older faults can do that. Neither comes from this change, and both are being followed up separately:
+
+- Rusty ignores Ctrl+S while an earlier save still waits for the disk. It shows "still saving", the song stays marked unsaved, and closing asks.
+- When the window is busy for a moment while the keys arrive, Rusty takes Ctrl+S as S. It does not save and splits the selected clip at the playhead. With the window paused for a quarter of a second this happened in 10 of 10 tries, on the installed version too. This is what happened in the second run. Which of the two caused the first run is not known.
 
 ## 3. Verification
 
