@@ -167,8 +167,50 @@ impl Studio {
         })
     }
 
+    /// A click in a device's box. A control keeps the channel that the user
+    /// plays and edits: an on-screen key must not move the live keyboard.
+    pub(super) fn click_device(
+        &mut self,
+        ctx: &egui::Context,
+        owner: u64,
+        (device, click): (StripDevice, BoxClick),
+        order: &[TrackEffectRef],
+    ) {
+        match click {
+            BoxClick::Face => {
+                let range = ctx.input(|input| input.modifiers.shift);
+                self.select_device(ctx, owner, device, order, range);
+            }
+            BoxClick::Control => self.highlight_device(ctx, owner, device, order, false),
+        }
+    }
+
     /// Select a device. `extend` adds the effects from the last one to this.
     pub(super) fn select_device(
+        &mut self,
+        ctx: &egui::Context,
+        owner: u64,
+        device: StripDevice,
+        order: &[TrackEffectRef],
+        extend: bool,
+    ) {
+        // Picking a device gives its actual owner keyboard focus, even if a
+        // different row was last selected for editing.
+        if self.arrange_drag.held_channel.is_some() && self.displayed_channel() == Some(owner) {
+            // The click below would end the focus that a range starts from.
+            let focus = self.edit_focus;
+            if owner == MASTER_CHANNEL_KEY {
+                self.select_master();
+            } else {
+                self.click_track_header(owner, false);
+            }
+            self.arrange_drag.held_channel = None;
+            self.edit_focus = focus;
+        }
+        self.highlight_device(ctx, owner, device, order, extend);
+    }
+
+    fn highlight_device(
         &mut self,
         ctx: &egui::Context,
         owner: u64,
@@ -185,16 +227,6 @@ impl Studio {
             _ => range = RackCardSelection::default(),
         }
         range.write(ctx, owner);
-        // Picking a device gives its actual owner keyboard focus, even if a
-        // different row was last selected for editing.
-        if self.arrange_drag.held_channel.is_some() && self.displayed_channel() == Some(owner) {
-            if owner == MASTER_CHANNEL_KEY {
-                self.select_master();
-            } else {
-                self.click_track_header(owner, false);
-            }
-            self.arrange_drag.held_channel = None;
-        }
         self.focus_detail();
         self.edit_focus = EditFocus::Device { owner, device };
     }

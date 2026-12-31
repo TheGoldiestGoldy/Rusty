@@ -1300,3 +1300,91 @@ fn channel_keys_leave_other_channels_alone_while_a_master_effect_is_selected() {
     assert!(strip.studio.project == before);
     assert!(strip.studio.channel_clipboard.is_none());
 }
+
+/// The middle of the first of `legends` in the header of `frame`.
+fn header_text(strip: &mut Strip, frame: Rect, legends: &[&str]) -> Option<Pos2> {
+    let band = frame.with_max_y(frame.top() + 34.0 * frame.height() / DEVICE_HEIGHT);
+    texts(&strip.frame(vec![]))
+        .into_iter()
+        .find(|(text, rect, _)| band.contains(rect.center()) && legends.contains(&text.as_str()))
+        .map(|(_, rect, _)| rect.center())
+}
+
+/// A click on the name, the format or a control of a device highlights that
+/// device. Delete then takes it, never the channel around it.
+#[test]
+fn a_click_on_the_name_or_a_control_of_a_device_is_a_click_on_the_device() {
+    let mut names: Vec<_> = BUILTIN_EFFECTS.iter().map(|kind| kind.label()).collect();
+    names.extend(MidiEffectKind::ALL.iter().map(|kind| midi_fx_title(*kind)));
+    names.extend(["instrument", "ECHO", "rack", "instrument rack"]);
+    for (name, kind, add) in removable_devices() {
+        let mut strip = Strip::new(kind, 420.0, add);
+        strip.studio.history = ProjectHistory::new(&strip.studio.project);
+        let place = usize::from(kind == TrackKind::Audio);
+        let targets: [(&str, &[&str]); 3] = [
+            ("name", &names),
+            ("format", &["CLAP"]),
+            ("control", &["on", "ON", "swap"]),
+        ];
+        for (what, legends) in targets {
+            let frame = boxes(&strip.frame(vec![]))[place];
+            let Some(at) = header_text(&mut strip, frame, legends) else {
+                assert_ne!(what, "name", "{name} shows no name");
+                continue;
+            };
+            strip.studio.edit_focus = EditFocus::Channel;
+            strip.click(at);
+            assert!(orange(&strip.frame(vec![]))[place], "{name}: {what}");
+            strip.key(egui::Key::Delete);
+            assert_eq!(strip.channels(), [7], "{name}: {what}");
+            assert!(strip.studio.track_delete.is_empty(), "{name}: {what}");
+            let track = &strip.studio.project.tracks[0];
+            assert_eq!(device_total(track), 0, "{name}: {what}");
+            strip.undo();
+        }
+    }
+}
+
+/// A control is dragged, so its device is highlighted from the press on. It
+/// leaves a range that contains the device as it is.
+#[test]
+fn a_press_on_a_knob_highlights_its_device_and_keeps_a_range() {
+    use BuiltinEffectKind::{Compressor, Delay, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor, Delay]));
+    let shown = boxes(&strip.frame(vec![]));
+    // Pressed and then dragged away, as a knob is. That is no click.
+    let knob = header_text(&mut strip, shown[2], &["on"]).unwrap();
+    strip.frame(vec![Event::PointerMoved(knob), button(knob, true)]);
+    let to = knob - Vec2::new(0.0, 60.0);
+    strip.frame(vec![Event::PointerMoved(to)]);
+    strip.frame(vec![button(to, false)]);
+    assert_eq!(orange(&strip.frame(vec![])), [false, false, true, false]);
+
+    strip.modifiers = egui::Modifiers::SHIFT;
+    let name = header_text(&mut strip, shown[3], &[Delay.label()]).unwrap();
+    strip.click(name);
+    strip.modifiers = egui::Modifiers::NONE;
+    let range = [false, false, true, true];
+    assert_eq!(orange(&strip.frame(vec![])), range);
+    let input = center(&strip.frame(vec![]), "INPUT");
+    strip.click(input);
+    let power = header_text(&mut strip, shown[3], &["on"]).unwrap();
+    strip.click(power);
+    assert_eq!(orange(&strip.frame(vec![])), range, "both stay selected");
+}
+
+#[test]
+fn a_click_on_the_name_of_a_master_effect_highlights_it() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    strip.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Limiter)];
+    strip.studio.select_master();
+    for legends in [&[BuiltinEffectKind::Limiter.label()][..], &["on"]] {
+        let frame = boxes(&strip.frame(vec![]))[1];
+        strip.studio.edit_focus = EditFocus::Channel;
+        let at = header_text(&mut strip, frame, legends).unwrap();
+        strip.click(at);
+        assert_eq!(orange(&strip.frame(vec![])), [false, true], "{legends:?}");
+    }
+    strip.key(egui::Key::Delete);
+    assert!(strip.studio.project.master.effects.is_empty());
+}

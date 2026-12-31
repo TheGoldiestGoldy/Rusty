@@ -3262,3 +3262,24 @@ fn a_lost_engine_names_a_plugin_whose_sound_could_not_be_kept() {
         folder.release();
     });
 }
+
+/// The desktop closes Rusty while a plug-in hands over its last preset, and a
+/// save waits for that. The file still gets it.
+#[test]
+fn a_forced_close_makes_the_save_that_waits_for_a_closing_plugin() {
+    with_stopped(Place::Channel, |studio, folder| {
+        let path = folder.0.join("song.rusty");
+        studio.start_save(path.clone());
+        studio.wait_for_save();
+        load_a_preset(studio, folder, true);
+        studio.drop_all_drivers();
+        assert!(studio.plugin_starts.closing.is_some());
+        studio.save_project(false);
+        assert!(studio.save_waits() && studio.save_job.is_none());
+        folder.release();
+        studio.finish_saves();
+        let bytes = fs::read(&path).unwrap();
+        let file = daw_core::load_project_bytes(&bytes).unwrap().project;
+        assert_level(project_level(&file), 0.9, "the last preset");
+    });
+}

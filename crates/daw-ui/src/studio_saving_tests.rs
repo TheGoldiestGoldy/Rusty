@@ -11,23 +11,23 @@ const CTRL: egui::Modifiers = egui::Modifiers {
     command: true,
 };
 
-struct Folder(PathBuf);
+pub(in crate::studio) struct Folder(pub(in crate::studio) PathBuf);
 
 impl Folder {
-    fn new(name: &str) -> Self {
+    pub(in crate::studio) fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!("rusty-saving-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
 
-    fn allow_writing(&self, allowed: bool) {
+    pub(in crate::studio) fn allow_writing(&self, allowed: bool) {
         use std::os::unix::fs::PermissionsExt;
         let mode = if allowed { 0o755 } else { 0o555 };
         fs::set_permissions(&self.0, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn song(&self) -> PathBuf {
+    pub(in crate::studio) fn song(&self) -> PathBuf {
         self.0.join("song.rusty")
     }
 }
@@ -52,12 +52,12 @@ fn saved_song(folder: &Folder) -> (egui::Context, Studio) {
 }
 
 /// A save whose disk is slow: Rusty hears of its end only when it is let go.
-struct Held {
+pub(in crate::studio) struct Held {
     result: autosave_mpsc::Receiver<Result<SaveResult, String>>,
     tell: autosave_mpsc::Sender<Result<SaveResult, String>>,
 }
 
-fn hold(studio: &mut Studio) -> Held {
+pub(in crate::studio) fn hold(studio: &mut Studio) -> Held {
     let job = studio.save_job.as_mut().expect("a save runs");
     let (tell, rx) = autosave_mpsc::channel();
     let result = std::mem::replace(&mut job.rx, rx);
@@ -65,7 +65,7 @@ fn hold(studio: &mut Studio) -> Held {
 }
 
 impl Held {
-    fn end(self, ctx: &egui::Context, studio: &mut Studio) {
+    pub(in crate::studio) fn end(self, ctx: &egui::Context, studio: &mut Studio) {
         let result = self.result.recv_timeout(Duration::from_secs(20)).unwrap();
         self.tell.send(result).unwrap();
         studio.poll_save(ctx);
@@ -82,7 +82,7 @@ fn settle(ctx: &egui::Context, studio: &mut Studio) {
 }
 
 /// A file window that nobody answers.
-fn open_window(studio: &Studio) -> OpenFileWindow {
+pub(in crate::studio) fn open_window(studio: &Studio) -> OpenFileWindow {
     OpenFileWindow {
         window: FileWindow::open(Command::new("sleep").arg("30")).unwrap(),
         project: studio.project_generation,
@@ -114,7 +114,7 @@ fn close_frame(ctx: &egui::Context, studio: &mut Studio, request: bool) -> bool 
 }
 
 /// An edit, as the end of a frame records it.
-fn set_volume(studio: &mut Studio, volume: f32) {
+pub(in crate::studio) fn set_volume(studio: &mut Studio, volume: f32) {
     studio.project.tracks[0].volume = volume;
     studio.dirty = true;
     let selection = studio.editor_selection();
@@ -128,7 +128,7 @@ fn volume_in(path: &Path) -> f32 {
     daw_core::load_project_bytes(&bytes).unwrap().project.tracks[0].volume
 }
 
-fn status_line(ctx: &egui::Context, studio: &mut Studio) -> String {
+pub(in crate::studio) fn status_line(ctx: &egui::Context, studio: &mut Studio) -> String {
     let output = ctx.run(egui::RawInput::default(), |ctx| studio.footer(ctx));
     let texts = output
         .shapes
@@ -576,4 +576,235 @@ fn no_key_reaches_the_song_while_a_file_window_is_open() {
     studio.file_window = None;
     frame(&mut studio);
     assert_eq!(studio.project.markers.len(), 1, "M does add one");
+}
+
+/// A saved song and another place for it, in a folder that can be locked.
+fn song_and_other_place(name: &str) -> (Folder, egui::Context, Studio, Folder, PathBuf) {
+    let folder = Folder::new(name);
+    let (ctx, studio) = saved_song(&folder);
+    let place = Folder::new(&format!("{name}-other"));
+    let other = place.0.join("other.rusty");
+    (folder, ctx, studio, place, other)
+}
+
+/// Save As failed. "ctrl+s tries again" means that file, not the first one.
+#[test]
+fn ctrl_s_after_a_failed_save_as_tries_the_new_file_again() {
+    let (folder, ctx, mut studio, place, other) = song_and_other_place("as-again");
+    set_volume(&mut studio, 0.5);
+    place.allow_writing(false);
+    studio.save_project_to(other.clone(), Some(false));
+    settle_all(&ctx, &mut studio);
+    for _ in 0..2 {
+        let line = status_line(&ctx, &mut studio);
+        assert!(line.contains("other.rusty is not saved"), "{line}");
+        press_ctrl_s(&ctx, &mut studio);
+        settle_all(&ctx, &mut studio);
+        assert_eq!(volume_in(&folder.song()), 1.0, "the first song is left");
+    }
+    place.allow_writing(true);
+    press_ctrl_s(&ctx, &mut studio);
+    settle_all(&ctx, &mut studio);
+    assert_eq!(studio.error, None);
+    assert_eq!(volume_in(&other), 0.5);
+    assert_eq!(volume_in(&folder.song()), 1.0);
+    assert_eq!(studio.project_path, Some(other));
+}
+
+/// The first file could not be written, but the new one holds everything.
+#[test]
+fn a_failure_is_over_when_a_later_file_holds_the_song() {
+    let (folder, ctx, mut studio, _place, other) = song_and_other_place("as-over");
+    set_volume(&mut studio, 0.5);
+    folder.allow_writing(false);
+    studio.save_project(false);
+    let first = hold(&mut studio);
+    studio.save_project_to(other.clone(), Some(false));
+    first.end(&ctx, &mut studio);
+    assert!(status_line(&ctx, &mut studio).contains("not allowed to write"));
+    settle_all(&ctx, &mut studio);
+    assert_eq!(volume_in(&other), 0.5);
+    assert_eq!(studio.error, None);
+    let line = status_line(&ctx, &mut studio);
+    assert!(
+        line.contains("saved ") && !line.contains("is not"),
+        "{line}"
+    );
+}
+
+/// Ctrl+S twice and then Save As on a slow disk. The window comes later, and
+/// what the user changes before it belongs to the other file.
+#[test]
+fn a_change_after_save_as_never_reaches_the_first_file() {
+    for in_take in [false, true] {
+        let folder = Folder::new(if in_take { "as-take" } else { "as-slow" });
+        let (ctx, mut studio) = saved_song(&folder);
+        set_volume(&mut studio, 0.5);
+        let first = if in_take {
+            studio.recorder = Some(audio_take(1));
+            studio.save_project(false);
+            None
+        } else {
+            studio.save_project(false);
+            let first = hold(&mut studio);
+            set_volume(&mut studio, 0.4);
+            studio.save_project(false);
+            Some(first)
+        };
+        // Its question stays closed, so that this test opens no window.
+        studio.file_window = Some(open_window(&studio));
+        studio.save_project(true);
+        let asked = if in_take { 0.5 } else { 0.4 };
+        set_volume(&mut studio, 0.3);
+        if let Some(first) = first {
+            first.end(&ctx, &mut studio);
+        }
+        studio.recorder = None;
+        studio.poll_save(&ctx);
+        settle(&ctx, &mut studio);
+        assert_eq!(volume_in(&folder.song()), asked, "in a take: {in_take}");
+        assert!(studio.dirty, "the change is in no file yet");
+
+        // Save As is cancelled. Ctrl+S during the take asked for all of it.
+        studio.recovery.saves.next.clear();
+        studio.file_window = None;
+        settle_all(&ctx, &mut studio);
+        let kept = if in_take { 0.3 } else { asked };
+        assert_eq!(volume_in(&folder.song()), kept, "in a take: {in_take}");
+    }
+}
+
+/// A Ctrl+S that came after Save As, whose window is then cancelled.
+#[test]
+fn a_save_after_a_cancelled_save_as_is_not_lost() {
+    let folder = Folder::new("as-cancelled");
+    let (ctx, mut studio) = saved_song(&folder);
+    studio.file_window = Some(open_window(&studio));
+    studio.save_project(true);
+    set_volume(&mut studio, 0.5);
+    press_save(&mut studio);
+    studio.recovery.saves.next.clear();
+    studio.file_window = None;
+    settle_all(&ctx, &mut studio);
+    assert_eq!(volume_in(&folder.song()), 0.5);
+}
+
+fn press_save(studio: &mut Studio) {
+    studio.menu_action(Some("save"));
+}
+
+#[test]
+fn a_cancelled_save_as_keeps_the_failure_on_screen() {
+    let folder = Folder::new("as-kept");
+    let (ctx, mut studio) = saved_song(&folder);
+    set_volume(&mut studio, 0.5);
+    folder.allow_writing(false);
+    studio.save_project(false);
+    settle_all(&ctx, &mut studio);
+    let before = status_line(&ctx, &mut studio);
+    assert!(before.contains("song.rusty is not saved"), "{before}");
+    studio.file_window = Some(open_window(&studio));
+    studio.save_project(true);
+    studio.recovery.saves.next.clear();
+    studio.file_window = None;
+    studio.poll_save(&ctx);
+    assert_eq!(status_line(&ctx, &mut studio), before);
+    assert!(studio.error.is_some());
+}
+
+#[test]
+fn the_note_about_an_earlier_format_outlives_the_save_that_follows() {
+    let folder = Folder::new("note");
+    let (ctx, mut studio) = saved_song(&folder);
+    let bytes = fs::read(folder.song()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    value["schema_version"] = 18.into();
+    fs::write(folder.song(), serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(
+        studio.load_project_path(folder.song()),
+        "{:?}",
+        studio.error
+    );
+    set_volume(&mut studio, 0.5);
+    studio.save_project(false);
+    let first = hold(&mut studio);
+    studio.save_project(false);
+    first.end(&ctx, &mut studio);
+    settle_all(&ctx, &mut studio);
+    let line = status_line(&ctx, &mut studio);
+    assert!(line.contains("kept as backups/song.v18.rusty"), "{line}");
+}
+
+/// New project > save, and Save As while that save runs. The window asks
+/// about the song on screen, so the new one waits for its answer.
+#[test]
+fn a_new_song_waits_for_the_answer_of_save_as() {
+    for answered in [true, false] {
+        let (_folder, ctx, mut studio, _place, other) = song_and_other_place("as-new");
+        set_volume(&mut studio, 0.5);
+        studio.new_project_request(NewProjectTarget::Blank);
+        studio.save_before_new_project();
+        let first = hold(&mut studio);
+        studio.file_window = Some(open_window(&studio));
+        first.end(&ctx, &mut studio);
+        assert!(!studio.project.tracks.is_empty(), "the song was replaced");
+        if answered {
+            studio.file_window = None;
+            studio.save_project_to(other.clone(), Some(false));
+            settle_all(&ctx, &mut studio);
+            assert_eq!(volume_in(&other), 0.5);
+            assert!(studio.project.tracks.is_empty(), "{:?}", studio.error);
+        } else {
+            studio.file_window.as_mut().unwrap().cancelled = true;
+            studio.poll_file_window(&ctx);
+            studio.poll_save(&ctx);
+            assert!(!studio.project.tracks.is_empty());
+            assert_eq!(studio.pending_after_save, None);
+        }
+    }
+}
+
+#[test]
+fn only_a_failed_write_is_called_not_allowed() {
+    let denied = |what: &str| plain_error(format!("{what}: Permission denied (os error 13)"));
+    for write in ["create save tempfile /a/.b.tmp", "create project folder"] {
+        assert!(denied(write).contains("not allowed to write"), "{write}");
+    }
+    for read in ["Open /a/take.wav", "Read media folder", "Hash /a/b.wav"] {
+        assert!(denied(read).starts_with(read), "{read}");
+    }
+}
+
+/// Save As failed, and the next one is cancelled after a Ctrl+S. That save
+/// means the file that failed, not the first one.
+#[test]
+fn a_save_during_a_second_save_as_goes_to_the_file_that_failed() {
+    let (folder, ctx, mut studio, place, other) = song_and_other_place("as-twice");
+    set_volume(&mut studio, 0.5);
+    place.allow_writing(false);
+    studio.save_project_to(other.clone(), Some(false));
+    settle_all(&ctx, &mut studio);
+    place.allow_writing(true);
+    studio.file_window = Some(open_window(&studio));
+    studio.save_project(true);
+    press_save(&mut studio);
+    studio.recovery.saves.next.clear();
+    studio.file_window = None;
+    settle_all(&ctx, &mut studio);
+    assert_eq!(volume_in(&folder.song()), 1.0, "the first song is left");
+    assert_eq!(volume_in(&other), 0.5);
+}
+
+/// The desktop closes Rusty while Save As is still to ask.
+#[test]
+fn a_forced_close_makes_the_save_that_relied_on_save_as() {
+    let folder = Folder::new("as-logout");
+    let (_ctx, mut studio) = saved_song(&folder);
+    studio.recorder = Some(audio_take(1));
+    studio.save_project(false);
+    studio.save_project(true);
+    studio.recorder = None;
+    set_volume(&mut studio, 0.5);
+    studio.finish_saves();
+    assert_eq!(volume_in(&folder.song()), 0.5);
 }

@@ -2,13 +2,17 @@
 
 ## Unreleased · Saving
 
-- A save counts whenever you press it: Ctrl+S, the SAVE button or File > save. While Rusty is still saving, one more save follows by itself and holds everything up to your last press. During a take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
-- "saved" appears only while the file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
-- A failed save says which song is not saved and why, in plain words, until you save again. It is tried once more only if you pressed save again meanwhile.
-- Save As during a save opens its window as soon as the saves you asked for have the song. A save after it goes to the new file.
+- Ctrl+S, the SAVE button and File > save count while Rusty is still saving. One more save follows by itself and holds everything up to your last press. During an audio take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
+- A save asked for before a take starts does not wait for that take. Stop, Ctrl+S, Record puts the finished take in the file while the next one runs.
+- "saved" with the name of the song's file appears only while that file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
+- A failed save says which file is not saved and why, in plain words, until another save starts. Ctrl+S tries that file again, also after a failed Save As. Without a new press nothing is repeated.
+- Save As during a save opens its window at once, or, when another save already waits, as soon as that one has started. What you change after pressing Save As never reaches the first file. Ctrl+S after it means the new file.
+- A first save or Save As during a take asks for the place when the take ends, so that no window covers the take.
+- A failed or finished save no longer cancels a waiting Record press, and the status line shows both.
 - Holding S cuts a clip once. Ctrl+S never cuts one, also when you let go of Ctrl first.
 - After Ctrl+O, no key reaches the song until the file window is closed, even when Rusty was busy.
 - In the drum sequencer, Shift with an arrow key changes a drum's volume finely also when Rusty was busy.
+- A click anywhere in a device's box highlights the device: on its name, on its format or on one of its controls. Delete then removes that device. Before, a click on the name of an outside plug-in left the channel highlighted, and Delete asked to remove the whole channel.
 
 ## Unreleased · Recording
 

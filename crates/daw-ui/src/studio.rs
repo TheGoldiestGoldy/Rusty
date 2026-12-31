@@ -4805,9 +4805,14 @@ impl Studio {
                 if let Some(line) = &save {
                     ui.label(line);
                 }
-                if let Some(error) = self.error.as_ref().filter(|_| !self.loss_notice_covers_error()) {
+                let error = self.error.as_ref().filter(|_| !self.loss_notice_covers_error());
+                if let Some(error) = error {
                     ui.colored_label(Color32::from_rgb(255, 149, 141), format!("⚠ {error}"));
-                } else if self.file_window.is_none() {
+                }
+                // An error must not hide that a take will start by itself.
+                if self.file_window.is_none()
+                    && (error.is_none() || self.recorder_has_queued_intent())
+                {
                     if save.is_some() && !self.status.is_empty() {
                         ui.separator();
                     }

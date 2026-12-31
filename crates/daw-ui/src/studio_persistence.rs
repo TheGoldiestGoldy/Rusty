@@ -868,7 +868,7 @@ impl Studio {
         if !self.save_unfinished() {
             return false;
         }
-        self.error = Some(STILL_SAVING.into());
+        self.complain_about_save(STILL_SAVING.into());
         true
     }
 
@@ -897,6 +897,10 @@ impl Studio {
     /// After a successful save: start the New Project that was waiting, but
     /// only if no edit arrived while the save was writing.
     pub(super) fn complete_pending_new_project(&mut self) {
+        if self.file_window.is_some() {
+            // Its question is about the song on screen.
+            return;
+        }
         let Some(target) = self.pending_after_save.take() else {
             return;
         };
@@ -1246,20 +1250,27 @@ impl Studio {
         self.start_save_with_media(path, false);
     }
 
+    /// Save the song with the plug-in settings that Rusty has already.
+    pub(super) fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
+        let song = self.song_without_asking_plugins();
+        self.start_save_of(path, collect_media, song);
+    }
+
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
-    pub(super) fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
+    pub(super) fn start_save_of(&mut self, path: PathBuf, collect_media: bool, song: SongToSave) {
         let current = self.is_current_file(&path);
         if let Some(reason) = self.read_only.as_ref().filter(|_| current) {
-            self.error = Some(format!("{reason} save did not overwrite it."));
+            self.complain_about_save(format!("{reason} save did not overwrite it."));
             return;
         }
         let expected = self.recovery.seen_file().filter(|_| current);
-        let values = self.pending_plugin_values();
-        let snapshot = self
-            .history
-            .snapshot(&mut self.project)
-            .with_pending_plugin_values(values.clone());
+        let SongToSave {
+            snapshot,
+            values,
+            revision,
+            uncaptured,
+        } = song;
         // Save As may move to a folder without a manifest. Carry the current
         // project's identity so a still-missing file keeps its checksum.
         let carried = self
@@ -1411,10 +1422,10 @@ impl Studio {
         self.recovery.saves.started(&mut self.status, collect_media);
         self.save_job = Some(SaveJob {
             path,
-            revision: self.history.revision(),
+            revision,
             started: Instant::now(),
             rx,
-            uncaptured: Vec::new(),
+            uncaptured,
         });
     }
 
@@ -1423,6 +1434,7 @@ impl Studio {
             Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) {
                     self.read_only = None;
+                    self.queued_take_follows_save(&job.path);
                 }
                 self.project_path = Some(job.path.clone());
                 self.recovery.file_seen(result.stamp);
@@ -1432,7 +1444,6 @@ impl Studio {
                 self.history.sync(&mut self.project);
                 self.history
                     .relocate_impulses(&mut self.project, &result.impulse_rewrites);
-                self.settle_failed_save(&job.path);
                 let saved = if result.collected {
                     format!(
                         "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
@@ -1458,6 +1469,7 @@ impl Studio {
                         kept.to_string_lossy()
                     )
                 });
+                self.settle_failed_save(note);
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
@@ -1478,7 +1490,7 @@ impl Studio {
                     ));
                 }
                 if !save_warnings.is_empty() {
-                    self.error = Some(save_warnings.join(" "));
+                    self.complain_about_save(save_warnings.join(" "));
                 }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision {
@@ -1497,7 +1509,7 @@ impl Studio {
                 }
                 let goes_on = self.start_next_save();
                 if self.save_job.is_none() {
-                    self.say_saved(saved, &note);
+                    self.say_saved(saved);
                 }
                 if goes_on {
                     // Its end decides what a New Project or closing waits for.
@@ -1513,7 +1525,7 @@ impl Studio {
             }
             Err(error) => {
                 self.pending_after_save = None;
-                self.error = Some(self.recovery.saves.failed(job.path, error));
+                self.save_failed(job.path, error);
                 self.start_next_save();
             }
         }
@@ -1530,9 +1542,8 @@ impl Studio {
                     self.finish_save(job, Err(error.into()));
                 }
             }
-        } else {
-            self.start_next_save();
         }
+        self.start_next_save();
         if self.save_job.is_some() {
             repaint::poll(ctx, Duration::from_millis(30));
         }

@@ -452,32 +452,38 @@ impl Studio {
                             let chosen = device.map(|device| selected.contains(&device));
                             let key = ("card", effect, effect.is_none().then_some(card));
                             let size = Vec2::new(width, height);
-                            let (frame, ()) = device_box(ui, key, size, chosen, |ui| match card {
-                                ChannelCard::Instrument if kind == TrackKind::Midi => {
-                                    self.instrument_header(
-                                        ui,
-                                        track_id,
-                                        armed_instrument,
-                                        &mut swap,
-                                    );
-                                    device_scroll(ui, "controls", |ui| {
-                                        self.channel_instrument_card(ui, track_id, has_instrument);
-                                    });
-                                }
-                                _ => {
-                                    self.draw_channel_card(
+                            let (frame, name) =
+                                device_box(ui, key, size, chosen, |ui| match card {
+                                    ChannelCard::Instrument if kind == TrackKind::Midi => {
+                                        self.instrument_header(
+                                            ui,
+                                            track_id,
+                                            armed_instrument,
+                                            &mut swap,
+                                        );
+                                        device_scroll(ui, "controls", |ui| {
+                                            self.channel_instrument_card(
+                                                ui,
+                                                track_id,
+                                                has_instrument,
+                                            );
+                                        });
+                                        None
+                                    }
+                                    _ => self.draw_channel_card(
                                         ui,
                                         track_id,
                                         card,
                                         effect,
                                         has_instrument,
-                                    );
-                                }
-                            });
+                                    ),
+                                });
                             let rect = frame.rect;
                             if let Some(device) = device {
-                                if frame.clicked() {
-                                    picked = Some(device);
+                                if let Some(click) = box_click(ui, &frame, name.as_ref())
+                                    && (click == BoxClick::Face || !selected.contains(&device))
+                                {
+                                    picked = Some((device, click));
                                 }
                                 if device_close(ui, device, rect, lock) {
                                     removed = Some(device);
@@ -501,7 +507,7 @@ impl Studio {
                                     &strip,
                                     &mut move_effect,
                                 ) {
-                                    picked = device;
+                                    picked = device.map(|device| (device, BoxClick::Face));
                                     show_card = true;
                                 }
                             }
@@ -519,8 +525,8 @@ impl Studio {
                                     height,
                                     has_instrument.then_some(chosen),
                                 );
-                                if frame.clicked() {
-                                    picked = Some(fallback);
+                                if has_instrument && let Some(click) = box_click(ui, &frame, None) {
+                                    picked = Some((fallback, click));
                                 }
                                 if has_instrument && device_close(ui, fallback, frame.rect, lock) {
                                     removed = Some(fallback);
@@ -588,13 +594,12 @@ impl Studio {
         {
             // The source is now elsewhere. Resolve its screen rectangle in the next frame.
             let moved = Some(StripDevice::Insert(effect));
-            picked = moved;
+            picked = moved.map(|device| (device, BoxClick::Face));
             strip.reveal = moved;
             ctx.request_repaint();
         }
-        if let Some(device) = picked {
-            let range = ctx.input(|input| input.modifiers.shift);
-            self.select_device(&ctx, track_id, device, &strip.effects, range);
+        if let Some(picked) = picked {
+            self.click_device(&ctx, track_id, picked, &strip.effects);
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
         if let Some(device) = removed {
@@ -811,13 +816,13 @@ impl Studio {
         card: ChannelCard,
         effect: Option<TrackEffectRef>,
         has_instrument: bool,
-    ) {
+    ) -> Option<egui::Response> {
         match card {
             ChannelCard::Input => self.channel_input_card(ui, track_id),
             ChannelCard::MidiEffect(index) => self.draw_midi_fx_box(ui, track_id, index),
             ChannelCard::Instrument => self.channel_instrument_card(ui, track_id, has_instrument),
             ChannelCard::Plugin(index) | ChannelCard::PluginInstrument(index) => {
-                self.channel_plugin_card(ui, track_id, index);
+                return self.channel_plugin_card(ui, track_id, index);
             }
             ChannelCard::InstrumentRack(uid) => self.draw_native_rack_card(ui, track_id, uid),
             ChannelCard::Rack(_) => {
@@ -827,6 +832,7 @@ impl Studio {
             }
             ChannelCard::Effect(index) => self.draw_effect_cards(ui, track_id, &[index], None),
         }
+        None
     }
 
     /// Whether the track's own instrument plays because the plug-in can't.
@@ -988,16 +994,19 @@ impl Studio {
         }
     }
 
-    fn channel_plugin_card(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize) {
-        let Some(saved) = self
+    /// Returns the plug-in's name, which takes clicks for its window.
+    fn channel_plugin_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        index: usize,
+    ) -> Option<egui::Response> {
+        let saved = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .and_then(|track| track.live_inserts.get(index).cloned())
-        else {
-            return;
-        };
+            .and_then(|track| track.live_inserts.get(index).cloned())?;
         let midi = self
             .project
             .tracks
@@ -1025,7 +1034,7 @@ impl Studio {
         let mut sidechain = saved.sidechain.clone();
         let mut key_changed = false;
         let mut action = None;
-        device_header(ui, !midi, true, |ui| {
+        let name = device_header(ui, !midi, true, |ui| {
             if !editing {
                 ui.disable();
             }
@@ -1082,6 +1091,7 @@ impl Studio {
                     .font(eg_mono(9.0))
                     .color(EG_ASH),
             );
+            name_label
         });
         if midi && !self.fallback_plays(track_id, index) {
             let id = fallback_open_id(track_id);
@@ -1182,6 +1192,7 @@ impl Studio {
             }
             _ => {}
         }
+        Some(name)
     }
 }
 

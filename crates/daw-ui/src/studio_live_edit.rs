@@ -499,7 +499,8 @@ impl Studio {
         warning: Option<String>,
         preserve_status: Option<String>,
     ) {
-        if let Some(error) = preserve_error {
+        // The error of a save may be over by now.
+        if let Some(error) = preserve_error.filter(|error| !self.recovery.saves.complained(error)) {
             if self.error.as_deref() != Some(error.as_str()) {
                 self.error = Some(match self.error.take() {
                     Some(existing) if existing.contains(&error) => existing,
