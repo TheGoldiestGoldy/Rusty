@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## Unreleased · Recording
+
+- Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so a busy computer no longer costs you part of a take.
+- When recorded sound reaches Rusty late around Record, a count-in or a punch-in, the take still starts at the right place.
+- Press Record while the last take is being saved or the input is still opening, and Rusty keeps the press and starts when it is ready. The Record key stays lit while it waits. Stop or Escape cancels it. If the input does not open within two seconds, Rusty says so and records nothing.
+
 ## Unreleased · Arrangement
 
 - Right-click the track header or its name for track actions. Moving across tracks no longer changes the selection. Click to select a track for editing, or double-click its header to show its channel.

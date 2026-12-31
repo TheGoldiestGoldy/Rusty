@@ -80,12 +80,18 @@ impl Studio {
         self.input_probes.clear();
     }
 
+    /// Whether a take on `source` must wait for an input that is opening. A
+    /// cancelled worker still owns its device until it has exited.
+    pub(super) fn input_open_blocks(&self, source: &cpal::DeviceId, targets: &[u64]) -> bool {
+        self.audio_health.input_opening.as_ref().is_some_and(|job| {
+            input_sources_may_alias(&job.source, source) || targets.contains(&job.track)
+        })
+    }
+
     /// Never race an exclusive open, or start a take late on a different
-    /// route. A cancelled worker still owns its device until it has exited.
+    /// route.
     pub(super) fn input_open_conflicts(&mut self, source: &CaptureSource, targets: &[u64]) -> bool {
-        if self.audio_health.input_opening.as_ref().is_some_and(|job| {
-            input_sources_may_alias(&job.source, &source.id) || targets.contains(&job.track)
-        }) {
+        if self.input_open_blocks(&source.id, targets) {
             self.error =
                 Some("the input is still opening. press record again when it is ready.".into());
             self.status = "recording not started".into();
@@ -122,7 +128,7 @@ impl Studio {
         })
     }
 
-    fn spawn_input_open(
+    pub(super) fn spawn_input_open(
         &mut self,
         track: u64,
         source: &CaptureSource,

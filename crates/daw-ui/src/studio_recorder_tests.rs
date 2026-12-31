@@ -19364,3 +19364,6 @@ fn deferred_restart_prepares_for_the_playback_view() {
     }
     drop(studio);
 }
+
+#[path = "studio_record_start_tests.rs"]
+mod record_start_tests;
