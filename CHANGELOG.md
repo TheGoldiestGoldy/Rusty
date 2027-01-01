@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## Unreleased · Notes as fast as you click
+
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
+- The name of the chord has a fixed place above the grid, at the right end of the strip with the selected note. A name that does not fit ends with "…" and stands whole in the help when you point at it. The grid no longer jumps while chords are named, or when the hundredth note is added.
+- COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
+- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
+
 ## Unreleased · A plug-in's own window
 
 - A knob you turn in a plug-in's own window while the song is stopped is saved with the song, heard after Play, and still there when you delete the plug-in and press Ctrl+Z. Before, Rusty heard of it only when the song played again, and a save kept the old value. One case is still open: if you press Play within about 0.2 seconds of letting go while stopped, the song can start with the value just before the last one. Wait a moment, or press Ctrl+S first.

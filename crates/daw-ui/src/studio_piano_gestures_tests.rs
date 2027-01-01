@@ -810,3 +810,400 @@ fn a_box_selection_follows_a_trimmed_note_that_grows() {
         })
     );
 }
+
+// ------------------------------------------------- notes as fast as he clicks
+
+/// Notes go here: ten beats and ten pitches, all in view. The one note of the
+/// clip lies behind them and says where the rows are.
+const TOP_PITCH: u8 = 64;
+const GUIDE: (u8, i64, i64) = (60, 14 * PPQ, 240);
+
+/// The piano roll with a clock that the test turns, closing the undo step at
+/// the end of each frame as the app does.
+struct FastRoll {
+    studio: Studio,
+    clip: u64,
+    ctx: egui::Context,
+    time: f64,
+    width: f32,
+}
+
+impl FastRoll {
+    fn new(width: f32, notes: &[(u8, i64, i64)]) -> Self {
+        let (mut studio, clip, ctx) = gesture_studio(notes);
+        studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(16 * PPQ);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_zoom = 92.0;
+        studio.playhead_frame = studio.tick_to_frame(20 * PPQ);
+        let mut roll = Self {
+            studio,
+            clip,
+            ctx,
+            time: 10.0,
+            width,
+        };
+        for _ in 0..3 {
+            roll.frame(1.0, vec![]);
+        }
+        roll
+    }
+
+    fn frame(&mut self, seconds: f64, events: Vec<Event>) -> egui::FullOutput {
+        self.time += seconds;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(self.width, 750.0),
+            )),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        self.ctx.run(input, |ctx| {
+            studio.begin_paced_frame(ctx);
+            studio.close_finished_undo_step(ctx);
+            studio.editor_shortcuts(ctx);
+            let clip = studio.piano_editable_clip().cloned().expect("an open clip");
+            egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
+            let held = studio.undo_step_stays_open(ctx, Instant::now());
+            let selection = studio.editor_selection();
+            studio
+                .history
+                .observe_frame(&mut studio.project, selection, held, true);
+        })
+    }
+
+    /// Ten pixels into `beat`, in the middle of the row of `pitch`.
+    fn cell(&mut self, pitch: u8, beat: i64) -> Pos2 {
+        let output = self.frame(0.0, vec![]);
+        let guide = bodies(&output, PIANO_ROW_H)
+            .into_iter()
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .expect("the guide note is in view");
+        let beats = beat - GUIDE.1 / PPQ;
+        let rows = f32::from(GUIDE.0) - f32::from(pitch);
+        Pos2::new(
+            guide.left() + beats as f32 * 92.0 + 10.0,
+            guide.center().y + rows * PIANO_ROW_H,
+        )
+    }
+
+    /// Button down for 33 ms, and up. It takes 33 ms.
+    fn click(&mut self, pos: Pos2) {
+        self.frame(0.0, vec![Event::PointerMoved(pos), button(pos, true)]);
+        self.frame(0.033, vec![button(pos, false)]);
+    }
+
+    /// A double-click with 100 ms between its two presses. It takes `period`.
+    fn double_click(&mut self, pos: Pos2, period: f64) {
+        self.click(pos);
+        self.frame(0.04, vec![]);
+        self.frame(0.027, vec![]);
+        self.click(pos);
+        let left = period - 0.133;
+        self.frame(left / 2.0, vec![]);
+        self.frame(left / 2.0, vec![]);
+    }
+
+    /// The pitch and start of every note except the guide.
+    fn made(&self) -> Vec<(u8, i64)> {
+        clip_notes(&self.studio, self.clip)
+            .iter()
+            .map(|note| (note.pitch, note.start.ticks()))
+            .filter(|&note| note != (GUIDE.0, GUIDE.1))
+            .collect()
+    }
+}
+
+fn places(count: usize) -> Vec<(u8, i64)> {
+    (0..count)
+        .map(|index| (TOP_PITCH - (index / 10) as u8, (index % 10) as i64))
+        .collect()
+}
+
+#[test]
+fn every_fast_and_every_slow_double_click_makes_its_note() {
+    for count in [8, 100] {
+        for period in [0.2, 0.31, 0.45, 0.65] {
+            let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+            let mut wanted = Vec::new();
+            for (pitch, beat) in places(count) {
+                let pos = roll.cell(pitch, beat);
+                roll.double_click(pos, period);
+                wanted.push((pitch, beat * PPQ));
+            }
+            wanted.sort_by_key(|&(pitch, start)| (start, pitch));
+            let made = roll.made();
+            assert_eq!(made.len(), count, "{count} pairs, {period} s apart");
+            assert_eq!(made, wanted, "{count} pairs, {period} s apart");
+        }
+    }
+}
+
+#[test]
+fn each_fast_double_click_is_one_undo_step() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    for (pitch, beat) in places(8) {
+        let pos = roll.cell(pitch, beat);
+        roll.double_click(pos, 0.31);
+    }
+    assert_eq!(roll.studio.history.undo_len(), 8);
+    for left in (0..8).rev() {
+        roll.studio.history_step(false);
+        assert_eq!(roll.made().len(), left);
+    }
+    assert!(!roll.studio.history.can_undo());
+}
+
+#[test]
+fn a_click_at_another_place_just_before_does_not_cost_the_note() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let elsewhere = roll.cell(56, 9);
+    let pos = roll.cell(62, 3);
+    for (pitch, beat, seconds) in [(62, 3, 0.267), (61, 5, 0.05)] {
+        roll.click(elsewhere);
+        roll.frame(seconds, vec![]);
+        let pos = Pos2::new(
+            pos.x + (beat - 3) as f32 * 92.0,
+            pos.y + f32::from(62 - pitch) * PIANO_ROW_H,
+        );
+        roll.double_click(pos, 1.0);
+        assert!(roll.made().contains(&(pitch, beat * PPQ)), "{seconds}");
+    }
+    assert_eq!(roll.made().len(), 2);
+}
+
+/// A slow frame hands over several clicks together.
+#[test]
+fn clicks_that_arrive_in_one_frame_all_count() {
+    let pair = |pos: Pos2| {
+        [
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+            button(pos, true),
+            button(pos, false),
+        ]
+    };
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let first = roll.cell(62, 3);
+    let second = roll.cell(59, 6);
+    roll.frame(1.0, pair(first).into());
+    roll.frame(0.02, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+
+    // Two notes in one frame, and the button goes down again in it.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let mut events: Vec<_> = pair(first).into();
+    events.extend(pair(second));
+    events.extend([Event::PointerMoved(first), button(first, true)]);
+    roll.frame(1.0, events);
+    roll.frame(0.02, vec![button(first, false)]);
+    roll.frame(1.0, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ), (59, 6 * PPQ)]);
+    assert_eq!(roll.studio.history.undo_len(), 2, "each is one step");
+    roll.studio.history_step(false);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)], "the last one goes first");
+}
+
+#[test]
+fn the_note_goes_where_the_button_came_up() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    roll.frame(0.067, vec![Event::PointerMoved(pos), button(pos, true)]);
+    let away = pos + Vec2::new(184.0, 2.0 * PIANO_ROW_H);
+    roll.frame(0.033, vec![button(pos, false), Event::PointerMoved(away)]);
+    roll.frame(1.0, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+}
+
+/// A short note leaves most of its cell empty, so the next quick click still
+/// lands on empty grid.
+#[test]
+fn more_quick_clicks_on_one_place_still_make_one_note() {
+    for clicks in 2..=7 {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        roll.studio.choose_piano_division(EditDivision::Quarter);
+        roll.studio.piano_note_length = PianoGrid::ThirtySecond;
+        let pos = roll.cell(62, 3) + Vec2::new(70.0, 0.0);
+        for _ in 0..clicks {
+            roll.click(pos);
+            roll.frame(0.067, vec![]);
+        }
+        assert_eq!(roll.made(), [(62, 3 * PPQ)], "{clicks} clicks");
+    }
+}
+
+// --------------------------------------------- the grid stays where it is
+
+/// Text in the output: what it says, whether it is cut, and where it stands.
+fn shown_texts(output: &egui::FullOutput) -> Vec<(String, bool, Rect)> {
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some((
+            text.galley.text().to_owned(),
+            text.galley.elided,
+            text.visual_bounding_rect(),
+        )),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The chord name follows the selection and the notes under the playhead. It
+/// stands at the right end of the note strip, in a window of 900 to 1700 px
+/// with the library open (the smallest widths here) or closed.
+#[test]
+fn naming_a_chord_never_moves_the_grid_or_covers_the_note_strip() {
+    for (pitches, name) in [
+        ([60, 63, 66], "C diminished"),
+        // B, D#, F# and A# over A#: the longest kind of name.
+        ([58, 59, 63], "A# "),
+    ] {
+        for width in (630..=1700).step_by(10) {
+            let chord = pitches.map(|pitch| (pitch, 0, PPQ));
+            let mut roll = FastRoll::new(width as f32, &chord);
+            let look = |roll: &mut FastRoll| {
+                roll.frame(0.1, vec![]);
+                let output = roll.frame(0.1, vec![]);
+                (ruler_rect(&output).top(), shown_texts(&output))
+            };
+            let (rest, texts) = look(&mut roll);
+            let (_, _, dash) = texts.iter().find(|text| text.0 == "—").expect("no chord");
+            let end = dash.right();
+            let clip = roll.clip;
+            select(&mut roll.studio, clip, &[0, 1, 2]);
+            let selected = look(&mut roll);
+            roll.studio.piano_selection.clear();
+            roll.studio.piano_selected = None;
+            roll.studio.playhead_frame = 0;
+            let sounding = look(&mut roll);
+            for (how, (top, texts)) in [("selected", selected), ("sounding", sounding)] {
+                assert_eq!(top, rest, "{width} px, {how}");
+                let Some((_, cut, place)) = texts.iter().find(|text| text.0.starts_with(name))
+                else {
+                    assert_ne!(name, "C diminished", "{width} px, {how}");
+                    continue;
+                };
+                assert!((place.right() - end).abs() < 3.0, "{width} px, {how}");
+                assert!(place.right() <= width as f32);
+                assert!(how == "selected" || !cut, "{width} px: there is room");
+                assert!(width < 740 || !cut, "{width} px, {how}");
+                for (text, _, other) in &texts {
+                    let same_line = (other.center().y - place.center().y).abs() < 12.0;
+                    if same_line && !text.starts_with(name) {
+                        assert!(other.right() < place.left(), "{width} px: over {text:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The count of the notes gets longer while he adds them.
+#[test]
+fn the_hundredth_note_never_moves_the_grid() {
+    for width in (900..=1700).step_by(20) {
+        let notes: Vec<_> = (0..100).map(|n| (60, 120 * n, 100)).collect();
+        let tops = [&notes[..99], &notes[..]].map(|notes| {
+            let mut roll = FastRoll::new(width as f32, notes);
+            ruler_rect(&roll.frame(0.1, vec![])).top()
+        });
+        assert_eq!(tops[0], tops[1], "{width} px");
+    }
+}
+
+/// A box at the right edge does not wrap by itself, and hid the key behind it.
+#[test]
+fn commit_groove_is_in_the_window_at_every_width() {
+    for width in (1000..=1900).step_by(20) {
+        let mut roll = FastRoll::new(width as f32, &[GUIDE]);
+        let output = roll.frame(0.1, vec![]);
+        let key = text_shape_center(&output, "COMMIT GROOVE").expect("the key");
+        assert!(key.x + 50.0 < width as f32, "{width} px: {key:?}");
+    }
+}
+
+/// The program stands still between the two clicks of a pair. They reach it
+/// far apart, and were made close together.
+#[test]
+fn a_frame_that_takes_long_between_the_two_clicks_does_not_cost_the_note() {
+    for both_in_one_frame in [true, false] {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        let pos = roll.cell(62, 3);
+        roll.click(pos);
+        if both_in_one_frame {
+            roll.frame(0.5, vec![button(pos, true), button(pos, false)]);
+        } else {
+            roll.frame(0.5, vec![button(pos, true)]);
+            roll.frame(0.03, vec![button(pos, false)]);
+        }
+        roll.frame(0.02, vec![]);
+        assert_eq!(roll.made(), [(62, 3 * PPQ)], "{both_in_one_frame}");
+    }
+    // The same when nothing else keeps the window drawing.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..4 {
+        roll.frame(0.033, vec![]);
+    }
+    roll.frame(0.4, vec![button(pos, true), button(pos, false)]);
+    roll.frame(0.02, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+    // Two slow clicks with the program at ease are no double-click.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..10 {
+        roll.frame(0.03, vec![]);
+    }
+    roll.click(pos);
+    assert_eq!(roll.made(), []);
+    // Nor are they when there was nothing to draw between them.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..16 {
+        roll.frame(0.02, vec![]);
+    }
+    roll.frame(0.5, vec![Event::PointerMoved(pos)]);
+    roll.click(pos);
+    assert_eq!(roll.made(), []);
+}
+
+/// A computer that is slow all the time: every frame comes late. Two single
+/// clicks stay two single clicks.
+#[test]
+fn slow_clicks_make_no_note_however_slow_the_frames_are() {
+    for frame in [0.11, 0.15, 0.3, 0.5] {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        let pos = roll.cell(62, 3);
+        // Something moves, so that every frame is due.
+        roll.studio.playing = true;
+        let wait = |roll: &mut FastRoll, seconds: f64| {
+            for _ in 0..(seconds / frame).ceil() as usize {
+                roll.frame(frame, vec![]);
+            }
+        };
+        wait(&mut roll, 1.0);
+        for _ in 0..2 {
+            roll.frame(frame, vec![Event::PointerMoved(pos), button(pos, true)]);
+            roll.frame(frame, vec![button(pos, false)]);
+            wait(&mut roll, 2.0);
+        }
+        assert_eq!(roll.made(), [], "{frame} s a frame");
+    }
+    // One frame of a second that holds both: nobody knows how far apart they
+    // were, and no note is better than one he did not ask for.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.studio.playing = true;
+    roll.frame(0.03, vec![Event::PointerMoved(pos)]);
+    let click = [button(pos, true), button(pos, false)];
+    roll.frame(1.0, [click.clone(), click].concat());
+    roll.frame(0.03, vec![]);
+    assert_eq!(roll.made(), []);
+}

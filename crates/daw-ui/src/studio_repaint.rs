@@ -14,6 +14,15 @@ const AWAY: Duration = Duration::from_millis(100);
 /// A key press reaches the meters and pad lights through the audio thread, so
 /// the window keeps drawing for this long after input.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How long after a click a second one can make it a double-click.
+const SECOND_CLICK: Duration = Duration::from_millis(300);
+/// Clicks that can have been made further apart than this stay single. One hole:
+/// when the program is held up while the song and the mouse are at rest, no
+/// frame was due, and the hold-up looks like rest. Two clicks up to about 1.5 s
+/// apart can then still count as a double-click.
+const APART: f64 = 0.6;
+/// A frame that was due and came later than this was held up.
+const HELD_UP: f32 = 0.1;
 
 /// What this frame's requests depend on.
 #[derive(Clone, Copy)]
@@ -21,6 +30,16 @@ struct Pace {
     live: bool,
     away: bool,
     last_input: f64,
+    /// This frame asked for the next one.
+    due: bool,
+    /// How long before this frame its input can have been made.
+    late: f64,
+    /// Seconds in which the program was held up since the last click that a
+    /// second one can follow.
+    held_up: f64,
+    /// The frame of that click, and the earliest time at which it was made.
+    clicked: f64,
+    earliest: Option<f64>,
 }
 
 fn pace_id() -> egui::Id {
@@ -32,6 +51,11 @@ fn pace(ctx: &egui::Context) -> Pace {
         live: false,
         away: false,
         last_input: f64::NEG_INFINITY,
+        due: false,
+        late: 0.0,
+        held_up: 0.0,
+        clicked: f64::NEG_INFINITY,
+        earliest: None,
     })
 }
 
@@ -44,24 +68,66 @@ fn interval(ctx: &egui::Context) -> Duration {
 /// `live`: the playhead or a meter moves. `audio`: input can become sound.
 /// `other_window`: a plug-in window is open and may have the focus.
 pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_window: bool) {
-    let (now, input, focused, minimized) = ctx.input(|input| {
+    let (now, input, focused, minimized, passed, at_once) = ctx.input(|input| {
         (
             input.time,
             !input.events.is_empty(),
             input.focused,
             input.viewport().minimized == Some(true),
+            input.unstable_dt,
+            // The real time only if the last frame asked for this one at once,
+            // as it does after every event.
+            input.stable_dt,
         )
     });
-    let last_input = if input { now } else { pace(ctx).last_input };
+    let before = pace(ctx);
+    let last_input = if input { now } else { before.last_input };
+    let held_up = passed > HELD_UP && (before.due && !before.away || at_once > HELD_UP);
+    let late = f64::from(if held_up { passed } else { passed.min(HELD_UP) });
+    let due = live
+        || (audio && now - last_input < SETTLE.as_secs_f64())
+        || now - before.clicked < SECOND_CLICK.as_secs_f64();
     let pace = Pace {
         live,
         away: minimized || !(focused || other_window),
         last_input,
+        due,
+        late,
+        held_up: before.held_up + if held_up { late } else { 0.0 },
+        clicked: before.clicked,
+        earliest: before.earliest,
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
-    if live || (audio && now - last_input < SETTLE.as_secs_f64()) {
+    if due {
         motion(ctx);
     }
+}
+
+/// A click that a second one can follow. The window keeps drawing until it is
+/// too late for that, so that a hold-up shows.
+pub(super) fn await_second_click(ctx: &egui::Context) {
+    let now = ctx.input(|input| input.time);
+    let before = pace(ctx);
+    let pace = Pace {
+        due: true,
+        held_up: 0.0,
+        clicked: now,
+        earliest: Some(now - before.late),
+        ..before
+    };
+    ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
+    motion(ctx);
+}
+
+/// Whether a click of this frame still belongs to the last one, which was
+/// good until `deadline`. The time in which the program was held up does not
+/// count: what he did meanwhile comes late, all at once. But nobody knows when
+/// he did it, so clicks that can be further apart than `APART` stay single: no
+/// note is better than one he did not ask for.
+pub(super) fn second_click_in_time(ctx: &egui::Context, deadline: f64) -> bool {
+    let now = ctx.input(|input| input.time);
+    let pace = pace(ctx);
+    now - pace.held_up <= deadline && pace.earliest.is_none_or(|earliest| now - earliest <= APART)
 }
 
 /// Whether a small detail, a blink or a sway, may move in this frame. Nothing

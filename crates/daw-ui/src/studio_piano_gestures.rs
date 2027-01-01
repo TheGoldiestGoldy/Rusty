@@ -302,8 +302,6 @@ pub(super) struct PianoView {
     /// egui spreads one notch over several frames. True until it has all
     /// been taken from the scroll area.
     holding_scroll: bool,
-    /// When and where the last single click on empty grid was.
-    empty_click: Option<(f64, Pos2)>,
 }
 
 impl Default for PianoView {
@@ -317,7 +315,6 @@ impl Default for PianoView {
             row_anchor: 0.0,
             reset_rows: false,
             holding_scroll: false,
-            empty_click: None,
         }
     }
 }
@@ -338,28 +335,6 @@ impl PianoView {
 
     pub(super) fn take_scroll_y(&mut self) -> Option<f32> {
         self.pending_scroll_y.take()
-    }
-
-    /// Records a click on empty grid. True for the second of two quick ones.
-    pub(super) fn empty_grid_click(
-        &mut self,
-        ctx: &egui::Context,
-        pos: Pos2,
-        double: bool,
-    ) -> bool {
-        let now = ctx.input(|input| input.time);
-        let (delay, travel) = ctx.options(|options| {
-            let input = &options.input_options;
-            (input.max_double_click_delay, input.max_click_dist)
-        });
-        // The first click can have landed on a note or a closing menu, so
-        // egui's own count is not enough.
-        let second = double
-            && self.empty_click.is_some_and(|(first, at)| {
-                now - first <= delay + f64::EPSILON && at.distance(pos) <= travel
-            });
-        self.empty_click = (!second).then_some((now, pos));
-        second
     }
 
     /// Alt + wheel over the keys or the grid. `rows` is the visible part
