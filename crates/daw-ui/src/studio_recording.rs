@@ -6547,13 +6547,13 @@ impl Studio {
                     ));
                 }
                 if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                    warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                    warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was kept.".into());
                 } else if interrupted {
-                    warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                    warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was kept.".into());
                 }
                 #[cfg(feature = "native-pipewire")]
                 if native_interrupted {
-                    warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                    warnings.push("Native capture was interrupted. Rusty kept the contiguous portion of the take.".into());
                 }
                 if let Some(warning) = recovery_warning {
                     warnings.push(warning);
@@ -6603,14 +6603,14 @@ impl Studio {
                         });
                     } else if interrupted || dropped > 0 {
                         self.error = Some(if inserted {
-                            "audio capture was interrupted. review the saved take.".into()
+                            "audio capture was interrupted. review the take that was kept.".into()
                         } else {
                             match self.error.take() {
                                 Some(existing) => format!(
-                                    "{existing} audio capture was interrupted. review the saved take."
+                                    "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the saved take.".into()
+                                    "audio capture was interrupted. review the take that was kept.".into()
                                 }
                             }
                         });
@@ -7328,7 +7328,7 @@ impl Studio {
                     if let Some(position) = fault_position {
                         let warning = position.message(
                             "the slot",
-                            "the contiguous prefix was saved; review the saved take.",
+                            "the contiguous prefix was kept; review the take before using it.",
                         );
                         self.error = Some(if inserted {
                             warning
@@ -7340,14 +7340,14 @@ impl Studio {
                         });
                     } else if interrupted || dropped > 0 {
                         self.error = Some(if inserted {
-                            "audio capture was interrupted. review the saved take.".into()
+                            "audio capture was interrupted. review the take that was kept.".into()
                         } else {
                             match self.error.take() {
                                 Some(existing) => format!(
-                                    "{existing} audio capture was interrupted. review the saved take."
+                                    "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the saved take.".into()
+                                    "audio capture was interrupted. review the take that was kept.".into()
                                 }
                             }
                         });
@@ -7463,13 +7463,13 @@ impl Studio {
                         ));
                     }
                     if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                        warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was kept.".into());
                     } else if interrupted {
-                        warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was kept.".into());
                     }
                     #[cfg(feature = "native-pipewire")]
                     if native_interrupted {
-                        warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                        warnings.push("Native capture was interrupted. Rusty kept the contiguous portion of the take.".into());
                     }
                     let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
                     self.error = warning.clone();

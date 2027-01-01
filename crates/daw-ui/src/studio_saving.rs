@@ -75,6 +75,9 @@ pub(super) struct SaveList {
     beside_record: String,
     /// The last error that a save showed. It is no reason to drop a take.
     complaint: Option<String>,
+    /// Why the last autosave could not be written. It stays on the screen
+    /// until one works or the song is in its file.
+    no_copy: Option<String>,
     /// Rusty closes: nobody can answer a question any more.
     quitting: bool,
 }
@@ -170,6 +173,25 @@ impl Studio {
     pub(super) fn complain_about_save(&mut self, error: String) {
         self.recovery.saves.complaint = Some(error.clone());
         self.error = Some(error);
+    }
+
+    /// An autosave was not written. That is no reason to drop a take either,
+    /// and it pushes no other message aside: one can follow every take.
+    pub(super) fn autosave_failed(&mut self, error: String) {
+        let error = format!("autosave warning: {error}");
+        let saves = &self.recovery.saves;
+        if (self.error.as_deref()).is_none_or(|shown| saves.complained(shown)) {
+            self.complain_about_save(error.clone());
+        }
+        self.recovery.saves.no_copy = Some(error);
+    }
+
+    /// What a failed autosave left without a copy is in a file now.
+    pub(super) fn forget_failed_autosave(&mut self) {
+        let error = self.recovery.saves.no_copy.take();
+        if error.is_some() && self.error == error {
+            self.error = None;
+        }
     }
 
     /// `path` was not written.
@@ -427,7 +449,7 @@ impl Studio {
                 // What is there goes into the file now, the take when it ends.
                 let rest = NextSave {
                     after_take: true,
-                    ..NextSave::to(Some(path.clone()), next.copy_media, true)
+                    ..NextSave::to(Some(path.clone()), copy_media, true)
                 };
                 self.recovery.saves.next.insert(0, rest);
             }
@@ -504,6 +526,7 @@ impl Studio {
     /// all of it.
     pub(super) fn settle_failed_save(&mut self, note: String) {
         self.forget_failed_save();
+        self.forget_failed_autosave();
         if !note.is_empty() {
             self.recovery.saves.note = note;
         }
@@ -552,8 +575,18 @@ impl Studio {
         }
     }
 
-    /// What becomes of the saves that were asked for.
+    /// What becomes of the saves that were asked for, and why there is no
+    /// recovery copy if the last one failed.
     pub(super) fn save_line(&self) -> Option<String> {
+        let line = self.asked_save_line();
+        let no_copy = self.recovery.saves.no_copy.as_ref();
+        let Some(no_copy) = no_copy.filter(|no_copy| self.error.as_ref() != Some(no_copy)) else {
+            return line;
+        };
+        Some(line.map_or_else(|| no_copy.clone(), |line| format!("{line} {no_copy}")))
+    }
+
+    fn asked_save_line(&self) -> Option<String> {
         let name = |path: &Path| {
             let name = path.file_name().unwrap_or_default();
             name.to_string_lossy().into_owned()
@@ -598,8 +631,13 @@ impl Studio {
                 } else if self.has_unsaved_work() {
                     "your newest changes and this take are not in the file yet. rusty saves when the take ends."
                 } else {
+                    let copies = if next.copy_media == Some(true) {
+                        " and copies the sounds"
+                    } else {
+                        ""
+                    };
                     return Some(format!(
-                        "{} has everything but this take. rusty saves when the take ends.",
+                        "{} has everything but this take. rusty saves{copies} when the take ends.",
                         name(path)
                     ));
                 }

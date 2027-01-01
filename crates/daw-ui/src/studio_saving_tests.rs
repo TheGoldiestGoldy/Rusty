@@ -328,14 +328,9 @@ fn the_line_tells_what_the_file_lacks_during_a_take() {
     assert!(status_line(&ctx, &mut studio).contains("saved"));
 }
 
-/// Copying every sound of the song is work for after the take. The song
-/// itself does not wait for it, and neither does the next Ctrl+S.
-#[test]
-fn collect_all_during_an_audio_take_saves_now_and_copies_when_it_ends() {
-    let folder = Folder::new("collect-take");
-    let (ctx, mut studio) = saved_song(&folder);
-    let sound = Folder::new("collect-sound");
-    let source = sound.0.join("loop.wav");
+/// Put a sound from another folder into the song. Its place there.
+fn add_sound_from(studio: &mut Studio, folder: &Folder) -> PathBuf {
+    let source = folder.0.join("loop.wav");
     let mut wav = hound::WavWriter::create(
         &source,
         hound::WavSpec {
@@ -362,6 +357,17 @@ fn collect_all_during_an_audio_take_saves_now_and_copies_when_it_ends() {
         groove: None,
         color: None,
     }];
+    source
+}
+
+/// Copying every sound of the song is work for after the take. The song
+/// itself does not wait for it, and neither does the next Ctrl+S.
+#[test]
+fn collect_all_during_an_audio_take_saves_now_and_copies_when_it_ends() {
+    let folder = Folder::new("collect-take");
+    let (ctx, mut studio) = saved_song(&folder);
+    let sound = Folder::new("collect-sound");
+    let source = add_sound_from(&mut studio, &sound);
     let copied = |folder: &Folder| {
         let song = fs::read_to_string(folder.song()).unwrap();
         !song.contains(source.to_str().unwrap())
@@ -373,6 +379,9 @@ fn collect_all_during_an_audio_take_saves_now_and_copies_when_it_ends() {
     assert_eq!(studio.error, None);
     assert_eq!(volume_in(&folder.song()), 0.5, "the song waits for nothing");
     assert!(!copied(&folder), "sounds are copied beside the take");
+    let line = status_line(&ctx, &mut studio);
+    let says = "song.rusty has everything but this take. rusty saves and copies the sounds when the take ends.";
+    assert!(line.contains(says), "{line}");
 
     set_volume(&mut studio, 0.4);
     press_ctrl_s(&ctx, &mut studio);
@@ -797,6 +806,36 @@ fn ctrl_s_after_a_failed_save_as_tries_the_new_file_again() {
     assert_eq!(volume_in(&other), 0.5);
     assert_eq!(volume_in(&folder.song()), 1.0);
     assert_eq!(studio.project_path, Some(other));
+}
+
+/// Save As with copies failed. Ctrl+S in a take writes the new file at once,
+/// and the copies he chose are made when the take ends.
+#[test]
+fn a_save_during_a_take_keeps_the_choice_to_copy_after_a_failed_save_as() {
+    let (_folder, ctx, mut studio, place, other) = song_and_other_place("as-copies");
+    let sound = Folder::new("as-copies-sound");
+    let source = add_sound_from(&mut studio, &sound);
+    let copied = || {
+        let song = fs::read_to_string(&other).unwrap();
+        !song.contains(source.to_str().unwrap())
+    };
+    place.allow_writing(false);
+    studio.save_project_to(other.clone(), Some(true));
+    settle_all(&ctx, &mut studio);
+    assert!(!other.exists() && studio.error.is_some());
+
+    place.allow_writing(true);
+    studio.recorder = Some(audio_take(1));
+    press_ctrl_s(&ctx, &mut studio);
+    settle(&ctx, &mut studio);
+    assert_eq!(studio.error, None);
+    assert!(other.exists(), "the song waits for nothing");
+    assert!(!copied(), "sounds are copied beside the take");
+
+    studio.recorder = None;
+    settle_all(&ctx, &mut studio);
+    assert_eq!(studio.error, None);
+    assert!(copied(), "the choice to copy was forgotten");
 }
 
 /// The first file could not be written, but the new one holds everything.

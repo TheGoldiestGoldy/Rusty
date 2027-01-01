@@ -191,11 +191,11 @@ impl Take {
         }
     }
 
-    /// The disk stands still for 8 seconds of sound. The writers are held
-    /// where they share their peaks with the screen. False when a frame found
-    /// no room meanwhile. The writers go on then, or the take that ends would
-    /// wait for them for ever.
-    fn hear_while_the_disk_stands_still(&mut self) -> bool {
+    /// The disk stands still for that many seconds of sound. The writers are
+    /// held where they share their peaks with the screen. False when a frame
+    /// found no room meanwhile. The writers go on then, or the take that ends
+    /// would wait for them for ever.
+    fn hear_while_the_disk_stands_still(&mut self, seconds: usize) -> bool {
         let recording = self.studio.recorder.as_ref().unwrap();
         let (clock, tap) = (Arc::clone(&recording.clock), recording.tap.clone());
         let control = recording.preview.control.lock().unwrap();
@@ -211,7 +211,7 @@ impl Take {
             .iter()
             .map(|writer| writer.bins.lock().unwrap())
             .collect();
-        for _ in 0..16 {
+        for _ in 0..2 * seconds {
             self.hear(RATE as usize / 2);
             if clock.group_fault.load(Ordering::Acquire)
                 || tap.as_ref().is_some_and(|tap| tap.interrupted())
@@ -346,7 +346,7 @@ fn a_disk_that_stands_still_for_8_seconds_costs_a_take_nothing() {
         let folder = Folder::new(&format!("still-{}", kind.replace(' ', "-")));
         let mut take = start(kind, &folder);
         take.hear(BEAT);
-        assert!(take.hear_while_the_disk_stands_still(), "{kind}: torn");
+        assert!(take.hear_while_the_disk_stands_still(8), "{kind}: torn");
         assert!(take.runs(), "{kind}: {:?}", take.studio.error);
         take.hear(BEAT);
         take.stop(kind);
@@ -363,7 +363,7 @@ fn a_loop_take_keeps_every_pass_beside_a_save_and_a_disk_that_stands_still() {
     take.hear(2 * BEAT + BEAT / 2);
     set_volume(&mut take.studio, 0.5);
     take.studio.save_project(false);
-    assert!(take.hear_while_the_disk_stands_still(), "a pass is torn");
+    assert!(take.hear_while_the_disk_stands_still(8), "a pass is torn");
     take.until("the save", |studio| studio.save_job.is_none());
     assert!(take.runs(), "{:?}", take.studio.error);
     let (song, parts) = song_in(&folder.song());
@@ -400,6 +400,79 @@ fn a_finished_take_is_not_called_saved_before_the_song_holds_it() {
         let line = status_line(&take.ctx, &mut take.studio);
         assert!(line.contains("saved "), "{kind}: {line}");
     }
+}
+
+/// A disk that stands still for longer than the buffer ends the take. What
+/// Rusty says about the part it kept does not call it saved either.
+#[test]
+fn a_take_that_is_cut_short_is_not_called_saved_before_the_song_holds_it() {
+    for kind in KINDS {
+        let folder = Folder::new(&format!("short-{}", kind.replace(' ', "-")));
+        let mut take = start(kind, &folder);
+        take.hear(BEAT);
+        assert!(!take.hear_while_the_disk_stands_still(12), "{kind}");
+        take.studio.playing = false;
+        take.until(kind, |studio| studio.recorder.is_none());
+        let parts = take.studio.project.tracks.iter();
+        let parts = parts.map(|track| track.clips.len() + track.session_slots.len());
+        assert!(parts.sum::<usize>() > 0, "{kind}: nothing was kept");
+        let line = status_line(&take.ctx, &mut take.studio);
+        assert!(take.studio.error.is_some(), "{kind}: {line}");
+        assert!(!line.contains("saved"), "{kind}: {line}");
+    }
+}
+
+/// Stop, Record, and the autosave of the first take can't be written. That is
+/// no reason to lose the second one, and it stays on the screen.
+#[test]
+fn a_failed_autosave_does_not_cancel_the_next_take() {
+    let folder = Folder::new("no-copy");
+    let mut take = start("two tracks", &folder);
+    let autosaves = take.studio.recovery.autosaves_root();
+    let _ = fs::remove_dir_all(&autosaves);
+    fs::write(&autosaves, b"in the way").unwrap();
+    take.hear(BEAT);
+    set_volume(&mut take.studio, 0.5);
+    take.studio.start_autosave();
+    take.until("the failed autosave", |studio| {
+        studio.recovery.autosave_job().is_none()
+    });
+    let line = status_line(&take.ctx, &mut take.studio);
+    assert!(line.contains("autosave warning"), "{line}");
+    let first = take.studio.recorder.as_ref().unwrap().clock.generation;
+
+    take.studio.stop_playback();
+    take.studio.toggle_recording();
+    assert!(take.studio.recorder_has_queued_intent());
+    let next_runs = |studio: &Studio| {
+        let next = studio.recorder.as_ref();
+        next.is_some_and(|next| next.clock.generation != first)
+    };
+    take.until("the next take", next_runs);
+    assert!(take.runs());
+    (take.hear, take.heard) = (hear_an_input(take_fake_fanout_sink()), 0);
+    take.hear(BEAT);
+    for _ in 0..50 {
+        take.frame();
+    }
+    assert!(take.runs(), "{:?}", take.studio.error);
+    // Another message, or the start of a take, can clear the red one.
+    for error in [take.studio.error.clone(), None] {
+        take.studio.error = error;
+        let line = status_line(&take.ctx, &mut take.studio);
+        assert!(line.contains("autosave warning"), "{line}");
+    }
+
+    // The next one that works ends the warning.
+    fs::remove_file(&autosaves).unwrap();
+    take.studio.stop_playback();
+    take.until("the second end", |studio| studio.recorder.is_none());
+    take.until("an autosave", |studio| {
+        studio.recovery.last_autosave_file().is_some()
+    });
+    let line = status_line(&take.ctx, &mut take.studio);
+    assert!(!line.contains("autosave warning"), "{line}");
+    assert_eq!(take.studio.project.tracks[0].clips.len(), 2);
 }
 
 #[test]

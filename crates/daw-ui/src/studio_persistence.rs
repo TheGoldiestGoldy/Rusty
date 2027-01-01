@@ -1564,10 +1564,11 @@ impl Studio {
                 return;
             }
             AutosavePoll::Saved => {
+                self.forget_failed_autosave();
                 self.write_own_lock();
                 self.settle_recovered_session();
             }
-            AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
+            AutosavePoll::Failed(error) => self.autosave_failed(error),
             AutosavePoll::Idle => {}
         }
         // The question is about one of these files; rotation must not take it.
