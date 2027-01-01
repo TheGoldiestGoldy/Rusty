@@ -16,7 +16,10 @@ const AWAY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(250);
 /// How long after a click a second one can make it a double-click.
 const SECOND_CLICK: Duration = Duration::from_millis(300);
-/// Clicks that were made further apart than this never belong together.
+/// Clicks that can have been made further apart than this stay single. One hole:
+/// when the program is held up while the song and the mouse are at rest, no
+/// frame was due, and the hold-up looks like rest. Two clicks up to about 1.5 s
+/// apart can then still count as a double-click.
 const APART: f64 = 0.6;
 /// A frame that was due and came later than this was held up.
 const HELD_UP: f32 = 0.1;
