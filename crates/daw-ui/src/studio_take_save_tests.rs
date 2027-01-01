@@ -267,8 +267,16 @@ impl Take {
         self.studio.recorder.is_some() && !self.studio.recorder_is_finalizing()
     }
 
+    /// The end of the take. A punch take ends by itself at the punch-out.
     fn stop(&mut self, kind: &str) {
-        self.studio.stop_playback();
+        if kind == "punch" {
+            self.studio.playing = false;
+            let recording = self.studio.recorder.as_ref().unwrap();
+            let clock = &recording.clock;
+            clock.timed_finished.store(true, Ordering::Release);
+        } else {
+            self.studio.stop_playback();
+        }
         self.until(&format!("{kind}: the end"), |studio| {
             studio.recorder.is_none()
         });
