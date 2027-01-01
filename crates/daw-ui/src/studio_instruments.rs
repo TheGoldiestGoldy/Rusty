@@ -689,7 +689,7 @@ impl Studio {
         // one key never starts two notes.
         let active = rack_visible
             && !self.computer_keyboard
-            && !keys_taken(ctx)
+            && !self.keys_taken(ctx)
             // The pads have letters of their own.
             && !self.drum_ui.grid_has_focus(ctx)
             && ctx.input(|input| input.focused && !input.modifiers.any());

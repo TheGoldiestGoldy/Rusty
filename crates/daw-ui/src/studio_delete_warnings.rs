@@ -111,7 +111,7 @@ pub(super) fn delete_answer(ui: &mut egui::Ui, verb: &str) -> Option<bool> {
         data.insert_temp(id, (first, now));
         first
     });
-    let kept = widget_keeps_space(ui.ctx());
+    let typing = ui.ctx().wants_keyboard_input();
     ui.input_mut(|input| {
         let fresh = input.events.iter().any(|event| {
             matches!(
@@ -125,7 +125,7 @@ pub(super) fn delete_answer(ui: &mut egui::Ui, verb: &str) -> Option<bool> {
             )
         });
         // Taken in any case, so that it does nothing behind the question.
-        let enter = !kept && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        let enter = !typing && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
         confirm |= enter && fresh && now > shown;
         cancel |= input.key_pressed(egui::Key::Escape);
     });

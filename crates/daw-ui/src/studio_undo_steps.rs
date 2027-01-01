@@ -172,6 +172,14 @@ impl Studio {
         }
     }
 
+    /// An import is a step of its own, even while a text field or the next
+    /// press of the button holds the step open.
+    pub(super) fn as_own_undo_step(&mut self, edit: impl FnOnce(&mut Self)) {
+        self.close_undo_step();
+        edit(self);
+        self.close_undo_step();
+    }
+
     /// A live TAP burst or a LATCH write, each one step.
     fn undo_burst_holds(&self, now: Instant) -> bool {
         self.tap.burst_active(now)

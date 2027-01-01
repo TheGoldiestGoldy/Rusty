@@ -175,94 +175,299 @@ pub(super) fn each_key_press(ctx: &egui::Context, mut shortcuts: impl FnMut(&egu
     });
 }
 
-/// The widget that has the keyboard.
-///
-/// egui knows only that one has it, and a button, a knob or the drum pads have
-/// it just as a text field does. What belongs to the widget depends on more:
-/// a text field takes every key, a button that was reached with Tab takes Space
-/// and Enter, and a widget that was clicked with the mouse takes neither: he
-/// clicked it, and his next key is meant for the song.
+/// Who gets a key. What is in front gets it, and nothing behind it does. A text
+/// field gets everything that is typed. A widget that was reached with Tab
+/// keeps Space, Enter, Tab and the arrows, and one that was clicked only the
+/// keys it has a use for. All others play and edit the song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyOwner {
+    /// A question, a menu or a window that keeps the keys from the song.
+    Front,
+    /// A text field, or a number box that is about to be one.
+    Text,
+    /// The widget that has the keyboard.
+    Widget,
+    Song,
+}
+
+/// The keys that a widget uses after a click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyUse {
+    /// The list of the library.
+    Library,
+    Pads,
+    /// The grip of a device.
+    Grip,
+    /// A knob that turns with the arrow keys.
+    Knob,
+}
+
+/// The widget that has the keyboard, and how it got it. egui knows only the
+/// widget.
 #[derive(Clone, Copy)]
-struct KeyOwner {
+struct Focused {
     widget: egui::Id,
     /// The frame in which the shortcuts first saw it.
     since: u64,
-    clicked: bool,
+    /// None when it was reached with Tab.
+    clicked: Option<KeyUse>,
+    arrows_used: bool,
 }
 
-fn key_owner_id() -> egui::Id {
-    egui::Id::new("key owner")
+/// What stays from one frame to the next.
+#[derive(Clone, Copy, Default)]
+struct KeyState {
+    focused: Option<Focused>,
+    /// Something was in front when this frame began. It keeps the keys to the
+    /// end of the frame, also once its Escape has closed it.
+    front: Option<u64>,
+    menu_open: bool,
+    /// The button that opened the menu with a key. The arrows lead from it
+    /// into the menu.
+    opener: Option<egui::Id>,
 }
 
-fn key_owner(ctx: &egui::Context) -> Option<KeyOwner> {
-    let focused = ctx.memory(|memory| memory.focused());
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|data| {
-        let Some(widget) = focused else {
-            data.remove::<KeyOwner>(key_owner_id());
-            return None;
-        };
-        let known = data
-            .get_temp::<KeyOwner>(key_owner_id())
-            .filter(|owner| owner.widget == widget);
-        Some(known.unwrap_or_else(|| {
-            let owner = KeyOwner {
-                widget,
-                since: frame,
-                clicked: false,
-            };
-            data.insert_temp(key_owner_id(), owner);
-            owner
-        }))
-    })
-}
+impl KeyState {
+    fn id() -> egui::Id {
+        egui::Id::new("who gets a key")
+    }
 
-/// Give the keyboard to a widget that was clicked and has keys of its own, such
-/// as the arrow keys of a knob. All other keys stay with the song.
-pub(super) fn focus_by_click(ctx: &egui::Context, widget: egui::Id) {
-    ctx.memory_mut(|memory| memory.request_focus(widget));
-    let owner = KeyOwner {
-        widget,
-        since: ctx.cumulative_frame_nr(),
-        clicked: true,
-    };
-    ctx.data_mut(|data| data.insert_temp(key_owner_id(), owner));
-}
+    fn load(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(Self::id()))
+            .unwrap_or_default()
+    }
 
-/// He goes on with the keyboard in the widget that has it: now Space and Enter
-/// belong to it too.
-pub(super) fn focus_by_keys(ctx: &egui::Context) {
-    if let Some(mut owner) = key_owner(ctx) {
-        owner.clicked = false;
-        ctx.data_mut(|data| data.insert_temp(key_owner_id(), owner));
+    fn save(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(Self::id(), self));
     }
 }
 
-/// Whether letters, Delete and the Ctrl shortcuts are not for the song: he
-/// types, or a menu or a window in front has the keyboard. A number box is no
-/// text field before it is drawn, so whatever just got the keyboard without a
-/// click counts as one for a frame.
-pub(super) fn keys_taken(ctx: &egui::Context) -> bool {
-    key_owner(ctx).is_some_and(|owner| {
-        !owner.clicked && owner.since == ctx.cumulative_frame_nr()
-            || text_field_has_keyboard(ctx)
-            || dialog_or_menu_open(ctx)
-    })
+fn focused(ctx: &egui::Context) -> Option<Focused> {
+    let widget = ctx.memory(|memory| memory.focused())?;
+    let known = KeyState::load(ctx).focused;
+    Some(
+        known
+            .filter(|focused| focused.widget == widget)
+            .unwrap_or(Focused {
+                widget,
+                since: ctx.cumulative_frame_nr(),
+                clicked: None,
+                arrows_used: false,
+            }),
+    )
 }
 
-/// Whether Space, Enter and Tab belong to the widget that has the keyboard: a
-/// text field, or a button that was reached with Tab.
-pub(super) fn widget_keeps_space(ctx: &egui::Context) -> bool {
-    key_owner(ctx).is_some_and(|owner| !owner.clicked)
+/// Give the keyboard to a widget that was clicked. egui also reports Space and
+/// Enter on a widget as a click: then it stays as it was.
+pub(super) fn focus_by_click(ctx: &egui::Context, widget: egui::Id, uses: KeyUse) {
+    ctx.memory_mut(|memory| memory.request_focus(widget));
+    if ctx.input(|input| input.pointer.any_down() || input.pointer.any_released()) {
+        let mut state = KeyState::load(ctx);
+        state.focused = Some(Focused {
+            widget,
+            since: ctx.cumulative_frame_nr(),
+            clicked: Some(uses),
+            arrows_used: false,
+        });
+        state.save(ctx);
+    }
+}
+
+const ARROWS: [Key; 4] = [
+    Key::ArrowLeft,
+    Key::ArrowRight,
+    Key::ArrowUp,
+    Key::ArrowDown,
+];
+const JUMPS: [Key; 4] = [Key::Home, Key::End, Key::PageUp, Key::PageDown];
+
+/// Whether the widget lies in a panel or in a window that stands beside the
+/// edit, and not in what is in front of them.
+fn lies_behind(ctx: &egui::Context, widget: egui::Id) -> bool {
+    let layer = ctx.viewport(|view| view.prev_pass.widgets.get(widget).map(|rect| rect.layer_id));
+    layer.is_none_or(|layer| {
+        layer.order == egui::Order::Background || windows_beside_the_edit().contains(&layer.id)
+    })
 }
 
 impl Studio {
-    /// Whether the plain arrow keys and Home belong to the widget that has the
-    /// keyboard, such as a knob, a grip or the library list. The drum pads have
-    /// no use for them after a click.
-    pub(super) fn widget_keeps_arrows(&self, ctx: &egui::Context) -> bool {
-        key_owner(ctx).is_some_and(|owner| !(owner.clicked && self.drum_ui.grid_has_focus(ctx)))
+    /// Who gets `key`, pressed with the modifiers `with`.
+    pub(super) fn key_owner(&self, ctx: &egui::Context, key: Key, with: Modifiers) -> KeyOwner {
+        let focused = focused(ctx);
+        let fresh = focused.is_some_and(|focused| {
+            focused.clicked.is_none() && focused.since == ctx.cumulative_frame_nr()
+        });
+        if fresh || text_field_has_keyboard(ctx) {
+            // A number box is no text field before it is drawn.
+            KeyOwner::Text
+        } else if self.something_in_front(ctx) {
+            KeyOwner::Front
+        } else if focused.is_some_and(|focused| self.widget_uses(ctx, focused, key, with)) {
+            KeyOwner::Widget
+        } else {
+            KeyOwner::Song
+        }
     }
+
+    /// `key_owner` with the modifiers that are down now.
+    pub(super) fn song_gets(&self, ctx: &egui::Context, key: Key) -> bool {
+        let with = ctx.input(|input| input.modifiers);
+        self.key_owner(ctx, key, with) == KeyOwner::Song
+    }
+
+    /// Whether no key at all is for the song or for a widget in the panels: he
+    /// types, or something is in front.
+    pub(super) fn keys_taken(&self, ctx: &egui::Context) -> bool {
+        // No widget uses this key.
+        matches!(
+            self.key_owner(ctx, Key::F35, Modifiers::NONE),
+            KeyOwner::Front | KeyOwner::Text
+        )
+    }
+
+    /// Whether a question, a menu, a dialog or Settings is open. Some count
+    /// from the key that opens them, before egui draws them.
+    pub(super) fn something_in_front(&self, ctx: &egui::Context) -> bool {
+        KeyState::load(ctx).front == Some(ctx.cumulative_frame_nr()) || self.opens_in_front(ctx)
+    }
+
+    fn opens_in_front(&self, ctx: &egui::Context) -> bool {
+        self.window_keeps_keys(ctx)
+            || self.asks_about_unsaved_work()
+            || self.piano_tool_dialog.is_some()
+            || self.settings.open
+            || self.marker_rename.is_some()
+            || self.track_rename.is_some()
+            || self.computer_key_remap.is_some()
+            || self.file_window.is_some()
+    }
+
+    fn widget_uses(
+        &self,
+        ctx: &egui::Context,
+        focused: Focused,
+        key: Key,
+        with: Modifiers,
+    ) -> bool {
+        let arrow = ARROWS.contains(&key) && !with.command;
+        let jump = JUMPS.contains(&key) && !with.command;
+        let Some(uses) = focused.clicked else {
+            // Delete: it stands on one thing, and something else is selected.
+            return arrow
+                || jump
+                || matches!(
+                    key,
+                    Key::Space | Key::Enter | Key::Tab | Key::Delete | Key::Backspace
+                );
+        };
+        if key == Key::Tab {
+            return focused.arrows_used;
+        }
+        match uses {
+            KeyUse::Library => match key {
+                Key::Enter => !with.command,
+                Key::Space => focused.arrows_used || self.space_means_library(ctx),
+                // He looks at the lit row. The selected clip may be out of view.
+                Key::Delete | Key::Backspace => true,
+                _ => arrow,
+            },
+            KeyUse::Pads => with.is_none() && !self.computer_keyboard && pad_plays_with(key),
+            KeyUse::Grip => arrow,
+            KeyUse::Knob => arrow || jump,
+        }
+    }
+
+    /// Before the shortcuts of this frame: what has the keyboard, and is
+    /// something in front? Needed in every frame, or a button that was reached
+    /// long ago would count as new at its first key.
+    pub(super) fn begin_keys(&self, ctx: &egui::Context) {
+        let mut state = KeyState::load(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        state.focused = focused(ctx);
+        if let Some(widget) = state.focused
+            && widget.clicked.is_none()
+            && widget.since < frame
+            && ctx.input(|input| input.pointer.any_pressed())
+            && !text_field_has_keyboard(ctx)
+        {
+            // The mouse goes on where Tab was. Or Space would press the button
+            // again instead of playing the song.
+            ctx.memory_mut(|memory| memory.surrender_focus(widget.widget));
+            state.focused = None;
+        }
+        let menu_open = egui::Popup::is_any_open(ctx);
+        if !menu_open {
+            state.opener = None;
+        } else if !state.menu_open {
+            let by_key = state.focused.filter(|focused| focused.clicked.is_none());
+            state.opener = by_key.map(|focused| focused.widget);
+        }
+        state.menu_open = menu_open;
+        state.front = self.opens_in_front(ctx).then_some(frame);
+        state.save(ctx);
+    }
+
+    /// For one press, before the shortcuts look at it: an arrow that is for the
+    /// song must not take the keyboard to the next widget.
+    pub(super) fn settle_arrows(&self, ctx: &egui::Context) {
+        let (pressed, with) = ctx.input(|input| {
+            let pressed = ARROWS.iter().chain(&JUMPS).copied();
+            let pressed = pressed.filter(|key| input.key_pressed(*key)).next_back();
+            (pressed, input.modifiers)
+        });
+        let Some(key) = pressed else { return };
+        match self.key_owner(ctx, key, with) {
+            KeyOwner::Song if ARROWS.contains(&key) => {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+            KeyOwner::Widget => {
+                let mut state = KeyState::load(ctx);
+                if let Some(focused) = &mut state.focused {
+                    focused.arrows_used = true;
+                }
+                state.save(ctx);
+            }
+            _ => {}
+        }
+    }
+
+    /// After the shortcuts and before anything is drawn: egui presses the
+    /// widget that has the keyboard on Space and Enter, and a knob reads its
+    /// arrows itself. Behind a question or a window it must let go. Tab may
+    /// still walk to the window.
+    pub(super) fn let_go_behind_a_window(&self, ctx: &egui::Context, key_pressed: bool) {
+        let Some(widget) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        if key_pressed
+            && self.something_in_front(ctx)
+            && !text_field_has_keyboard(ctx)
+            && KeyState::load(ctx).opener != Some(widget)
+            && lies_behind(ctx, widget)
+        {
+            ctx.memory_mut(|memory| memory.surrender_focus(widget));
+        }
+    }
+}
+
+/// Whether the widget with the keyboard was reached with Tab.
+pub(super) fn reached_with_tab(ctx: &egui::Context) -> bool {
+    focused(ctx).is_some_and(|focused| focused.clicked.is_none())
+}
+
+/// Whether the keyboard is in the window or menu in front.
+pub(super) fn keyboard_is_in_front(ctx: &egui::Context) -> bool {
+    focused(ctx).is_some_and(|focused| !lies_behind(ctx, focused.widget))
+}
+
+/// Whether a key other than Tab went down in this frame.
+pub(super) fn any_key_but_tab(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Key { key, pressed: true, .. } if *key != Key::Tab))
+    })
 }
 
 #[cfg(test)]

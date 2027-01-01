@@ -1072,20 +1072,13 @@ impl Studio {
 
     /// Whether the pointer rests over the Library, with the song stopped and no
     /// take running. Space then means the Library, anywhere else the transport.
-    fn space_means_library(&self, ctx: &egui::Context) -> bool {
+    pub(super) fn space_means_library(&self, ctx: &egui::Context) -> bool {
         !self.playing
             && !self.audio_take_present()
             && !self.midi_take_present()
             && ctx
                 .input(|input| input.pointer.hover_pos())
                 .is_some_and(|at| self.library.panel.contains(at))
-    }
-
-    /// Whether `library_keyboard` takes Space: the list was clicked and the
-    /// pointer is still there.
-    pub(super) fn library_keeps_space(&self, ctx: &egui::Context) -> bool {
-        ctx.memory(|memory| memory.has_focus(library_keyboard_id()))
-            && self.space_means_library(ctx)
     }
 
     /// Space auditions the selected sample while the pointer is over the

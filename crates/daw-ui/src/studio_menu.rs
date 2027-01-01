@@ -448,20 +448,15 @@ fn submenu_is_open(ui: &egui::Ui, response: &egui::Response) -> bool {
 }
 
 /// Whether a menu, or a window that waits for an answer, is open. Delete and
-/// Backspace then belong to it, never to what lies behind it. The first
-/// windows listed here only stand beside the edit, so the keys keep working.
-/// The last ones are the delete questions: `delete_question_open` knows about
-/// them in the same frame, while egui still counts a window that just closed.
+/// Backspace then belong to it, never to what lies behind it. Not the delete
+/// questions: `delete_question_open` knows about them in the same frame, while
+/// egui still counts a window that just closed.
 pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
     if egui::Popup::is_any_open(ctx) {
         return true;
     }
-    let passed = [
-        egui::Id::new("studio_devices_window"),
-        egui::Id::new("studio_song_markers_window"),
-        eg_window_id("history"),
-        eg_window_id("midi mappings"),
-        eg_window_id("june-6"),
+    let beside = windows_beside_the_edit();
+    let questions = [
         egui::Id::new("slate_delete_track"),
         egui::Id::new("delete_clip_dialog"),
         eg_window_id("can't undo fully"),
@@ -471,9 +466,21 @@ pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
             || memory.areas().visible_layer_ids().iter().any(|layer| {
                 layer.order == egui::Order::Middle
                     && memory.areas().parent_layer(*layer).is_none()
-                    && !passed.contains(&layer.id)
+                    && !beside.contains(&layer.id)
+                    && !questions.contains(&layer.id)
             })
     })
+}
+
+/// The windows that only stand beside the edit.
+pub(super) fn windows_beside_the_edit() -> [egui::Id; 5] {
+    [
+        egui::Id::new("studio_devices_window"),
+        egui::Id::new("studio_song_markers_window"),
+        eg_window_id("history"),
+        eg_window_id("midi mappings"),
+        eg_window_id("june-6"),
+    ]
 }
 
 #[cfg(test)]

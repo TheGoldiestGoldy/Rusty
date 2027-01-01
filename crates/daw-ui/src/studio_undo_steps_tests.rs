@@ -13,6 +13,10 @@ struct App {
     frame: eframe::Frame,
     time: f64,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// Comes from the file manager with the next frame.
+    dropped: Vec<egui::DroppedFile>,
+    /// Draw a window that no list in the program names.
+    unlisted_window: bool,
 }
 
 impl App {
@@ -39,6 +43,8 @@ impl App {
             frame: eframe::Frame::_new_kittest(),
             time: 0.0,
             shapes: Vec::new(),
+            dropped: Vec::new(),
+            unlisted_window: false,
         };
         app.wait(1.0);
         app.studio.history = ProjectHistory::new(&app.studio.project);
@@ -60,12 +66,17 @@ impl App {
             focused: true,
             modifiers,
             events,
+            dropped_files: std::mem::take(&mut self.dropped),
             ..Default::default()
         };
         let (studio, frame) = (&mut self.studio, &mut self.frame);
-        let output = self
-            .ctx
-            .run(input, |ctx| eframe::App::update(studio, ctx, frame));
+        let unlisted_window = self.unlisted_window;
+        let output = self.ctx.run(input, |ctx| {
+            eframe::App::update(studio, ctx, frame);
+            if unlisted_window {
+                eg_window("a new window").show(ctx, |ui| ui.label("new"));
+            }
+        });
         self.shapes = output.shapes;
     }
 
@@ -119,6 +130,20 @@ impl App {
     fn tap(&mut self, key: Key, modifiers: Modifiers) {
         self.press(key, modifiers, false);
         self.release(key);
+    }
+
+    fn drop_file(&mut self, path: &Path) {
+        self.dropped = vec![egui::DroppedFile {
+            path: Some(path.to_path_buf()),
+            ..Default::default()
+        }];
+        self.events(vec![]);
+        let started = Instant::now();
+        while self.studio.library.pad_load.drop_classify.outstanding > 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "no drop");
+            std::thread::sleep(Duration::from_millis(2));
+            self.events(vec![]);
+        }
     }
 
     fn type_text(&mut self, text: &str) {
@@ -883,3 +908,89 @@ fn a_typed_tempo_and_a_turned_knob_are_separate_steps() {
 
 #[path = "studio_keys_after_click_tests.rs"]
 mod keys_after_click_tests;
+
+/// Sound files that are gone again after the test.
+struct Sounds(PathBuf);
+
+impl Sounds {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rusty-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(&path, spec).unwrap();
+        for frame in 0..2_400_i16 {
+            wav.write_sample(frame).unwrap();
+        }
+        wav.finalize().unwrap();
+        path
+    }
+}
+
+impl Drop for Sounds {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A new track goes above the return. That move belongs to the import.
+#[test]
+fn sounds_dropped_on_empty_space_above_a_return_are_one_step_each() {
+    let sounds = Sounds::new("above-a-return");
+    let (one, two, three) = (
+        sounds.file("one.wav"),
+        sounds.file("two.wav"),
+        sounds.file("three.wav"),
+    );
+    let mut app = App::new(TrackKind::Audio, |_| {});
+    let room = Track::new(8, "Room", TrackKind::Return);
+    app.studio.project.tracks.push(room);
+    app.studio.history = ProjectHistory::new(&app.studio.project);
+    let from_library = |app: &mut App, path: &Path| {
+        let sound = LibraryItem::Sample(path.to_path_buf());
+        app.studio.apply_library_drop(None, sound);
+    };
+    app.one_step_each(&mut [
+        &mut |app| from_library(app, &one),
+        &mut |app| {
+            app.studio.selected_track = None;
+            app.drop_file(&two);
+        },
+        &mut |app| from_library(app, &three),
+    ]);
+    let tracks = &app.studio.project.tracks;
+    assert_eq!(tracks.len(), 5);
+    assert_eq!(tracks[4].name, "Room");
+}
+
+/// The cursor in the search field holds no step open for a dropped file.
+#[test]
+fn files_dropped_while_the_search_field_has_the_cursor_are_one_step_each() {
+    let sounds = Sounds::new("drop-while-searching");
+    let mut app = App::new(TrackKind::Audio, |_| {});
+    let clips = |app: &App| app.studio.project.tracks[0].clips.len();
+    app.tap(Key::F, Modifiers::COMMAND);
+    app.wait(0.1);
+    for (index, name) in ["one.wav", "two.wav", "three.wav"].iter().enumerate() {
+        assert!(text_field_has_keyboard(&app.ctx), "the cursor is there");
+        app.drop_file(&sounds.file(name));
+        assert_eq!(clips(&app), index + 1);
+    }
+    // Ctrl+Z in the field is for the field.
+    let empty = Pos2::new(2_000.0, 300.0);
+    app.click(empty);
+    assert!(!text_field_has_keyboard(&app.ctx));
+    for left in [2, 1, 0] {
+        app.undo();
+        assert_eq!(clips(&app), left);
+    }
+}

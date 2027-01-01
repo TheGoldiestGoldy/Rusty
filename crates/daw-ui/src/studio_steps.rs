@@ -250,7 +250,7 @@ fn step_pad_gain_knob(
         ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
     let mut next = *gain;
     if response.clicked() || response.drag_started() {
-        focus_by_click(ui.ctx(), response.id);
+        focus_by_click(ui.ctx(), response.id, KeyUse::Knob);
     }
     if response.double_clicked() {
         next = reset();
@@ -273,7 +273,6 @@ fn step_pad_gain_knob(
                 },
             )
         });
-        let before = next;
         ui.input_mut(|input| {
             input.events.retain(|event| {
                 let egui::Event::Key {
@@ -301,9 +300,6 @@ fn step_pad_gain_knob(
                 false
             });
         });
-        if next != before {
-            focus_by_keys(ui.ctx());
-        }
     }
     next = eg_wheel_nudge_by(ui, &response, next, 0.02, 0.01);
     if next != *gain {

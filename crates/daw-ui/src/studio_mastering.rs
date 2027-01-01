@@ -1568,9 +1568,11 @@ impl Studio {
         {
             return;
         }
-        if widget_keeps_space(ctx) && !ctx.memory(|memory| memory.has_focus(library_keyboard_id()))
-        {
-            return;
+        let with = ctx.input(|input| input.modifiers);
+        match self.key_owner(ctx, egui::Key::Enter, with) {
+            KeyOwner::Song => {}
+            KeyOwner::Widget if ctx.memory(|memory| memory.has_focus(library_keyboard_id())) => {}
+            _ => return,
         }
         let selected = self.library_selected.clone();
         let Some(id) = selected else { return };

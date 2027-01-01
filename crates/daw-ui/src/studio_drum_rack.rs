@@ -1031,6 +1031,12 @@ const AUDITION_MAP: [(usize, &str, egui::Key, &str, egui::Key); 9] = [
     (2, "3", egui::Key::Num3, "C", egui::Key::C),
 ];
 
+pub(super) fn pad_plays_with(key: egui::Key) -> bool {
+    AUDITION_MAP
+        .iter()
+        .any(|(_, _, number, _, letter)| key == *number || key == *letter)
+}
+
 /// The printed key caps of one pad, e.g. `Z·1`, for the lower-left 3x3.
 fn pad_binding(pad: usize) -> Option<String> {
     AUDITION_MAP
@@ -1629,7 +1635,7 @@ impl Studio {
                     };
                     let pressed = !library_drag_active && response.is_pointer_button_down_on();
                     if pressed || (!library_drag_active && response.clicked_by(egui::PointerButton::Primary)) {
-                        focus_by_click(ui.ctx(), grid_id);
+                        focus_by_click(ui.ctx(), grid_id, KeyUse::Pads);
                     }
                     // The seven pads outside the 3x3 map still play from the
                     // keyboard once focus reaches them with Tab.

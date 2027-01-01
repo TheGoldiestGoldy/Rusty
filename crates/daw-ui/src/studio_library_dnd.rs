@@ -898,7 +898,7 @@ pub(super) struct ContextPinTokens {
 pub(super) struct PadLoadManager {
     pub(super) worker: Option<PadLoadWorker>,
     pub(super) pending: Option<PadLoadPending>,
-    drop_classify: DropClassifyManager,
+    pub(super) drop_classify: DropClassifyManager,
     intent_clock: u64,
     lineage: OsDropLineage,
     active_pad_gestures: Vec<ActiveOsPadGesture>,
@@ -3762,19 +3762,19 @@ impl Studio {
             self.library.pad_load.drop_classify.outstanding = 0;
             self.status = "drop classifier stopped".into();
         }
-        for (index, result) in results.into_iter().enumerate() {
+        for result in results {
             self.library.pad_load.drop_classify.outstanding = self
                 .library
                 .pad_load
                 .drop_classify
                 .outstanding
                 .saturating_sub(1);
-            // One drop is one undo step, also when a slow frame delivers
-            // several. A held fader keeps its own step open.
-            if index > 0 && free {
-                self.close_undo_step();
+            // A held fader keeps its own step open.
+            if free {
+                self.as_own_undo_step(|studio| studio.apply_os_drop_classified(result));
+            } else {
+                self.apply_os_drop_classified(result);
             }
-            self.apply_os_drop_classified(result);
         }
         if had_results {
             self.prune_idle_lineage();
@@ -4180,17 +4180,13 @@ impl Studio {
             .finish_os_pad_gesture(result.context.drop_seq);
     }
 
-    /// One drop is one undo step. The button that let it go can be down again
-    /// in the same frame, and would hold the step open.
     pub(super) fn apply_library_drop_at(
         &mut self,
         target: Option<u64>,
         item: LibraryItem,
         position: DeviceInsertPosition,
     ) {
-        self.close_undo_step();
-        self.place_library_item(target, item, position);
-        self.close_undo_step();
+        self.as_own_undo_step(|studio| studio.place_library_item(target, item, position));
     }
 
     fn place_library_item(

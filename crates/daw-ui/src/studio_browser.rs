@@ -142,18 +142,17 @@ impl Studio {
         if !ctx.memory(|memory| memory.has_focus(library_keyboard_id())) {
             return;
         }
-        let down = ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
-        });
-        let up = ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
-                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
-        });
-        let enter =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let space =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        if self.something_in_front(ctx) {
+            return;
+        }
+        let pressed = |key| {
+            self.key_owner(ctx, key, egui::Modifiers::NONE) == KeyOwner::Widget
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
+        };
+        let down = pressed(egui::Key::ArrowDown) || pressed(egui::Key::ArrowRight);
+        let up = pressed(egui::Key::ArrowUp) || pressed(egui::Key::ArrowLeft);
+        let enter = pressed(egui::Key::Enter);
+        let space = pressed(egui::Key::Space);
         let escape =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if escape {
@@ -166,9 +165,6 @@ impl Studio {
             }
             ctx.request_repaint();
             return;
-        }
-        if down || up {
-            focus_by_keys(ctx);
         }
         if matches!(self.browser_section, BrowserSection::Factory) {
             self.factory_keyboard(ctx, down, up, enter, space);
@@ -868,7 +864,7 @@ impl Studio {
             self.import_audio(path);
         }
         if std::mem::take(&mut self.library.focus_requested) {
-            focus_by_click(ctx, library_keyboard_id());
+            focus_by_click(ctx, library_keyboard_id(), KeyUse::Library);
         }
         // Use the rows and filters drawn in this frame, before Session handles
         // keys, so a same-frame search or category change cannot activate a

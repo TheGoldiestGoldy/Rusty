@@ -4886,15 +4886,11 @@ impl Studio {
     /// Notes travel the same router, recording and hardware-throw path as a
     /// hardware port.
     pub(super) fn computer_keyboard_input(&mut self, ctx: &egui::Context) {
-        let typing = keys_taken(ctx);
+        let taken = self.keys_taken(ctx);
         let focused = ctx.input(|input| input.focused);
         if !self.computer_keyboard {
-            if !typing
+            if !taken
                 && focused
-                && !self.settings.open
-                && self.computer_key_remap.is_none()
-                && self.piano_tool_dialog.is_none()
-                && !self.asks_about_unsaved_work()
                 && ctx.input(|input| pressed_with(input, egui::Key::K, |with| !with.any()))
             {
                 self.set_computer_keyboard(true);
@@ -4903,16 +4899,10 @@ impl Studio {
             }
             return;
         }
-        // Losing focus, typing into a field, a modal window or remap mode ends
+        // Losing focus, typing into a field, a menu, a window in front or remap mode ends
         // every held note; the instrument must never be left ringing after the
         // keys go away.
-        let blocked = typing
-            || !focused
-            || self.settings.open
-            || self.computer_key_remap.is_some()
-            || self.piano_tool_dialog.is_some()
-            || self.asks_about_unsaved_work();
-        if blocked {
+        if taken || !focused {
             self.computer_keyboard_release_all();
             return;
         }

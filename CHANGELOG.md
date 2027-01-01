@@ -1,5 +1,15 @@
 # Rusty changelog
 
+## Unreleased · The keys work after any click
+
+- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. What you clicked keeps only the keys it uses: the library list, the grip and the knob their arrows, the pads their letters and digits.
+- After a click on a library sound, Space plays and stops the song. While the song is stopped and the pointer is still over the library, or after you used the arrows in the list, Space plays the sound.
+- Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
+- A key never reaches the song behind an open question, menu, dialog or Settings. Space used to play behind Settings. Now Rusty says to close the window first. The Devices window, the history, the marker list, the MIDI mappings and JUNE-6 stand beside your work, and the keys go on there.
+- What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.
+- F4 opens the marker list and F6 shows or hides the markers from the piano roll too.
+- Each import is one Ctrl+Z, also when several quick ones arrive together, when the song has a return, or while the cursor is in the library's search field. Files dropped together are one.
+
 ## Unreleased · Notes as fast as you click
 
 - Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
