@@ -588,35 +588,295 @@ fn a_typed_number_and_the_next_edit_are_separate_steps() {
     ]);
 }
 
-/// The fade of a pad is stored when its box loses the keyboard, here to CLEAR.
-#[test]
-fn a_typed_fade_and_clear_are_separate_steps() {
+/// Pad 3 of a drum rack whose sample can be edited, at a panel height that
+/// gives the device strip a zoom of its own.
+fn pad_editor(height: f32) -> App {
     let mut app = App::drums();
+    app.studio.detail_height = height;
+    app.wait(0.5);
     app.click_pad(3);
-    let fade = "fade in 0 ms";
     for _ in 0..500 {
-        if app.texts().iter().any(|(text, _)| text == fade) {
+        if app.texts().iter().any(|(text, _)| text == NO_FADE) {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
         app.events(vec![]);
     }
-    let before = app.studio.project.clone();
-    let fade = app.text(fade).center();
+    app
+}
+
+const NO_FADE: &str = "fade in 0 ms";
+const PANELS: [f32; 3] = [300.0, 420.0, 700.0];
+
+fn type_fade(app: &mut App, text: &str) {
+    let fade = app.text(NO_FADE).center();
     app.click(fade);
     app.wait(0.1);
     assert!(text_field_has_keyboard(&app.ctx), "a number is typed");
-    app.type_text("25");
-    let clear = app.text("CLEAR").center();
-    app.click(clear);
-    let pad = |app: &App| {
-        let instrument = app.studio.project.tracks[0].instrument.as_ref();
-        instrument.unwrap().drum_rack.as_ref().unwrap().pads[3].clone()
+    app.type_text(text);
+}
+
+fn pad(app: &App) -> DrumPad {
+    let instrument = app.studio.project.tracks[0].instrument.as_ref();
+    instrument.unwrap().drum_rack.as_ref().unwrap().pads[3].clone()
+}
+
+/// The fade of a pad is stored when its box loses the keyboard, here to CLEAR.
+#[test]
+fn a_typed_fade_and_clear_are_separate_steps() {
+    for height in PANELS {
+        let mut app = pad_editor(height);
+        let before = app.studio.project.clone();
+        type_fade(&mut app, "25");
+        let clear = app.text("CLEAR").center();
+        app.click(clear);
+        assert!(pad(&app).sample.is_none(), "cleared");
+        app.undo();
+        assert_eq!(pad(&app).fade_in_ms, 25, "{height}: the typed fade stays");
+        assert!(pad(&app).sample.is_some(), "the sound is back");
+        app.undo();
+        assert!(app.studio.project == before);
+    }
+}
+
+/// A press between the digits only moves the caret, whatever the zoom.
+#[test]
+fn a_press_inside_a_number_box_keeps_the_number_open() {
+    for height in PANELS {
+        let mut app = pad_editor(height);
+        type_fade(&mut app, "125");
+        // Two clicks in a row would select the whole number.
+        app.wait(1.0);
+        let digits = app.text("125");
+        let after_one = digits.left_center() + Vec2::new(digits.width() * 0.36, 0.0);
+        app.click(after_one);
+        assert!(text_field_has_keyboard(&app.ctx), "{height}: still typing");
+        app.type_text("0");
+        assert_eq!(pad(&app).fade_in_ms, 0, "{height}: not stored yet");
+        app.tap(Key::Enter, Modifiers::NONE);
+        assert_eq!(pad(&app).fade_in_ms, 1025, "{height}");
+        app.undo();
+        assert_eq!(pad(&app).fade_in_ms, 0, "{height}: one step");
+    }
+}
+
+/// A drag over the digits selects them and turns nothing.
+#[test]
+fn a_drag_inside_a_number_box_selects_its_digits() {
+    for height in PANELS {
+        let mut app = pad_editor(height);
+        type_fade(&mut app, "125");
+        let digits = app.text("125");
+        app.events(vec![Event::PointerMoved(digits.left_center())]);
+        app.button(digits.left_center(), true);
+        for part in [0.5, 1.0] {
+            let at = digits.left_center() + Vec2::new(digits.width() * part, 0.0);
+            app.events(vec![Event::PointerMoved(at)]);
+        }
+        app.button(digits.right_center(), false);
+        app.type_text("7");
+        app.tap(Key::Enter, Modifiers::NONE);
+        assert_eq!(pad(&app).fade_in_ms, 7, "{height}");
+    }
+}
+
+// ------------------------------------------------- slow frames
+
+fn press_event(pos: Pos2) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn clip_gain(app: &App) -> f32 {
+    let ClipKind::Audio(audio) = &app.studio.project.tracks[0].clips[0].kind else {
+        panic!("an audio clip")
     };
-    assert!(pad(&app).sample.is_none(), "cleared");
+    audio.gain
+}
+
+/// A number typed in the clip editor, and its last key in the frame in which
+/// the channel's volume knob is pressed. The knob is then turned.
+fn last_key_with_the_press(typed: &str, last: Vec<Event>) -> App {
+    let mut app = clip_editor();
+    let gain = app.text("clip gain").right_center() + Vec2::new(24.0, 0.0);
+    let knob = app.channel_volume();
+    app.click(gain);
+    app.wait(0.1);
+    app.type_text(typed);
+    let mut events = last;
+    events.extend([Event::PointerMoved(knob), press_event(knob)]);
+    app.events(events);
+    for part in 1..=4 {
+        let at = knob + Vec2::new(0.0, 8.0 * part as f32);
+        app.events(vec![Event::PointerMoved(at)]);
+    }
+    app.button(knob + Vec2::new(0.0, 32.0), false);
+    app.wait(0.5);
+    app
+}
+
+#[test]
+fn a_digit_in_the_frame_of_the_press_belongs_to_the_number() {
+    let mut app = last_key_with_the_press("15", vec![Event::Text("0".into())]);
+    assert_eq!(clip_gain(&app), 1.5, "150 was typed");
+    assert_ne!(app.studio.project.tracks[0].volume, 1.0);
     app.undo();
-    assert_eq!(pad(&app).fade_in_ms, 25, "the typed fade stays");
-    assert!(pad(&app).sample.is_some(), "the sound is back");
+    assert_eq!(clip_gain(&app), 1.5, "only the knob goes back");
+    assert_eq!(app.studio.project.tracks[0].volume, 1.0);
+    app.undo();
+    assert_eq!(clip_gain(&app), 1.0);
+}
+
+#[test]
+fn a_backspace_in_the_frame_of_the_press_deletes_a_digit_and_no_clip() {
+    let key = key_event(Key::Backspace, true, false, Modifiers::NONE);
+    let app = last_key_with_the_press("155", vec![key]);
+    assert_eq!(app.studio.project.tracks[0].clips.len(), 1, "no clip went");
+    assert_eq!(clip_gain(&app), 0.15, "a digit went");
+}
+
+#[test]
+fn a_space_in_the_frame_of_the_press_does_not_start_playback() {
+    let key = key_event(Key::Space, true, false, Modifiers::NONE);
+    let app = last_key_with_the_press("150", vec![key, Event::Text(" ".into())]);
+    let studio = &app.studio;
+    assert!(
+        !studio.playing && studio.error.is_none(),
+        "{:?}",
+        studio.error
+    );
+    assert_eq!(studio.status, "ready");
+}
+
+/// The same for a number that is stored only when its box is left.
+#[test]
+fn a_fade_finished_in_the_frame_of_the_press_is_stored_whole() {
+    let mut app = pad_editor(700.0);
+    let before = app.studio.project.clone();
+    type_fade(&mut app, "2");
+    let knob = app.knob("TUNE");
+    let last = Event::Text("5".into());
+    app.events(vec![last, Event::PointerMoved(knob), press_event(knob)]);
+    app.events(vec![]);
+    for part in 1..=4 {
+        let at = knob - Vec2::new(0.0, 8.0 * part as f32);
+        app.events(vec![Event::PointerMoved(at)]);
+    }
+    app.button(knob - Vec2::new(0.0, 32.0), false);
+    assert_eq!(pad(&app).fade_in_ms, 25);
+    assert!(pad(&app).tune_st > 0.0);
+    app.undo();
+    assert_eq!((pad(&app).fade_in_ms, pad(&app).tune_st), (25, 0.0));
+    app.undo();
+    assert!(app.studio.project == before);
+}
+
+/// Tab, and the first digit in the very next frame.
+#[test]
+fn a_digit_right_after_tab_belongs_to_the_next_number() {
+    for shift in [false, true] {
+        let mut app = clip_editor();
+        let boxes = [("clip gain", "150"), ("fade in", "25")];
+        let order = if shift { [1, 0] } else { [0, 1] };
+        let at = |app: &App, index: usize| {
+            app.text(boxes[index].0).right_center() + Vec2::new(24.0, 0.0)
+        };
+        let first = at(&app, order[0]);
+        let start = app.studio.project.clone();
+        app.click(first);
+        app.wait(0.1);
+        app.type_text(boxes[order[0]].1);
+        let after_first = app.studio.project.clone();
+        let with = if shift {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        app.press(Key::Tab, with, false);
+        app.type_text(boxes[order[1]].1);
+        app.tap(Key::Enter, Modifiers::NONE);
+        assert!(app.studio.project != after_first, "the second number");
+        app.undo();
+        assert!(app.studio.project == after_first, "shift: {shift}");
+        app.undo();
+        assert!(app.studio.project == start, "shift: {shift}");
+    }
+}
+
+/// Shift+Tab from one fade to the other: the first is stored when the second
+/// already has the keyboard.
+#[test]
+fn a_fade_left_with_shift_tab_is_a_step_of_its_own() {
+    let mut app = pad_editor(700.0);
+    let before = app.studio.project.clone();
+    let fade = app.text("fade out 0 ms").center();
+    app.click(fade);
+    app.wait(0.1);
+    app.type_text("40");
+    app.press(Key::Tab, Modifiers::SHIFT, false);
+    // egui selects the whole number in this frame.
+    app.events(vec![]);
+    app.type_text("25");
+    app.tap(Key::Enter, Modifiers::NONE);
+    let fades = |app: &App| (pad(app).fade_in_ms, pad(app).fade_out_ms);
+    assert_eq!(fades(&app), (25, 40));
+    app.undo();
+    assert_eq!(fades(&app), (0, 40));
+    app.undo();
+    assert!(app.studio.project == before);
+}
+
+/// Ctrl+Z does not wait for the pause that ends a turn with the keys.
+#[test]
+fn ctrl_z_right_after_an_arrow_key_takes_back_that_turn() {
+    let mut app = drum_volume();
+    let start = app.studio.project.clone();
+    hold_arrow(&mut app);
+    app.wait(1.0);
+    let first = app.studio.project.clone();
+    hold_arrow(&mut app);
+    app.undo();
+    assert!(app.studio.project == first, "the second turn only");
+    app.undo();
+    assert!(app.studio.project == start);
+}
+
+/// The BPM of a tempo point is stored when its box loses the keyboard, here to
+/// a knob that is turned at once.
+#[test]
+fn a_typed_tempo_and_a_turned_knob_are_separate_steps() {
+    let mut app = App::drums();
+    let show = egui::Id::new("show_arrangement_tempo");
+    app.ctx.data_mut(|data| data.insert_temp(show, true));
+    app.wait(0.5);
+    let point = egui::Id::new(("arrangement_tempo_point", 0_i64));
+    let point = app.ctx.read_response(point).expect("a tempo point").rect;
+    let bpm = |app: &App| {
+        let tempo = app.studio.project.tempo_map.tempo_at(MusicalTime::ZERO);
+        tempo.unwrap().bpm()
+    };
+    let before = app.studio.project.clone();
+    app.click(point.center());
+    app.click(point.center());
+    app.wait(0.5);
+    let number = app.text(&format!("{:.1} BPM", bpm(&app))).center();
+    app.click(number);
+    app.wait(0.1);
+    assert!(text_field_has_keyboard(&app.ctx), "a number is typed");
+    app.type_text("140");
+    app.drag(app.channel_volume(), -30.0);
+    app.wait(0.5);
+    assert_eq!(bpm(&app), 140.0);
+    assert_ne!(app.studio.project.tracks[0].volume, 1.0);
+    // The box of the tempo is a menu, and a drag leaves it open.
+    app.tap(Key::Escape, Modifiers::NONE);
+    app.undo();
+    assert_eq!(bpm(&app), 140.0, "the typed tempo stays");
+    assert_eq!(app.studio.project.tracks[0].volume, 1.0);
     app.undo();
     assert!(app.studio.project == before);
 }

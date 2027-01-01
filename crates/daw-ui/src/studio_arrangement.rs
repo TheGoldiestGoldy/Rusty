@@ -311,7 +311,7 @@ impl Studio {
         }
         if let Some(edit) = tempo_edit {
             self.apply_tempo_lane_edit(edit);
-            self.close_left_number(ui.ctx());
+            self.close_left_number();
         }
         if let Some(range) = punch_edit
             && self.project.punch_range != range

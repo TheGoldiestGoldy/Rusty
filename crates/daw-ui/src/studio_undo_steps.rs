@@ -9,7 +9,8 @@
 //
 // egui leaves a text field only on a click elsewhere, not on a drag. Here a
 // press elsewhere leaves it, so that a knob turned after typing is a step of
-// its own and Ctrl+Z belongs to the song again.
+// its own and Ctrl+Z belongs to the song again. Keys that come in the same
+// frame as the press were meant for the field: then it is left one frame later.
 
 use super::*;
 use egui::{Event, Key};
@@ -33,8 +34,13 @@ const TURN_KEYS: [Key; 8] = [
 /// What the keyboard holds open since the last frame.
 #[derive(Default)]
 pub(super) struct KeyboardHold {
-    /// The text field that was typed in.
+    /// The text field that was typed in. During a frame: what had the keyboard
+    /// when it began.
     field: Option<egui::Id>,
+    /// A field that was pressed away while it still had keys to read.
+    leaving: Option<egui::Id>,
+    /// A field loses the keyboard in this frame.
+    left: bool,
     /// The widget that the arrow keys turn, and when they last did.
     turn: Option<(egui::Id, f64)>,
 }
@@ -45,22 +51,44 @@ impl Studio {
     /// starts its own.
     pub(super) fn close_finished_undo_step(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|memory| memory.focused());
-        let typing = text_field_has_keyboard(ctx);
-        let hold = &mut self.history.keyboard_hold;
+        let typing = focused.filter(|_| text_field_has_keyboard(ctx));
+        let (pressed, typed) = ctx.input(|input| {
+            let typed = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Text(_)
+                        | Event::Key { pressed: true, .. }
+                        | Event::Ime(_)
+                        | Event::Cut
+                        | Event::Paste(_)
+                )
+            });
+            (input.pointer.any_pressed(), typed)
+        });
+        // egui says what lies under the pointer, whatever the zoom of a layer.
+        let outside = pressed
+            && typing.is_some_and(|field| {
+                !ctx.viewport(|view| view.interact_widgets.contains_pointer.contains(&field))
+            });
 
-        let pressed_at = ctx.input(|input| {
-            let pressed = input.pointer.any_pressed();
-            pressed.then(|| input.pointer.interact_pos()).flatten()
-        });
-        let left_field = focused.zip(pressed_at).filter(|(field, at)| {
-            let field = ctx.read_response(*field);
-            typing && !field.is_some_and(|field| field.rect.contains(*at))
-        });
-        if let Some((field, _)) = left_field {
+        let hold = &mut self.history.keyboard_hold;
+        let late = hold.leaving.take();
+        if outside && typed && late.is_none() {
+            hold.leaving = typing;
+        }
+        let leaves = typing.filter(|_| outside && !typed || late == typing);
+        if let Some(field) = leaves {
             ctx.memory_mut(|memory| memory.surrender_focus(field));
         }
+        // Shift+Tab moves the keyboard between two frames.
+        let field_ended =
+            late.is_some() || leaves.is_some() || hold.field.is_some() && hold.field != typing;
+        hold.left = field_ended || hold.leaving.is_some();
+        // A box that Shift+Tab has just reached is no text field before it is
+        // drawn, and can get its first digit in this frame.
+        hold.field = focused.filter(|_| leaves.is_none());
 
-        let widget = focused.filter(|_| !typing);
+        let widget = focused.filter(|_| typing.is_none());
         let old = hold.turn.take();
         let (mut turned, mut anew, mut other) = (false, false, false);
         let (now, held, dragging) = ctx.input(|input| {
@@ -98,7 +126,7 @@ impl Studio {
         };
         let turn_ended = old.is_some() && goes_on.is_none() && !dragging;
 
-        if (left_field.is_some() || turn_ended)
+        if (field_ended || turn_ended)
             && self.history.pending.is_some()
             && !self.undo_burst_holds(Instant::now())
         {
@@ -125,11 +153,10 @@ impl Studio {
     }
 
     /// Some number boxes store their number only when they lose the keyboard.
-    /// When a press elsewhere takes it, that press may begin the next edit, so
-    /// the number is closed as a step of its own at once.
-    pub(super) fn close_left_number(&mut self, ctx: &egui::Context) {
-        let pressed = ctx.input(|input| input.pointer.any_pressed());
-        if pressed && !self.undo_burst_holds(Instant::now()) {
+    /// The press or the Tab that takes it may begin the next edit, so the number
+    /// is closed as a step of its own at once.
+    pub(super) fn close_left_number(&mut self) {
+        if self.history.keyboard_hold.left && !self.undo_burst_holds(Instant::now()) {
             let selection = self.editor_selection();
             self.history.observe(&mut self.project, selection, false);
         }

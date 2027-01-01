@@ -1391,7 +1391,7 @@ impl Studio {
                 pad,
             ) {
                 self.set_drum_pad_sample_edits(track_id, bank, selected, &edited);
-                self.close_left_number(ui.ctx());
+                self.close_left_number();
             }
         }
         let current = output_track;
