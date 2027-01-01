@@ -167,6 +167,9 @@ impl Studio {
             ctx.request_repaint();
             return;
         }
+        if down || up {
+            focus_by_keys(ctx);
+        }
         if matches!(self.browser_section, BrowserSection::Factory) {
             self.factory_keyboard(ctx, down, up, enter, space);
             return;
@@ -865,7 +868,7 @@ impl Studio {
             self.import_audio(path);
         }
         if std::mem::take(&mut self.library.focus_requested) {
-            ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
+            focus_by_click(ctx, library_keyboard_id());
         }
         // Use the rows and filters drawn in this frame, before Session handles
         // keys, so a same-frame search or category change cannot activate a

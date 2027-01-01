@@ -579,7 +579,7 @@ impl Studio {
     /// Ctrl+I at the playhead on the selected MIDI track. Returns the lane
     /// request; all modal/text/typing guards match the editor shortcuts.
     pub(super) fn midi_lane_keyboard_request(&mut self, ctx: &egui::Context) -> Option<(u64, f32)> {
-        if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        if keys_taken(ctx) || egui::Popup::is_any_open(ctx) {
             return None;
         }
         if self.asks_about_unsaved_work()

@@ -1085,12 +1085,12 @@ impl Studio {
         marker_ui: &mut MarkerUiState,
     ) -> Option<Pos2> {
         marker_ui.begin_arrangement_frame(ctx);
-        let marker_wants_keyboard = ctx.wants_keyboard_input();
+        let marker_keys_taken = keys_taken(ctx);
         let marker_modal_open = self.settings.open
             || self.show_devices
             || self.piano_tool_dialog.is_some()
             || self.asks_about_unsaved_work();
-        let marker_add_key = !marker_wants_keyboard
+        let marker_add_key = !marker_keys_taken
             && !marker_modal_open
             && ctx.input(|input| pressed_with(input, egui::Key::M, |with| !with.command));
         let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
@@ -1175,7 +1175,7 @@ impl Studio {
         let nav_key = ui.input(|input| {
             input.key_pressed(egui::Key::Comma) || input.key_pressed(egui::Key::Period)
         });
-        if nav_key && self.marker_rename.is_none() && !ui.ctx().wants_keyboard_input() {
+        if nav_key && self.marker_rename.is_none() && !keys_taken(ui.ctx()) {
             let tick = self.tick_at_frame(self.playhead_frame);
             let mut on_tick: Vec<&daw_core::Marker> = self
                 .project
