@@ -657,7 +657,7 @@ impl Studio {
 
     /// A highlighted marker is what Delete means, not the clip or channel that
     /// was selected before it. False when no marker is highlighted.
-    fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
         if !self.marker_is_focused(ctx) {
             return false;
         }

@@ -1074,8 +1074,10 @@ impl Studio {
         let mut focus_slot: Option<(u64, u64)> = None;
 
         self.session_keys(ui);
+        // Only a take that has not begun. No key throws a recording away.
         if self.session_record_target.is_some()
-            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && self.waiting_for_record_start()
+            && self.escape_is_free(ui.ctx())
         {
             self.cancel_session_take();
         }

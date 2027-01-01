@@ -455,32 +455,37 @@ pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
     if egui::Popup::is_any_open(ctx) {
         return true;
     }
-    let beside = windows_beside_the_edit();
     let questions = [
         egui::Id::new("slate_delete_track"),
         egui::Id::new("delete_clip_dialog"),
         eg_window_id("can't undo fully"),
     ];
-    ctx.memory(|memory| {
-        memory.top_modal_layer().is_some()
-            || memory.areas().visible_layer_ids().iter().any(|layer| {
-                layer.order == egui::Order::Middle
-                    && memory.areas().parent_layer(*layer).is_none()
-                    && !beside.contains(&layer.id)
-                    && !questions.contains(&layer.id)
-            })
+    let visible = ctx.memory(|memory| {
+        let free = memory.top_modal_layer().is_none();
+        free.then(|| memory.areas().visible_layer_ids())
+    });
+    visible.is_none_or(|layers| {
+        layers.into_iter().any(|layer| {
+            let window = window_of(ctx, layer);
+            window.order == egui::Order::Middle
+                && !stands_beside_the_edit(window.id)
+                && !questions.contains(&window.id)
+        })
     })
 }
 
-/// The windows that only stand beside the edit.
-pub(super) fn windows_beside_the_edit() -> [egui::Id; 5] {
+/// Whether the window only stands beside the edit, so the keys go on working.
+/// The export shows how far it is: he can play meanwhile.
+pub(super) fn stands_beside_the_edit(window: egui::Id) -> bool {
     [
-        egui::Id::new("studio_devices_window"),
         egui::Id::new("studio_song_markers_window"),
         eg_window_id("history"),
         eg_window_id("midi mappings"),
         eg_window_id("june-6"),
+        eg_window_id("exporting"),
     ]
+    .contains(&window)
+        || is_device_window(window)
 }
 
 #[cfg(test)]

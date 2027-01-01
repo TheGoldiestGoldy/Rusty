@@ -15,8 +15,8 @@ struct App {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// Comes from the file manager with the next frame.
     dropped: Vec<egui::DroppedFile>,
-    /// Draw a window that no list in the program names.
-    unlisted_window: bool,
+    /// The title of a window to draw as well.
+    another_window: Option<&'static str>,
 }
 
 impl App {
@@ -44,7 +44,7 @@ impl App {
             time: 0.0,
             shapes: Vec::new(),
             dropped: Vec::new(),
-            unlisted_window: false,
+            another_window: None,
         };
         app.wait(1.0);
         app.studio.history = ProjectHistory::new(&app.studio.project);
@@ -70,11 +70,11 @@ impl App {
             ..Default::default()
         };
         let (studio, frame) = (&mut self.studio, &mut self.frame);
-        let unlisted_window = self.unlisted_window;
+        let another_window = self.another_window;
         let output = self.ctx.run(input, |ctx| {
             eframe::App::update(studio, ctx, frame);
-            if unlisted_window {
-                eg_window("a new window").show(ctx, |ui| ui.label("new"));
+            if let Some(title) = another_window {
+                eg_window(title).show(ctx, |ui| ui.label("new"));
             }
         });
         self.shapes = output.shapes;

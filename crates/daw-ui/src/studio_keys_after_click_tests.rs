@@ -143,17 +143,29 @@ fn delete_removes_the_pad_or_the_device_that_was_clicked() {
     assert!(clip_start(&app).is_some());
 }
 
-/// The library and a grip use the arrows, the pads do not.
+/// The library and a grip use the arrows, the pads do not. The keyboard stays
+/// where it was, however often he presses.
 #[test]
 fn arrow_keys_stay_with_a_widget_that_uses_them() {
-    after_each_click(|what, app| {
-        let before = clip_start(app);
-        app.tap(Key::ArrowRight, Modifiers::NONE);
-        app.wait(0.1);
-        let moved = clip_start(app) != before;
-        assert_eq!(moved, what == "a drum pad", "{what}");
-        assert!(app.ctx.wants_keyboard_input(), "{what} keeps the keyboard");
-    });
+    for key in [
+        Key::ArrowRight,
+        Key::ArrowLeft,
+        Key::ArrowDown,
+        Key::ArrowUp,
+    ] {
+        after_each_click(|what, app| {
+            let owner = focused_widget(app);
+            let before = app.studio.project.tracks[0].clips.clone();
+            for press in 1..=3 {
+                app.tap(key, Modifiers::NONE);
+                app.wait(0.1);
+                assert_eq!(focused_widget(app), owner, "{what}, {key:?} {press}");
+            }
+            let moved = app.studio.project.tracks[0].clips != before;
+            let sideways = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+            assert_eq!(moved, what == "a drum pad" && sideways, "{what}, {key:?}");
+        });
+    }
 }
 
 /// He walks through the list with the arrows: now Space plays what is lit.
@@ -163,7 +175,9 @@ fn space_stays_with_the_library_once_he_uses_its_arrows() {
     click_sound(&mut app);
     let lane = app.channel_volume() + Vec2::new(900.0, 0.0);
     app.events(vec![Event::PointerMoved(lane)]);
-    app.tap(Key::ArrowDown, Modifiers::NONE);
+    for _ in 0..3 {
+        app.tap(Key::ArrowDown, Modifiers::NONE);
+    }
     app.studio.playing = true;
     app.tap(Key::Space, Modifiers::NONE);
     assert!(app.studio.playing, "the cue does not stop the song");
@@ -308,7 +322,7 @@ fn fronts() -> Vec<Front> {
         }),
         ("settings", |app| app.studio.settings.open = true),
         ("a window that no list names", |app| {
-            app.unlisted_window = true
+            app.another_window = Some("a new window")
         }),
         ("file menu", |app| open_menu(app, "FILE")),
         ("edit menu", |app| open_menu(app, "EDIT")),
@@ -348,6 +362,10 @@ fn mute(app: &mut App) -> egui::Id {
 
 fn button(app: &mut App, legend: &str) -> egui::Id {
     let on_it = app.text(legend).center();
+    button_at(app, on_it)
+}
+
+fn button_at(app: &mut App, on_it: Pos2) -> egui::Id {
     app.events(vec![Event::PointerMoved(on_it)]);
     app.events(vec![]);
     let under = app
@@ -357,7 +375,7 @@ fn button(app: &mut App, legend: &str) -> egui::Id {
         let response = app.ctx.read_response(*id);
         response.is_some_and(|response| response.sense.senses_click())
     });
-    clickable.unwrap_or_else(|| panic!("no button {legend:?}"))
+    clickable.unwrap_or_else(|| panic!("no button at {on_it:?}"))
 }
 
 /// As if he had walked there with Tab some time ago.
@@ -653,4 +671,291 @@ fn a_gate_clip_stops_when_the_key_is_let_go_behind_a_window() {
     app.release(Key::Enter);
     assert_eq!(app.studio.session_gate, None);
     assert!(app.studio.session_active.is_empty());
+}
+
+/// Each row of each menu, down to the last one and up again.
+#[test]
+fn the_arrows_reach_every_row_of_a_menu() {
+    for name in [
+        "FILE",
+        "EDIT",
+        "VIEW",
+        "PLUGINS",
+        "+ AUTOMATION",
+        "presets",
+        "Boom Kit",
+    ] {
+        let mut app = song();
+        let mut legends = app.texts();
+        legends.retain(|(text, _)| text == name);
+        // The library has "presets" too. The one of the device comes last.
+        let at = if name == "presets" {
+            legends.len() - 1
+        } else {
+            0
+        };
+        let opener = button_at(&mut app, legends[at].1.center());
+        walk_to(&mut app, opener);
+        let before = state(&app);
+        app.tap(Key::Space, Modifiers::NONE);
+        app.wait(0.1);
+        assert!(egui::Popup::is_any_open(&app.ctx), "{name} is open");
+        let row = |app: &App| {
+            let widget = focused_widget(app).unwrap_or_else(|| panic!("{name}: a row"));
+            let place = app
+                .ctx
+                .viewport(|view| view.prev_pass.widgets.get(widget).copied());
+            let place = place.unwrap();
+            assert_eq!(place.layer_id.order, egui::Order::Foreground, "{name}");
+            (widget, place.rect.center().y)
+        };
+        let mut down: Vec<(egui::Id, f32)> = Vec::new();
+        loop {
+            app.tap(Key::ArrowDown, Modifiers::NONE);
+            app.events(vec![]);
+            let at = row(&app);
+            if down.last().is_some_and(|last| last.0 == at.0) {
+                break;
+            }
+            assert!(down.last().is_none_or(|last| last.1 < at.1), "{name}: down");
+            down.push(at);
+        }
+        // This one has two lines of buttons, and the others one below the other.
+        let sideways = name == "presets";
+        assert!(sideways || down.len() >= 3, "{name}: {}", down.len());
+        for wanted in down.iter().rev().skip(1) {
+            app.tap(Key::ArrowUp, Modifiers::NONE);
+            app.events(vec![]);
+            assert_eq!(row(&app).0, wanted.0, "{name}: up again");
+        }
+        let mut last = row(&app).0;
+        for key in [
+            Key::ArrowRight,
+            Key::ArrowRight,
+            Key::ArrowRight,
+            Key::ArrowLeft,
+            Key::ArrowUp,
+            Key::ArrowUp,
+        ] {
+            app.tap(key, Modifiers::NONE);
+            app.events(vec![]);
+            let now = row(&app).0;
+            assert!(
+                !sideways || key == Key::ArrowUp || now != last,
+                "{name}: {key:?}"
+            );
+            last = now;
+        }
+        assert!(egui::Popup::is_any_open(&app.ctx), "{name} is still open");
+        assert!(state(&app) == before, "{name}");
+    }
+}
+
+/// The Devices window on one of its pages.
+fn devices(page: &str) -> App {
+    let mut app = App::new(TrackKind::Midi, |_| {});
+    let studio = &mut app.studio;
+    studio.selected_track = Some(TRACK);
+    let built_in = BuiltinKind::ALL
+        .into_iter()
+        .find(|kind| format!("{kind:?}") == page);
+    if let Some(kind) = built_in {
+        studio.assign_native_device(kind, 0);
+    }
+    studio.show_devices = true;
+    studio.device_tab = match page {
+        "no instrument" => DeviceTab::Native,
+        "LNF-1" => {
+            let device = BuiltinInstrument::new(daw_core::LNF1_BANK, "default");
+            studio.project.tracks[0].instrument = Some(device);
+            DeviceTab::Lnf1
+        }
+        "SoundFont" => {
+            let device = BuiltinInstrument::new("absent.sf2", "Grand Piano");
+            studio.project.tracks[0].instrument = Some(device);
+            DeviceTab::Instrument
+        }
+        "audio / midi" => DeviceTab::Hardware,
+        _ => DeviceTab::Native,
+    };
+    app.wait(1.0);
+    app.studio.history = ProjectHistory::new(&app.studio.project);
+    app.wait(1.0);
+    app
+}
+
+fn device_pages() -> Vec<String> {
+    let built_in = BuiltinKind::ALL.iter().map(|kind| format!("{kind:?}"));
+    let others = ["no instrument", "LNF-1", "SoundFont", "audio / midi"];
+    built_in.chain(others.map(str::to_owned)).collect()
+}
+
+/// "play the keyboard below or press space", says Rusty when the window opens.
+#[test]
+fn the_keys_work_beside_every_page_of_the_devices_window() {
+    for page in device_pages() {
+        let mut app = devices(&page);
+        app.studio.playing = true;
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(!app.studio.playing, "{page}: Space");
+        if !matches!(page.as_str(), "audio / midi" | "LNF-1") {
+            app.press(Key::A, Modifiers::NONE, false);
+            assert_eq!(app.studio.keyboard_held.len(), 1, "{page}: a note");
+            app.release(Key::A);
+        }
+        app.tap(Key::K, Modifiers::NONE);
+        assert!(app.studio.computer_keyboard, "{page}: K");
+        app.press(Key::A, Modifiers::NONE, false);
+        assert_eq!(
+            app.studio.computer_keyboard_held.len(),
+            1,
+            "{page}: K and a note"
+        );
+        app.release(Key::A);
+        app.studio.computer_keyboard = false;
+        app.studio.project.tracks[0].volume = 0.5;
+        app.wait(0.5);
+        app.undo();
+        assert_eq!(app.studio.project.tracks[0].volume, 1.0, "{page}: Ctrl+Z");
+    }
+}
+
+/// Behind Settings no control of the Devices window takes a key.
+#[test]
+fn settings_keep_the_keys_from_the_devices_window() {
+    // A face of its own area, a plain one and a page without one.
+    for page in ["Ladder", "Piano", "SoundFont"] {
+        let mut app = devices(page);
+        let controls: Vec<egui::Id> = app.ctx.viewport(|view| {
+            let widgets = view.prev_pass.widgets.layers();
+            widgets
+                .filter(|(layer, _)| layer.order == egui::Order::Middle)
+                .flat_map(|(_, rects)| rects.iter())
+                .filter(|rect| rect.enabled && rect.sense.is_focusable())
+                .map(|rect| rect.id)
+                .collect()
+        });
+        assert!(controls.len() > 3, "{page}: {} controls", controls.len());
+        app.studio.settings.open = true;
+        app.wait(0.1);
+        let before = (state(&app), app.studio.device_tab, app.studio.show_devices);
+        for control in controls {
+            walk_to(&mut app, control);
+            if text_field_has_keyboard(&app.ctx) {
+                continue;
+            }
+            for key in [Key::Space, Key::ArrowUp] {
+                walk_to(&mut app, control);
+                app.tap(key, Modifiers::NONE);
+            }
+            let after = (state(&app), app.studio.device_tab, app.studio.show_devices);
+            assert!(after == before, "{page}: {control:?}");
+        }
+    }
+}
+
+/// He can play while a song is exported. The window only shows how far it is.
+#[test]
+fn space_plays_beside_the_window_of_an_export() {
+    let mut app = song();
+    app.another_window = Some("exporting");
+    app.wait(0.1);
+    app.studio.playing = true;
+    app.tap(Key::Space, Modifiers::NONE);
+    assert!(!app.studio.playing);
+}
+
+fn recording_into_a_slot(begun: bool) -> App {
+    let mut app = song();
+    app.studio.view = View::Session;
+    app.studio.backend = Backend::Alsa;
+    app.studio.start_monitor_driver();
+    let scene = app.studio.project.session.as_ref().unwrap().scenes[0];
+    let slot = SessionRecordTarget {
+        track: TRACK,
+        scene,
+        overdub: None,
+        bars: None,
+    };
+    let tempo = app.studio.project.tempo_map.clone();
+    let mut take = MidiTake::new(TRACK, 0, app.studio.sample_rate, tempo);
+    take.timing = Some(app.studio.session_record_plan(slot));
+    app.studio.midi_take = Some(take);
+    app.studio.session_record_target = Some(slot);
+    app.studio.session_record_ticket = 1;
+    let driver = app.studio.driver.as_ref().expect("a driver");
+    let start = if begun { 1 } else { u64::MAX };
+    let telemetry = driver.telemetry();
+    telemetry.recording_start.store(start, Ordering::Release);
+    app.events(vec![]);
+    assert_eq!(app.studio.waiting_for_record_start(), !begun);
+    app
+}
+
+/// No key throws a recording away. Escape only calls off one that has not
+/// begun, and only when it is not for something else.
+#[test]
+fn escape_never_ends_a_running_take() {
+    let ways: [(&str, fn(&mut App)); 5] = [
+        ("nothing", |_| {}),
+        ("a menu", |app| open_menu(app, "VIEW")),
+        ("a question", |app| app.studio.track_delete = vec![TRACK]),
+        ("Settings", |app| app.studio.settings.open = true),
+        ("the search field", |app| {
+            app.tap(Key::F, Modifiers::COMMAND)
+        }),
+    ];
+    for begun in [true, false] {
+        for (what, open) in ways {
+            let mut app = recording_into_a_slot(begun);
+            open(&mut app);
+            app.wait(0.1);
+            assert!(app.studio.session_record_target.is_some());
+            app.tap(Key::Escape, Modifiers::NONE);
+            let called_off = app.studio.session_record_target.is_none();
+            let free = what == "nothing" && !begun;
+            assert_eq!(called_off, free, "{what}, begun: {begun}");
+            assert_eq!(app.studio.midi_take.is_none(), free);
+        }
+    }
+}
+
+/// After a click on a pad the arrows move the clip, a step for each press.
+#[test]
+fn arrows_after_a_click_on_a_pad_are_one_step_each() {
+    let mut app = song();
+    app.click_pad(3);
+    app.studio.edit_focus = EditFocus::Clips;
+    let from = clip_start(&app).unwrap();
+    for _ in 0..3 {
+        app.tap(Key::ArrowRight, Modifiers::NONE);
+        app.time += 0.1;
+        app.events(vec![]);
+    }
+    let step = (clip_start(&app).unwrap() - from) / 3;
+    assert!(step > 0);
+    for left in [2, 1, 0] {
+        app.undo();
+        assert_eq!(clip_start(&app), Some(from + left * step));
+    }
+}
+
+/// Ctrl+X takes the lit marker, as Delete does.
+#[test]
+fn ctrl_x_takes_the_lit_marker_and_not_the_clip() {
+    for library in [false, true] {
+        let mut app = song();
+        app.studio.playhead_frame = app.studio.tick_to_frame(10 * PPQ);
+        app.studio.add_marker_at_playhead();
+        app.studio.playhead_frame = 0;
+        app.wait(0.5);
+        if library {
+            click_sound(&mut app);
+        }
+        app.tap(Key::Period, Modifiers::NONE);
+        app.wait(0.1);
+        app.tap(Key::X, Modifiers::COMMAND);
+        assert!(app.studio.project.markers.is_empty(), "library: {library}");
+        assert!(clip_start(&app).is_some(), "library: {library}");
+    }
 }

@@ -5531,6 +5531,7 @@ impl Studio {
         // project becomes an ordinary undo step.
         let answered = self.poll_file_window(ctx);
         let gesture_active = self.undo_step_stays_open(ctx, tap_now);
+        self.end_keys(ctx);
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();

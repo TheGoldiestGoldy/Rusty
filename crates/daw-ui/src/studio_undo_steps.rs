@@ -90,6 +90,9 @@ impl Studio {
 
         let widget = focused.filter(|_| typing.is_none());
         let old = hold.turn.take();
+        // An arrow that moves a clip is no turn, whatever was clicked before.
+        let for_widget = TURN_KEYS.map(|key| !self.song_gets(ctx, key));
+        let hold = &mut self.history.keyboard_hold;
         let (mut turned, mut anew, mut other) = (false, false, false);
         let (now, held, dragging) = ctx.input(|input| {
             for event in &input.events {
@@ -99,7 +102,11 @@ impl Studio {
                         pressed: true,
                         repeat,
                         ..
-                    } if TURN_KEYS.contains(key) => {
+                    } if TURN_KEYS
+                        .iter()
+                        .zip(for_widget)
+                        .any(|(turn, for_widget)| turn == key && for_widget) =>
+                    {
                         turned = true;
                         anew |= !repeat;
                     }

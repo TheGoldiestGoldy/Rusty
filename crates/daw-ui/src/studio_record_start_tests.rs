@@ -125,6 +125,10 @@ fn record_pressed_while_the_input_opens_starts_once_when_it_is_ready() {
                         }],
                         ..Default::default()
                     };
+                    studio.settings.open = true;
+                    let _ = ctx.run(input.clone(), |ctx| studio.poll_track_input(ctx));
+                    assert!(studio.recorder_has_queued_intent(), "{what}: for Settings");
+                    studio.settings.open = false;
                     let _ = ctx.run(input, |ctx| studio.poll_track_input(ctx));
                 }
                 _ => {}

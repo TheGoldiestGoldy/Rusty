@@ -225,6 +225,12 @@ struct KeyState {
     /// The button that opened the menu with a key. The arrows lead from it
     /// into the menu.
     opener: Option<egui::Id>,
+    /// An arrow pressed in a menu in the last frame, and where it started.
+    walk: Option<(egui::Id, Key)>,
+    /// A text field had the keyboard when the last frame ended.
+    typing: bool,
+    /// The frame that began like that. Its Escape leaves the field.
+    began_typing: Option<u64>,
 }
 
 impl KeyState {
@@ -284,10 +290,80 @@ const JUMPS: [Key; 4] = [Key::Home, Key::End, Key::PageUp, Key::PageDown];
 /// Whether the widget lies in a panel or in a window that stands beside the
 /// edit, and not in what is in front of them.
 fn lies_behind(ctx: &egui::Context, widget: egui::Id) -> bool {
-    let layer = ctx.viewport(|view| view.prev_pass.widgets.get(widget).map(|rect| rect.layer_id));
-    layer.is_none_or(|layer| {
-        layer.order == egui::Order::Background || windows_beside_the_edit().contains(&layer.id)
+    place_of(ctx, widget).is_none_or(|rect| {
+        let window = window_of(ctx, rect.layer_id);
+        window.order == egui::Order::Background || stands_beside_the_edit(window.id)
     })
+}
+
+/// Where a widget was drawn last.
+fn place_of(ctx: &egui::Context, widget: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|view| view.prev_pass.widgets.get(widget).copied())
+}
+
+fn lies_in_a_menu(ctx: &egui::Context, widget: egui::Id) -> bool {
+    place_of(ctx, widget).is_some_and(|rect| rect.layer_id.order == egui::Order::Foreground)
+}
+
+/// An arrow was pressed on `from`, a row of an open menu or the button that
+/// opened it. egui takes the nearest widget on the screen, which can lie behind
+/// the menu. Then find the next row of the menu here, or stay on the last one.
+fn walk_on_in_the_menu(ctx: &egui::Context, from: egui::Id, key: Key) {
+    let now = ctx.memory(|memory| memory.focused());
+    let from_a_row = lies_in_a_menu(ctx, from);
+    if now.is_some_and(|now| lies_in_a_menu(ctx, now)) {
+        return;
+    }
+    let Some(start) = place_of(ctx, from) else {
+        return;
+    };
+    let mut rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
+        let widgets = &view.prev_pass.widgets;
+        let menus = widgets
+            .layers()
+            .filter(|(layer, _)| layer.order == egui::Order::Foreground);
+        menus
+            .flat_map(|(_, rects)| rects.iter().copied())
+            .filter(|rect| {
+                rect.id != from
+                    && rect.enabled
+                    && rect.sense.is_focusable()
+                    && rect.interact_rect.is_positive()
+            })
+            .collect()
+    });
+    // The ground of the menu takes clicks too. It is no row.
+    let centers: Vec<Pos2> = rows.iter().map(|row| row.rect.center()).collect();
+    rows.retain(|row| centers.iter().filter(|at| row.rect.contains(**at)).count() < 3);
+    let sideways = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+    let forward = matches!(key, Key::ArrowDown | Key::ArrowRight);
+    let along = |rect: &egui::WidgetRect| {
+        let at = rect.rect.center();
+        let at = if sideways { at.x } else { at.y };
+        if forward { at } else { -at }
+    };
+    let across = |rect: &egui::WidgetRect| {
+        let away = rect.rect.center() - start.rect.center();
+        if sideways { away.y.abs() } else { away.x.abs() }
+    };
+    let next = if from_a_row {
+        rows.retain(|row| {
+            along(row) > along(&start) + 1.0 && (sideways || row.layer_id == start.layer_id)
+        });
+        rows.iter().min_by(|a, b| {
+            let score = |row| along(row) - along(&start) + across(row);
+            score(a).total_cmp(&score(b))
+        })
+    } else if key == Key::ArrowUp {
+        // From the button up is the last row, and every other way the first.
+        rows.iter()
+            .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+    } else {
+        rows.iter()
+            .min_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+    };
+    let next = next.map_or(from, |row| row.id);
+    ctx.memory_mut(|memory| memory.request_focus(next));
 }
 
 impl Studio {
@@ -385,6 +461,13 @@ impl Studio {
     pub(super) fn begin_keys(&self, ctx: &egui::Context) {
         let mut state = KeyState::load(ctx);
         let frame = ctx.cumulative_frame_nr();
+        let menu_open = egui::Popup::is_any_open(ctx);
+        if let Some((from, key)) = state.walk.take()
+            && menu_open
+        {
+            walk_on_in_the_menu(ctx, from, key);
+        }
+        state.began_typing = std::mem::take(&mut state.typing).then_some(frame);
         state.focused = focused(ctx);
         if let Some(widget) = state.focused
             && widget.clicked.is_none()
@@ -397,7 +480,6 @@ impl Studio {
             ctx.memory_mut(|memory| memory.surrender_focus(widget.widget));
             state.focused = None;
         }
-        let menu_open = egui::Popup::is_any_open(ctx);
         if !menu_open {
             state.opener = None;
         } else if !state.menu_open {
@@ -407,6 +489,25 @@ impl Studio {
         state.menu_open = menu_open;
         state.front = self.opens_in_front(ctx).then_some(frame);
         state.save(ctx);
+    }
+
+    /// After everything was drawn. egui takes the keyboard from a text field at
+    /// its Escape before the next frame begins.
+    pub(super) fn end_keys(&self, ctx: &egui::Context) {
+        let mut state = KeyState::load(ctx);
+        let fresh = focused(ctx).is_some_and(|focused| {
+            focused.clicked.is_none() && focused.since == ctx.cumulative_frame_nr()
+        });
+        state.typing = fresh || text_field_has_keyboard(ctx);
+        state.save(ctx);
+    }
+
+    /// Whether Escape was pressed and is free: it did not close something in
+    /// front or leave a text field. Only then may it act on what lies behind.
+    pub(super) fn escape_is_free(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.key_pressed(Key::Escape))
+            && KeyState::load(ctx).began_typing != Some(ctx.cumulative_frame_nr())
+            && !self.something_in_front(ctx)
     }
 
     /// For one press, before the shortcuts look at it: an arrow that is for the
@@ -426,7 +527,19 @@ impl Studio {
                 let mut state = KeyState::load(ctx);
                 if let Some(focused) = &mut state.focused {
                     focused.arrows_used = true;
+                    if focused.widget == library_keyboard_id() {
+                        // The list moves its own light.
+                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    }
                 }
+                state.save(ctx);
+            }
+            KeyOwner::Front if ARROWS.contains(&key) && egui::Popup::is_any_open(ctx) => {
+                let mut state = KeyState::load(ctx);
+                let from = ctx.memory(|memory| memory.focused());
+                state.walk = from
+                    .filter(|from| state.opener == Some(*from) || lies_in_a_menu(ctx, *from))
+                    .map(|from| (from, key));
                 state.save(ctx);
             }
             _ => {}

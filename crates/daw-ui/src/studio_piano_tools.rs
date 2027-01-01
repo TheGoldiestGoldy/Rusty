@@ -914,7 +914,7 @@ impl Studio {
             || plain && held(Key::Escape) && self.piano_stamp.is_some();
         // Floating windows leave an exposed, focused MIDI editor owning its
         // destructive keys so raw Cut/Delete cannot reach the parent clip.
-        if self.settings.open || self.show_devices {
+        if self.show_devices {
             return self.midi_detail_has_keys(ctx) && note_command;
         }
         if !self.midi_detail_has_keys(ctx) {
@@ -1239,7 +1239,11 @@ impl Studio {
         if !(copy || cut || paste) {
             return false;
         }
-        if self.show_devices || cut && self.delete_means_nothing(ctx) {
+        if self.show_devices {
+            return true;
+        }
+        // The lit marker is what he cuts, as with Delete.
+        if cut && (self.delete_focused_marker(ctx) || self.delete_means_nothing(ctx)) {
             return true;
         }
         if !self.midi_detail_owns_edits() {
