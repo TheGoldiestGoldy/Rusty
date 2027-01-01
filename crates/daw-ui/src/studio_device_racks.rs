@@ -517,6 +517,10 @@ impl Studio {
                 .clicked();
         });
         let mut scope = None;
+        let mut rows = RackRows {
+            lit: self.lit_rack_part(track_id),
+            ..RackRows::default()
+        };
         device_scroll(ui, "controls", |ui| {
             let control_enabled = |param| {
                 controls_enabled
@@ -641,12 +645,18 @@ impl Studio {
                     ui.ctx().data_mut(|data| data.remove::<u64>(id));
                 }
             }
-            structural = rack_editor(ui, rack, controls_enabled, |uid| {
+            structural = rack_editor(ui, rack, controls_enabled, &mut rows, |uid| {
                 self.rack_plugin_control(track_id, uid)
             });
         });
         if let Some((painter, rect, uid)) = scope {
             self.paint_native_scope(&painter, rect, (track_id, uid));
+        }
+        if let Some(part) = rows.pointed {
+            DevicePart::Rack(part).pressed(ui.ctx(), track_id);
+        }
+        if let Some(part) = rows.remove {
+            self.remove_part(track_id, PartRef::Rack(part));
         }
         if let Some(edit) = structural
             && let Err(error) = self.apply_rack_edit(track_id, rack_uid, edit)

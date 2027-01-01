@@ -21,13 +21,16 @@ pub(super) enum EditFocus {
     /// A device in the CHANNEL strip was selected last: Delete removes it, and
     /// the other shortcuts edit its channel.
     Device { owner: u64, device: StripDevice },
+    /// A part inside a device of the strip was used last: Delete removes that
+    /// part, and the other shortcuts edit its channel.
+    Part { owner: u64, part: DevicePart },
     /// An automation lane was used last: they edit its selected points.
     Automation,
 }
 
 impl EditFocus {
     pub(super) fn is_device_of(self, channel: u64) -> bool {
-        matches!(self, Self::Device { owner, .. } if owner == channel)
+        matches!(self, Self::Device { owner, .. } | Self::Part { owner, .. } if owner == channel)
     }
 }
 
@@ -121,7 +124,7 @@ impl Studio {
         }
         if matches!(
             self.edit_focus,
-            EditFocus::Channel | EditFocus::Device { .. }
+            EditFocus::Channel | EditFocus::Device { .. } | EditFocus::Part { .. }
         ) {
             let Some(id) = self
                 .selected_track

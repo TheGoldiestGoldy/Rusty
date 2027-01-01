@@ -82,6 +82,9 @@ pub(super) struct ClipMenuTarget<'a> {
     pub(super) audio_reversed: Option<bool>,
     pub(super) color: Option<daw_core::TimelineColor>,
     pub(super) crossfade_curve: Option<daw_core::CrossfadeCurve>,
+    /// A clip of the Session grid. The grid shows no colour of a clip and
+    /// has no crossfades, so its menu offers neither.
+    pub(super) session: bool,
 }
 
 pub(super) fn clip_context_menu(
@@ -103,6 +106,7 @@ pub(super) fn clip_context_menu(
         audio_reversed,
         color,
         crossfade_curve,
+        session,
     } = target;
     // Several clips can differ, so no choice is marked as the current one.
     let alone = several == 1;
@@ -188,46 +192,49 @@ pub(super) fn clip_context_menu(
         ui.close();
     }
     eg_menu_rule(ui);
-    eg_submenu(ui, EgMenuItem::new("colour"), |ui| {
-        if ui
-            .add(
-                EgMenuItem::new("channel colour")
-                    .swatch(None)
-                    .selected(alone && color.is_none()),
-            )
-            .help("CLIP COLOUR", "follow the channel's colour.")
-            .clicked()
-        {
-            *clip_action = Some(ClipAction::SetColor {
-                track,
-                clip,
-                color: None,
-            });
-            ui.close();
-        }
-        for choice in daw_core::TimelineColor::ALL {
-            let name = choice.label().to_lowercase();
+    let crossfade_curve = crossfade_curve.filter(|_| !session);
+    if !session {
+        eg_submenu(ui, EgMenuItem::new("colour"), |ui| {
             if ui
                 .add(
-                    EgMenuItem::new(&name)
-                        .swatch(Some(eg_timeline_color(choice)))
-                        .selected(alone && color == Some(choice)),
+                    EgMenuItem::new("channel colour")
+                        .swatch(None)
+                        .selected(alone && color.is_none()),
                 )
-                .help(
-                    "CLIP COLOUR",
-                    "a colour of its own, whatever the channel's is.",
-                )
+                .help("CLIP COLOUR", "follow the channel's colour.")
                 .clicked()
             {
                 *clip_action = Some(ClipAction::SetColor {
                     track,
                     clip,
-                    color: Some(choice),
+                    color: None,
                 });
                 ui.close();
             }
-        }
-    });
+            for choice in daw_core::TimelineColor::ALL {
+                let name = choice.label().to_lowercase();
+                if ui
+                    .add(
+                        EgMenuItem::new(&name)
+                            .swatch(Some(eg_timeline_color(choice)))
+                            .selected(alone && color == Some(choice)),
+                    )
+                    .help(
+                        "CLIP COLOUR",
+                        "a colour of its own, whatever the channel's is.",
+                    )
+                    .clicked()
+                {
+                    *clip_action = Some(ClipAction::SetColor {
+                        track,
+                        clip,
+                        color: Some(choice),
+                    });
+                    ui.close();
+                }
+            }
+        });
+    }
     if let Some(curve) = crossfade_curve {
         eg_submenu(ui, EgMenuItem::new("crossfade curve"), |ui| {
             for (label, choice) in [
@@ -1969,24 +1976,34 @@ impl Studio {
                     self.error = Some(error);
                 }
             }
+            // Both act on arrangement clips. A Session clip has neither, and
+            // Rusty must not say that it changed one.
             ClipAction::SetColor { track, clip, color } => {
+                let mut changed = false;
                 for target in self.menu_arrangement_clips_mut(track, clip) {
                     target.color = color;
+                    changed = true;
                 }
-                self.dirty = true;
-                self.status = "clip colour updated".into();
+                if changed {
+                    self.dirty = true;
+                    self.status = "clip colour updated".into();
+                }
             }
             ClipAction::SetCrossfadeCurve { track, clip, curve } => {
+                let mut changed = false;
                 for target in self.menu_arrangement_clips_mut(track, clip) {
                     if let ClipKind::Audio(audio) = &mut target.kind {
                         audio.crossfade_curve = curve;
                         // Choosing a curve is an explicit request to use a fade.
                         audio.crossfade_in_ms.get_or_insert(0);
+                        changed = true;
                     }
                 }
-                self.dirty = true;
-                self.restart_for_edit();
-                self.status = "crossfade curve updated".into();
+                if changed {
+                    self.dirty = true;
+                    self.restart_for_edit();
+                    self.status = "crossfade curve updated".into();
+                }
             }
             ClipAction::SplitAtPlayhead { track, clip } => {
                 if self.view == View::Session {

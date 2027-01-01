@@ -13,7 +13,8 @@ use crate::file_window::{Answer, FileWindow};
 use daw_core::ClipEnvelope;
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
 use daw_core::device_rack::{
-    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
+    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, RackPart,
+    SELECTOR_PARAM,
 };
 use daw_core::device_rack::{MAX_RACK_CHAINS, MacroMapping, RackChain};
 use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank, DrumLayer, DrumLayerMode, DrumLayers};
@@ -163,6 +164,9 @@ use studio_device_strip::*;
 #[path = "studio_device_remove.rs"]
 mod studio_device_remove;
 use studio_device_remove::*;
+#[path = "studio_device_parts.rs"]
+mod studio_device_parts;
+use studio_device_parts::*;
 #[path = "studio_keys.rs"]
 mod studio_keys;
 use studio_keys::*;
@@ -4860,6 +4864,7 @@ impl Studio {
 
     fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
+            self.undo_or_redo_key(ctx);
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -4906,12 +4911,7 @@ impl Studio {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
-        let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
-        let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
-        if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
-            let redo = (command_z && shortcuts.2) || command_y;
-            self.history_step(redo);
-        }
+        self.undo_or_redo_key(ctx);
         // Arrangement/editor keyboard map. Plain letters are ignored while a
         // text field or search box owns the keyboard.
         let keys = ctx.input(|input| {
@@ -4997,7 +4997,8 @@ impl Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete && !midi_owns_keys {
+                // The step grid takes the key too, to say how a step goes.
+                if key_delete && (!midi_owns_keys || steps_own_keys) {
                     self.delete_key(ctx);
                 }
                 if key_s

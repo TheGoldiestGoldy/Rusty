@@ -5,15 +5,19 @@ use egui::{Event, PointerButton, RawInput};
 
 const WINDOW: Vec2 = Vec2::new(2400.0, 1100.0);
 
-struct Strip {
-    ctx: egui::Context,
-    studio: Studio,
+pub(in crate::studio) struct Strip {
+    pub(in crate::studio) ctx: egui::Context,
+    pub(in crate::studio) studio: Studio,
     track: u64,
-    modifiers: egui::Modifiers,
+    pub(in crate::studio) modifiers: egui::Modifiers,
 }
 
 impl Strip {
-    fn new(kind: TrackKind, height: f32, edit: impl FnOnce(&mut Track)) -> Self {
+    pub(in crate::studio) fn new(
+        kind: TrackKind,
+        height: f32,
+        edit: impl FnOnce(&mut Track),
+    ) -> Self {
         let ctx = eg_test_context();
         // The spacing of the app decides what fits.
         install_midnight_ember_theme(&ctx);
@@ -36,7 +40,10 @@ impl Strip {
         strip
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+    pub(in crate::studio) fn frame(
+        &mut self,
+        events: Vec<Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW)),
             modifiers: self.modifiers,
@@ -52,7 +59,7 @@ impl Strip {
         self.ctx.run(input, run).shapes
     }
 
-    fn click(&mut self, pos: Pos2) {
+    pub(in crate::studio) fn click(&mut self, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![Event::PointerMoved(pos), button(pos, pressed)]);
         }
@@ -60,7 +67,7 @@ impl Strip {
 
     /// Press a key and let it go, as a tap on a keyboard does. egui calls a
     /// press of a key that is still down a repeat.
-    fn key(&mut self, key: egui::Key) {
+    pub(in crate::studio) fn key(&mut self, key: egui::Key) {
         self.frame(vec![key_event(key, true), key_event(key, false)]);
     }
 
@@ -73,21 +80,38 @@ impl Strip {
         self.frame(vec![key_event(key, false)]);
     }
 
-    fn channels(&self) -> Vec<u64> {
+    pub(in crate::studio) fn channels(&self) -> Vec<u64> {
         let tracks = self.studio.project.tracks.iter();
         tracks.map(|track| track.id).collect()
     }
 
     /// Record what changed as one undo step, then undo it.
-    fn undo(&mut self) {
+    pub(in crate::studio) fn undo(&mut self) {
         let selection = self.studio.editor_selection();
         let history = &mut self.studio.history;
         history.observe(&mut self.studio.project, selection, false);
         self.studio.history_step(false);
     }
 
+    /// Press Ctrl+Z on the keyboard, after what changed became one undo step.
+    pub(in crate::studio) fn ctrl_z(&mut self) {
+        let selection = self.studio.editor_selection();
+        let history = &mut self.studio.history;
+        history.observe(&mut self.studio.project, selection, false);
+        let z = |pressed| Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        self.modifiers = egui::Modifiers::COMMAND;
+        self.frame(vec![z(true), z(false)]);
+        self.modifiers = egui::Modifiers::NONE;
+    }
+
     /// Click a box beside its controls.
-    fn pick(&mut self, frame: Rect) {
+    pub(in crate::studio) fn pick(&mut self, frame: Rect) {
         self.click(frame.left_center() + Vec2::new(4.0, 0.0));
     }
 
@@ -96,7 +120,7 @@ impl Strip {
     }
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
+pub(in crate::studio) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -105,7 +129,7 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
-fn key_event(key: egui::Key, pressed: bool) -> Event {
+pub(in crate::studio) fn key_event(key: egui::Key, pressed: bool) -> Event {
     Event::Key {
         key,
         physical_key: None,
@@ -121,7 +145,7 @@ fn effects(kinds: &[BuiltinEffectKind]) -> impl FnOnce(&mut Track) + use<> {
 }
 
 /// The boxes, from left to right. Only a box has a header band.
-fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+pub(in crate::studio) fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
     let rects = |fill: Color32| {
         shapes
             .iter()
@@ -143,7 +167,7 @@ fn boxes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
 }
 
 /// Which boxes are orange, from left to right.
-fn orange(shapes: &[egui::epaint::ClippedShape]) -> Vec<bool> {
+pub(in crate::studio) fn orange(shapes: &[egui::epaint::ClippedShape]) -> Vec<bool> {
     let edges: Vec<_> = shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
@@ -165,7 +189,7 @@ fn close_key(frame: Rect) -> Pos2 {
     frame.right_top() + Vec2::new(-18.0, 17.0) * zoom
 }
 
-fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+pub(in crate::studio) fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
     let mut found = Vec::new();
     for clipped in shapes {
         let mut stack = vec![&clipped.shape];
@@ -184,7 +208,7 @@ fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
     found
 }
 
-fn center(shapes: &[egui::epaint::ClippedShape], legend: &str) -> Pos2 {
+pub(in crate::studio) fn center(shapes: &[egui::epaint::ClippedShape], legend: &str) -> Pos2 {
     let texts = texts(shapes);
     let found = texts.iter().find(|(text, ..)| text == legend);
     found
@@ -986,6 +1010,103 @@ fn with_the_questions_off_delete_and_backspace_remove_the_highlighted_channels_a
     assert!(strip.studio.error.take().unwrap().contains("take"));
 }
 
+/// Two presses that arrive in one slow frame: the second came before the
+/// next highlight could be seen, so it removes nothing.
+#[test]
+fn two_deletes_in_one_frame_remove_one_channel() {
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, |_| {});
+    for (id, name) in [(8, "Song"), (9, "Last")] {
+        let track = Track::new(id, name, TrackKind::Audio);
+        strip.studio.project.tracks.push(track);
+    }
+    strip.studio.set_delete_warnings(false);
+    strip.studio.click_track_header(8, false);
+    let tap = [egui::Key::Delete, egui::Key::Backspace]
+        .into_iter()
+        .flat_map(|key| [key_event(key, true), key_event(key, false)]);
+    strip.frame(tap.collect());
+    assert_eq!(strip.channels(), [7, 9]);
+    // In the next frame the neighbour is lit, and the key means it.
+    strip.key(egui::Key::Delete);
+    assert_eq!(strip.channels(), [7]);
+}
+
+fn right_click(strip: &mut Strip, pos: Pos2) {
+    for pressed in [true, false] {
+        let button = Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        strip.frame(vec![Event::PointerMoved(pos), button]);
+    }
+}
+
+fn row_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    texts(shapes).into_iter().map(|(text, ..)| text).collect()
+}
+
+/// A box has the right-click menu that a clip and a channel have: it
+/// highlights the box, names it and shows the key beside what a key does.
+#[test]
+fn a_right_click_on_a_box_highlights_it_and_its_menu_removes_it() {
+    use BuiltinEffectKind::{Compressor, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert_eq!(orange(&shapes), [false, false, true]);
+    let rows = row_texts(&shapes);
+    for row in ["effect", "turn off", "remove", "DEL"] {
+        assert!(rows.iter().any(|text| text == row), "{row} in {rows:?}");
+    }
+    strip.click(center(&shapes, "remove"));
+    let left: Vec<_> = strip.effects().iter().map(|effect| effect.kind).collect();
+    assert_eq!(left, [Eq3]);
+    strip.undo();
+    assert_eq!(strip.effects().len(), 2);
+}
+
+/// On one of several highlighted boxes the menu means all of them, as the
+/// keys do. A box alone can be turned off and on from its menu.
+#[test]
+fn the_box_menu_acts_on_every_highlighted_device() {
+    use BuiltinEffectKind::{Compressor, Delay, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor, Delay]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let shown = boxes(&strip.frame(vec![]));
+    strip.pick(shown[1]);
+    strip.modifiers = egui::Modifiers::SHIFT;
+    strip.pick(shown[2]);
+    strip.modifiers = egui::Modifiers::NONE;
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert_eq!(orange(&shapes), [false, true, true, false], "both stay");
+    let rows = row_texts(&shapes);
+    for row in ["2 devices", "group", "remove"] {
+        assert!(rows.iter().any(|text| text == row), "{row} in {rows:?}");
+    }
+    strip.click(center(&shapes, "remove"));
+    let left: Vec<_> = strip.effects().iter().map(|effect| effect.kind).collect();
+    assert_eq!(left, [Delay]);
+    strip.undo();
+    assert_eq!(strip.effects().len(), 3);
+
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[3].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    strip.click(center(&shapes, "turn off"));
+    assert!(!strip.effects()[2].enabled);
+    assert!(strip.effects()[0].enabled && strip.effects()[1].enabled);
+    strip.frame(vec![]);
+    right_click(&mut strip, shown[3].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    strip.click(center(&shapes, "turn on"));
+    assert!(strip.effects()[2].enabled);
+}
+
 /// A click beside a mixer strip's controls selects that channel alone.
 #[test]
 fn a_mixer_strip_is_selected_by_a_click_anywhere_on_it() {
@@ -1006,6 +1127,26 @@ fn a_mixer_strip_is_selected_by_a_click_anywhere_on_it() {
     assert_eq!(strip.studio.edit_focus, EditFocus::Channel);
     strip.key(egui::Key::Delete);
     assert_eq!(strip.studio.track_delete, [8]);
+}
+
+/// The grip keeps the keyboard for its arrow keys. Ctrl+Z is not one of them.
+#[test]
+fn ctrl_z_reaches_the_song_while_a_grip_has_the_keyboard() {
+    let kinds = [BuiltinEffectKind::Eq3, BuiltinEffectKind::Compressor];
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&kinds));
+    let before = strip.studio.project.clone();
+    let frame = boxes(&strip.frame(vec![]))[2];
+    let zoom = frame.height() / DEVICE_HEIGHT;
+    strip.click(frame.left_top() + Vec2::new(17.0, 17.0) * zoom);
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    strip.studio.project.tracks[0].volume = 0.5;
+    strip.frame(vec![]);
+    assert!(
+        strip.ctx.wants_keyboard_input(),
+        "the grip has the keyboard"
+    );
+    strip.ctrl_z();
+    assert!(strip.studio.project == before, "ctrl+z did nothing");
 }
 
 /// The grip takes the keyboard for its arrow keys, and Delete must still work.
@@ -1255,7 +1396,8 @@ fn creating_a_channel_does_not_leave_the_source_selected() {
     }
 }
 
-/// After a click on a pad the keyboard plays pads. Delete is no answer to one.
+/// After a click on a pad the keyboard plays pads. Delete empties that pad and
+/// leaves the rack.
 #[test]
 fn delete_after_playing_a_pad_keeps_the_drum_rack() {
     let mut strip = Strip::new(TrackKind::Midi, 420.0, |track| {
@@ -1387,4 +1529,124 @@ fn a_click_on_the_name_of_a_master_effect_highlights_it() {
     }
     strip.key(egui::Key::Delete);
     assert!(strip.studio.project.master.effects.is_empty());
+}
+
+/// While a menu is open, Ctrl+Z is not meant for the song behind it, as
+/// Delete is not.
+#[test]
+fn ctrl_z_leaves_the_song_alone_while_a_menu_is_open() {
+    use BuiltinEffectKind::{Compressor, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let before = strip.studio.project.tracks[0].volume;
+    strip.studio.project.tracks[0].volume = 0.5;
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    strip.frame(vec![]);
+    assert!(egui::Popup::is_any_open(&strip.ctx), "the menu is open");
+    strip.ctrl_z();
+    assert_eq!(strip.studio.project.tracks[0].volume, 0.5);
+    strip.key(egui::Key::Escape);
+    strip.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&strip.ctx), "the menu is closed");
+    strip.ctrl_z();
+    assert_eq!(strip.studio.project.tracks[0].volume, before);
+}
+
+/// A MIDI channel whose instrument is the first preset of `kind`.
+fn synth_strip(kind: BuiltinKind) -> Strip {
+    Strip::new(TrackKind::Midi, 420.0, move |track| {
+        let preset = &kind.presets()[0];
+        let values = preset.values.to_vec();
+        track.instrument = Some(BuiltinInstrument::native(kind.bank(), preset.name, values));
+    })
+}
+
+/// The lines across a menu between its head and the row `row`.
+fn rules_above(shapes: &[egui::epaint::ClippedShape], head: &str, row: &str) -> usize {
+    let texts = texts(shapes);
+    // The menu is painted last.
+    let place = |legend: &str| {
+        let found = texts.iter().rev().find(|(text, ..)| text == legend);
+        found.unwrap_or_else(|| panic!("no {legend:?}")).1
+    };
+    let (head, row) = (place(head), place(row));
+    let mut lines = 0;
+    let mut stack: Vec<_> = shapes.iter().map(|clipped| &clipped.shape).collect();
+    while let Some(shape) = stack.pop() {
+        match shape {
+            egui::Shape::LineSegment { points, .. } => {
+                let [a, b] = *points;
+                let level = (a.y - b.y).abs() < 0.5;
+                let between = a.y > head.bottom() && a.y < row.top();
+                let across = a.x.min(b.x) <= row.left() && a.x.max(b.x) >= row.right();
+                lines += usize::from(level && between && across);
+            }
+            egui::Shape::Vec(shapes) => stack.extend(shapes),
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// A rule parts rows that differ. A menu with the one row "remove" has only
+/// the rule under its head.
+#[test]
+fn a_box_menu_with_one_row_has_no_rule_above_it() {
+    let mut strip = synth_strip(BuiltinKind::Poly);
+    let shapes = strip.frame(vec![]);
+    right_click(&mut strip, center(&shapes, "instrument"));
+    let shapes = strip.frame(vec![]);
+    assert!(row_texts(&shapes).iter().any(|text| text == "remove"));
+    assert_eq!(rules_above(&shapes, "instrument", "remove"), 1);
+
+    let kinds = [BuiltinEffectKind::Eq3, BuiltinEffectKind::Compressor];
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&kinds));
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert!(row_texts(&shapes).iter().any(|text| text == "turn off"));
+    assert_eq!(rules_above(&shapes, "effect", "remove"), 2);
+}
+
+/// JUNE-6, LDR-3 and Rusty Tines 73 keep their faces to themselves. A
+/// right-click anywhere on the face does what it did before there was a box
+/// menu: the menu does not open and the box is not highlighted. The menu
+/// opens from the header band and the edge of the box.
+#[test]
+fn the_box_menu_of_june_ldr_and_tines_opens_only_from_the_header_or_the_edge() {
+    for kind in [BuiltinKind::June, BuiltinKind::Ladder, BuiltinKind::Tines] {
+        let mut strip = synth_strip(kind);
+        let focus = strip.studio.edit_focus;
+        let frame = boxes(&strip.frame(vec![]))[0];
+        let zoom = frame.height() / DEVICE_HEIGHT;
+        let top = frame.min + Vec2::new(BOX_PAD, HEADER_HEIGHT) * zoom;
+        let face = Rect::from_min_max(top, frame.max - Vec2::splat(BOX_PAD * zoom));
+        let bank = kind.bank();
+        let mut from_header = 0;
+        let mut y = frame.top() + 3.0;
+        while y < frame.bottom() {
+            let mut x = frame.left() + 3.0;
+            while x < frame.right() {
+                let at = Pos2::new(x, y);
+                let on_face = face.shrink(2.0).contains(at);
+                right_click(&mut strip, at);
+                let lit = strip.studio.edit_focus != focus;
+                assert!(!(on_face && lit), "{bank}: {at:?} highlighted the box");
+                if egui::Popup::is_any_open(&strip.ctx) {
+                    let rows = row_texts(&strip.frame(vec![]));
+                    let ours = rows.iter().any(|text| text == "remove")
+                        && rows.iter().any(|text| text == "DEL");
+                    assert!(!(on_face && ours), "{bank}: the box menu opened at {at:?}");
+                    from_header += usize::from(ours);
+                    strip.key(egui::Key::Escape);
+                    strip.frame(vec![]);
+                }
+                strip.studio.edit_focus = focus;
+                x += 18.0;
+            }
+            y += 18.0;
+        }
+        assert!(from_header > 0, "{bank}: the header opens the menu");
+    }
 }

@@ -1344,6 +1344,7 @@ fn draw_row_clips(
                         ClipKind::Audio(audio) => Some(audio.crossfade_curve),
                         ClipKind::Midi(_) => None,
                     },
+                    session: false,
                 },
                 frame.groups,
                 &mut actions.track_action,

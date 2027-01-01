@@ -327,7 +327,8 @@ impl Studio {
                     .into_iter()
                     .map(|card| {
                         let device = StripDevice::of(card, track);
-                        (card, card.effect(track), device, card.width(track))
+                        let menu = device.map(|device| device.menu_info(track));
+                        (card, card.effect(track), device, card.width(track), menu)
                     })
                     .collect::<Vec<_>>();
                 (
@@ -377,7 +378,10 @@ impl Studio {
         let ctx = ui.ctx().clone();
         let saved_strip = ctx.data(|data| data.get_temp::<ChannelStrip>(strip_id));
         let effects: Vec<_> = cards.iter().filter_map(|(_, effect, ..)| *effect).collect();
-        let devices_shown: Vec<_> = cards.iter().filter_map(|(.., device, _)| *device).collect();
+        let devices_shown: Vec<_> = cards
+            .iter()
+            .filter_map(|(_, _, device, ..)| *device)
+            .collect();
         let added = saved_strip.as_ref().and_then(|old| {
             // An instrument can also come into view because the plug-in in
             // front of it was removed. Selecting it would hand it to the same
@@ -401,7 +405,16 @@ impl Studio {
         }
         let (_, selected) = self.selected_devices(&ctx);
         let lock = self.device_lock(track_id);
+        let tracks = &self.project.tracks;
+        let kept_face = tracks
+            .iter()
+            .any(|track| track.id == track_id && keeps_its_face(track));
         let mut picked = None;
+        // A part inside a box that the pointer went for. It is the target
+        // then, not the box around it.
+        let mut part = None;
+        let mut menu_row = None;
+        let can_group = self.can_group_devices(&ctx, track_id);
         let mut removed = None;
         let scroll_by = std::mem::take(&mut strip.scroll_by);
         let offset = strip.offset;
@@ -431,7 +444,7 @@ impl Studio {
                                 self.mastering_recipe_panel(ui, recipe);
                             });
                         }
-                        for (position, (card, effect, device, width)) in
+                        for (position, (card, effect, device, width, menu)) in
                             cards.into_iter().enumerate()
                         {
                             if effect.is_none() && position > 0 {
@@ -479,11 +492,37 @@ impl Studio {
                                     ),
                                 });
                             let rect = frame.rect;
+                            part = part.or(DevicePart::press_of(&ctx, track_id));
                             if let Some(device) = device {
+                                let lit = selected.contains(&device);
                                 if let Some(click) = box_click(ui, &frame, name.as_ref())
-                                    && (click == BoxClick::Face || !selected.contains(&device))
+                                    && (click == BoxClick::Face || !lit)
                                 {
                                     picked = Some((device, click));
+                                }
+                                // A right-click highlights what its menu is
+                                // about. The face of a kept synth opens none.
+                                let on_name = name.as_ref().is_some_and(|n| n.secondary_clicked());
+                                let kept = kept_face && device == StripDevice::Instrument;
+                                let on_frame = frame.secondary_clicked()
+                                    && (!kept || on_header_or_edge(&frame));
+                                let opens = on_frame || on_name;
+                                if !lit && opens {
+                                    picked = Some((device, BoxClick::Control));
+                                }
+                                if let Some((kind, called, on)) = &menu {
+                                    let rows = BoxMenuRows {
+                                        kind,
+                                        name: called,
+                                        several: if lit { selected.len() } else { 1 },
+                                        on: *on,
+                                        can_group: lit && can_group,
+                                        lock,
+                                    };
+                                    if let Some(row) = box_menu(&frame, name.as_ref(), opens, rows)
+                                    {
+                                        menu_row = Some((device, row));
+                                    }
                                 }
                                 if device_close(ui, device, rect, lock) {
                                     removed = Some(device);
@@ -525,6 +564,7 @@ impl Studio {
                                     height,
                                     has_instrument.then_some(chosen),
                                 );
+                                part = part.or(DevicePart::press_of(&ctx, track_id));
                                 if has_instrument && let Some(click) = box_click(ui, &frame, None) {
                                     picked = Some((fallback, click));
                                 }
@@ -598,12 +638,17 @@ impl Studio {
             strip.reveal = moved;
             ctx.request_repaint();
         }
-        if let Some(picked) = picked {
+        if let Some(part) = part {
+            self.highlight_part(&ctx, track_id, part);
+        } else if let Some(picked) = picked {
             self.click_device(&ctx, track_id, picked, &strip.effects);
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
         if let Some(device) = removed {
             self.remove_devices(track_id, &[device]);
+        }
+        if let Some((device, row)) = menu_row {
+            self.box_menu_action(&ctx, track_id, device, row);
         }
         if let Some((before, result)) = drop {
             match result {
@@ -1168,31 +1213,32 @@ impl Studio {
         match action {
             Some("editor") => self.toggle_plugin_editor(track_id, index),
             Some("reload") => self.reload_plugin_bundle(&saved.bundle),
-            Some("toggle") => {
-                if saved.enabled {
-                    self.capture_live_plugin_states(Some(track_id));
-                }
-                let found = self
-                    .project
-                    .tracks
-                    .iter()
-                    .find(|track| track.id == track_id)
-                    .is_some_and(|track| track.live_inserts.get(index).is_some());
-                if found {
-                    self.edit_project(|project| {
-                        if let Some(insert) = project
-                            .track_mut(track_id)
-                            .and_then(|t| t.live_inserts.get_mut(index))
-                        {
-                            insert.enabled = !insert.enabled;
-                        }
-                    });
-                    self.restart_for_edit();
-                }
-            }
+            Some("toggle") => self.toggle_plugin_power(track_id, index),
             _ => {}
         }
         Some(name)
+    }
+
+    /// Turn a plug-in off, or on again. What it sounds like is stored first,
+    /// while it still runs.
+    pub(super) fn toggle_plugin_power(&mut self, track_id: u64, index: usize) {
+        let track = self.project.tracks.iter().find(|t| t.id == track_id);
+        let insert = track.and_then(|track| track.live_inserts.get(index));
+        let Some(on) = insert.map(|insert| insert.enabled) else {
+            return;
+        };
+        if on {
+            self.capture_live_plugin_states(Some(track_id));
+        }
+        self.edit_project(|project| {
+            if let Some(insert) = project
+                .track_mut(track_id)
+                .and_then(|t| t.live_inserts.get_mut(index))
+            {
+                insert.enabled = !insert.enabled;
+            }
+        });
+        self.restart_for_edit();
     }
 }
 

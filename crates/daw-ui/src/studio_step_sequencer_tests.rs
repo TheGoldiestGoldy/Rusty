@@ -2398,6 +2398,36 @@ fn same_clip_pending_velocity_and_batched_toggle_have_separate_history() {
     );
 }
 
+/// The step grid has no highlighted step. Delete and Backspace change
+/// nothing there, neither the notes nor the clip, and say how a step goes.
+#[test]
+fn delete_in_the_step_grid_changes_nothing_and_says_how_a_step_goes() {
+    let (mut studio, ctx, _track, clip) = drum_studio();
+    assert!(studio.step_edit(clip, 36, 0, 240, StepOp::Set(100)));
+    studio.detail = Detail::DrumSequencer;
+    studio.edit_focus = EditFocus::Clips;
+    studio.piano_note_owned = true;
+    studio.piano_keyboard_focus = true;
+    let before = studio.project.clone();
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        studio.status.clear();
+        let tap = [true, false].map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let input = RawInput {
+            events: tap.into(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| studio.editor_shortcuts(ctx));
+        assert!(studio.project == before, "{key:?}");
+        assert_eq!(studio.status, "click a step to remove it.", "{key:?}");
+    }
+}
+
 /// Shift+Up tapped within one slow frame: Shift is up again at its end.
 #[test]
 fn a_volume_key_uses_the_shift_it_was_pressed_with() {
