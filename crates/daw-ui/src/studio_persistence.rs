@@ -1544,7 +1544,8 @@ impl Studio {
             }
         }
         self.start_next_save();
-        if self.save_job.is_some() {
+        // The autosave of a take that ended in this frame starts in the next.
+        if self.save_job.is_some() || self.recovery.take_ended() {
             repaint::poll(ctx, Duration::from_millis(30));
         }
     }
@@ -1566,16 +1567,18 @@ impl Studio {
         let choosing = |target: &Option<NewProjectTarget>| {
             matches!(target, Some(NewProjectTarget::Autosave(_)))
         };
-        if self.audio_take_present()
-            || choosing(&self.new_project_prompt)
-            || choosing(&self.pending_after_save)
-        {
+        if choosing(&self.new_project_prompt) || choosing(&self.pending_after_save) {
             return;
+        }
+        if self.recovery.take_ended() {
+            // The history may not have looked at the song since.
+            self.history.sync(&mut self.project);
         }
         // Values can change without an edit: a knob in a plug-in's own window.
         let values_changed = self.recovery.compare_values_now()
             && self.pending_plugin_values() != self.recovery.values_in_autosave();
         if !self.dirty && !values_changed {
+            self.recovery.settle_ended_take();
             return;
         }
         let due = match self.recovery.autosave_due(self.history.revision()) {
@@ -1586,7 +1589,10 @@ impl Studio {
             due => due,
         };
         match due {
-            AutosaveDue::Saved => return,
+            AutosaveDue::Saved => {
+                self.recovery.settle_ended_take();
+                return;
+            }
             AutosaveDue::Wait => {
                 repaint::after(ctx, Duration::from_secs(5));
                 return;

@@ -6269,6 +6269,7 @@ impl Studio {
         let Some(recording) = self.recorder.take() else {
             return;
         };
+        self.recovery.note_take_ended();
         let slot = self.session_record_target.take();
         let _ = recording.preview.take_queued();
         let prior_error = self.error.take();
@@ -6315,6 +6316,7 @@ impl Studio {
         let Some(mut recording) = self.recorder.take() else {
             return;
         };
+        self.recovery.note_take_ended();
         let slot = self.session_record_target.take();
         self.error = None;
         if let Some(route) = recording
@@ -8137,6 +8139,7 @@ impl Studio {
             let Some(recording) = self.recorder.take() else {
                 return;
             };
+            self.recovery.note_take_ended();
             let slot = self.session_record_target.take();
             let queued = recording.preview.take_queued();
             let generation = recording.clock.generation;
