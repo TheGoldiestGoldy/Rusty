@@ -558,6 +558,13 @@ impl Studio {
             let name = path.file_name().unwrap_or_default();
             name.to_string_lossy().into_owned()
         };
+        let why = |error: &String| {
+            if self.error.as_ref() == Some(error) {
+                String::new()
+            } else {
+                format!(" {}.", error.trim_end_matches('.'))
+            }
+        };
         let saves = &self.recovery.saves;
         let next = saves.next.first();
         if let Some(job) = &self.save_job {
@@ -576,10 +583,25 @@ impl Studio {
         }
         if let Some(next) = next {
             let line = if self.audio_take_active() || self.recorder_has_queued_intent() {
-                if next.path.is_some() {
+                let Some(path) = &next.path else {
+                    return Some("recording. rusty asks where to save when the take ends.".into());
+                };
+                if let Some((path, error)) = &saves.failed {
+                    return Some(format!(
+                        "{} could not be written.{} rusty tries again when the take ends.",
+                        name(path),
+                        why(error)
+                    ));
+                }
+                if !next.after_take {
                     "recording. rusty saves when the take ends."
+                } else if self.has_unsaved_work() {
+                    "your newest changes and this take are not in the file yet. rusty saves when the take ends."
                 } else {
-                    "recording. rusty asks where to save when the take ends."
+                    return Some(format!(
+                        "{} has everything but this take. rusty saves when the take ends.",
+                        name(path)
+                    ));
                 }
             } else if self.plugin_starts.keeps_settings() {
                 "rusty is keeping your plug-in settings, then it saves."
@@ -592,14 +614,10 @@ impl Studio {
             let line = &saves.beside_record;
             return (!line.is_empty()).then(|| line.clone());
         };
-        let why = if self.error.as_ref() == Some(error) {
-            String::new()
-        } else {
-            format!(" {}.", error.trim_end_matches('.'))
-        };
         Some(format!(
-            "{} is not saved.{why} ctrl+s tries again.",
-            name(path)
+            "{} is not saved.{} ctrl+s tries again.",
+            name(path),
+            why(error)
         ))
     }
 }

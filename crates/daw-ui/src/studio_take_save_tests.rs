@@ -346,6 +346,24 @@ fn a_disk_that_stands_still_for_8_seconds_costs_a_take_nothing() {
     }
 }
 
+/// The sound is in its own file, but the song does not hold it yet.
+#[test]
+fn a_finished_take_is_not_called_saved_before_the_song_holds_it() {
+    for kind in KINDS {
+        let folder = Folder::new(&format!("words-{}", kind.replace(' ', "-")));
+        let mut take = start(kind, &folder);
+        take.hear(BEAT);
+        take.stop(kind);
+        let line = status_line(&take.ctx, &mut take.studio);
+        assert!(line.contains("recorded"), "{kind}: {line}");
+        assert!(!line.contains("saved"), "{kind}: {line}");
+        take.studio.save_project(false);
+        take.until(kind, |studio| !studio.save_unfinished());
+        let line = status_line(&take.ctx, &mut take.studio);
+        assert!(line.contains("saved "), "{kind}: {line}");
+    }
+}
+
 #[test]
 fn a_save_during_a_loop_take_holds_no_pass_of_it() {
     let folder = Folder::new("loop-pass");

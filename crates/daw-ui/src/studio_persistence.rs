@@ -1470,22 +1470,29 @@ impl Studio {
                     )
                 });
                 self.settle_failed_save(note);
+                // The file lacks a take that still runs, so nothing calls the
+                // song saved.
+                let done = if self.audio_take_active() {
+                    "written"
+                } else {
+                    "saved"
+                };
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
-                        "project saved, but its media manifest was left untouched: {warning}"
+                        "project {done}, but its media manifest was left untouched: {warning}"
                     ));
                 }
                 if !result.skipped_media.is_empty() {
                     save_warnings.push(format!(
-                        "project saved; {} media file(s) could not be read and kept their last identity: {}",
+                        "project {done}; {} media file(s) could not be read and kept their last identity: {}",
                         result.skipped_media.len(),
                         result.skipped_media.join("; ")
                     ));
                 }
                 if !job.uncaptured.is_empty() {
                     save_warnings.push(format!(
-                        "project saved without the latest settings of a plug-in, so it stays marked unsaved. {}",
+                        "project {done} without the latest settings of a plug-in, so it stays marked unsaved. {}",
                         job.uncaptured.join("; ")
                     ));
                 }

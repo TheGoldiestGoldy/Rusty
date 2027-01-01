@@ -274,6 +274,60 @@ fn a_second_press_in_the_same_take_saves_again() {
     assert_eq!(volume_in(&folder.song()), 0.3);
 }
 
+/// The line says what the file has and what it lacks, and never "saved".
+#[test]
+fn the_line_tells_what_the_file_lacks_during_a_take() {
+    let folder = Folder::new("take-line");
+    let (ctx, mut studio) = saved_song(&folder);
+    studio.recorder = Some(audio_take(1));
+    let line = |studio: &mut Studio| {
+        let line = status_line(&ctx, studio);
+        assert!(!line.contains("saved"), "a take runs: {line}");
+        line
+    };
+    set_volume(&mut studio, 0.5);
+    studio.save_project(false);
+    let now = line(&mut studio);
+    let says = "saving song.rusty… one more save follows when the take ends.";
+    assert!(now.contains(says), "{now}");
+    settle(&ctx, &mut studio);
+    let now = line(&mut studio);
+    let says = "song.rusty has everything but this take. rusty saves when the take ends.";
+    assert!(now.contains(says), "{now}");
+
+    set_volume(&mut studio, 0.4);
+    let now = line(&mut studio);
+    let says = "your newest changes and this take are not in the file yet. rusty saves when the take ends.";
+    assert!(now.contains(says), "{now}");
+
+    folder.allow_writing(false);
+    studio.save_project(false);
+    settle(&ctx, &mut studio);
+    // Another message can take the place of the error, not of the failure.
+    for error in [studio.error.clone(), None] {
+        studio.error = error;
+        let now = line(&mut studio);
+        assert!(now.contains("not allowed to write there"), "{now}");
+        let says = "rusty tries again when the take ends.";
+        assert!(now.contains(says), "{now}");
+        assert!(!now.contains("has everything"), "{now}");
+    }
+    folder.allow_writing(true);
+
+    // The file is written, but something about it is not as it should be.
+    fs::write(folder.0.join("manifest.json"), b"from elsewhere").unwrap();
+    studio.save_project(false);
+    settle(&ctx, &mut studio);
+    let now = line(&mut studio);
+    assert!(now.contains("media manifest was left untouched"), "{now}");
+    assert!(now.contains("song.rusty has everything"), "{now}");
+
+    studio.recorder = None;
+    settle_all(&ctx, &mut studio);
+    assert_eq!(volume_in(&folder.song()), 0.4);
+    assert!(status_line(&ctx, &mut studio).contains("saved"));
+}
+
 /// Copying every sound of the song is work for after the take. The song
 /// itself does not wait for it, and neither does the next Ctrl+S.
 #[test]

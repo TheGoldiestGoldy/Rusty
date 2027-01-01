@@ -6695,14 +6695,14 @@ impl Studio {
                     self.dirty = true;
                     self.status = if fault_position.is_some() {
                         format!(
-                            "saved common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
+                            "recorded common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display()
                         )
                     } else {
                         format!(
-                            "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                            "recorded wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display(),
@@ -7174,11 +7174,11 @@ impl Studio {
         }
         if warnings.is_empty() {
             self.status = format!(
-                "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
+                "recorded {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
             );
         } else {
             self.status = format!(
-                "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
+                "recorded {added} common-prefix wav takes from {total} armed tracks • capture warning"
             );
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
@@ -7428,14 +7428,14 @@ impl Studio {
                     self.dirty = true;
                     self.status = if capture_fault {
                         format!(
-                            "saved common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
+                            "recorded common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display()
                         )
                     } else {
                         format!(
-                            "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                            "recorded wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display(),
@@ -8083,11 +8083,11 @@ impl Studio {
         let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         if warning.is_none() {
             self.status = format!(
-                "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
+                "recorded {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
             );
         } else {
             self.status = format!(
-                "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
+                "recorded {added} common-prefix wav takes from {total} armed tracks • capture warning"
             );
             self.error = warning.clone();
         }
