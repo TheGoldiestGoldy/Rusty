@@ -6,7 +6,7 @@
 - Ctrl+S right after you let go of the knob, or right after Stop, holds the last value. It can take a quarter of a second longer then.
 - Play starts with the value where you let go of a knob. Before, after a drag while the song played, Stop and Play could bring back a value from the middle of the drag.
 - A knob you turn on Rusty's own card stays there when the plug-in's window reports an earlier position of it late.
-- This is for CLAP and VST3 plug-ins. A preset chosen in the plug-in's window is not covered yet when you press Play right after it: save first.
+- This is for CLAP and VST3 plug-ins. A preset you choose in the plug-in's window while stopped is kept by Ctrl+S too. If you press Play without saving first, the old one still plays.
 
 ## Unreleased · Delete for drum pads and the parts of a rack
 
