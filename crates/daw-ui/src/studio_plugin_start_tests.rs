@@ -1683,10 +1683,10 @@ fn a_save_right_after_stop_holds_what_every_plugins_window_set_last() {
             window_order_in(&window, "turn", "0.5 0.8 end");
         }
         let file = saved_file(&mut studio, &folder);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
         for insert in &file.tracks[0].live_inserts {
             assert_level(saved_level(insert), 0.9, "the file");
         }
-        assert!(studio.error.is_none(), "{:?}", studio.error);
     });
     assert!(ran);
 }

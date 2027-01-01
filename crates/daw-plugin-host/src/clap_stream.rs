@@ -1169,7 +1169,7 @@ fn audio_loop(
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
     let mut midi_states = [ClapMidiChannel::default(); 16];
     let mut param_events = Vec::with_capacity(LIVE_PARAM_CAPACITY);
-    let mut feedback = ClapFeedback::default();
+    let mut feedback = ClapFeedback::new();
     let mut reply = Vec::with_capacity(BYTES + 64);
     let mut idle = crate::idle_block::IdleBlocks::default();
     let mut last_transport: Option<TransportEvent> = None;

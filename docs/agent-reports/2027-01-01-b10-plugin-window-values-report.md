@@ -1,6 +1,6 @@
 # Rusty Agent Report: 2027-01-01 / A knob turned in a plug-in's own window stays
 
-> **Status:** Implemented and tested locally for CLAP and VST3. Reviewed once and returned (`5be1ec1`); this version answers that review. Not merged or installed.
+> **Status:** Implemented and tested locally for CLAP and VST3. Reviewed and returned twice (`5be1ec1`, `b2cdfd8`); this version answers both reviews. Not merged or installed.
 > **Workspace:** `~/checkouts/b10-knob`, branch `claude/b10-plugin-window-values`, started from `e35b12a`, merged with `main` `fe48420`
 > **Agent and date:** Claude (omp), two writers, 31 December 2026 and 1 January 2027
 
@@ -57,6 +57,8 @@ The sound itself, recorded at the private sound server: the song played, stopped
 | Check | Procedure | Result |
 | --- | --- | --- |
 | New tests before the fix | the first version's nine on the base; the four of the second round on its code: a save right after Stop with one and with two slow plug-ins, a save while playing, a late report after Rusty's own knob; the two for a turn without a gesture; after the review a click that comes with the end of a drag, a control that follows a drag, a preset in the opened song, and automation of another knob during a drag | All 19 failed as expected |
+| After the second review | a control turned without a gesture whose value is reported only after another silent block, in `clap_feedback.rs` and through the real worker with a plug-in that always asks, one control packet every 100 ms, pipe and shared memory | Both failed first, now passed |
+| `a_save_right_after_stop_holds_what_every_plugins_window_set_last` | It failed in one full run on `b2cdfd8` and passed alone. Repeated without load it failed in 10 of 25. Its test plug-in became slow while blocks of the playing song were still on their way, and Rusty drops a plug-in that is late then: "worker stopped". The plug-in is now slow only in blocks that do not play | 40 of 40 passed. No limit in Rusty was changed |
 | VST3 test plug-in that ignores empty blocks | `vst3_editor_playback.py`, `check_window_edit_while_stopped`, with the earlier worker, then with the new one | Before: gain 1.0 after a block of 0 samples that said "playing, recording, looping". After: the value is in the state after one block of 128 frames with none of the three. Both component layouts, pipe and shared memory, 30 checks each |
 | The seven cases above | `writer/rig/matrix.sh after` | 14 of 14 kept |
 | The two cases of the review | `review.py`, `after-drag` and `preset-open` | 8 of 8 kept |
@@ -76,9 +78,11 @@ Scripts, logs and pictures: `~/.local/state/rusty-launch-run/b10-20261231/writer
 ## 4. Known issues and limitations
 
 - **While the song plays, only dragging a knob is kept with every plug-in.** LSP's CLAP plug-ins send no gesture for the wheel, a double-click that resets, a button or a menu. Rusty cannot tell such a value from a knob that moves by itself, and Stop and Play bring the old one back. Ctrl+S before Stop keeps it. It was so before. The coordinator moved it to board item B13, which asks the plug-in at Play.
+- A knob turned on Rusty's own card while stopped has not reached the plug-in. The file keeps it beside the plug-in's state, so it wins over a preset chosen after it in the plug-in's window. It was so before.
+- A CLAP plug-in that begins a gesture and never ends it: from then on no other control of it counts as turned by hand without a gesture of its own. No such plug-in is known.
 - The wheel was measured. That a double-click, buttons and menus behave the same is from LSP's source.
 - A plug-in with one knob that moves by itself while stopped, and that asks for blocks, makes that knob count as touched: it becomes the one touched last, the name of the preset shown goes away and the song is marked as changed. No installed plug-in is known to do it.
-- A preset chosen in the window and then Play, without a save between, still plays the old sound. That is board item B13.
+- A preset chosen in the window and then Play, without a save between, still plays the old sound, except that the knob touched last in the window can have the preset's value. That is board item B13.
 - Export and bounce while stopped do not ask the plug-ins yet. That is B01.
 - Play pressed within about 0.2 s of letting go, while stopped, can still start with the value just before the last one. Rusty looks at an open window ten times a second, and the last value needs two looks. The coordinator moved this to B13 too.
 - A plug-in that moves several knobs at once without a gesture, while stopped, is not counted as turned by hand. Ctrl+S keeps them; Play without a save does not.

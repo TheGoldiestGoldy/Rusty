@@ -314,7 +314,9 @@ struct Moved {
 ///   the last Level value without a gesture. The file goes once the window has
 ///   asked for a block.
 /// - `asks`: while it exists, the window asks for a block at every tick.
-/// - `slow`: while it exists, a block takes 300 ms.
+/// - `slow`: while it exists, a block takes 300 ms, unless the song plays: Rusty
+///   drops a plug-in that is late then, and blocks can still be on their way
+///   when Stop returns.
 /// - `count`: the window writes into `blocks` how many blocks ran and how many
 ///   of them were playing, then removes `count`.
 struct Window {
@@ -377,8 +379,7 @@ impl Window {
             .is_some_and(|transport| transport.flags & CLAP_TRANSPORT_IS_PLAYING != 0)
         {
             self.playing.fetch_add(1, Ordering::AcqRel);
-        }
-        if self.folder.join("slow").exists() {
+        } else if self.folder.join("slow").exists() {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         let Ok(moved) = self

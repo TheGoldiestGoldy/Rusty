@@ -669,6 +669,26 @@ fn a_parked_plugin_that_moves_one_knob_without_a_gesture_was_touched() {
     }
 }
 
+/// The value of a block is reported an exchange later. A plug-in that always
+/// asks has run its next block by then.
+#[test]
+fn a_plugin_that_asks_for_ever_still_tells_of_a_knob_without_a_gesture() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "asks-flick");
+        std::fs::write(stream.folder.join("asks"), "").unwrap();
+        stream.play();
+        stream.park();
+        stream.turn("0.8 click");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.notices.contains(&notice::PARAM_TOUCHED) {
+            assert!(Instant::now() < deadline, "no touch, shared: {shared}");
+            stream.control(0);
+            // As often as Rusty looks at an open window.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// He stops, turns a knob in the plug-in's window and saves, all at once.
 #[test]
 fn a_save_right_after_stop_waits_for_the_block_the_plugin_is_owed() {
