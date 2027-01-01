@@ -38,7 +38,6 @@ pub mod onset_flux;
 pub mod parallel;
 pub mod params;
 pub mod plugin_editor;
-mod plugin_moves;
 pub mod plugin_params;
 pub mod plugin_sandbox;
 pub mod plugin_state_parts;

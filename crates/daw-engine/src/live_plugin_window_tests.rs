@@ -224,7 +224,7 @@ fn automation_that_ended_before_its_first_report_counts_as_nothing_moved() {
     control.report_params(&[value(1.0)]);
     assert!(!control.take_moved_notice());
     // It owned that knob alone.
-    std::thread::sleep(crate::plugin_moves::ECHO);
+    std::thread::sleep(plugin_moves::ECHO);
     control.report_params(&[follower(0.1)]);
     assert!(control.take_moved_notice());
 }
@@ -247,9 +247,17 @@ fn automation_may_come_back_to_a_knob_as_often_as_it_likes() {
 fn the_echo_of_rustys_own_knob_counts_as_nothing_moved() {
     let (_bridge, control) = plugin_with_follower();
     assert!(control.set_param(KNOB, 0.7));
-    // The plug-in rounds the value and moves another knob along with it.
+    // The plug-in rounds the value and moves another knob along with it. On a
+    // busy computer that takes a while.
+    std::thread::sleep(plugin_moves::ECHO);
     control.report_params(&[value(0.69), follower(0.3)]);
     assert!(!control.take_moved_notice());
+    control.report_params(&[value(0.7), follower(0.31)]);
+    assert!(!control.take_moved_notice(), "more of it");
+    // Then a preset in the window.
+    std::thread::sleep(plugin_moves::ECHO);
+    control.report_params(&[value(0.2), follower(0.9)]);
+    assert!(control.take_moved_notice());
 }
 
 #[test]

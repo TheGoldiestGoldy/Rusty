@@ -17,6 +17,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[path = "plugin_moves.rs"]
+mod plugin_moves;
+use plugin_moves::Moves;
+
 /// Set on a worker that serves playback. Its audio thread then asks for
 /// real-time priority. An export's worker does not get it: pipes carry both.
 pub const LIVE_WORKER_ENV: &str = "RUSTY_LIVE_WORKER";
@@ -603,6 +607,9 @@ impl ParamRamp {
     }
 }
 
+/// Marks a parameter that automation has let go of.
+const LET_GO: u64 = 1 << 63;
+
 type ManualParamSnapshot = Box<[(u32, f64)]>;
 
 /// Three immutable snapshots. A serialized writer owns one slot, the audio
@@ -681,6 +688,8 @@ pub struct LivePluginControl {
     params: Arc<Mutex<PluginParamTable>>,
     manual_params: Arc<Mutex<ManualParamsWriter>>,
     manual_params_snapshots: Arc<ManualParamSnapshots>,
+    /// ID + 1 of the parameters that automation owns, with `LET_GO` for those
+    /// that it owned before.
     automation_ids: Arc<[AtomicU64; LIVE_PARAM_CAPACITY]>,
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
@@ -692,6 +701,8 @@ pub struct LivePluginControl {
     /// and from the moment automation or Rusty's own knob takes it over.
     editor_baseline_pending: Arc<AtomicU64>,
     session_automation_used: Arc<AtomicBool>,
+    /// What the plug-in moved by itself. The audio callback never locks it.
+    moves: Arc<Mutex<Moves>>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
@@ -820,6 +831,9 @@ impl LivePluginControl {
         else {
             return false;
         };
+        if let Ok(mut moves) = self.moves.lock() {
+            moves.knob_moved(id);
+        }
         let serial = unsent.last_serial + 1;
         let change = LiveParamChange {
             id,
@@ -960,11 +974,6 @@ impl LivePluginControl {
         self.dirty_notice.swap(false, Ordering::AcqRel)
     }
 
-    /// Whether a value moved that nobody touched and no automation moved.
-    pub fn take_moved_notice(&self) -> bool {
-        false
-    }
-
     /// Sequence shared by worker notices and direct parameter gestures.
     pub fn next_touch_sequence() -> u64 {
         static TOUCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -993,10 +1002,14 @@ impl LivePluginControl {
     }
 
     pub fn report_params(&self, report: &[PluginParamValue]) {
+        let pending = self.editor_baseline_pending.load(Ordering::Acquire);
+        let mut moved = Vec::new();
         self.update_params(|table| {
+            moved = plugin_moves::changed(table, report);
             table.apply_report(report);
         });
-        let pending = self.editor_baseline_pending.load(Ordering::Acquire);
+        moved.retain(|&id| u64::from(id) + 1 != pending);
+        self.note_moves(report, moved);
         if let Some(value) = report
             .iter()
             .find(|value| u64::from(value.id) + 1 == pending)
@@ -1038,6 +1051,9 @@ impl LivePluginControl {
             if value.value.is_finite() {
                 let value = value.value.clamp(0.0, 1.0);
                 self.update_manual_params(|values| values.insert(id, value) != Some(value));
+                if let Ok(mut moves) = self.moves.lock() {
+                    moves.touched(id);
+                }
                 self.observe_editor_param(id, value, ParamChangeOrigin::Editor);
             }
         } else if let Some(Some(value)) =
@@ -1613,13 +1629,10 @@ impl LivePluginEffect {
     }
 
     fn remember_automation_owner(&self, id: u32) {
-        if !self.control.is_automated(id)
-            && let Some(slot) = self
-                .control
-                .automation_ids
-                .iter()
-                .find(|slot| slot.load(Ordering::Relaxed) == 0)
-        {
+        if self.control.is_automated(id) {
+            return;
+        }
+        if let Some(slot) = self.control.place_for_automation_of(id) {
             slot.store(u64::from(id) + 1, Ordering::SeqCst);
             // A value still awaited from an idle touch can now be an echo.
             self.control.end_touch(id);
@@ -1637,7 +1650,7 @@ impl LivePluginEffect {
             .refresh(&mut self.manual_params_slot);
         for index in 0..self.control.automation_ids.len() {
             let owner = self.control.automation_ids[index].load(Ordering::Relaxed);
-            if owner != 0 && !retained((owner - 1) as u32) {
+            if owner != 0 && owner & LET_GO == 0 && !retained((owner - 1) as u32) {
                 let id = (owner - 1) as u32;
                 if let Some(value) = self
                     .control
@@ -1647,7 +1660,7 @@ impl LivePluginEffect {
                     self.param(id, value);
                 }
                 self.control.end_touch(id);
-                self.control.automation_ids[index].store(0, Ordering::SeqCst);
+                self.control.automation_ids[index].store(owner | LET_GO, Ordering::SeqCst);
             }
         }
     }
@@ -2088,6 +2101,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         delivered_serial: Arc::default(),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
         session_automation_used: Arc::default(),
+        moves: Arc::default(),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
