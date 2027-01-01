@@ -219,35 +219,6 @@ fn start_midi_take(studio: &mut Studio) {
     studio.midi_take = Some(MidiTake::new(1, 0, 48_000, map));
 }
 
-#[test]
-fn a_save_pressed_during_a_take_waits_for_it_and_holds_it() {
-    let folder = Folder::new("take");
-    let (ctx, mut studio) = saved_song(&folder);
-    set_volume(&mut studio, 0.5);
-    studio.save_project(false);
-    let first = hold(&mut studio);
-    // The take starts while the disk is slow, and is still running when the
-    // first save ends.
-    studio.recorder = Some(audio_take(1));
-    studio.save_project(false);
-    first.end(&ctx, &mut studio);
-    for _ in 0..3 {
-        studio.poll_save(&ctx);
-        assert!(studio.save_job.is_none(), "no save during a take");
-    }
-    let line = status_line(&ctx, &mut studio);
-    assert!(line.contains("rusty saves when the take ends"), "{line}");
-    assert!(!line.contains("saved"), "{line}");
-    assert_eq!(studio.error, None);
-
-    studio.recorder = None;
-    set_volume(&mut studio, 0.2);
-    settle_all(&ctx, &mut studio);
-    assert_eq!(volume_in(&folder.song()), 0.2, "what the take brought");
-    assert!(!studio.dirty);
-    assert!(status_line(&ctx, &mut studio).contains("saved"));
-}
-
 /// An audio take does not hold a save back, also not one that had to wait for
 /// another save first. The take itself follows when it is in the song.
 #[test]
