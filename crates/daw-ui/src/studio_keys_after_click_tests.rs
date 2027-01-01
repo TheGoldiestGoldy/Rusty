@@ -47,8 +47,10 @@ fn click_sound(app: &mut App) {
     );
 }
 
-/// Each leaves a widget with the keyboard, and the pointer over the timeline.
-fn clicks() -> [(&'static str, fn(&mut App)); 3] {
+type Click = (&'static str, fn(&mut App));
+
+/// Each leaves a widget with the keyboard.
+fn clicks() -> [Click; 3] {
     [
         ("a library sound", click_sound),
         ("a drum pad", |app| app.click_pad(3)),
