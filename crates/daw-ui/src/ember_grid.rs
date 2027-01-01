@@ -624,8 +624,12 @@ pub(super) fn eg_wordmark(size: f32) -> FontId {
 
 /// Inside a menu or a drop-down list every row can be pressed, so a whole
 /// list in lamp red would shout. Rows are bone; the pointer row lights cobalt.
+/// A row that an arrow key has reached scrolls into view.
 pub(super) fn eg_menu_body(ui: &mut egui::Ui) {
     ui.visuals_mut().widgets.inactive.fg_stroke.color = EG_BONE;
+    if let Some(row) = row_out_of_view(ui.ctx()) {
+        ui.scroll_to_rect(row, None);
+    }
 }
 
 /// A menu title in the chrome: a lowercase word in the bold label face.

@@ -706,26 +706,35 @@ fn the_arrows_reach_every_row_of_a_menu() {
                 .ctx
                 .viewport(|view| view.prev_pass.widgets.get(widget).copied());
             let place = place.unwrap();
+            assert_eq!(place.interact_rect, place.rect, "{name}: in view");
             assert_eq!(place.layer_id.order, egui::Order::Foreground, "{name}");
             (widget, place.rect.center().y)
         };
         let mut down: Vec<(egui::Id, f32)> = Vec::new();
         loop {
             app.tap(Key::ArrowDown, Modifiers::NONE);
-            app.events(vec![]);
+            app.wait(1.0);
             let at = row(&app);
             if down.last().is_some_and(|last| last.0 == at.0) {
                 break;
             }
-            assert!(down.last().is_none_or(|last| last.1 < at.1), "{name}: down");
+            // The list of kits scrolls, so there the place says nothing.
+            let below = down.last().is_none_or(|last| last.1 < at.1);
+            assert!(below || name == "Boom Kit", "{name}: down");
+            assert!(down.iter().all(|seen| seen.0 != at.0), "{name}: twice");
             down.push(at);
         }
         // This one has two lines of buttons, and the others one below the other.
         let sideways = name == "presets";
-        assert!(sideways || down.len() >= 3, "{name}: {}", down.len());
+        let rows = if name == "Boom Kit" {
+            factory_kits().len()
+        } else {
+            3
+        };
+        assert!(sideways || down.len() >= rows, "{name}: {}", down.len());
         for wanted in down.iter().rev().skip(1) {
             app.tap(Key::ArrowUp, Modifiers::NONE);
-            app.events(vec![]);
+            app.wait(1.0);
             assert_eq!(row(&app).0, wanted.0, "{name}: up again");
         }
         let mut last = row(&app).0;

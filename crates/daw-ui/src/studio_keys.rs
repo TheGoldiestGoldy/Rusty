@@ -225,8 +225,8 @@ struct KeyState {
     /// The button that opened the menu with a key. The arrows lead from it
     /// into the menu.
     opener: Option<egui::Id>,
-    /// An arrow pressed in a menu in the last frame, and where it started.
-    walk: Option<(egui::Id, Key)>,
+    /// The row of a menu that an arrow reached, and in which frame.
+    walked_to: Option<(egui::Id, u64)>,
     /// A text field had the keyboard when the last frame ended.
     typing: bool,
     /// The frame that began like that. Its Escape leaves the field.
@@ -305,65 +305,73 @@ fn lies_in_a_menu(ctx: &egui::Context, widget: egui::Id) -> bool {
     place_of(ctx, widget).is_some_and(|rect| rect.layer_id.order == egui::Order::Foreground)
 }
 
-/// An arrow was pressed on `from`, a row of an open menu or the button that
-/// opened it. egui takes the nearest widget on the screen, which can lie behind
-/// the menu. Then find the next row of the menu here, or stay on the last one.
-fn walk_on_in_the_menu(ctx: &egui::Context, from: egui::Id, key: Key) {
-    let now = ctx.memory(|memory| memory.focused());
-    let from_a_row = lies_in_a_menu(ctx, from);
-    if now.is_some_and(|now| lies_in_a_menu(ctx, now)) {
-        return;
-    }
-    let Some(start) = place_of(ctx, from) else {
-        return;
-    };
+/// The row of an open menu that an arrow leads to from `from`, a row or the
+/// button that opened the menu. egui would take the nearest widget on the
+/// screen, which can lie behind the menu or be a row that is scrolled away.
+fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::WidgetRect> {
+    let start = place_of(ctx, from)?;
+    let preview = egui::Id::new("factory_preview_overlay");
     let mut rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
-        let widgets = &view.prev_pass.widgets;
-        let menus = widgets
+        let menus = view
+            .prev_pass
+            .widgets
             .layers()
-            .filter(|(layer, _)| layer.order == egui::Order::Foreground);
+            .filter(|(layer, _)| layer.order == egui::Order::Foreground && layer.id != preview);
         menus
-            .flat_map(|(_, rects)| rects.iter().copied())
+            .flat_map(|(_, rects)| rects)
             .filter(|rect| {
                 rect.id != from
                     && rect.enabled
                     && rect.sense.is_focusable()
-                    && rect.interact_rect.is_positive()
+                    && rect.sense.senses_click()
             })
+            .copied()
             .collect()
     });
-    // The ground of the menu takes clicks too. It is no row.
+    // The ground of a menu takes clicks too. It is no row.
     let centers: Vec<Pos2> = rows.iter().map(|row| row.rect.center()).collect();
     rows.retain(|row| centers.iter().filter(|at| row.rect.contains(**at)).count() < 3);
+    let middle = |row: &egui::WidgetRect| row.rect.center().y;
+    if !lies_in_a_menu(ctx, from) {
+        // From the button, up is the last row and every other way the first.
+        return match key {
+            Key::ArrowUp => rows
+                .into_iter()
+                .max_by(|a, b| middle(a).total_cmp(&middle(b))),
+            _ => rows
+                .into_iter()
+                .min_by(|a, b| middle(a).total_cmp(&middle(b))),
+        };
+    }
     let sideways = matches!(key, Key::ArrowLeft | Key::ArrowRight);
-    let forward = matches!(key, Key::ArrowDown | Key::ArrowRight);
-    let along = |rect: &egui::WidgetRect| {
-        let at = rect.rect.center();
-        let at = if sideways { at.x } else { at.y };
-        if forward { at } else { -at }
-    };
-    let across = |rect: &egui::WidgetRect| {
-        let away = rect.rect.center() - start.rect.center();
-        if sideways { away.y.abs() } else { away.x.abs() }
-    };
-    let next = if from_a_row {
-        rows.retain(|row| {
-            along(row) > along(&start) + 1.0 && (sideways || row.layer_id == start.layer_id)
-        });
-        rows.iter().min_by(|a, b| {
-            let score = |row| along(row) - along(&start) + across(row);
-            score(a).total_cmp(&score(b))
-        })
-    } else if key == Key::ArrowUp {
-        // From the button up is the last row, and every other way the first.
-        rows.iter()
-            .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+    let sign = if matches!(key, Key::ArrowLeft | Key::ArrowUp) {
+        -1.0
     } else {
-        rows.iter()
-            .min_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+        1.0
     };
-    let next = next.map_or(from, |row| row.id);
-    ctx.memory_mut(|memory| memory.request_focus(next));
+    let distance = |row: &egui::WidgetRect| {
+        let way = row.rect.center() - start.rect.center();
+        let (along, across) = if sideways {
+            (way.x, way.y)
+        } else {
+            (way.y, way.x)
+        };
+        let along = along * sign;
+        // Up and down stay in this menu, and sideways can lead into the next.
+        let there = along > 1.0 && (sideways || row.layer_id == start.layer_id);
+        there.then_some(along + across.abs())
+    };
+    rows.into_iter()
+        .filter_map(|row| Some((distance(&row)?, row)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, row)| row)
+}
+
+/// The row that an arrow has just reached, if it is scrolled out of view.
+pub(super) fn row_out_of_view(ctx: &egui::Context) -> Option<Rect> {
+    let (row, frame) = KeyState::load(ctx).walked_to?;
+    let place = place_of(ctx, row).filter(|_| frame == ctx.cumulative_frame_nr())?;
+    (!place.interact_rect.contains_rect(place.rect)).then_some(place.rect)
 }
 
 impl Studio {
@@ -462,11 +470,6 @@ impl Studio {
         let mut state = KeyState::load(ctx);
         let frame = ctx.cumulative_frame_nr();
         let menu_open = egui::Popup::is_any_open(ctx);
-        if let Some((from, key)) = state.walk.take()
-            && menu_open
-        {
-            walk_on_in_the_menu(ctx, from, key);
-        }
         state.began_typing = std::mem::take(&mut state.typing).then_some(frame);
         state.focused = focused(ctx);
         if let Some(widget) = state.focused
@@ -535,14 +538,29 @@ impl Studio {
                 state.save(ctx);
             }
             KeyOwner::Front if ARROWS.contains(&key) && egui::Popup::is_any_open(ctx) => {
-                let mut state = KeyState::load(ctx);
-                let from = ctx.memory(|memory| memory.focused());
-                state.walk = from
-                    .filter(|from| state.opener == Some(*from) || lies_in_a_menu(ctx, *from))
-                    .map(|from| (from, key));
-                state.save(ctx);
+                self.walk_in_the_menu(ctx, key);
             }
             _ => {}
+        }
+    }
+
+    fn walk_in_the_menu(&self, ctx: &egui::Context, key: Key) {
+        let mut state = KeyState::load(ctx);
+        let Some(from) = ctx.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let row = lies_in_a_menu(ctx, from);
+        // A slider in a menu turns with the arrows along it.
+        let turns = place_of(ctx, from).is_some_and(|rect| rect.sense.senses_drag())
+            && matches!(key, Key::ArrowLeft | Key::ArrowRight);
+        if !row && state.opener != Some(from) || row && turns {
+            return;
+        }
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        if let Some(next) = next_row(ctx, from, key) {
+            ctx.memory_mut(|memory| memory.request_focus(next.id));
+            state.walked_to = Some((next.id, ctx.cumulative_frame_nr()));
+            state.save(ctx);
         }
     }
 
