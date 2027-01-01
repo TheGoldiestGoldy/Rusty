@@ -1756,6 +1756,10 @@ pub(super) fn pipewire_track_channels(
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
+/// How long the disk may stand still before a take ends. The buffer between
+/// the sound and the writer of each lane is that long. It is made before the
+/// take starts, and the audio thread only fills it.
+const TAKE_BUFFER_SECONDS: usize = 10;
 pub(super) const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
@@ -3156,7 +3160,8 @@ impl CaptureInput {
         }
         // The callback of the audio engine process fills this.
         let _shared = daw_engine::process::shared_scope();
-        let (producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(rate as usize * 3);
+        let (producer, consumer) =
+            rtrb::RingBuffer::<StereoFrame>::new(rate as usize * TAKE_BUFFER_SECONDS);
         let (done, callback_done) = std::sync::mpsc::sync_channel(1);
         let clock = Arc::new(CaptureClock {
             sample_rate: rate,
@@ -3416,7 +3421,7 @@ impl FanoutCaptureInput {
                 test_event("open");
             }
         }
-        let ring_frames = rate as usize * 3;
+        let ring_frames = rate as usize * TAKE_BUFFER_SECONDS;
         let (done, callback_done) = std::sync::mpsc::sync_channel(1);
         let mut producers = Vec::with_capacity(specs.len());
         let mut consumers = Vec::with_capacity(specs.len());
@@ -4666,8 +4671,8 @@ impl Studio {
         } else {
             Self::tap_input_node(track_id)?
         };
-        let (mut capture, consumer, status) =
-            TrackCapture::new(node, master, self.sample_rate as usize * 2);
+        let buffer = self.sample_rate as usize * TAKE_BUFFER_SECONDS;
+        let (mut capture, consumer, status) = TrackCapture::new(node, master, buffer);
         if let Some(plan) = timing {
             capture.set_range(plan.start, plan.end);
             if let Some((start, end)) = plan.loop_pass {

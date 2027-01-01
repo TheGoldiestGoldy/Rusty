@@ -69,7 +69,8 @@ fn start(kind: &str, folder: &Folder) -> Take {
             hear_an_input(take_fake_fanout_sink())
         }
         _ => {
-            let sink = open_fake_single_input(&mut studio, &devices[0], RATE as usize * 3);
+            let buffer = RATE as usize * TAKE_BUFFER_SECONDS;
+            let sink = open_fake_single_input(&mut studio, &devices[0], buffer);
             studio.toggle_recording();
             hear_an_input(sink)
         }
@@ -86,12 +87,12 @@ fn start(kind: &str, folder: &Folder) -> Take {
 
 fn hear_an_input(mut sink: impl pulseaudio::RecordSink) -> Box<dyn FnMut(std::ops::Range<usize>)> {
     Box::new(move |frames| {
-        for frame in frames {
-            let sound = sound_at(frame);
-            let mut bytes = [0; 8];
-            bytes[..4].copy_from_slice(&sound.to_le_bytes());
-            bytes[4..].copy_from_slice(&(-sound).to_le_bytes());
-            sink.write(&bytes);
+        let sounds: Vec<u8> = frames
+            .flat_map(|frame| [sound_at(frame), -sound_at(frame)])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        for block in sounds.chunks(256 * 8) {
+            sink.write(block);
         }
     })
 }
@@ -190,6 +191,78 @@ impl Take {
         }
     }
 
+    /// The disk stands still for 8 seconds of sound. The writers are held
+    /// where they share their peaks with the screen. False when a frame found
+    /// no room meanwhile. The writers go on then, or the take that ends would
+    /// wait for them for ever.
+    fn hear_while_the_disk_stands_still(&mut self) -> bool {
+        let recording = self.studio.recorder.as_ref().unwrap();
+        let (clock, tap) = (Arc::clone(&recording.clock), recording.tap.clone());
+        let control = recording.preview.control.lock().unwrap();
+        let mut writers = vec![Arc::clone(&recording.preview)];
+        writers.extend(
+            control
+                .secondary
+                .iter()
+                .map(|lane| Arc::clone(&lane.preview)),
+        );
+        drop(control);
+        let held: Vec<_> = writers
+            .iter()
+            .map(|writer| writer.bins.lock().unwrap())
+            .collect();
+        for _ in 0..16 {
+            self.hear(RATE as usize / 2);
+            if clock.group_fault.load(Ordering::Acquire)
+                || tap.as_ref().is_some_and(|tap| tap.interrupted())
+            {
+                return false;
+            }
+            self.frame();
+        }
+        drop(held);
+        true
+    }
+
+    /// Every frame that was heard is in the files of the take, in its order.
+    fn assert_whole(&self, kind: &str) {
+        let track = |index: usize| -> Vec<PathBuf> {
+            let track = &self.studio.project.tracks[index];
+            if kind == "loop" {
+                return passes(&self.studio.project)
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect();
+            }
+            let clips = track.clips.iter().chain(track.session_slots.values());
+            clips
+                .map(|clip| {
+                    let ClipKind::Audio(audio) = &clip.kind else {
+                        panic!("audio take")
+                    };
+                    audio.source.clone()
+                })
+                .collect()
+        };
+        if matches!(kind, "slot" | "another track") {
+            let [path] = track(0).try_into().unwrap();
+            let wav = hound::WavReader::open(path).unwrap();
+            assert_eq!(wav.duration() as usize, self.heard, "{kind}");
+            return;
+        }
+        for (index, sign) in [1.0, -1.0].into_iter().enumerate() {
+            if index < self.studio.project.tracks.len() {
+                let files = track(index);
+                let bits: Vec<_> = files
+                    .iter()
+                    .flat_map(|path| read_mono_bits(path, RATE))
+                    .collect();
+                let all: Vec<_> = (0..self.heard).map(|at| sign * sound_at(at)).collect();
+                assert_lane_bits(&bits, &all);
+            }
+        }
+    }
+
     fn runs(&self) -> bool {
         self.studio.recorder.is_some() && !self.studio.recorder_is_finalizing()
     }
@@ -253,19 +326,23 @@ fn the_song_saved_during_a_take_names_no_file_of_it() {
         let (song, parts) = song_in(&folder.song());
         assert!(parts > 0, "{kind}: the take is not in the file");
         assert!(!take.studio.dirty, "{kind}");
-        if kind == "two tracks" {
-            let sign = [1.0, -1.0];
-            for (track, sign) in song.tracks.iter().zip(sign) {
-                let [clip] = track.clips.as_slice() else {
-                    panic!("one clip per track")
-                };
-                let ClipKind::Audio(audio) = &clip.kind else {
-                    panic!("audio take")
-                };
-                let all: Vec<_> = (0..take.heard).map(|at| sign * sound_at(at)).collect();
-                assert_lane_bits(&read_mono_bits(&audio.source, RATE), &all);
-            }
-        }
+        assert_eq!(song.tracks, take.studio.project.tracks, "{kind}");
+        take.assert_whole(kind);
+    }
+}
+
+/// A disk that other programs keep busy neither ends a take nor tears it.
+#[test]
+fn a_disk_that_stands_still_for_8_seconds_costs_a_take_nothing() {
+    for kind in KINDS {
+        let folder = Folder::new(&format!("still-{}", kind.replace(' ', "-")));
+        let mut take = start(kind, &folder);
+        take.hear(BEAT);
+        assert!(take.hear_while_the_disk_stands_still(), "{kind}: torn");
+        assert!(take.runs(), "{kind}: {:?}", take.studio.error);
+        take.hear(BEAT);
+        take.stop(kind);
+        take.assert_whole(kind);
     }
 }
 
