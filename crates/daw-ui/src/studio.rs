@@ -687,6 +687,10 @@ use studio_effect_faces::*;
 mod studio_effect_stages;
 use studio_effect_stages::*;
 
+#[path = "studio_undo_steps.rs"]
+mod studio_undo_steps;
+use studio_undo_steps::*;
+
 #[path = "studio_repaint.rs"]
 mod studio_repaint;
 use studio_repaint as repaint;
@@ -5147,6 +5151,7 @@ impl Studio {
     fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
         self.begin_paced_frame(ctx);
         self.midi_fx_editor.begin_frame(&self.project);
+        self.close_finished_undo_step(ctx);
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
             self.warm_output_once();
@@ -5491,13 +5496,7 @@ impl Studio {
         // Before the history looks at this frame, so an answer that edits the
         // project becomes an ordinary undo step.
         let answered = self.poll_file_window(ctx);
-        let gesture_active = ctx.input(|i| i.pointer.any_down())
-            || ctx.wants_keyboard_input()
-            || self.tap.burst_active(tap_now)
-            || self
-                .automation_gesture
-                .as_ref()
-                .is_some_and(|gesture| gesture.latch_holding);
+        let gesture_active = self.undo_step_stays_open(ctx, tap_now);
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();
