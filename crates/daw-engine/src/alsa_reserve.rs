@@ -9,7 +9,7 @@
 //! Control thread only. These are blocking D-Bus calls.
 
 use cpal::{DeviceId, HostId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use zbus::{Connection, block_on, connection::Builder};
@@ -72,26 +72,86 @@ fn card_index(name: &str) -> Option<u32> {
     link.to_str()?.strip_prefix("card")?.parse().ok()
 }
 
+/// The `status` texts of the card's PCMs. Their folders end in `p` for
+/// playback and `c` for capture; an empty `direction` reads both.
+fn pcm_statuses(index: u32, direction: &str) -> impl Iterator<Item = String> {
+    std::fs::read_dir(format!("/proc/asound/card{index}"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |pcm| {
+            let name = pcm.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("pcm") && name.ends_with(direction)
+        })
+        .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
+}
+
 /// Wait briefly for every PCM on the card to close.
 fn wait_until_closed(index: u32) {
-    let open = || {
-        let Ok(pcms) = std::fs::read_dir(format!("/proc/asound/card{index}")) else {
-            return false;
-        };
-        pcms.flatten()
-            .filter(|pcm| pcm.file_name().to_string_lossy().starts_with("pcm"))
-            .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
-            .flatten()
-            .flatten()
-            .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
-            .any(|status| status.trim() != "closed")
-    };
     for _ in 0..50 {
-        if !open() {
+        if pcm_statuses(index, "").all(|status| status.trim() == "closed") {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The thread that has a PCM open, from the PCM's `status` text.
+fn owner_thread(status: &str) -> Option<u32> {
+    field(status, "owner_pid")?
+        .parse()
+        .ok()
+        .filter(|id| *id != 0)
+}
+
+/// The value of a `name : value` line.
+fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
+}
+
+/// The program a thread belongs to.
+fn program_of(thread: u32) -> Option<String> {
+    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
+    let process: u32 = field(&status, "Tgid")?.parse().ok()?;
+    let name = std::fs::read_to_string(format!("/proc/{process}/comm")).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The program that plays on this card now. `None` when there is no single
+/// one to name.
+pub(crate) fn user_of(id: &DeviceId) -> Option<String> {
+    let index = card_name(id).and_then(card_index)?;
+    let mut users: BTreeSet<String> = pcm_statuses(index, "p")
+        .filter_map(|status| program_of(owner_thread(&status)?))
+        .collect();
+    let user = users.pop_first();
+    user.filter(|_| users.is_empty())
+}
+
+/// A card's name from `/proc/asound/cards`.
+fn listed_name(cards: &str, index: u32) -> Option<&str> {
+    cards.lines().find_map(|line| {
+        let (number, card) = line.trim_start().split_once(" [")?;
+        if number.parse() != Ok(index) {
+            return None;
+        }
+        let (_, name) = card.split_once("]: ")?.1.split_once(" - ")?;
+        Some(name.trim())
+    })
+}
+
+/// The name of the card behind a hardware PCM, such as `AIR 192 6`.
+pub(crate) fn card_label(id: &DeviceId) -> Option<String> {
+    let index = card_name(id).and_then(card_index)?;
+    let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
+    listed_name(&cards, index).map(str::to_owned)
 }
 
 /// The capture channel count a USB card declares, read without opening it, so
@@ -213,6 +273,46 @@ mod tests {
                       Capture:\n  Interface 2\n    Channels: 4\n  Interface 2\n    Channels: 6\n";
         assert_eq!(capture_channels(stream), Some(6));
         assert_eq!(capture_channels("x\n\nPlayback:\n    Channels: 2\n"), None);
+    }
+
+    #[test]
+    fn the_program_using_a_card_is_read_from_its_status() {
+        let running = "state: RUNNING\nowner_pid   : 1145\ntrigger_time: 188226.320136000\n";
+        assert_eq!(owner_thread(running), Some(1145));
+        for nobody in [
+            "closed\n",
+            "",
+            "state: RUNNING\nowner_pid   : ",
+            "owner_pid",
+            "owner_pid   : 0\n",
+            "owner_pid   : 99999999999\n",
+            "owner_pid   : -3\n",
+        ] {
+            assert_eq!(owner_thread(nobody), None, "{nobody:?}");
+        }
+        // The status names a thread. The program is the process it runs in.
+        let program = program_of(std::process::id()).expect("this program has a name");
+        let from_a_thread = std::thread::Builder::new()
+            .name("data-loop.0".into())
+            // SAFETY: gettid takes no arguments and cannot fail.
+            .spawn(|| program_of(unsafe { libc::gettid() } as u32))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(from_a_thread, Some(program));
+        assert_eq!(program_of(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_card_is_called_by_the_name_the_system_lists() {
+        let cards = " 1 [NVidia         ]: HDA-Intel - HDA NVidia\n\
+                     \x20                     HDA NVidia at 0x53080000 irq 17\n\
+                     \x203 [A6             ]: USB-Audio - AIR 192 6\n\
+                     \x20                     M-Audio AIR 192 6 at usb-0000:00:14.0-4, high speed\n";
+        assert_eq!(listed_name(cards, 3), Some("AIR 192 6"));
+        assert_eq!(listed_name(cards, 1), Some("HDA NVidia"));
+        assert_eq!(listed_name(cards, 2), None);
+        assert_eq!(listed_name("--- no soundcards ---\n", 0), None);
     }
 
     #[test]

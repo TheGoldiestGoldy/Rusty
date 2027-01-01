@@ -80,7 +80,7 @@ pub use graph::{
     NodeKind, NodeSpec, OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip,
     WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
 };
-pub use health::{StreamHealth, XrunDetector};
+pub use health::{OutputLoss, StreamHealth, XrunDetector};
 pub use instruments::{
     Instrument, SF16_PARTS, Sf16Instrument, Sf16Listen, Sf16PartState, Sf16Settings, SoundFontBank,
     SoundFontHandle, SoundFontInstrument, SoundFontTone, apply_tone, build_synth,

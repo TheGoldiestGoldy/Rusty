@@ -8,6 +8,7 @@
 // startup so the first Play is fast too.
 
 use super::*;
+use daw_engine::driver::{JackGraph, JackRoute};
 
 /// Whether an open output stream is kept running silently between plays.
 pub(super) struct ParkedDriver {
@@ -33,6 +34,19 @@ pub(super) fn parked_route_matches(
     fallback_reason: Option<&str>,
 ) -> bool {
     fallback_reason.is_none() && actual_backend == format!("{requested:?}")
+}
+
+/// Whether Play needs a new stream on JACK instead of the parked one. A stream
+/// keeps its links while nothing plays, also when the port behind them was
+/// replaced by a new one of the same name. And only a new stream links itself
+/// to a port that has come since. A port that is still away needs no new
+/// stream: the parked one reports it.
+fn jack_links_are_outdated(route: &JackRoute, server: &JackGraph) -> bool {
+    if route.connected(server) {
+        route.peer_clients().is_empty()
+    } else {
+        route.endpoints_present(server)
+    }
 }
 
 impl Studio {
@@ -126,18 +140,27 @@ impl Studio {
 
     /// Reuse the parked stream when it is alive and matches; otherwise open a
     /// new one. The returned driver plays `graph`, stopped, ready for Seek/Play.
+    /// `jack` is the server's graph when the caller has just read it.
     pub(super) fn acquire_driver(
         &mut self,
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
+        jack: Option<JackGraph>,
     ) -> Result<AudioDriver, String> {
         if let Some(lost) = &self.audio_health.lost_device {
             // A missing output is not the new buffer's fault.
             self.audio_health.buffer_trial = None;
-            return Err(format!(
-                "waiting for playback output {}. reconnect it or choose another audio route.",
-                lost.label
-            ));
+            return Err(if lost.backend == Backend::Jack {
+                format!(
+                    "{} is not back yet. press play when it is, or choose another output.",
+                    lost.label
+                )
+            } else {
+                format!(
+                    "waiting for playback output {}. reconnect it or choose another audio route.",
+                    lost.label
+                )
+            });
         }
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
@@ -146,11 +169,27 @@ impl Studio {
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
             let healthy = !parked.driver.telemetry().health.stopped();
-            if !alive || !healthy {
+            let info = parked.driver.info();
+            let outdated = info.jack_route.as_ref().filter(|route| {
+                alive
+                    && healthy
+                    && config.backend_preference == Backend::Jack
+                    && jack
+                        .or_else(JackGraph::open)
+                        .is_some_and(|server| jack_links_are_outdated(route, &server))
+            });
+            if let Some(route) = outdated
+                && !route.peer_clients().is_empty()
+            {
+                self.audio_health.jack_output_to_restore = Some(route.clone());
+            }
+            let outdated = outdated.is_some();
+            if !alive || !healthy || outdated {
                 self.settings.confirmed_input_calibrations.clear();
             }
             if alive
                 && healthy
+                && !outdated
                 && !self.audio_health.stream_stalled
                 && parked.buffer_frames == config.buffer_frames
                 // The parked stream must be the requested backend itself, not
@@ -273,3 +312,7 @@ impl Studio {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "studio_output_tests.rs"]
+mod output_tests;

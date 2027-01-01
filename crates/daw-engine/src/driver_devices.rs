@@ -317,6 +317,19 @@ impl JackRoute {
             .join(", ")
     }
 
+    /// The programs behind the linked ports, each once, as JACK names them.
+    pub fn peer_clients(&self) -> Vec<String> {
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut clients: Vec<String> = Vec::new();
+        for peer in routes.iter().flat_map(|(_, peers)| peers) {
+            let client = peer.split_once(':').map_or(peer.as_str(), |(name, _)| name);
+            if !clients.iter().any(|known| known == client) {
+                clients.push(client.to_owned());
+            }
+        }
+        clients
+    }
+
     /// Channel-ordered JACK source peers for route compatibility checks.
     pub fn peer_channels(&self) -> Vec<Vec<String>> {
         let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -835,6 +848,23 @@ mod tests {
         assert!(one.same_peer_mapping(&same));
         assert!(!one.same_peer_mapping(&swapped));
         assert_eq!(one.peer_channels()[0], ["system:capture_1"]);
+    }
+
+    #[test]
+    fn peer_clients_are_named_once_without_their_ports() {
+        let clients = |peers: &[&[&str]]| {
+            let peers: Vec<Vec<String>> = peers
+                .iter()
+                .map(|channel| channel.iter().map(|peer| (*peer).to_owned()).collect())
+                .collect();
+            JackRoute::from_channel_peers(&peers).peer_clients()
+        };
+        assert_eq!(clients(&[&["X:send_FL"], &["X:send_FR"]]), ["X"]);
+        assert_eq!(
+            clients(&[&["X:send_FL", "Y Z:in_1"], &["X:send_FR", "Y Z:in_2"]]),
+            ["X", "Y Z"]
+        );
+        assert!(clients(&[&[], &[]]).is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 // error stays in `Studio::error`, where queued recording still checks it.
 
 use super::*;
+use daw_engine::OutputLoss;
 
 #[derive(Debug)]
 pub(super) struct LossNotice {
@@ -18,7 +19,26 @@ pub(super) struct LossNotice {
     pub(super) kept: Option<Vec<(String, f64)>>,
     /// The technical message that belongs to this loss.
     pub(super) detail: Option<String>,
+    /// For an output on JACK: what happened, and how often in a row.
+    jack: Option<(OutputLoss, u32)>,
 }
+
+impl LossNotice {
+    /// The port behind this loss does not stay, so pressing Play is no help.
+    pub(super) fn keeps_leaving(&self) -> bool {
+        matches!(self.jack, Some((OutputLoss::LinkLost, 2..)))
+    }
+}
+
+/// A port that left JACK, to notice when it keeps doing so.
+pub(super) struct LeavingPort {
+    device: String,
+    times: u32,
+    last: Instant,
+}
+
+/// A port that leaves again within this time has not come back to stay.
+const LEAVES_AGAIN: Duration = Duration::from_secs(30);
 
 pub(super) fn track_audio_sources(track: &Track) -> HashSet<PathBuf> {
     track
@@ -86,6 +106,34 @@ impl Studio {
         self.set_loss_notice(label, None, had_take);
     }
 
+    /// An output on JACK went away. `device` names what left.
+    pub(super) fn note_jack_loss(
+        &mut self,
+        device: String,
+        loss: OutputLoss,
+        had_take: bool,
+        now: Instant,
+    ) {
+        let mut times = 1;
+        if loss == OutputLoss::LinkLost {
+            if let Some(port) = &self.audio_health.leaving_port
+                && port.device == device
+                && now.saturating_duration_since(port.last) <= LEAVES_AGAIN
+            {
+                times += port.times;
+            }
+            self.audio_health.leaving_port = Some(LeavingPort {
+                device: device.clone(),
+                times,
+                last: now,
+            });
+        }
+        self.set_loss_notice(device, None, had_take);
+        if let Some(notice) = &mut self.audio_health.loss {
+            notice.jack = Some((loss, times));
+        }
+    }
+
     fn set_loss_notice(&mut self, device: String, input: Option<String>, had_take: bool) {
         // A list requested before the loss could still name the device.
         self.capture_refresh = None;
@@ -102,6 +150,7 @@ impl Studio {
                 .collect(),
             kept: None,
             detail: None,
+            jack: None,
         });
     }
 
@@ -176,10 +225,27 @@ impl Studio {
         } else {
             "playback stopped"
         };
-        let headline = match present {
-            Some(true) => format!("{device} is available again. nothing restarted by itself."),
-            Some(false) => format!("{device} is disconnected. {stopped}."),
-            None => format!("{device} stopped sending audio. {stopped}."),
+        let back = present == Some(true);
+        let headline = match (notice.jack, present) {
+            (Some((OutputLoss::LinkLost, times @ 2..)), _) => {
+                format!("\"{device}\" keeps leaving JACK, {times} times now. {stopped}.")
+            }
+            (Some((OutputLoss::LinkLost, _)), _) => {
+                let back = if back { " and is back" } else { "" };
+                format!("\"{device}\" left JACK{back}. {stopped}.")
+            }
+            (Some((OutputLoss::RateChanged, _)), _) => {
+                format!("JACK changed its sample rate. {stopped}.")
+            }
+            (Some((OutputLoss::ServerStopped, _)), _) => {
+                let back = if back { " and is back" } else { "" };
+                format!("the JACK server stopped{back}. {stopped}.")
+            }
+            (_, Some(true)) => {
+                format!("{device} is available again. nothing restarted by itself.")
+            }
+            (_, Some(false)) => format!("{device} is disconnected. {stopped}."),
+            (_, None) => format!("{device} stopped sending audio. {stopped}."),
         };
         let kept = match &notice.kept {
             _ if !notice.had_take => String::new(),
@@ -199,11 +265,22 @@ impl Studio {
         } else {
             "press play"
         };
-        let next = match (present, channels_changed) {
-            (Some(true), true) => format!(
+        let next = match (notice.jack, present, channels_changed) {
+            (Some((OutputLoss::LinkLost, 2..)), ..) => {
+                "next: choose pulseaudio in OUTPUT, or restart the program behind that port.".into()
+            }
+            (Some((OutputLoss::RateChanged, _)), ..) => {
+                let to = if notice.had_take { "" } else { " to go on" };
+                format!("next: {act}{to} at the new rate.")
+            }
+            (_, Some(true), true) => format!(
                 "next: it no longer has every input this song uses. check the inputs, then {act}."
             ),
-            (Some(true), false) => format!("next: {act}. mon stays off until you press it."),
+            (_, Some(true), false) => format!("next: {act}. mon stays off until you press it."),
+            (Some((OutputLoss::LinkLost, _)), ..) => format!("next: {act} when it is back."),
+            (Some((OutputLoss::ServerStopped, _)), ..) => {
+                format!("next: start it again, then {act}.")
+            }
             _ => format!("next: reconnect {device}, then {act}."),
         };
         Some([headline, kept, next])
@@ -230,7 +307,7 @@ impl Studio {
         let Some([headline, kept, next]) = self.loss_notice_text() else {
             return;
         };
-        let back = headline.contains(" is available again.");
+        let back = headline.contains(" is available again.") || headline.contains(" and is back.");
         let detail = self
             .audio_health
             .loss
@@ -292,6 +369,106 @@ impl Studio {
 #[cfg(test)]
 mod loss_notice_tests {
     use super::*;
+
+    const BRIDGE: &str = "M-Audio AIR PulseAudio Output";
+
+    fn lose(studio: &mut Studio, device: &str, loss: OutputLoss, at: Instant) -> [String; 3] {
+        studio.note_jack_loss(device.into(), loss, false, at);
+        studio.audio_health.lost_device = Some(LostOutput {
+            id: None,
+            label: device.into(),
+            backend: Backend::Jack,
+            jack_route: None,
+        });
+        studio.update_loss_notice();
+        studio.loss_notice_text().unwrap()
+    }
+
+    #[test]
+    fn a_jack_link_that_went_away_is_named() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        assert_eq!(
+            lose(&mut studio, BRIDGE, OutputLoss::LinkLost, Instant::now()),
+            [
+                "\"M-Audio AIR PulseAudio Output\" left JACK. playback stopped.",
+                "",
+                "next: press play when it is back.",
+            ]
+        );
+        studio.audio_health.lost_device = None;
+        assert_eq!(
+            studio.loss_notice_text().unwrap(),
+            [
+                "\"M-Audio AIR PulseAudio Output\" left JACK and is back. playback stopped.",
+                "",
+                "next: press play. mon stays off until you press it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_jack_port_that_keeps_leaving_names_the_way_out() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let link = OutputLoss::LinkLost;
+        lose(&mut studio, BRIDGE, link, start);
+        lose(&mut studio, BRIDGE, link, after(29));
+        let third = [
+            "\"M-Audio AIR PulseAudio Output\" keeps leaving JACK, 3 times now. playback stopped.",
+            "",
+            "next: choose pulseaudio in OUTPUT, or restart the program behind that port.",
+        ];
+        assert_eq!(lose(&mut studio, BRIDGE, link, after(58)), third);
+        // Such a port is back at once. Play alone would only stop again.
+        studio.audio_health.lost_device = None;
+        assert_eq!(studio.loss_notice_text().unwrap(), third);
+
+        let once = |text: [String; 3]| {
+            assert!(
+                text[0].ends_with("left JACK. playback stopped."),
+                "{text:?}"
+            );
+            assert_eq!(text[2], "next: press play when it is back.");
+        };
+        once(lose(&mut studio, BRIDGE, link, after(58 + 31)));
+        once(lose(&mut studio, "Speakers", link, after(90)));
+        studio.clear_device_recovery();
+        once(lose(&mut studio, "Speakers", link, after(91)));
+    }
+
+    #[test]
+    fn a_jack_rate_change_and_a_stopped_server_are_not_called_disconnected() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let now = Instant::now();
+        let rate = lose(&mut studio, "JACK Output", OutputLoss::RateChanged, now);
+        assert_eq!(rate[0], "JACK changed its sample rate. playback stopped.");
+        assert_eq!(rate[2], "next: press play to go on at the new rate.");
+        studio.audio_health.lost_device = None;
+        assert_eq!(studio.loss_notice_text().unwrap(), rate);
+
+        let server = lose(&mut studio, "JACK Output", OutputLoss::ServerStopped, now);
+        assert_eq!(server[0], "the JACK server stopped. playback stopped.");
+        assert_eq!(server[2], "next: start it again, then press play.");
+        studio.audio_health.lost_device = None;
+        let back = studio.loss_notice_text().unwrap();
+        assert_eq!(
+            back[0],
+            "the JACK server stopped and is back. playback stopped."
+        );
+        assert_eq!(
+            back[2],
+            "next: press play. mon stays off until you press it."
+        );
+
+        studio.note_jack_loss("JACK Output".into(), OutputLoss::RateChanged, true, now);
+        let take = studio.loss_notice_text().unwrap();
+        assert_eq!(take[0], "JACK changed its sample rate. recording stopped.");
+        assert_eq!(
+            take[2],
+            "next: press record for a new take at the new rate."
+        );
+    }
 
     #[test]
     fn only_the_error_of_the_loss_itself_moves_into_the_notice() {
