@@ -311,14 +311,20 @@ struct Moved {
 ///   before the next block, which then holds the value of Level alone, without
 ///   a gesture, as LSP's plug-ins do it. `f` and a value turns Follower in
 ///   the same way, after any end of the gesture on Level. `preset` sets both to
-///   the last Level value without a gesture. The file goes once the window has
-///   asked for a block.
+///   the last Level value without a gesture, and with `says` the plug-in calls
+///   `mark_dirty` for it. `h` and a number changes what the state holds behind
+///   its three values: no parameter moves and the plug-in does not say so. The
+///   file goes once the window has asked for a block.
 /// - `asks`: while it exists, the window asks for a block at every tick.
 /// - `slow`: while it exists, a block takes 300 ms, unless the song plays: Rusty
 ///   drops a plug-in that is late then, and blocks can still be on their way
 ///   when Stop returns.
 /// - `count`: the window writes into `blocks` how many blocks ran and how many
 ///   of them were playing, then removes `count`.
+/// - `saves`: the plug-in adds a byte each time it is asked for its state.
+/// - `silent`: while it exists, for two seconds at most, no answer to that comes.
+/// - `empty`: while it exists, the answer is an empty state.
+/// - `restless`: while it exists, every tick changes the state and says so.
 struct Window {
     folder: std::path::PathBuf,
     /// The host's timer for `tick`. Zero until `init`.
@@ -328,20 +334,33 @@ struct Window {
     dragging: AtomicBool,
     blocks: AtomicU64,
     playing: AtomicU64,
+    ticks: AtomicU64,
 }
 
 impl Window {
-    /// Main thread, every 10 ms.
-    fn tick(&self, host: *const clap_host) {
+    /// Main thread, every 10 ms. Returns what the state holds behind its three
+    /// values from now on, if that changed.
+    fn tick(&self, host: *const clap_host) -> Option<Vec<u8>> {
         let turn = self.folder.join("turn");
         let steps = std::fs::read_to_string(&turn).ok();
         let mut waiting = false;
+        let mut says = false;
+        let mut hidden = None;
+        let ticks = self.ticks.fetch_add(1, Ordering::AcqRel);
+        if self.folder.join("restless").exists() {
+            says = true;
+            hidden = Some(ticks.to_le_bytes().to_vec());
+        }
         if let Ok(mut moved) = self.moved.lock() {
             for step in steps.iter().flat_map(|text| text.split_whitespace()) {
                 match step {
                     "end" => moved.end = true,
                     "click" => moved.click = true,
                     "preset" => moved.preset = true,
+                    "says" => says = true,
+                    _ if step.starts_with('h') => {
+                        hidden = step[1..].parse().ok().map(|byte: u8| vec![byte]);
+                    }
                     _ => match step.strip_prefix('f') {
                         Some(follower) => moved.follower = follower.parse().ok(),
                         None => moved.level = step.parse().ok(),
@@ -353,6 +372,14 @@ impl Window {
         if waiting || self.folder.join("asks").exists() {
             // SAFETY: the host is alive, and any thread may ask for a block.
             unsafe { (*host).request_process.unwrap()(host) };
+        }
+        if says {
+            // SAFETY: the host is alive, and this is its main thread.
+            unsafe {
+                let state: *const clap_sys::ext::state::clap_host_state =
+                    host_extension(host, CLAP_EXT_STATE);
+                (*state).mark_dirty.unwrap()(host);
+            }
         }
         if steps.is_some() {
             let _ = std::fs::remove_file(turn);
@@ -368,6 +395,25 @@ impl Window {
                 let _ = std::fs::remove_file(count);
             }
         }
+        hidden
+    }
+
+    /// Main thread: Rusty asks for the state. Whether it gets one.
+    fn saving(&self) -> bool {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.folder.join("saves"));
+        let _ = log.and_then(|mut log| log.write_all(b"1"));
+        let asked = std::time::Instant::now();
+        while self.folder.join("silent").exists() {
+            if asked.elapsed() >= std::time::Duration::from_secs(2) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
     }
 
     /// Audio thread: one block, which takes what the window did since the last.
@@ -1062,6 +1108,14 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
     }
     // SAFETY: valid plugin and stream for the call.
     let plugin = unsafe { this(plugin) };
+    if let Some(window) = &plugin.window {
+        if !window.saving() {
+            return false;
+        }
+        if window.folder.join("empty").exists() {
+            return true;
+        }
+    }
     let state = &plugin.state;
     let mut bytes = Vec::with_capacity(24 + if plugin.raw_midi { 4 } else { 0 });
     for value in [state.level, state.follower, state.mode] {
@@ -1236,7 +1290,11 @@ unsafe extern "C" fn on_timer(plugin: *const clap_plugin, timer: clap_id) {
     if let Some(window) = window
         && window.timer.load(Ordering::Acquire) == timer
     {
-        return window.tick(host);
+        if let Some(hidden) = window.tick(host) {
+            // SAFETY: only the main thread, which this is, reads or writes it.
+            unsafe { (*(*plugin).plugin_data.cast::<Plugin>()).extra_state = hidden };
+        }
+        return;
     }
     assert_eq!(gui.owner, Some(std::thread::current().id()));
     assert_eq!(
@@ -1572,6 +1630,7 @@ unsafe extern "C" fn factory_create(
             dragging: AtomicBool::new(false),
             blocks: AtomicU64::new(0),
             playing: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
         }),
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.

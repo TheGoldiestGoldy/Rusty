@@ -9,7 +9,9 @@
 //! itself, as before.
 //!
 //! What holds:
-//! - A request captures the state of running plug-ins when it is made.
+//! - A request asks the running plug-ins for what was chosen in their own
+//!   windows when it is made. See `studio_plugin_ask.rs`. A live edit, which
+//!   keeps the running ones, captures what moved in them.
 //! - Moving a parameter by automation alone does not restart a worker. If a
 //!   plug-in announces a state change during automation, that notice is still
 //!   captured and may restart the worker.
@@ -17,7 +19,7 @@
 //!   worker before it plays, and into the project once it does. See
 //!   `studio_plugin_hand_set.rs`.
 //! - When the plug-in says its state changed, as after a preset loaded in its
-//!   window, that state is captured and the worker starts again, once per wait.
+//!   window, it is asked again and the worker starts again, once per wait.
 //! - The project may change while the graph still plays the previous one.
 //!   `running_insert` alone decides which worker speaks for an insert, by track,
 //!   uid, bundle and class. An insert without its own worker gets none.
@@ -180,13 +182,18 @@ pub(super) fn capture_insert(
         .then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime, replay)?;
+    // Some say that they changed for automation too, so that counts once.
+    let for_automation = starts.announced.get(&at) == Some(&false)
+        && runtime.control.has_automation()
+        && runtime.only_says_so();
+    let by_itself = runtime.changed_by_itself() && !for_automation;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
     if insert.state.is_none() {
         // The plug-in keeps no state, so its values stay beside the project.
         return Ok(());
     }
-    starts.state_captured(at, &before, &insert.state, &unsaved);
+    starts.state_captured(at, &before, &insert.state, (!by_itself).then_some(&unsaved));
     if taken {
         runtime.values_saved();
         return Ok(());
@@ -204,7 +211,7 @@ pub(super) fn capture_insert(
     Ok(())
 }
 
-fn plugin_name(insert: &ClapLiveInsert) -> std::borrow::Cow<'_, str> {
+pub(super) fn plugin_name(insert: &ClapLiveInsert) -> std::borrow::Cow<'_, str> {
     insert
         .bundle
         .file_stem()
@@ -262,11 +269,14 @@ pub(super) fn visit_worker_inserts(
 pub(super) struct PluginStarts {
     pub(super) closing: Option<StateCollection>,
     pub(super) removals: Removals,
+    pub(super) asking: Asking,
+    /// The window, which a thread wakes when a plug-in has started or answered.
+    pub(super) wake: Option<egui::Context>,
     waiting: Option<Waiting>,
     slots: Vec<Slot>,
     /// Inserts whose plug-in said its state changed; true until captured. This
     /// counts once per wait, because some say so for automation too.
-    announced: HashMap<InsertAt, bool>,
+    pub(super) announced: HashMap<InsertAt, bool>,
     pub(super) kept: KeptValues,
     pub(super) decode: PlayDecode,
     running: Arc<(Mutex<usize>, Condvar)>,
@@ -349,18 +359,23 @@ impl PluginStarts {
         self.waiting.is_some() && *runtime.continues.borrow() != insert.state
     }
 
+    /// The project has a newer state of this insert. A worker started for it
+    /// stays good when it gets every value that differs: automation moves the
+    /// others, and `unsaved` are those set by hand. None when the plug-in may
+    /// have changed by itself: then only a worker started from the new state
+    /// sounds like it.
     pub(super) fn state_captured(
         &mut self,
         at: InsertAt,
         before: &Option<PluginStateBlob>,
         after: &Option<PluginStateBlob>,
-        unsaved: &[(u32, f64)],
+        unsaved: Option<&ByHand>,
     ) {
-        if self.announced.get(&at) == Some(&true) {
-            self.announced.insert(at, false);
+        let said = self.announced.get_mut(&at).is_some_and(std::mem::take);
+        let Some(unsaved) = unsaved.filter(|_| !said) else {
             self.forget_changed(at);
             return;
-        }
+        };
         for slot in &mut self.slots {
             if slot.at == at && slot.state == *before {
                 slot.state.clone_from(after);
@@ -399,7 +414,10 @@ impl PluginStarts {
 
     /// Rusty is reading settings that no file holds yet.
     pub(super) fn keeps_settings(&self) -> bool {
-        self.closing.is_some() || self.removals.waiting()
+        self.closing.is_some()
+            || self.removals.waiting()
+            || self.removals.follow()
+            || self.asking.waiting()
     }
 
     pub(super) fn begin_closing(&mut self, closing: StateCollection) {
@@ -411,6 +429,7 @@ impl PluginStarts {
 
     fn clear_slots(&mut self) {
         self.decode = PlayDecode::default();
+        self.asking.let_go();
         self.announced.clear();
         for slot in self.slots.drain(..) {
             slot.cancel.store(true, Ordering::Release);
@@ -463,6 +482,7 @@ impl PluginStarts {
         let (rate, instrument) = (job.rate, job.instrument);
         // As in the identity this start was given.
         let limited = plugin_limits_on();
+        let wake = self.wake.clone();
         #[cfg(test)]
         let host = TEST_HOST.with(|host| host.borrow().clone());
         let spawned = std::thread::Builder::new()
@@ -476,6 +496,9 @@ impl PluginStarts {
                     let _ = sender.send(prepare_live_plugin_with_transport(
                         &insert, rate, instrument, false, false, limited,
                     ));
+                    if let Some(window) = wake {
+                        window.request_repaint();
+                    }
                 }
             });
         let started = spawned
@@ -526,16 +549,25 @@ impl Studio {
         }
         if pending != Some(request) && self.plugin_starts.closing.is_none() {
             self.plugin_starts.refresh_owed |= pending.is_some_and(StartRequest::is_refresh);
-            // As in the compile: keep moved parameters before a worker is
-            // replaced. Nothing is replaced when no worker is missing.
-            if self.request_needs_plugins(request) {
+            // Keep what only a running plug-in knows before it is replaced.
+            // Nothing is replaced when no worker is missing.
+            let missing = self.request_needs_plugins(request);
+            if missing {
                 self.poll_native_plugin_edits();
                 self.report_plugin_worker_failures();
+            }
+            if request != StartRequest::Rebuild {
+                self.ask_changed_plugins();
+            } else if missing {
+                // As in the compile.
                 self.capture_moved_plugin_states();
             }
         }
         let media = self.request_media_ready(request);
-        if self.requested_plugins_started(request) && media {
+        if self.requested_plugins_started(request)
+            && media
+            && self.plugin_starts.asking.holds().is_none()
+        {
             self.finish_waiting();
             return true;
         }
@@ -625,6 +657,7 @@ impl Studio {
         if self.driver.is_none() {
             return Some(copy);
         }
+        self.plugin_starts.asking.pause();
         let warnings = capture_track(
             &mut copy,
             &self.live_plugin_runtimes,
@@ -652,32 +685,6 @@ impl Studio {
         Some(copy)
     }
 
-    /// Capture plug-ins that said their state changed while their replacement
-    /// started. True when there were any.
-    fn capture_announced_states(&mut self) -> bool {
-        self.poll_native_plugin_edits();
-        // Without a stream, running or parked, no worker answers.
-        if self.driver.is_none() && self.parked_driver.is_none() {
-            return false;
-        }
-        let mut tracks: Vec<u64> = self
-            .plugin_starts
-            .announced
-            .iter()
-            .filter_map(|(&(track, _), &announced)| announced.then_some(track))
-            .collect();
-        tracks.sort_unstable();
-        tracks.dedup();
-        for &track in &tracks {
-            self.capture_running_plugin_states(Some(track));
-        }
-        // A failed capture has been reported; it is not tried again.
-        for announced in self.plugin_starts.announced.values_mut() {
-            *announced = false;
-        }
-        !tracks.is_empty()
-    }
-
     /// Run `work` without waiting for a later frame: what it compiles takes
     /// the started plug-ins and starts any others itself.
     pub(super) fn with_plugins_in_place<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
@@ -687,7 +694,8 @@ impl Studio {
     }
 
     /// An external clock cannot be kept waiting. Its start replaces a waiting
-    /// request and uses the workers started for it.
+    /// request and uses the workers started for it, and the answers that are in.
+    /// A plug-in that changed and was not asked, or has not answered, is named.
     pub(super) fn start_playback_for_clock(&mut self) {
         if self.plugin_starts.closing.is_some() {
             self.error = Some("playback not started: rusty is still keeping your plug-in settings. restart the external clock in a moment.".into());
@@ -697,16 +705,19 @@ impl Studio {
             .plugin_starts
             .pending()
             .is_some_and(StartRequest::is_take);
+        // Take what was changed since the last frame along.
+        self.poll_native_plugin_edits();
         if let Some(request) = self.plugin_starts.pending() {
-            // Take what was changed since the last frame along.
-            self.capture_announced_states();
+            self.take_plugin_answers(false);
             self.requested_plugins_started(request);
         }
+        let late = self.end_plugin_questions();
         self.finish_waiting();
         self.with_plugins_in_place(Self::start_playback);
         if take {
             self.error = Some("recording not started: the external clock started playback.".into());
         }
+        self.say_which_were_late(late);
     }
 
     /// True while Play or a recording waits to start the transport.
@@ -756,8 +767,13 @@ impl Studio {
 
     /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
+        self.plugin_starts.wake.get_or_insert_with(|| ctx.clone());
         if !self.poll_closing_plugins(ctx) {
             return;
+        }
+        if self.plugin_starts.asking.waiting() {
+            self.poll_native_plugin_edits();
+            self.take_plugin_answers(ctx.input(|input| input.pointer.any_down()));
         }
         self.poll_removal(ctx);
         if self.plugin_starts.waiting.is_none() {
@@ -787,16 +803,26 @@ impl Studio {
             self.cancel_plugin_starts("the project changed while plug-ins started");
             return;
         }
+        self.poll_native_plugin_edits();
         let media = self.request_media_ready(request);
-        if !self.requested_plugins_started(request)
-            || self.capture_announced_states() && !self.requested_plugins_started(request)
-            || !media
-        {
+        let started = self.requested_plugins_started(request);
+        if started && media {
+            self.ask_announced_plugins();
+        }
+        let holds = self.plugin_starts.asking.holds();
+        if !started || !media || holds.is_some() {
+            if let Some(left) = holds {
+                repaint::after(ctx, left);
+            }
             if self.status == STARTING || self.status == LOADING {
                 self.status = self.waiting_status().into();
             }
             return;
         }
+        // A live edit keeps the running plug-ins, and with them what they know.
+        let late = (request != StartRequest::Rebuild)
+            .then(|| self.end_plugin_questions())
+            .flatten();
         let notes = self.plugin_starts.monitor_notes().map(std::mem::take);
         self.finish_waiting();
         let failed = self.plugin_starts.decode.failed.clone();
@@ -835,6 +861,7 @@ impl Studio {
         self.plugin_starts.resumed = None;
         if self.plugin_starts.pending().is_none() {
             self.report_undecoded_media(&failed);
+            self.say_which_were_late(late);
         }
         // A take that had to wait again has not failed.
         if request.is_take()

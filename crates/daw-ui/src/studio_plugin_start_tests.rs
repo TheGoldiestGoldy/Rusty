@@ -3844,3 +3844,6 @@ fn a_forced_close_makes_the_save_that_waits_for_a_closing_plugin() {
         assert_level(project_level(&file), 0.9, "the last preset");
     });
 }
+
+#[path = "studio_plugin_ask_tests.rs"]
+mod plugin_ask_tests;
