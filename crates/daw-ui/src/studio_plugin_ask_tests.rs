@@ -52,8 +52,13 @@ fn with_open_window(test: impl Fn(&mut Studio, &Folder)) {
 
 /// Choose something in the window and wait until Rusty's card shows `level`.
 fn choose(studio: &mut Studio, folder: &Folder, what: &str, level: f64) {
+    choose_in(studio, &window_of(folder), what, level);
+}
+
+/// The same while a new plug-in has started, and the old one has the window.
+fn choose_in(studio: &mut Studio, window: &Path, what: &str, level: f64) {
     let control = studio.plugin_control(1, 0).expect("a plug-in");
-    turn_in_window(folder, what);
+    window_order_in(window, "turn", what);
     wait_until("the card never followed the window", || {
         card_shows(&control, level)
     });
@@ -287,6 +292,142 @@ fn a_preset_that_play_hears_is_one_undo_step() {
         studio.history_step(false);
         assert_level(project_level(&studio.project), 0.2, "after undo");
         assert_eq!(studio.project.tracks[0].name, "Renamed");
+    });
+}
+
+/// The plug-in that plays keeps what was undone until Stop, and its window is
+/// open. Play does not take it from there again.
+#[test]
+fn what_was_undone_while_playing_does_not_come_back_with_play() {
+    for (by_card, then) in [
+        (false, None),
+        (true, None),
+        (false, Some(("0 preset", 0.5))),
+        (false, Some(("0 click", 0.5))),
+    ] {
+        with_open_window(|studio, folder| {
+            if !by_card {
+                choose(studio, folder, "0.8 preset", 0.9);
+            }
+            press_play(studio);
+            until_answered(studio);
+            until_it_runs(studio, folder);
+            let control = studio.plugin_control(1, 0).unwrap();
+            control.set_editor_state(EditorState::Open);
+            studio.poll_native_plugin_edits();
+            note_history(studio);
+            if by_card {
+                let ctx = egui::Context::default();
+                let knob = ParamGesture::Commit(7, 0.9);
+                studio.apply_param_gesture(&ctx, 1, 0, &control, knob);
+                wait_until("the knob was not kept", || {
+                    studio.poll_native_plugin_edits();
+                    studio.poll_plugin_starts(&ctx);
+                    project_level(&studio.project).is_some_and(|level| level > 0.8)
+                });
+                note_history(studio);
+            }
+            assert_level(project_level(&studio.project), 0.9, "before undo");
+            studio.history_step(false);
+            assert!(studio.playing);
+            assert_level(project_level(&studio.project), 0.2, "after undo");
+            fs::write(folder.hold(), "").unwrap();
+            if let Some((what, level)) = then {
+                choose(studio, folder, what, level);
+            }
+            studio.stop_playback();
+            press_play(studio);
+            let level = then.map_or(0.2, |(_, level)| level);
+            let what = format!("by card {by_card}, then {then:?}");
+            heard_and_saved(studio, folder, level, &what);
+        });
+    }
+}
+
+/// Only a step that changes the sound takes the preset back.
+#[test]
+fn undoing_a_bypass_keeps_the_preset_chosen_before() {
+    with_open_window(|studio, folder| {
+        choose(studio, folder, "0.8 preset", 0.9);
+        note_history(studio);
+        studio.project.tracks[0].live_inserts[0].enabled = false;
+        note_history(studio);
+        studio.history_step(false);
+        assert!(studio.project.tracks[0].live_inserts[0].enabled);
+        press_play(studio);
+        heard_and_saved(studio, folder, 0.9, "the preset");
+    });
+}
+
+/// Its window is open, and automation has moved Level while it played. Stopped,
+/// the next plug-in is held.
+fn played_with_automation(studio: &mut Studio, folder: &Folder) {
+    let mut lane = AutomationLane::new(AutomationTarget::PluginParam {
+        insert_uid: studio.project.tracks[0].live_inserts[0].uid,
+        param_id: 7,
+    });
+    for beat in 0..1_000 {
+        lane.set_point(MusicalTime::from_ticks(beat * PPQ), (beat % 2) as f32);
+    }
+    studio.project.tracks[0].automation.push(lane);
+    press_play(studio);
+    until_answered(studio);
+    until_it_runs(studio, folder);
+    let control = studio.plugin_control(1, 0).unwrap();
+    wait_until("automation never moved the plug-in", || {
+        control.has_automation()
+    });
+    control.set_editor_state(EditorState::Open);
+    studio.poll_native_plugin_edits();
+    fs::write(folder.hold(), "").unwrap();
+    studio.stop_playback();
+}
+
+/// Play waits for something slow. He chooses, saves, chooses again and saves
+/// again: the song must not hold one and the plug-in play the other.
+#[test]
+fn two_saves_while_play_waits_keep_the_song_and_the_sound_together() {
+    with_open_window(|studio, folder| {
+        played_with_automation(studio, folder);
+        let window = window_of(folder);
+        press_play(studio);
+        until_answered(studio);
+        let ctx = egui::Context::default();
+        for (what, level, byte) in [("0.8 preset h5", 0.9, 5), ("0 preset h6", 0.5, 6)] {
+            choose_in(studio, &window, what, level);
+            let file = saved_file(studio, folder);
+            assert_eq!(hidden(&file.tracks[0].live_inserts[0]), [byte], "{what}");
+            // A new one starts from what was just saved.
+            for _ in 0..10 {
+                studio.poll_plugin_starts(&ctx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!studio.playing, "nothing held it");
+        }
+        until_it_runs(studio, folder);
+        assert_eq!(hidden(&studio.project.tracks[0].live_inserts[0]), [6]);
+        let control = studio.plugin_control(1, 0).unwrap();
+        let heard = control.capture_state(Duration::from_secs(2)).unwrap();
+        assert_eq!(heard[24..], [6], "the plug-in plays the preset before");
+    });
+}
+
+/// Play then asks it every time, as its window can hold more than Rusty knows.
+#[test]
+fn an_automated_plugin_with_an_open_window_makes_no_undo_step() {
+    with_open_window(|studio, folder| {
+        played_with_automation(studio, folder);
+        note_history(studio);
+        let steps = studio.history.undo_len();
+        let started = folder.pids().len();
+        press_play(studio);
+        until_answered(studio);
+        until_it_runs(studio, folder);
+        assert!(studio.playing, "{:?}", studio.error);
+        note_history(studio);
+        assert_eq!(studio.history.undo_len(), steps);
+        assert!(folder.pids().len() <= started + 2, "started over and over");
+        assert_eq!(studio.error, None);
     });
 }
 
@@ -753,5 +894,124 @@ fn a_plugin_that_starts_faster_than_the_old_one_answers_keeps_the_preset() {
         assert!(!studio.playing, "it did not wait");
         fs::remove_file(&silent).unwrap();
         heard_and_saved(studio, folder, 0.9, "the preset");
+    });
+}
+
+/// A plug-in that answers too late does not hide what else went wrong.
+#[test]
+fn what_went_wrong_is_said_beside_the_late_plugin() {
+    use daw_engine::midi_clock::ClockMessage;
+    with_open_window(|studio, folder| {
+        let clock = clock_input(studio);
+        choose(studio, folder, "0.8 preset", 0.9);
+        silence(folder);
+        start(studio, Start::Record);
+        wait_until("the new one never started", || folder.pids().len() == 2);
+        folder.release();
+        clock.send((ClockMessage::Start, 0)).unwrap();
+        studio.poll_midi_events();
+        assert!(studio.playing, "{:?}", studio.error);
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("recording not started"), "{error}");
+        assert!(
+            error.contains("window on Audio answered too late"),
+            "{error}"
+        );
+    });
+    with_open_window(|studio, folder| {
+        let broken = folder.0.join("broken.wav");
+        fs::write(&broken, b"not audio at all").unwrap();
+        let mut track = Track::new(2, "Loop", TrackKind::Audio);
+        track.clips.push(broken_clip(&broken));
+        studio.project.tracks.push(track);
+        choose(studio, folder, "0.8 preset", 0.9);
+        silence(folder);
+        press_play(studio);
+        until_it_runs(studio, folder);
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("broken.wav"), "{error}");
+        assert!(
+            error.contains("window on Audio answered too late"),
+            "{error}"
+        );
+    });
+}
+
+fn broken_clip(source: &Path) -> Clip {
+    Clip {
+        id: 9,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Audio(AudioClip {
+            source: source.to_path_buf(),
+            warped: false,
+            warp: None,
+            source_offset_frames: 0,
+            placement_offset_ns: 0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+        }),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    }
+}
+
+/// A computer that cannot start another thread: Play starts all the same.
+#[test]
+fn play_starts_when_no_question_can_be_put() {
+    with_open_window(|studio, folder| {
+        choose(studio, folder, "0.8 preset", 0.9);
+        TEST_NO_STATE_THREAD.with(|refuse| refuse.set(true));
+        press_play(studio);
+        until_it_runs(studio, folder);
+        TEST_NO_STATE_THREAD.with(|refuse| refuse.set(false));
+        assert!(studio.playing, "{:?}", studio.error);
+        assert_level(Some(running_level(studio, 0)), 0.2, "what plays");
+        assert_level(project_level(&studio.project), 0.2, "the song");
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("window on Audio answered too late"),
+            "{error}"
+        );
+    });
+}
+
+/// Record is called off while a plug-in is still asked. A knob let go on
+/// Rusty's own card meanwhile is kept, and nothing is reported as failed.
+#[test]
+fn a_knob_let_go_while_record_asked_is_kept_when_record_is_called_off() {
+    with_open_window(|studio, folder| {
+        folder.release();
+        start(studio, Start::Monitor);
+        until_it_runs(studio, folder);
+        assert!(studio.driver.is_some(), "{:?}", studio.error);
+        choose(studio, folder, "0.8", 0.9);
+        let silent = silence(folder);
+        start(studio, Start::Record);
+        assert!(studio.plugin_starts.asking.waiting());
+        let ctx = egui::Context::default();
+        let control = studio.plugin_control(1, 0).unwrap();
+        studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, 0.3));
+        studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::End(7));
+        studio.toggle_recording();
+        studio.poll_plugin_starts(&ctx);
+        assert_eq!(studio.error, None);
+        fs::remove_file(&silent).unwrap();
+        wait_until("the knob was not kept", || {
+            studio.poll_native_plugin_edits();
+            studio.poll_plugin_starts(&ctx);
+            project_level(&studio.project).is_some_and(|level| level < 0.5)
+        });
+        assert_eq!(studio.error, None);
     });
 }

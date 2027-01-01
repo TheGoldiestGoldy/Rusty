@@ -237,7 +237,9 @@ impl Studio {
                             self.plugin_starts.wake.clone(),
                         )
                         .ok();
-                        question.since = Instant::now();
+                        if question.states.is_some() {
+                            question.since = Instant::now();
+                        }
                     }
                     Ok(())
                 },
@@ -332,15 +334,18 @@ impl Studio {
         answered
     }
 
-    /// After the request ran. What kept it from running is said first.
+    /// After the request ran. What went wrong with it is said first.
     pub(super) fn say_which_were_late(&mut self, late: Option<String>) {
         let Some(late) = late else { return };
-        let failed = self.error.take_if(|_| self.driver.is_none());
-        self.error = Some(failed.map_or_else(|| late.clone(), |error| format!("{error} {late}")));
+        self.error = Some(match self.error.take() {
+            Some(error) => format!("{}. {late}", error.trim_end_matches('.')),
+            None => late,
+        });
     }
 
     /// The request runs now, with new plug-ins. Drop what is still open.
-    /// Returns what to say about plug-ins that changed and did not answer.
+    /// Returns what to say about plug-ins that changed and did not answer. An
+    /// error from before the request then makes room for it.
     pub(super) fn end_plugin_questions(&mut self) -> Option<String> {
         let mut late = Vec::new();
         for track in &mut self.project.tracks {
@@ -364,6 +369,9 @@ impl Studio {
             );
         }
         self.plugin_starts.asking.let_go();
+        if !late.is_empty() {
+            self.error = None;
+        }
         match late.as_slice() {
             [] => None,
             [one] => Some(format!(

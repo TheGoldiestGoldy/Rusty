@@ -105,8 +105,12 @@ impl LivePluginControl {
 
     /// Whether the plug-in changed by itself and nobody has taken the notice.
     pub fn notice_waiting(&self) -> bool {
-        let moved = || self.moves.lock().is_ok_and(|moves| !moves.moved.is_empty());
-        self.dirty_notice.load(Ordering::Acquire) || moved()
+        self.dirty_notice.load(Ordering::Acquire) || self.move_waiting()
+    }
+
+    /// Whether a value moved by itself and nobody has taken the notice.
+    pub fn move_waiting(&self) -> bool {
+        self.moves.lock().is_ok_and(|moves| !moves.moved.is_empty())
     }
 
     pub(super) fn note_moves(&self, report: &[PluginParamValue], mut changed: Vec<u32>) {

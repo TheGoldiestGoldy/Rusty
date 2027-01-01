@@ -12,6 +12,12 @@ use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
 use std::task::Poll;
 
+#[cfg(test)]
+thread_local! {
+    /// As if the computer could not start another thread.
+    pub(super) static TEST_NO_STATE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A plug-in asked what it sounds like now.
 pub(super) struct StateRequest {
     request: daw_engine::plugin_state_request::PluginStateRequest,
@@ -80,6 +86,10 @@ impl StateCollection {
         let deadline = Instant::now() + STATE_TIMEOUT;
         let dropped = Arc::new(AtomicBool::new(false));
         let given_up = Arc::clone(&dropped);
+        #[cfg(test)]
+        if TEST_NO_STATE_THREAD.with(std::cell::Cell::get) {
+            return Err("no thread".into());
+        }
         std::thread::Builder::new()
             .name("rusty-plugin-states".into())
             .spawn(move || {
@@ -206,6 +216,9 @@ pub(super) struct HandSet {
     pub(super) stored: Option<Instant>,
     /// Its window was open since then. What is set in it may not be told.
     window: bool,
+    /// Undo, or a preset of Rusty's own, has replaced its state in the project.
+    /// It goes on with what it had, and that alone is nothing new.
+    replaced: bool,
 }
 
 impl HandSet {
@@ -340,6 +353,7 @@ impl LivePluginRuntime {
         let mut hand_set = self.hand_set.borrow_mut();
         hand_set.announced.get_or_insert_with(Instant::now);
         hand_set.announcements = hand_set.announcements.wrapping_add(1);
+        hand_set.replaced = false;
     }
 
     pub(super) fn state_stored(&self) {
@@ -348,6 +362,7 @@ impl LivePluginRuntime {
         hand_set.moved = false;
         hand_set.stored = Some(Instant::now());
         hand_set.window = self.window_is_open();
+        hand_set.replaced = false;
     }
 
     /// Take what the plug-in has told since the last look. Whether it changed by
@@ -376,10 +391,15 @@ impl LivePluginRuntime {
     /// Whether the plug-in may hold something that neither the project nor the
     /// values set by hand have: it said so, or its window was open.
     pub(super) fn changed_by_itself(&self) -> bool {
-        self.has_announced_state()
-            || self.hand_set.borrow().window
-            || self.window_is_open()
+        let hand_set = self.hand_set.borrow();
+        hand_set.announced.is_some()
+            || !hand_set.replaced && (hand_set.window || self.window_is_open())
             || self.control.notice_waiting()
+    }
+
+    /// Whether the plug-in moved a value by itself since its state was stored.
+    pub(super) fn has_moved(&self) -> bool {
+        self.hand_set.borrow().moved || self.control.move_waiting()
     }
 
     /// Store the unsaved values once the plug-in has them.
@@ -586,6 +606,11 @@ impl Studio {
 
     /// A preset, undo or redo replaces everything set by hand before it.
     pub(super) fn forget_unsaved_plugin_values(&mut self, track: u64, uid: u64) {
+        self.forget_values_of_plugin(track, uid, true);
+    }
+
+    /// `new_state`: the project holds another state of it now.
+    fn forget_values_of_plugin(&mut self, track: u64, uid: u64, new_state: bool) {
         self.plugin_starts.kept.0.remove(&(track, uid));
         self.plugin_starts.forget_changed((track, uid));
         if let Some(runtime) = self
@@ -595,16 +620,22 @@ impl Studio {
         {
             runtime.unsaved_values();
             runtime.values_saved();
-            let mut hand_set = runtime.hand_set.borrow_mut();
-            hand_set.capture_due = false;
-            hand_set.announced = None;
+            runtime.hand_set.borrow_mut().capture_due = false;
+            if new_state {
+                // What it said so far was about the sound it had.
+                runtime.take_notices();
+                let mut hand_set = runtime.hand_set.borrow_mut();
+                hand_set.announced = None;
+                hand_set.moved = false;
+                hand_set.replaced = true;
+            }
         }
     }
 
     /// Undo and redo win over values set before them, in each insert that the
     /// step changed. Other inserts keep theirs.
     pub(super) fn forget_values_before_history_step(&mut self, before: &Project) {
-        let changed: Vec<(u64, u64)> = {
+        let changed: Vec<(u64, u64, bool)> = {
             let mut old = HashMap::new();
             for track in &before.tracks {
                 visit_inserts(track, |insert| {
@@ -615,15 +646,16 @@ impl Studio {
             for track in &self.project.tracks {
                 visit_inserts(track, |insert| {
                     let at = (track.id, insert.uid);
-                    if old.get(&at).is_some_and(|old| *old != insert) {
-                        changed.push(at);
+                    if let Some(old) = old.get(&at).filter(|old| **old != insert) {
+                        // A bypass taken back is no other sound.
+                        changed.push((track.id, insert.uid, old.state != insert.state));
                     }
                 });
             }
             changed
         };
-        for (track, uid) in changed {
-            self.forget_unsaved_plugin_values(track, uid);
+        for (track, uid, new_state) in changed {
+            self.forget_values_of_plugin(track, uid, new_state);
         }
     }
 
@@ -801,6 +833,7 @@ impl Studio {
         if callback.is_none()
             || self.publication_rebuild_job.is_some()
             || self.plugin_starts.removals.waiting()
+            || self.plugin_starts.asking.waiting()
         {
             return;
         }
