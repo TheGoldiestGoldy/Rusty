@@ -45,6 +45,9 @@ pub(super) struct RecoveryState {
     /// History revision last written to an autosave.
     autosaved_revision: u64,
     last_autosave: Instant,
+    /// A take ended and no autosave began since. The next one does not wait
+    /// for its minute.
+    take_ended: bool,
     autosave_job: Option<AutosaveJob>,
     /// App state root (~/.local/share/rustie). None in unit tests so they
     /// never read or write the real user profile.
@@ -91,6 +94,7 @@ impl Default for RecoveryState {
         Self {
             autosaved_revision: 0,
             last_autosave: Instant::now(),
+            take_ended: false,
             autosave_job: None,
             state_root: default_state_root(),
             deferred_instance_cleanup: Vec::new(),
@@ -122,6 +126,7 @@ impl RecoveryState {
         }
         self.autosaved_revision = revision;
         self.last_autosave = Instant::now();
+        self.take_ended = false;
         self.session = new_session_id();
         self.written.clear();
         self.seen_file = None;
@@ -176,6 +181,15 @@ impl RecoveryState {
         // recovery offer keeps working because that lock stays.
         if lock_is_foreign(&dir) {
             self.current_lock_dir = None;
+            return Ok(());
+        }
+        // Writing waits for the disk, and the window with it, also when an
+        // autosave ends during a take. A lock that says the same already stays.
+        if self.current_lock_dir.as_ref() == Some(&dir)
+            && read_session_lock(&dir).is_some_and(|lock| {
+                lock.project == project_name && lock.path == lock_path(project_path)
+            })
+        {
             return Ok(());
         }
         write_session_lock(&dir, project_name, project_path)?;
@@ -244,6 +258,7 @@ impl RecoveryState {
             rx,
         });
         self.last_autosave = Instant::now();
+        self.take_ended = false;
         std::thread::spawn(move || {
             // Compact JSON: autosaves are for recovery, not for reading.
             let result = (|| {
@@ -380,7 +395,22 @@ impl RecoveryState {
 
     /// An autosave may run again.
     pub(super) fn autosave_interval_over(&self) -> bool {
-        self.last_autosave.elapsed() >= Duration::from_secs(60)
+        self.take_ended || self.last_autosave.elapsed() >= Duration::from_secs(60)
+    }
+
+    /// A take of any kind left the recorder. Its sound cannot be played again,
+    /// so it is not left without a copy until the next minute is over.
+    pub(super) fn note_take_ended(&mut self) {
+        self.take_ended = true;
+    }
+
+    pub(super) fn take_ended(&self) -> bool {
+        self.take_ended
+    }
+
+    /// The take that ended brought nothing that an autosave lacks.
+    pub(super) fn settle_ended_take(&mut self) {
+        self.take_ended = false;
     }
 
     /// No autosave holds the open song, whatever its revision.

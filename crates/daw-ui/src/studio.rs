@@ -4834,6 +4834,11 @@ impl Studio {
                     }
                     ui.label(egui::RichText::new(&self.status).weak());
                 }
+                // Last, so that it pushes no message out of the window.
+                if let Some(no_copy) = self.no_copy_line() {
+                    ui.separator();
+                    ui.label(no_copy);
+                }
                 ui.separator();
                 if let Some(driver) = &self.driver {
                     ui.small(format!(

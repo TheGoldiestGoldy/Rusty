@@ -598,6 +598,7 @@ impl Studio {
             }
             return;
         }
+        self.recovery.note_take_ended();
         if let Some(message) = take.failure {
             self.error = Some(message.into());
         } else if let Some((start, end)) = ended {

@@ -728,6 +728,12 @@ pub(super) fn process_start_time(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
+/// The song's file as a lock names it. Another window compares it from its own
+/// working directory.
+pub(super) fn lock_path(path: Option<&Path>) -> Option<PathBuf> {
+    path.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 /// Best effort: a lock is written for crash detection, never for correctness.
 pub(super) fn write_session_lock(
     dir: &Path,
@@ -743,8 +749,7 @@ pub(super) fn write_session_lock(
         pid: std::process::id(),
         start_time,
         project: project.to_string(),
-        // Another window compares it from its own working directory.
-        path: path.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
+        path: lock_path(path),
         written: unix_now(),
     };
     let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
@@ -1470,22 +1475,29 @@ impl Studio {
                     )
                 });
                 self.settle_failed_save(note);
+                // The file lacks a take that still runs, so nothing calls the
+                // song saved.
+                let done = if self.audio_take_active() {
+                    "written"
+                } else {
+                    "saved"
+                };
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
-                        "project saved, but its media manifest was left untouched: {warning}"
+                        "project {done}, but its media manifest was left untouched: {warning}"
                     ));
                 }
                 if !result.skipped_media.is_empty() {
                     save_warnings.push(format!(
-                        "project saved; {} media file(s) could not be read and kept their last identity: {}",
+                        "project {done}; {} media file(s) could not be read and kept their last identity: {}",
                         result.skipped_media.len(),
                         result.skipped_media.join("; ")
                     ));
                 }
                 if !job.uncaptured.is_empty() {
                     save_warnings.push(format!(
-                        "project saved without the latest settings of a plug-in, so it stays marked unsaved. {}",
+                        "project {done} without the latest settings of a plug-in, so it stays marked unsaved. {}",
                         job.uncaptured.join("; ")
                     ));
                 }
@@ -1544,7 +1556,8 @@ impl Studio {
             }
         }
         self.start_next_save();
-        if self.save_job.is_some() {
+        // The autosave of a take that ended in this frame starts in the next.
+        if self.save_job.is_some() || self.recovery.take_ended() {
             repaint::poll(ctx, Duration::from_millis(30));
         }
     }
@@ -1556,26 +1569,29 @@ impl Studio {
                 return;
             }
             AutosavePoll::Saved => {
+                self.forget_failed_autosave();
                 self.write_own_lock();
                 self.settle_recovered_session();
             }
-            AutosavePoll::Failed(err) => self.error = Some(format!("autosave warning: {err}")),
+            AutosavePoll::Failed(error) => self.autosave_failed(error),
             AutosavePoll::Idle => {}
         }
         // The question is about one of these files; rotation must not take it.
         let choosing = |target: &Option<NewProjectTarget>| {
             matches!(target, Some(NewProjectTarget::Autosave(_)))
         };
-        if self.audio_take_present()
-            || choosing(&self.new_project_prompt)
-            || choosing(&self.pending_after_save)
-        {
+        if choosing(&self.new_project_prompt) || choosing(&self.pending_after_save) {
             return;
+        }
+        if self.recovery.take_ended() {
+            // The history may not have looked at the song since.
+            self.history.sync(&mut self.project);
         }
         // Values can change without an edit: a knob in a plug-in's own window.
         let values_changed = self.recovery.compare_values_now()
             && self.pending_plugin_values() != self.recovery.values_in_autosave();
         if !self.dirty && !values_changed {
+            self.recovery.settle_ended_take();
             return;
         }
         let due = match self.recovery.autosave_due(self.history.revision()) {
@@ -1586,7 +1602,10 @@ impl Studio {
             due => due,
         };
         match due {
-            AutosaveDue::Saved => return,
+            AutosaveDue::Saved => {
+                self.recovery.settle_ended_take();
+                return;
+            }
             AutosaveDue::Wait => {
                 repaint::after(ctx, Duration::from_secs(5));
                 return;

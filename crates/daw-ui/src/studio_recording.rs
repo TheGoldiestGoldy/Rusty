@@ -1756,6 +1756,10 @@ pub(super) fn pipewire_track_channels(
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
+/// How long the disk may stand still before a take ends. The buffer between
+/// the sound and the writer of each lane is that long. It is made before the
+/// take starts, and the audio thread only fills it.
+const TAKE_BUFFER_SECONDS: usize = 10;
 pub(super) const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
@@ -3156,7 +3160,8 @@ impl CaptureInput {
         }
         // The callback of the audio engine process fills this.
         let _shared = daw_engine::process::shared_scope();
-        let (producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(rate as usize * 3);
+        let (producer, consumer) =
+            rtrb::RingBuffer::<StereoFrame>::new(rate as usize * TAKE_BUFFER_SECONDS);
         let (done, callback_done) = std::sync::mpsc::sync_channel(1);
         let clock = Arc::new(CaptureClock {
             sample_rate: rate,
@@ -3416,7 +3421,7 @@ impl FanoutCaptureInput {
                 test_event("open");
             }
         }
-        let ring_frames = rate as usize * 3;
+        let ring_frames = rate as usize * TAKE_BUFFER_SECONDS;
         let (done, callback_done) = std::sync::mpsc::sync_channel(1);
         let mut producers = Vec::with_capacity(specs.len());
         let mut consumers = Vec::with_capacity(specs.len());
@@ -4666,8 +4671,8 @@ impl Studio {
         } else {
             Self::tap_input_node(track_id)?
         };
-        let (mut capture, consumer, status) =
-            TrackCapture::new(node, master, self.sample_rate as usize * 2);
+        let buffer = self.sample_rate as usize * TAKE_BUFFER_SECONDS;
+        let (mut capture, consumer, status) = TrackCapture::new(node, master, buffer);
         if let Some(plan) = timing {
             capture.set_range(plan.start, plan.end);
             if let Some((start, end)) = plan.loop_pass {
@@ -6269,6 +6274,7 @@ impl Studio {
         let Some(recording) = self.recorder.take() else {
             return;
         };
+        self.recovery.note_take_ended();
         let slot = self.session_record_target.take();
         let _ = recording.preview.take_queued();
         let prior_error = self.error.take();
@@ -6315,6 +6321,7 @@ impl Studio {
         let Some(mut recording) = self.recorder.take() else {
             return;
         };
+        self.recovery.note_take_ended();
         let slot = self.session_record_target.take();
         self.error = None;
         if let Some(route) = recording
@@ -6408,7 +6415,7 @@ impl Studio {
         recovery_failure: bool,
     ) -> PublicationOutcome {
         let recovery_warning = recovery_failure.then(|| {
-            "recording finalizer thread could not start; recovery retried and completed. queued restart is disabled; review the saved takes."
+            "recording finalizer thread could not start; recovery retried and completed. queued restart is disabled; review the takes that were kept."
                 .to_string()
         });
         let mut outcome = if secondary.is_empty() {
@@ -6540,13 +6547,13 @@ impl Studio {
                     ));
                 }
                 if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                    warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                    warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was kept.".into());
                 } else if interrupted {
-                    warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                    warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was kept.".into());
                 }
                 #[cfg(feature = "native-pipewire")]
                 if native_interrupted {
-                    warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                    warnings.push("Native capture was interrupted. Rusty kept the contiguous portion of the take.".into());
                 }
                 if let Some(warning) = recovery_warning {
                     warnings.push(warning);
@@ -6596,14 +6603,15 @@ impl Studio {
                         });
                     } else if interrupted || dropped > 0 {
                         self.error = Some(if inserted {
-                            "audio capture was interrupted. review the saved take.".into()
+                            "audio capture was interrupted. review the take that was kept.".into()
                         } else {
                             match self.error.take() {
                                 Some(existing) => format!(
-                                    "{existing} audio capture was interrupted. review the saved take."
+                                    "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the saved take.".into()
+                                    "audio capture was interrupted. review the take that was kept."
+                                        .into()
                                 }
                             }
                         });
@@ -6688,14 +6696,14 @@ impl Studio {
                     self.dirty = true;
                     self.status = if fault_position.is_some() {
                         format!(
-                            "saved common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
+                            "recorded common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display()
                         )
                     } else {
                         format!(
-                            "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                            "recorded wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display(),
@@ -7167,11 +7175,11 @@ impl Studio {
         }
         if warnings.is_empty() {
             self.status = format!(
-                "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
+                "recorded {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
             );
         } else {
             self.status = format!(
-                "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
+                "recorded {added} common-prefix wav takes from {total} armed tracks • capture warning"
             );
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
@@ -7321,7 +7329,7 @@ impl Studio {
                     if let Some(position) = fault_position {
                         let warning = position.message(
                             "the slot",
-                            "the contiguous prefix was saved; review the saved take.",
+                            "the contiguous prefix was kept; review the take before using it.",
                         );
                         self.error = Some(if inserted {
                             warning
@@ -7333,14 +7341,15 @@ impl Studio {
                         });
                     } else if interrupted || dropped > 0 {
                         self.error = Some(if inserted {
-                            "audio capture was interrupted. review the saved take.".into()
+                            "audio capture was interrupted. review the take that was kept.".into()
                         } else {
                             match self.error.take() {
                                 Some(existing) => format!(
-                                    "{existing} audio capture was interrupted. review the saved take."
+                                    "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the saved take.".into()
+                                    "audio capture was interrupted. review the take that was kept."
+                                        .into()
                                 }
                             }
                         });
@@ -7421,14 +7430,14 @@ impl Studio {
                     self.dirty = true;
                     self.status = if capture_fault {
                         format!(
-                            "saved common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
+                            "recorded common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display()
                         )
                     } else {
                         format!(
-                            "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                            "recorded wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                             frames as f64 / capture_rate as f64,
                             frames,
                             path.display(),
@@ -7456,13 +7465,13 @@ impl Studio {
                         ));
                     }
                     if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                        warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was kept.".into());
                     } else if interrupted {
-                        warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was kept.".into());
                     }
                     #[cfg(feature = "native-pipewire")]
                     if native_interrupted {
-                        warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                        warnings.push("Native capture was interrupted. Rusty kept the contiguous portion of the take.".into());
                     }
                     let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
                     self.error = warning.clone();
@@ -8076,11 +8085,11 @@ impl Studio {
         let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         if warning.is_none() {
             self.status = format!(
-                "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
+                "recorded {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
             );
         } else {
             self.status = format!(
-                "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
+                "recorded {added} common-prefix wav takes from {total} armed tracks • capture warning"
             );
             self.error = warning.clone();
         }
@@ -8137,6 +8146,7 @@ impl Studio {
             let Some(recording) = self.recorder.take() else {
                 return;
             };
+            self.recovery.note_take_ended();
             let slot = self.session_record_target.take();
             let queued = recording.preview.take_queued();
             let generation = recording.clock.generation;

@@ -1678,6 +1678,7 @@ impl Studio {
         let Some(take) = self.midi_take.take() else {
             return;
         };
+        self.recovery.note_take_ended();
         let session_slot = self.session_record_target.take();
         if !overdub_valid {
             self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());

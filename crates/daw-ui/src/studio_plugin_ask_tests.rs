@@ -1051,3 +1051,89 @@ fn a_knob_let_go_while_record_asked_is_kept_when_record_is_called_off() {
         assert_eq!(studio.error, None);
     });
 }
+
+/// Record asks a plug-in whose window is open, and Ctrl+S follows in the first
+/// second of the take, or while it still asks. Neither waits for the end of the
+/// take, and the file has the preset when the plug-in told it in time.
+#[test]
+fn ctrl_s_right_after_record_saves_beside_the_take() {
+    for (audio, silent, while_it_asks) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let what = format!("audio {audio}, silent {silent}, while it asks {while_it_asks}");
+        with_open_window(|studio, folder| {
+            saved_file(studio, folder);
+            choose(studio, folder, "0.8 preset", 0.9);
+            let _silent = silent.then(|| silence(folder));
+            start(studio, Start::Record);
+            assert!(studio.plugin_starts.asking.waiting(), "{what}: not asked");
+            studio.project.tracks[0].volume = 0.25;
+            note_history(studio);
+            if while_it_asks {
+                studio.save_project(false);
+                assert!(studio.save_job.is_none(), "{what}: it asks as well");
+            }
+            if !silent {
+                until_answered(studio);
+            }
+            folder.release();
+            let ctx = egui::Context::default();
+            wait_until("the take never started", || {
+                studio.poll_native_plugin_edits();
+                studio.poll_plugin_starts(&ctx);
+                studio.midi_take_present()
+            });
+            if audio {
+                // The same moment, with a take of sound.
+                studio.midi_take = None;
+                studio.recorder = Some(
+                    super::super::studio_drum_kits::drum_kits_tests::audio_take(2),
+                );
+            }
+            if !while_it_asks {
+                studio.save_project(false);
+            }
+            if silent {
+                // Its question was dropped a moment ago and has to end first.
+                assert!(studio.plugin_starts.keeps_settings(), "{what}");
+                let line = studio.save_line().unwrap_or_default();
+                assert!(line.contains("then it saves"), "{what}: {line}");
+            }
+            let path = folder.0.join("saved.rusty");
+            let in_file = || {
+                let bytes = fs::read(&path).unwrap();
+                daw_core::load_project_bytes(&bytes).unwrap().project
+            };
+            wait_until("the save waited for the take", || {
+                studio.poll_native_plugin_edits();
+                studio.poll_plugin_starts(&ctx);
+                studio.poll_save(&ctx);
+                studio.save_job.is_none() && in_file().tracks[0].volume == 0.25
+            });
+            assert!(studio.audio_take_active(), "{what}: the take ended");
+            let level = if silent { 0.2 } else { 0.9 };
+            assert_level(project_level(&in_file()), level, &what);
+            assert_level(Some(running_level(studio, 0)), level, &what);
+            // One that was asked for before the take does not wait for it.
+            assert_eq!(studio.save_waits(), !while_it_asks, "{what}");
+
+            studio.recorder = None;
+            studio.midi_take = None;
+            studio.project.tracks[0].volume = 0.5;
+            note_history(studio);
+            if !while_it_asks {
+                wait_until("the last save never came", || {
+                    studio.poll_plugin_starts(&ctx);
+                    studio.poll_save(&ctx);
+                    !studio.save_unfinished()
+                });
+                assert_eq!(in_file().tracks[0].volume, 0.5, "{what}");
+            }
+        });
+    }
+}

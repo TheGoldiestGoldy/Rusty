@@ -138,6 +138,70 @@ fn an_autosave_waits_for_a_change_and_for_a_minute() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A long take is no time without a recovery copy.
+#[test]
+fn an_autosave_runs_during_an_audio_take() {
+    let dir = root("take-runs");
+    let mut studio = studio_in(&dir);
+    let ctx = egui::Context::default();
+    studio.recorder = Some(crate::studio::studio_drum_kits::drum_kits_tests::audio_take(1));
+    studio.project.tracks[0].volume = 0.25;
+    studio.dirty = true;
+    studio.history.sync(&mut studio.project);
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    finish_autosave(&mut studio);
+    let written = studio.recovery.last_autosave_file().unwrap();
+    let song = daw_core::load_project_bytes(&fs::read(written).unwrap()).unwrap();
+    assert_eq!(song.project.tracks[0].volume, 0.25);
+
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    studio.poll_autosave(&ctx);
+    assert!(
+        studio.recovery.autosave_job.is_none(),
+        "one without a new edit"
+    );
+    assert!(studio.recorder.is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Writing the lock waits for the disk, and the window with it. So an
+/// autosave during a take leaves a lock alone that says the same already.
+#[test]
+fn an_autosave_does_not_write_the_same_lock_again() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = root("same-lock");
+    // A song without a file keeps its folder when its name changes.
+    let mut studio = studio_in(&dir);
+    studio.write_own_lock();
+    let folder = studio.autosave_dir();
+    let inode = || fs::metadata(folder.join("session.lock")).unwrap().ino();
+    let first = inode();
+
+    studio.recorder = Some(crate::studio::studio_drum_kits::drum_kits_tests::audio_take(1));
+    studio.dirty = true;
+    studio.recovery.forget_autosaved_revision();
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    finish_autosave(&mut studio);
+    assert_eq!(inode(), first, "the same lock was written again");
+    assert!(lock_is_ours(&folder));
+
+    // What it says has changed: the name, the file, or that it is gone.
+    studio.project.name = "Renamed".into();
+    studio.write_own_lock();
+    assert_ne!(inode(), first);
+    assert_eq!(read_session_lock(&folder).unwrap().project, "Renamed");
+    fs::remove_file(folder.join("session.lock")).unwrap();
+    studio.write_own_lock();
+    assert!(lock_is_ours(&folder));
+    let song = dir.join("Song.rusty");
+    studio.project_path = Some(song.clone());
+    studio.write_own_lock();
+    let lock = read_session_lock(&studio.autosave_dir()).unwrap();
+    assert_eq!(lock.path, Some(song));
+    assert!(!folder.join("session.lock").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn quitting_a_saved_song_writes_no_autosave_and_releases_the_lock() {
     let dir = root("quit-clean");

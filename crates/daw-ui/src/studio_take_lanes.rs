@@ -380,7 +380,7 @@ impl Studio {
             )
             .message(
                 "the loop take",
-                "the contiguous prefix was saved; review the takes before using them.",
+                "the contiguous prefix was kept; review the takes before using them.",
             )
         });
         if published.is_empty() {
@@ -507,9 +507,9 @@ impl Studio {
             problems.push(format!("recording buffer overran: {dropped} frames were lost. review the takes before using them."));
         }
         if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-            problems.push("track capture stopped because plug-in delay compensation changed. the contiguous passes were saved.".into());
+            problems.push("track capture stopped because plug-in delay compensation changed. the contiguous passes were kept.".into());
         } else if tapped.is_some_and(TrackCaptureStatus::interrupted) {
-            problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
+            problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were kept.".into());
         }
         let warning = (!problems.is_empty()).then(|| problems.join(" "));
         self.restart_after_publication(warning);

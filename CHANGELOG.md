@@ -61,7 +61,13 @@
 
 ## Unreleased · Saving
 
-- Ctrl+S, the SAVE button and File > save count while Rusty is still saving. One more save follows by itself and holds everything up to your last press. During an audio take, or while a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
+- Ctrl+S, the SAVE button and File > save count while Rusty is still saving. One more save follows by itself and holds everything up to your last press. While a plug-in hands over its settings, the save follows when that is done. Before, such a press was dropped.
+- Ctrl+S during an audio take writes the song at once, with everything but the take, and the recording goes on untouched. One more save follows by itself when the take ends and adds it. It holds for every kind of take: several tracks, count-in, punch, loop passes, a Session slot and another track's sound. Before, nothing was written until you pressed Stop.
+- While you record, the status line says what the file has and what it lacks: "song.rusty has everything but this take. rusty saves when the take ends." After a take it says "recorded", and "saved" only when the song's file holds the take.
+- Autosaves go on while you record audio, and one follows right after every take, also after a take of notes or a Session performance. Before, edits made during a take were in no recovery copy until it ended.
+- A recording that is cut off by a crash or a logout is not offered at the next start yet. What was recorded stays in Music/Rusty Recordings as a file ending in .wav.partial.
+- An autosave that could not be written no longer cancels a Record press that waits. The warning stays on the screen until an autosave works or the song is in its file.
+- "collect all and save" during an audio take writes the song at once and copies the sounds when the take ends. The status line says so.
 - A save asked for before a take starts does not wait for that take. Stop, Ctrl+S, Record puts the finished take in the file while the next one runs.
 - "saved" with the name of the song's file appears only while that file holds the whole song. Otherwise the status line says what is still missing or what Rusty waits for.
 - A failed save says which file is not saved and why, in plain words, until another save starts. Ctrl+S tries that file again, also after a failed Save As. Without a new press nothing is repeated.
@@ -75,6 +81,7 @@
 
 ## Unreleased · Recording
 
+- A disk that stands still for 8 seconds no longer ends a take or tears it. Before, a take ended after about 3 seconds, and after 2 when it recorded another track's sound.
 - Takes recorded through PulseAudio could miss a few milliseconds now and then without a word, and everything after the gap played early. Rusty now lets the sound server keep more sound for it, so short hold-ups during a take no longer cut pieces out of it.
 - When recorded sound reaches Rusty late around Record, a count-in or a punch-in, the take still starts at the right place.
 - Press Record while the last take is being saved or the input is still opening, and Rusty keeps the press and starts when it is ready. The Record key stays lit while it waits. Stop or Escape cancels it. If the input does not open within two seconds, Rusty says so and the new take does not start. Session slots do not keep the press yet.

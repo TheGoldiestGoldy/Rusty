@@ -2,10 +2,13 @@
 //! One press of save puts the whole song in its file.
 //!
 //! A save can't always start when it is asked for: another one still writes,
-//! a take runs, or a plug-in owes its settings. So every save goes on a list
-//! and starts when nothing is in the way, with the song as it is then. Several
-//! presses for one file are one save. A save that failed is tried again only
-//! when it was asked for again meanwhile.
+//! a stopped take is just coming into the song, or a plug-in owes its settings.
+//! So every save goes on a list and starts when nothing is in the way, with the
+//! song as it is then. Several presses for one file are one save. A save that
+//! failed is tried again only when it was asked for again meanwhile.
+//!
+//! A take that runs holds nothing back. It is not in the song yet, so the file
+//! gets what is there, and one more save follows with the take.
 
 use super::*;
 use daw_core::plugin_state::PendingPluginValues;
@@ -32,7 +35,7 @@ struct NextSave {
     song: Option<SongToSave>,
     /// It failed just now and is tried because save was pressed meanwhile.
     retry: bool,
-    /// Asked for before the take that runs now, which it need not wait for.
+    /// Asked for before the take of now, which it need not wait for.
     early: bool,
     /// Asked for during that take, which belongs in the file too.
     in_take: bool,
@@ -72,6 +75,9 @@ pub(super) struct SaveList {
     beside_record: String,
     /// The last error that a save showed. It is no reason to drop a take.
     complaint: Option<String>,
+    /// Why the last autosave could not be written. It stays on the screen
+    /// until one works or the song is in its file.
+    no_copy: Option<String>,
     /// Rusty closes: nobody can answer a question any more.
     quitting: bool,
 }
@@ -167,6 +173,25 @@ impl Studio {
     pub(super) fn complain_about_save(&mut self, error: String) {
         self.recovery.saves.complaint = Some(error.clone());
         self.error = Some(error);
+    }
+
+    /// An autosave was not written. That is no reason to drop a take either,
+    /// and it pushes no other message aside: one can follow every take.
+    pub(super) fn autosave_failed(&mut self, error: String) {
+        let error = format!("autosave warning: {error}");
+        let saves = &self.recovery.saves;
+        if (self.error.as_deref()).is_none_or(|shown| saves.complained(shown)) {
+            self.complain_about_save(error.clone());
+        }
+        self.recovery.saves.no_copy = Some(error);
+    }
+
+    /// What a failed autosave left without a copy is in a file now.
+    pub(super) fn forget_failed_autosave(&mut self) {
+        let error = self.recovery.saves.no_copy.take();
+        if error.is_some() && self.error == error {
+            self.error = None;
+        }
     }
 
     /// `path` was not written.
@@ -363,7 +388,7 @@ impl Studio {
         // A file window takes all keys, also the one that stops a take.
         let may_ask = !take && !self.recorder_has_queued_intent() && self.file_window.is_none();
         while let Some(next) = self.recovery.saves.next.first() {
-            if self.audio_take_present() && !next.early
+            if self.recorder_is_finalizing() && !next.early
                 || self.plugin_starts.keeps_settings()
                 || take && next.after_take
             {
@@ -419,11 +444,12 @@ impl Studio {
                 self.complain_about_save(error);
                 continue;
             }
-            if take && next.in_take {
+            let again = take && next.in_take;
+            if again {
                 // What is there goes into the file now, the take when it ends.
                 let rest = NextSave {
                     after_take: true,
-                    ..NextSave::to(Some(path.clone()), next.copy_media, true)
+                    ..NextSave::to(Some(path.clone()), copy_media, true)
                 };
                 self.recovery.saves.next.insert(0, rest);
             }
@@ -434,8 +460,11 @@ impl Studio {
                 Some(song) => song,
                 None => self.song_to_save(),
             };
-            let copy_media =
-                copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
+            // Copying every sound would keep the disk busy that an audio take
+            // is written to. The save after the take does it.
+            let copies_later = again && self.audio_take_present();
+            let copy_media = copy_media.unwrap_or(false) && !copies_later
+                || self.must_copy_media(copy_media.is_some());
             self.start_save_of(path, copy_media, song);
             if self.save_job.is_some() {
                 return true;
@@ -497,6 +526,7 @@ impl Studio {
     /// all of it.
     pub(super) fn settle_failed_save(&mut self, note: String) {
         self.forget_failed_save();
+        self.forget_failed_autosave();
         if !note.is_empty() {
             self.recovery.saves.note = note;
         }
@@ -545,12 +575,26 @@ impl Studio {
         }
     }
 
+    /// Why there is no recovery copy, unless the red message says it.
+    pub(super) fn no_copy_line(&self) -> Option<&str> {
+        let no_copy = self.recovery.saves.no_copy.as_deref()?;
+        (self.error.as_deref() != Some(no_copy)).then_some(no_copy)
+    }
+
     /// What becomes of the saves that were asked for.
     pub(super) fn save_line(&self) -> Option<String> {
         let name = |path: &Path| {
             let name = path.file_name().unwrap_or_default();
             name.to_string_lossy().into_owned()
         };
+        let why = |error: &String| {
+            if self.error.as_ref() == Some(error) {
+                String::new()
+            } else {
+                format!(" {}.", error.trim_end_matches('.'))
+            }
+        };
+        const KEEPS_SETTINGS: &str = "rusty is keeping your plug-in settings, then it saves.";
         let saves = &self.recovery.saves;
         let next = saves.next.first();
         if let Some(job) = &self.save_job {
@@ -569,13 +613,39 @@ impl Studio {
         }
         if let Some(next) = next {
             let line = if self.audio_take_active() || self.recorder_has_queued_intent() {
-                if next.path.is_some() {
-                    "recording. rusty saves when the take ends."
+                let Some(path) = &next.path else {
+                    return Some("recording. rusty asks where to save when the take ends.".into());
+                };
+                if let Some((path, error)) = &saves.failed {
+                    return Some(format!(
+                        "{} could not be written.{} rusty tries again when the take ends.",
+                        name(path),
+                        why(error)
+                    ));
+                }
+                if !next.after_take {
+                    if self.plugin_starts.keeps_settings() && !self.recorder_is_finalizing() {
+                        // Record asked a plug-in a moment ago. The take itself
+                        // is in nobody's way.
+                        KEEPS_SETTINGS
+                    } else {
+                        "recording. rusty saves when the take ends."
+                    }
+                } else if self.has_unsaved_work() {
+                    "your newest changes and this take are not in the file yet. rusty saves when the take ends."
                 } else {
-                    "recording. rusty asks where to save when the take ends."
+                    let copies = if next.copy_media == Some(true) {
+                        " and copies the sounds"
+                    } else {
+                        ""
+                    };
+                    return Some(format!(
+                        "{} has everything but this take. rusty saves{copies} when the take ends.",
+                        name(path)
+                    ));
                 }
             } else if self.plugin_starts.keeps_settings() {
-                "rusty is keeping your plug-in settings, then it saves."
+                KEEPS_SETTINGS
             } else {
                 return None;
             };
@@ -585,14 +655,10 @@ impl Studio {
             let line = &saves.beside_record;
             return (!line.is_empty()).then(|| line.clone());
         };
-        let why = if self.error.as_ref() == Some(error) {
-            String::new()
-        } else {
-            format!(" {}.", error.trim_end_matches('.'))
-        };
         Some(format!(
-            "{} is not saved.{why} ctrl+s tries again.",
-            name(path)
+            "{} is not saved.{} ctrl+s tries again.",
+            name(path),
+            why(error)
         ))
     }
 }
