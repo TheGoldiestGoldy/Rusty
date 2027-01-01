@@ -13,8 +13,6 @@ pub(super) enum ClipRelease {
 /// State of the drags the Arrangement owns. None of it is saved.
 #[derive(Default)]
 pub(super) struct ArrangeDrag {
-    /// Last primary release on a header. egui counts clicks across different widgets.
-    pub(super) header_click: Option<(u64, Pos2)>,
     /// (Selected row, visible channel) while the two differ in Arrangement.
     pub(super) held_channel: Option<(u64, u64)>,
     /// Track move or rubber band in progress.

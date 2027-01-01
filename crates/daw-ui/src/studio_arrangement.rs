@@ -418,23 +418,12 @@ impl Studio {
         }
         if let Some((id, add)) = header_click {
             self.pending_empty_lane_seek = None;
-            let pos = ui.input(|input| input.pointer.interact_pos());
-            let previous = self.arrange_drag.header_click;
-            self.arrange_drag.header_click = pos.map(|pos| (id, pos));
-            if open_channel == Some(id)
-                && let (Some((last, at)), Some(pos)) = (previous, pos)
-                && last == id
-                && at.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
-            {
+            if open_channel == Some(id) {
                 self.open_channel(id);
                 keep_channel = None;
             } else {
                 self.click_track_header(id, add);
             }
-        } else if self.arrange_drag.header_click.is_some()
-            && ui.input(|input| input.pointer.any_released())
-        {
-            self.arrange_drag.header_click = None;
         }
         match gesture_done {
             Some(GestureDone::Move(ids, index)) => {

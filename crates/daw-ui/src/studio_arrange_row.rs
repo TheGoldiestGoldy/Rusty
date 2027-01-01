@@ -451,7 +451,9 @@ fn draw_row_lane(
     });
     if lane_response.clicked() {
         actions.selected_track = Some(id);
-        if let Some(pos) = lane_response.interact_pointer_pos() {
+        // shortcut: one new clip per frame. Keep a list when two double-clicks
+        // in one slow frame ever matter here.
+        for pos in clicks_on(&lane_response) {
             // The clip owns selection and seeking inside its body.
             // Keep the lane fallback out of clip and trim hit targets.
             let over_clip = lane_pointer_over_clip(
@@ -470,11 +472,9 @@ fn draw_row_lane(
             if !over_clip {
                 actions.clicked_empty_lane = true;
                 let now = ui.ctx().input(|input| input.time);
-                // egui counts releases globally. The first
-                // click must also belong to this same lane
-                // and be near the second click.
+                // The seek that waits is the first click: on this
+                // lane, a moment ago and near this one.
                 let create_clip = kind == TrackKind::Midi
-                    && lane_response.double_clicked()
                     && state.pending_seek.is_some_and(|pending| {
                         pending.track == id
                             && now <= pending.deadline
@@ -491,7 +491,8 @@ fn draw_row_lane(
                         actions.midi_clip_request =
                             Some((id, pos.x - (canvas.left() + TRACK_HEADER_W)));
                     }
-                } else if kind == TrackKind::Midi || !lane_response.double_clicked() {
+                } else if kind == TrackKind::Midi || !second_click(ui.ctx(), lane_response.id, pos)
+                {
                     let frame = timeline_seek_frame(
                         pos.x,
                         canvas.left(),
@@ -637,7 +638,7 @@ fn draw_row_header(
             ui.input(|input| input.modifiers.shift || input.modifiers.command),
         ));
     }
-    if header.double_clicked() {
+    if double_clicked(&header) {
         actions.open_channel = Some(track.id);
     }
     if header.secondary_clicked() {

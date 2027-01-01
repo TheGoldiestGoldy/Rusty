@@ -60,3 +60,11 @@ pub(super) fn second_click(ctx: &egui::Context, surface: egui::Id, pos: Pos2) ->
         again && !counted
     })
 }
+
+/// Whether `response` was double-clicked in this frame, whatever was clicked
+/// before.
+pub(super) fn double_clicked(response: &egui::Response) -> bool {
+    clicks_on(response).into_iter().fold(false, |double, pos| {
+        second_click(&response.ctx, response.id, pos) || double
+    })
+}
