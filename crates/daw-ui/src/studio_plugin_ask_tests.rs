@@ -71,6 +71,10 @@ fn until_it_runs(studio: &mut Studio, folder: &Folder) {
         studio.poll_plugin_starts(&ctx);
         studio.plugin_starts.pending().is_none() && studio.driver.is_some()
     });
+    wait_until("a plug-in was never let go", || {
+        studio.poll_plugin_starts(&ctx);
+        !studio.plugin_starts.keeps_settings()
+    });
 }
 
 fn running_level(studio: &Studio, index: usize) -> f64 {
@@ -704,7 +708,7 @@ fn a_plugin_that_starts_faster_than_the_old_one_answers_keeps_the_preset() {
         wait_until("the new plug-in never started", || {
             studio.plugin_starts.slots.iter_mut().all(Slot::poll)
         });
-        studio.plugin_starts.pressed_now();
+        studio.plugin_starts.asking.since_now();
         let ctx = egui::Context::default();
         studio.poll_plugin_starts(&ctx);
         assert!(!studio.playing, "it did not wait");

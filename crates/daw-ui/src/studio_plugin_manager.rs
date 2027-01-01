@@ -216,6 +216,19 @@ impl PluginManager {
         path.canonicalize().unwrap_or_else(|_| path.to_owned())
     }
 
+    /// The name that the scan found for this plug-in, or that of its file.
+    pub(super) fn scanned_name<'a>(
+        &'a self,
+        insert: &'a ClapLiveInsert,
+    ) -> std::borrow::Cow<'a, str> {
+        let classes = self.scanned_classes.get(&Self::key(&insert.bundle));
+        let mut classes = classes.into_iter().flatten();
+        match classes.find(|class| class.id.eq_ignore_ascii_case(&insert.class_id)) {
+            Some(class) => class.name.as_str().into(),
+            None => plugin_name(insert),
+        }
+    }
+
     pub(super) fn blocked_reason(&self, path: &Path) -> Option<&str> {
         if let Some(reason) = plugin_limits_problem() {
             return Some(reason);

@@ -414,11 +414,14 @@ mod studio_plugin_hand_set;
 mod studio_plugin_removal;
 use studio_plugin_hand_set::*;
 use studio_plugin_removal::*;
+#[path = "studio_plugin_ask.rs"]
+mod studio_plugin_ask;
+use studio_plugin_ask::Asking;
 
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
+    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity, plugin_name,
     visit_worker_inserts,
 };
 
@@ -4073,6 +4076,8 @@ impl Studio {
 
     /// Returns what could not be captured. Its earlier state is kept.
     fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) -> Vec<String> {
+        // Play may be asking the same plug-ins.
+        self.plugin_starts.asking.pause();
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
         let callback = self.running_callback();
