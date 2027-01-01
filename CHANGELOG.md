@@ -1,5 +1,15 @@
 # Rusty changelog
 
+## Unreleased · Notes as fast as you click
+
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one.
+- The name of the chord has its own strip above the grid, in line with the keys. The grid no longer jumps while chords are named, or when the hundredth note is added.
+- COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
+- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
+- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Delete, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. The arrow keys stay with the library list, the grip and the knob, and the letters and digits on the pads still play them.
+- After a click on a library sound, Space plays and stops the song. While the song is stopped and the pointer is still over the library, Space plays the sound, as before.
+- Each import is one Ctrl+Z, also when several quick ones arrive together. Files dropped together are one.
+
 ## Unreleased · One Ctrl+Z, one step
 
 - One Ctrl+Z takes back one edit, whatever you clicked before. After a click on a drum pad, on the grip of a device or on another control that keeps the keyboard, everything you did next went into one undo step: two deleted pads came back together, and a deleted sound took the knob you had turned before it along.
