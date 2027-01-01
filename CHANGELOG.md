@@ -10,6 +10,16 @@
 - After a click on a library sound, Space plays and stops the song. While the song is stopped and the pointer is still over the library, Space plays the sound, as before.
 - Each import is one Ctrl+Z, also when several quick ones arrive together. Files dropped together are one.
 
+## Unreleased · A plug-in's own window
+
+- A knob you turn in a plug-in's own window while the song is stopped is saved with the song, heard after Play, and still there when you delete the plug-in and press Ctrl+Z. Before, Rusty heard of it only when the song played again, and a save kept the old value. One case is still open: if you press Play within about 0.2 seconds of letting go while stopped, the song can start with the value just before the last one. Wait a moment, or press Ctrl+S first.
+- Ctrl+S right after you let go of the knob, or right after Stop, holds the last value. It can take a quarter of a second longer then.
+- After a drag while the song plays, Stop and then Play start with the value where you let go of the knob. Before, they could bring back a value from the middle of the drag.
+- A knob you turn on Rusty's own card stays there when the plug-in's window reports an earlier position of it late.
+- While the song is stopped, this also holds for the mouse wheel, a double-click that resets a knob, buttons and menus.
+- While the song plays, a knob you drag is kept. With some plug-ins (LSP's CLAP versions, for example) the wheel, a double-click, buttons and menus are not kept yet when you press Stop and then Play. Drag the knob, or press Ctrl+S before you press Stop.
+- A preset you choose in the plug-in's window while stopped is kept by Ctrl+S, whole, also after knobs you turned in that window before it. A knob you turned on Rusty's own card while stopped still wins over a preset chosen after it, as before: press Play once before you choose the preset. If you choose a preset and press Play without saving first, the old sound still plays, except that the knob you touched last in the window can have the preset's value.
+
 ## Unreleased · One Ctrl+Z, one step
 
 - One Ctrl+Z takes back one edit, whatever you clicked before. After a click on a drum pad, on the grip of a device or on another control that keeps the keyboard, everything you did next went into one undo step: two deleted pads came back together, and a deleted sound took the knob you had turned before it along.

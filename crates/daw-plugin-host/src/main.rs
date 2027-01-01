@@ -11,6 +11,7 @@ use vst3_host::{
     midi::{MidiChannel, MidiEvent},
 };
 
+mod clap_feedback;
 mod clap_host;
 mod clap_render;
 mod clap_stream;
@@ -18,6 +19,7 @@ mod editor_window;
 #[cfg(test)]
 #[path = "../../daw-core/tests/support/hostile.rs"]
 mod hostile;
+mod idle_block;
 mod lv2_host;
 mod lv2_render;
 mod lv2_state;

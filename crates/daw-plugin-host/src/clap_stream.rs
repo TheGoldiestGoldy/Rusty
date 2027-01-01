@@ -21,11 +21,12 @@
 //! thread (`clap_host`) owns the instance, its editor window and timers. No
 //! stdout logging is allowed: every byte after the readiness prefix is
 //! audio/state.
+use crate::clap_feedback::ClapFeedback;
 use crate::clap_host::{HostMain, HostShared, HostState, MainJobs, MainLoop, RustyHost, host_info};
 use crate::worker_link::{AudioLink, MainJob};
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent,
-    ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent, TransportFlags,
+    ParamValueEvent, TransportEvent, TransportFlags,
 };
 use clack_host::extensions::prelude::*;
 use clack_host::factory::plugin::PluginFactory;
@@ -1133,37 +1134,6 @@ fn append_param_list(
     Ok(())
 }
 
-fn collect_clap_feedback(
-    events: &EventBuffer,
-    touched: &mut Vec<(u32, f64)>,
-    gestures: &mut Vec<daw_engine::plugin_editor::Notice>,
-) {
-    use daw_engine::plugin_editor::{Notice, notice};
-    for event in events.iter() {
-        if let Some(change) = event.as_event::<ParamValueEvent>()
-            && let Some(id) = change.param_id()
-        {
-            touched.push((id.get(), change.value()));
-        }
-        let gesture = event
-            .as_event::<ParamGestureBeginEvent>()
-            .and_then(|event| event.param_id())
-            .or_else(|| {
-                event
-                    .as_event::<ParamGestureEndEvent>()
-                    .and_then(|event| event.param_id())
-            });
-        if let Some(id) = gesture {
-            // Touch-to-arm only needs the most recent parameter.
-            gestures.clear();
-            gestures.push(Notice {
-                kind: notice::PARAM_TOUCHED,
-                value: id.get(),
-            });
-        }
-    }
-}
-
 /// The worker's audio thread: one reply per packet from Rusty.
 fn audio_loop(
     restart: &mut RestartAudio,
@@ -1199,9 +1169,10 @@ fn audio_loop(
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
     let mut midi_states = [ClapMidiChannel::default(); 16];
     let mut param_events = Vec::with_capacity(LIVE_PARAM_CAPACITY);
-    let mut touched = Vec::new();
-    let mut gestures = Vec::new();
+    let mut feedback = ClapFeedback::new();
     let mut reply = Vec::with_capacity(BYTES + 64);
+    let mut idle = crate::idle_block::IdleBlocks::default();
+    let mut last_transport: Option<TransportEvent> = None;
     macro_rules! effect_inputs {
         ($ports:expr) => {
             if sidechain_inputs {
@@ -1230,6 +1201,67 @@ fn audio_loop(
         };
     }
 
+    // A parked plug-in asked for a block: silence in, no events, the transport
+    // where it stopped, and the output thrown away. What the block moved is
+    // collected as after any other. True while the plug-in still waits for its
+    // block. See `idle_block`.
+    macro_rules! idle_block {
+        () => {{
+            let asked = restart.state.process_requested.load(Ordering::Acquire);
+            let runs = asked && idle.due();
+            if runs {
+                restart
+                    .state
+                    .process_requested
+                    .store(false, Ordering::Release);
+                restart
+                    .state
+                    .flush_requested
+                    .store(false, Ordering::Release);
+                for channel in input_buf.iter_mut().chain(&mut sidechain_buf) {
+                    channel.fill(0.0);
+                }
+                in_events.clear();
+                out_events.clear();
+                let stopped = last_transport.map(|mut transport| {
+                    transport
+                        .flags
+                        .remove(TransportFlags::IS_PLAYING | TransportFlags::IS_RECORDING);
+                    transport
+                });
+                let processor = restart.processor();
+                let ins = if instrument {
+                    in_ports.with_input_buffers(std::iter::empty::<
+                        AudioPortBuffer<
+                            std::iter::Empty<InputChannel<'_, f32>>,
+                            std::iter::Empty<InputChannel<'_, f64>>,
+                        >,
+                    >())
+                } else {
+                    effect_inputs!(&mut in_ports)
+                };
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        stopped.as_ref(),
+                    )
+                    .map_err(|e| format!("Live CLAP block without a stream: {e}"))?;
+                feedback.collect_parked(&out_events, infos);
+            }
+            asked && !runs
+        }};
+    }
+
     crate::worker_link::raise_for_playback(shm.is_some());
     if let Some(mut shm) = shm.take() {
         loop {
@@ -1246,18 +1278,21 @@ fn audio_loop(
                     } else {
                         None
                     };
-                    touched.clear();
+                    feedback.touched.clear();
+                    if opcode & 1 != 0 {
+                        idle.save_asked();
+                    }
+                    let owed = idle_block!();
                     out_events.clear();
                     restart.flush(&mut out_events);
-                    collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+                    feedback.collect(&out_events);
                     let mut jobs = Vec::with_capacity(3);
-                    let want_state = opcode & 1 != 0;
-                    if want_state {
+                    if idle.save_now(owed) {
                         jobs.push(MainJob::SaveState);
                     }
-                    if opcode & OPCODE_REFRESH != 0 || !touched.is_empty() {
+                    if opcode & OPCODE_REFRESH != 0 || !feedback.touched.is_empty() {
                         jobs.push(MainJob::ParamReport {
-                            touched: std::mem::take(&mut touched),
+                            touched: std::mem::take(&mut feedback.touched),
                             refresh: true,
                         });
                     }
@@ -1266,7 +1301,7 @@ fn audio_loop(
                     }
                     link.send(jobs);
                     let mut collected = link.collect();
-                    collected.notices.append(&mut gestures);
+                    feedback.tell(&mut collected);
                     let mut status = daw_engine::plugin_editor::STATUS_CONTROL;
                     let mut reply = Vec::new();
                     if let Some(list) = collected.param_list {
@@ -1311,9 +1346,16 @@ fn audio_loop(
             };
             let timing = restart.service()?;
             restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            restart
+                .state
+                .process_requested
+                .store(false, Ordering::Release);
+            idle.played();
             let processor = restart.processor();
             let flags = job.input_flags();
-            let want_state = flags & daw_engine::live_shm::FLAG_WANT_STATE != 0;
+            if flags & daw_engine::live_shm::FLAG_WANT_STATE != 0 {
+                idle.save_asked();
+            }
             let refresh = flags & daw_engine::live_shm::FLAG_WANT_REFRESH != 0;
             let transport = job
                 .transport()
@@ -1347,6 +1389,7 @@ fn audio_loop(
                 time_signature_numerator: u16::from(transport.time_signature_numerator),
                 time_signature_denominator: u16::from(transport.time_signature_denominator),
             };
+            last_transport = Some(transport_event);
             let frames = job.input_frames();
             let key = job.input_sidechain_frames();
             for (ch, channel) in sidechain_buf.iter_mut().enumerate() {
@@ -1379,7 +1422,7 @@ fn audio_loop(
             }
             in_events.clear();
             out_events.clear();
-            touched.clear();
+            feedback.touched.clear();
             if instrument {
                 let count =
                     LiveMidiEvent::decode_packet_into(&job.midi_packet(), &mut midi_events)?;
@@ -1414,7 +1457,9 @@ fn audio_loop(
                     Pckn::match_all(),
                     info.to_plain(event.value),
                 ));
-                touched.push((event.id, info.to_plain(event.value)));
+                feedback
+                    .touched
+                    .push((event.id, info.to_plain(event.value)));
             }
             if !param_events.is_empty() {
                 in_events.sort();
@@ -1461,6 +1506,7 @@ fn audio_loop(
                     )
                     .map_err(|e| format!("Live CLAP process: {e}"))?;
             }
+            idle.played();
             let timing = restart.finish_timing(timing);
             let mut out_frames = [daw_engine::graph::StereoFrame::ZERO; STREAM_BLOCK];
             for (i, frame) in out_frames.iter_mut().enumerate() {
@@ -1473,20 +1519,20 @@ fn audio_loop(
                     frame.right = 0.0;
                 }
             }
-            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+            feedback.collect(&out_events);
             let mut jobs = Vec::with_capacity(2);
-            if want_state {
+            if idle.save_now(false) {
                 jobs.push(MainJob::SaveState);
             }
-            if !touched.is_empty() || refresh {
+            if !feedback.touched.is_empty() || refresh {
                 jobs.push(MainJob::ParamReport {
-                    touched: std::mem::take(&mut touched),
+                    touched: std::mem::take(&mut feedback.touched),
                     refresh,
                 });
             }
             link.send(jobs);
             let mut collected = link.collect();
-            collected.notices.append(&mut gestures);
+            feedback.tell(&mut collected);
             let report = crate::stream_params::report_bytes(&collected.report);
             let mut output_flags = 0;
             if collected.param_list.is_some() {
@@ -1562,7 +1608,7 @@ fn audio_loop(
         let opcode = opcode[0];
         let control = opcode & OPCODE_CONTROL != 0;
         let mut timing = None;
-        touched.clear();
+        feedback.touched.clear();
         let mut transport_event = None;
         if !control {
             timing = restart.service()?;
@@ -1596,6 +1642,7 @@ fn audio_loop(
                 time_signature_numerator: u16::from(transport.time_signature_numerator),
                 time_signature_denominator: u16::from(transport.time_signature_denominator),
             });
+            last_transport = transport_event;
             if !read_block(&mut input, &mut encoded, "audio")? {
                 break;
             }
@@ -1658,7 +1705,7 @@ fn audio_loop(
                     Pckn::match_all(),
                     plain,
                 ));
-                touched.push((event.id, plain));
+                feedback.touched.push((event.id, plain));
             }
             if !param_events.is_empty() {
                 // CLAP wants one list in time order; MIDI and parameter events
@@ -1674,6 +1721,11 @@ fn audio_loop(
 
         if !control {
             restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            restart
+                .state
+                .process_requested
+                .store(false, Ordering::Release);
+            idle.played();
             let processor = restart.processor();
             if instrument {
                 let ins = in_ports.with_input_buffers(std::iter::empty::<
@@ -1728,13 +1780,19 @@ fn audio_loop(
                     encoded[offset..offset + 4].copy_from_slice(&safe.to_le_bytes());
                 }
             }
-            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+            idle.played();
+            feedback.collect(&out_events);
         }
 
+        if opcode & 1 != 0 {
+            idle.save_asked();
+        }
+        let mut owed = false;
         if control {
+            owed = idle_block!();
             out_events.clear();
             restart.flush(&mut out_events);
-            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+            feedback.collect(&out_events);
         } else {
             timing = restart.finish_timing(timing);
         }
@@ -1742,14 +1800,13 @@ fn audio_loop(
         // Main-thread work: answers that the plug-in's own thread rules
         // keep off this thread. An editor command never makes audio wait.
         let refresh = opcode & OPCODE_REFRESH != 0;
-        let want_state = opcode & 1 != 0;
         let mut jobs = Vec::with_capacity(3);
-        if want_state {
+        if idle.save_now(owed) {
             jobs.push(MainJob::SaveState);
         }
-        if !touched.is_empty() || refresh {
+        if !feedback.touched.is_empty() || refresh {
             jobs.push(MainJob::ParamReport {
-                touched: touched.clone(),
+                touched: feedback.touched.clone(),
                 refresh,
             });
         }
@@ -1759,7 +1816,7 @@ fn audio_loop(
         }
         link.send(jobs);
         let mut collected = link.collect();
-        collected.notices.append(&mut gestures);
+        feedback.tell(&mut collected);
 
         let mut status = if control { STATUS_CONTROL } else { 0 };
         reply.clear();
