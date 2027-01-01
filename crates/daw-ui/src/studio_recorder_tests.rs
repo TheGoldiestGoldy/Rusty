@@ -19370,3 +19370,5 @@ fn deferred_restart_prepares_for_the_playback_view() {
 mod record_save_tests;
 #[path = "studio_record_start_tests.rs"]
 mod record_start_tests;
+#[path = "studio_take_save_tests.rs"]
+mod take_save_tests;

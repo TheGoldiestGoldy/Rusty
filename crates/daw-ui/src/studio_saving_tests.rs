@@ -248,6 +248,119 @@ fn a_save_pressed_during_a_take_waits_for_it_and_holds_it() {
     assert!(status_line(&ctx, &mut studio).contains("saved"));
 }
 
+/// An audio take does not hold a save back, also not one that had to wait for
+/// another save first. The take itself follows when it is in the song.
+#[test]
+fn a_save_pressed_during_a_take_is_made_beside_it_and_again_with_it() {
+    let folder = Folder::new("beside-take");
+    let (ctx, mut studio) = saved_song(&folder);
+    set_volume(&mut studio, 0.5);
+    studio.save_project(false);
+    let first = hold(&mut studio);
+    // The take starts while the disk is slow, and is still running when the
+    // first save ends.
+    studio.recorder = Some(audio_take(1));
+    set_volume(&mut studio, 0.4);
+    studio.save_project(false);
+    first.end(&ctx, &mut studio);
+    settle(&ctx, &mut studio);
+    assert!(studio.recorder.is_some());
+    assert_eq!(volume_in(&folder.song()), 0.4, "what was there is kept now");
+    for _ in 0..3 {
+        studio.poll_save(&ctx);
+        assert!(studio.save_job.is_none(), "one save, not one per frame");
+    }
+    let line = status_line(&ctx, &mut studio);
+    assert!(line.contains("rusty saves when the take ends"), "{line}");
+    assert!(!line.contains("saved"), "{line}");
+    assert_eq!(studio.error, None);
+
+    studio.recorder = None;
+    set_volume(&mut studio, 0.2);
+    studio.poll_save(&ctx);
+    hold(&mut studio).end(&ctx, &mut studio);
+    assert!(studio.save_job.is_none(), "one more save, not two");
+    assert!(!studio.save_waits());
+    assert_eq!(volume_in(&folder.song()), 0.2, "what the take brought");
+    assert!(!studio.dirty);
+    assert!(status_line(&ctx, &mut studio).contains("saved"));
+}
+
+#[test]
+fn a_second_press_in_the_same_take_saves_again() {
+    let folder = Folder::new("press-twice");
+    let (ctx, mut studio) = saved_song(&folder);
+    studio.recorder = Some(audio_take(1));
+    for volume in [0.5, 0.4] {
+        set_volume(&mut studio, volume);
+        press_ctrl_s(&ctx, &mut studio);
+        settle(&ctx, &mut studio);
+        assert_eq!(volume_in(&folder.song()), volume);
+    }
+    studio.recorder = None;
+    set_volume(&mut studio, 0.3);
+    settle_all(&ctx, &mut studio);
+    assert_eq!(volume_in(&folder.song()), 0.3);
+}
+
+/// Copying every sound of the song is work for after the take. The song
+/// itself does not wait for it, and neither does the next Ctrl+S.
+#[test]
+fn collect_all_during_an_audio_take_saves_now_and_copies_when_it_ends() {
+    let folder = Folder::new("collect-take");
+    let (ctx, mut studio) = saved_song(&folder);
+    let sound = Folder::new("collect-sound");
+    let source = sound.0.join("loop.wav");
+    let mut wav = hound::WavWriter::create(
+        &source,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for sample in 0..480 {
+        wav.write_sample(sample as i16).unwrap();
+    }
+    wav.finalize().unwrap();
+    studio.project.tracks[0].clips = vec![Clip {
+        id: 900,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Audio(AudioClip::new(source.clone())),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    }];
+    let copied = |folder: &Folder| {
+        let song = fs::read_to_string(folder.song()).unwrap();
+        !song.contains(source.to_str().unwrap())
+    };
+    studio.recorder = Some(audio_take(1));
+    set_volume(&mut studio, 0.5);
+    studio.collect_all_and_save();
+    settle(&ctx, &mut studio);
+    assert_eq!(studio.error, None);
+    assert_eq!(volume_in(&folder.song()), 0.5, "the song waits for nothing");
+    assert!(!copied(&folder), "sounds are copied beside the take");
+
+    set_volume(&mut studio, 0.4);
+    press_ctrl_s(&ctx, &mut studio);
+    settle(&ctx, &mut studio);
+    assert_eq!(volume_in(&folder.song()), 0.4);
+    assert!(!copied(&folder), "sounds are copied beside the take");
+
+    studio.recorder = None;
+    settle_all(&ctx, &mut studio);
+    assert_eq!(studio.error, None);
+    assert!(copied(&folder), "collecting was forgotten");
+}
+
 /// Notes are recorded into the song only when the take ends. What is there
 /// goes into the file at once, and the take follows.
 #[test]

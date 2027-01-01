@@ -138,6 +138,32 @@ fn an_autosave_waits_for_a_change_and_for_a_minute() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A long take is no time without a recovery copy.
+#[test]
+fn an_autosave_runs_during_an_audio_take() {
+    let dir = root("take-runs");
+    let mut studio = studio_in(&dir);
+    let ctx = egui::Context::default();
+    studio.recorder = Some(crate::studio::studio_drum_kits::drum_kits_tests::audio_take(1));
+    studio.project.tracks[0].volume = 0.25;
+    studio.dirty = true;
+    studio.history.sync(&mut studio.project);
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    finish_autosave(&mut studio);
+    let written = studio.recovery.last_autosave_file().unwrap();
+    let song = daw_core::load_project_bytes(&fs::read(written).unwrap()).unwrap();
+    assert_eq!(song.project.tracks[0].volume, 0.25);
+
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    studio.poll_autosave(&ctx);
+    assert!(
+        studio.recovery.autosave_job.is_none(),
+        "one without a new edit"
+    );
+    assert!(studio.recorder.is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn quitting_a_saved_song_writes_no_autosave_and_releases_the_lock() {
     let dir = root("quit-clean");
