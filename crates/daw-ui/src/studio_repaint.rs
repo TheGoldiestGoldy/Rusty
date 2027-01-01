@@ -14,6 +14,8 @@ const AWAY: Duration = Duration::from_millis(100);
 /// A key press reaches the meters and pad lights through the audio thread, so
 /// the window keeps drawing for this long after input.
 const SETTLE: Duration = Duration::from_millis(250);
+/// A frame that was due and came later than this was held up.
+const HELD_UP: f32 = 0.1;
 
 /// What this frame's requests depend on.
 #[derive(Clone, Copy)]
@@ -21,6 +23,10 @@ struct Pace {
     live: bool,
     away: bool,
     last_input: f64,
+    /// This frame asked for the next one.
+    due: bool,
+    /// Seconds in which the program was held up, since it started.
+    held_up: f64,
 }
 
 fn pace_id() -> egui::Id {
@@ -32,6 +38,8 @@ fn pace(ctx: &egui::Context) -> Pace {
         live: false,
         away: false,
         last_input: f64::NEG_INFINITY,
+        due: false,
+        held_up: 0.0,
     })
 }
 
@@ -44,24 +52,40 @@ fn interval(ctx: &egui::Context) -> Duration {
 /// `live`: the playhead or a meter moves. `audio`: input can become sound.
 /// `other_window`: a plug-in window is open and may have the focus.
 pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_window: bool) {
-    let (now, input, focused, minimized) = ctx.input(|input| {
+    let (now, input, focused, minimized, passed, at_once) = ctx.input(|input| {
         (
             input.time,
             !input.events.is_empty(),
             input.focused,
             input.viewport().minimized == Some(true),
+            input.unstable_dt,
+            // The real time only if the last frame asked for this one at once,
+            // as it does after every event.
+            input.stable_dt,
         )
     });
-    let last_input = if input { now } else { pace(ctx).last_input };
+    let before = pace(ctx);
+    let last_input = if input { now } else { before.last_input };
+    let held_up = passed > HELD_UP && (before.due && !before.away || at_once > HELD_UP);
+    let due = live || (audio && now - last_input < SETTLE.as_secs_f64());
     let pace = Pace {
         live,
         away: minimized || !(focused || other_window),
         last_input,
+        due,
+        held_up: before.held_up + if held_up { f64::from(passed) } else { 0.0 },
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
-    if live || (audio && now - last_input < SETTLE.as_secs_f64()) {
+    if due {
         motion(ctx);
     }
+}
+
+/// The time for two clicks that belong together: it stands still while the
+/// program is held up. What he did meanwhile comes late, all at once, and
+/// nobody knows when he did it.
+pub(super) fn click_time(ctx: &egui::Context) -> f64 {
+    ctx.input(|input| input.time) - pace(ctx).held_up
 }
 
 /// Whether a small detail, a blink or a sway, may move in this frame. Nothing

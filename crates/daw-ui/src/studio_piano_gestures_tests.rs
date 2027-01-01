@@ -862,6 +862,7 @@ impl FastRoll {
         };
         let studio = &mut self.studio;
         self.ctx.run(input, |ctx| {
+            studio.begin_paced_frame(ctx);
             studio.close_finished_undo_step(ctx);
             studio.editor_shortcuts(ctx);
             let clip = studio.piano_editable_clip().cloned().expect("an open clip");
@@ -1089,4 +1090,42 @@ fn commit_groove_is_in_the_window_at_every_width() {
         let key = text_shape_center(&output, "COMMIT GROOVE").expect("the key");
         assert!(key.x + 50.0 < width as f32, "{width} px: {key:?}");
     }
+}
+
+/// The program stands still between the two clicks of a pair. They reach it
+/// far apart, and were made close together.
+#[test]
+fn a_frame_that_takes_long_between_the_two_clicks_does_not_cost_the_note() {
+    for both_in_one_frame in [true, false] {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        let pos = roll.cell(62, 3);
+        roll.click(pos);
+        if both_in_one_frame {
+            roll.frame(0.7, vec![button(pos, true), button(pos, false)]);
+        } else {
+            roll.frame(0.5, vec![button(pos, true)]);
+            roll.frame(0.03, vec![button(pos, false)]);
+        }
+        roll.frame(0.02, vec![]);
+        assert_eq!(roll.made(), [(62, 3 * PPQ)], "{both_in_one_frame}");
+    }
+    // Two slow clicks with the program at ease are no double-click.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..10 {
+        roll.frame(0.03, vec![]);
+    }
+    roll.click(pos);
+    assert_eq!(roll.made(), []);
+    // Nor are they when there was nothing to draw between them.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..10 {
+        roll.frame(0.02, vec![]);
+    }
+    roll.frame(0.5, vec![Event::PointerMoved(pos)]);
+    roll.click(pos);
+    assert_eq!(roll.made(), []);
 }

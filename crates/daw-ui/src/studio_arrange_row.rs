@@ -471,7 +471,7 @@ fn draw_row_lane(
             );
             if !over_clip {
                 actions.clicked_empty_lane = true;
-                let now = ui.ctx().input(|input| input.time);
+                let now = repaint::click_time(ui.ctx());
                 // The seek that waits is the first click: on this
                 // lane, a moment ago and near this one.
                 let create_clip = kind == TrackKind::Midi
