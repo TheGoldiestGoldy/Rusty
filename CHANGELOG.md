@@ -5,6 +5,7 @@
 - One Ctrl+Z takes back one edit, whatever you clicked before. After a click on a drum pad, on the grip of a device or on another control that keeps the keyboard, everything you did next went into one undo step: two deleted pads came back together, and a deleted sound took the knob you had turned before it along.
 - A held or quickly pressed arrow key on a knob is one step. So are a typed name, a typed number, a TAP burst and an automation write, as before.
 - A press anywhere else leaves a text field or a number box, also when that press turns a knob. Ctrl+Z then belongs to the song again. Before, the field kept the keyboard until a click without a drag.
+- Ctrl+V pastes a copied channel also when nothing was on the system clipboard. Before, it did nothing until you had copied some text somewhere. As with copied clips, a short text such as "rusty channels · 1" takes the place of what was on the system clipboard.
 
 ## Unreleased · Delete for drum pads and the parts of a rack
 
