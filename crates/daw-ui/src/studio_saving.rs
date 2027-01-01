@@ -2,10 +2,13 @@
 //! One press of save puts the whole song in its file.
 //!
 //! A save can't always start when it is asked for: another one still writes,
-//! a take runs, or a plug-in owes its settings. So every save goes on a list
-//! and starts when nothing is in the way, with the song as it is then. Several
-//! presses for one file are one save. A save that failed is tried again only
-//! when it was asked for again meanwhile.
+//! a stopped take is just coming into the song, or a plug-in owes its settings.
+//! So every save goes on a list and starts when nothing is in the way, with the
+//! song as it is then. Several presses for one file are one save. A save that
+//! failed is tried again only when it was asked for again meanwhile.
+//!
+//! A take that runs holds nothing back. It is not in the song yet, so the file
+//! gets what is there, and one more save follows with the take.
 
 use super::*;
 use daw_core::plugin_state::PendingPluginValues;
@@ -32,7 +35,7 @@ struct NextSave {
     song: Option<SongToSave>,
     /// It failed just now and is tried because save was pressed meanwhile.
     retry: bool,
-    /// Asked for before the take that runs now, which it need not wait for.
+    /// Asked for before the take of now, which it need not wait for.
     early: bool,
     /// Asked for during that take, which belongs in the file too.
     in_take: bool,
@@ -363,7 +366,7 @@ impl Studio {
         // A file window takes all keys, also the one that stops a take.
         let may_ask = !take && !self.recorder_has_queued_intent() && self.file_window.is_none();
         while let Some(next) = self.recovery.saves.next.first() {
-            if self.audio_take_present() && !next.early
+            if self.recorder_is_finalizing() && !next.early
                 || self.plugin_starts.keeps_settings()
                 || take && next.after_take
             {
@@ -419,7 +422,8 @@ impl Studio {
                 self.complain_about_save(error);
                 continue;
             }
-            if take && next.in_take {
+            let again = take && next.in_take;
+            if again {
                 // What is there goes into the file now, the take when it ends.
                 let rest = NextSave {
                     after_take: true,
@@ -434,8 +438,11 @@ impl Studio {
                 Some(song) => song,
                 None => self.song_to_save(),
             };
-            let copy_media =
-                copy_media.unwrap_or(false) || self.must_copy_media(copy_media.is_some());
+            // Copying every sound would keep the disk busy that an audio take
+            // is written to. The save after the take does it.
+            let copies_later = again && self.audio_take_present();
+            let copy_media = copy_media.unwrap_or(false) && !copies_later
+                || self.must_copy_media(copy_media.is_some());
             self.start_save_of(path, copy_media, song);
             if self.save_job.is_some() {
                 return true;
