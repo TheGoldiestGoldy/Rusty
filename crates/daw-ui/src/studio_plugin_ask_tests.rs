@@ -1137,3 +1137,6 @@ fn ctrl_s_right_after_record_saves_beside_the_take() {
         });
     }
 }
+
+#[path = "studio_export_sound_tests.rs"]
+mod export_sound_tests;

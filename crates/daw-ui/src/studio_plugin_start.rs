@@ -211,6 +211,22 @@ pub(super) fn capture_insert(
     Ok(())
 }
 
+/// Capture a running insert into a copy of it. The project keeps its own state,
+/// so what was moved still counts as moved.
+pub(super) fn capture_for_copy(
+    insert: &mut ClapLiveInsert,
+    rate: u32,
+    runtime: &LivePluginRuntime,
+    replay: Option<&PluginManager>,
+) -> Result<(), String> {
+    let moved = runtime.control.with_params(|table| table.dirty);
+    let captured = capture_running_insert(insert, rate, runtime, replay);
+    if moved == Some(true) {
+        runtime.control.update_params(|table| table.dirty = true);
+    }
+    captured
+}
+
 pub(super) fn plugin_name(insert: &ClapLiveInsert) -> std::borrow::Cow<'_, str> {
     insert
         .bundle
@@ -650,8 +666,7 @@ impl Studio {
         ready
     }
 
-    /// A copy of the track with the running plug-ins' latest state. The project
-    /// keeps its own, so what was moved still counts as moved.
+    /// A copy of the track with the running plug-ins' latest state.
     pub(super) fn track_with_running_states(&mut self, id: u64) -> Option<Track> {
         let mut copy = self.project.tracks.iter().find(|t| t.id == id)?.clone();
         if self.driver.is_none() {
@@ -666,17 +681,12 @@ impl Studio {
                 if self.plugin_starts.replaced_state(insert, runtime) {
                     return Ok(());
                 }
-                let moved = runtime.control.with_params(|table| table.dirty);
-                let captured = capture_running_insert(
+                capture_for_copy(
                     insert,
                     self.sample_rate,
                     runtime,
                     Some(&self.plugin_manager),
-                );
-                if moved == Some(true) {
-                    runtime.control.update_params(|table| table.dirty = true);
-                }
-                captured
+                )
             },
         );
         if !warnings.is_empty() {

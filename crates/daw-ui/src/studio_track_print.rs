@@ -318,11 +318,6 @@ impl Studio {
             Vec::new()
         };
         self.error = None;
-        self.capture_live_plugin_states(None);
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
-
         let mut render = make_track_print_project(&self.project, id)?;
         if purpose == TrackPrint::Consolidate {
             let track = render
@@ -338,6 +333,17 @@ impl Studio {
             track.instrument = None;
             track.automation.clear();
             track.frozen = None;
+        } else {
+            let heard = sounding_channels(&render, None);
+            self.take_plugin_sounds(&mut render, &heard)?;
+        }
+        if purpose == TrackPrint::Freeze {
+            // Its running plug-ins end with the freeze, and unfreeze brings them
+            // back as they sound now.
+            self.capture_live_plugin_states(Some(id));
+            if let Some(error) = self.error.take() {
+                return Err(error);
+            }
         }
         let name = render
             .tracks

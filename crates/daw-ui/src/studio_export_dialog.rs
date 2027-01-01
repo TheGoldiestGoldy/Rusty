@@ -446,7 +446,7 @@ impl Studio {
 
     /// Check the choices and, given a folder, start the export. The project
     /// may change while the folder window is open, so both calls check.
-    fn start_arrangement_export(
+    pub(super) fn start_arrangement_export(
         &mut self,
         mut options: ExportOptions,
         folder: Option<PathBuf>,
@@ -553,10 +553,12 @@ impl Studio {
             return Err("an output file already exists. choose a different folder.".into());
         }
         self.error = None;
-        self.capture_live_plugin_states(None);
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
+        let mut project = self.project.clone();
+        let heard = outputs
+            .iter()
+            .flat_map(|output| sounding_channels(&project, output.channel))
+            .collect();
+        self.take_plugin_sounds(&mut project, &heard)?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos());
@@ -564,7 +566,7 @@ impl Studio {
         fs::create_dir(&stage).map_err(export_error)?;
         self.export_job = Some(ArrangementExportJob {
             options,
-            project: self.project.clone(),
+            project,
             rate: self.sample_rate,
             project_path: self.project_path.clone(),
             start,

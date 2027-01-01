@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! An export, a bounce and a freeze sound as the plug-ins are set.
+
+use super::*;
+use daw_core::plugin_state::PendingPluginValues;
+
+/// What the test plug-in plays at a Level of 0 to 1: that value, as it is, in
+/// every sample.
+fn heard(level: f64) -> f32 {
+    (level * 2.0 - 1.0) as f32
+}
+
+/// Two beats of the song, which each of these jobs renders.
+fn bracket(studio: &mut Studio) {
+    studio.project.arrangement_loop = Some(ArrangementLoop {
+        start: MusicalTime::ZERO,
+        end: MusicalTime::from_ticks(2 * PPQ),
+        enabled: false,
+    });
+}
+
+fn mix() -> ExportOptions {
+    ExportOptions {
+        range: ExportRange::Loop,
+        ..ExportOptions::default()
+    }
+}
+
+fn stems(tracks: &[u64]) -> ExportOptions {
+    ExportOptions {
+        content: ExportContent::Stems,
+        tracks: tracks.iter().copied().collect(),
+        ..mix()
+    }
+}
+
+/// A folder of its own for one export.
+fn target(folder: &Folder) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let target = folder.0.join(format!("export-{count}"));
+    fs::create_dir(&target).unwrap();
+    target
+}
+
+fn samples(path: &Path) -> Vec<f32> {
+    let reader = hound::WavReader::open(path).unwrap();
+    reader.into_samples::<f32>().map(Result::unwrap).collect()
+}
+
+/// The left and right samples of every file of an export, in the order of the
+/// channels. The new plug-ins may start, whatever the next Play has to wait for.
+fn export(studio: &mut Studio, folder: &Folder, options: ExportOptions) -> Vec<Vec<f32>> {
+    let held = folder.hold().exists();
+    if held {
+        folder.release();
+    }
+    let target = target(folder);
+    studio
+        .start_arrangement_export(options, Some(target.clone()))
+        .unwrap();
+    let names: Vec<String> = studio
+        .export_job
+        .as_ref()
+        .unwrap()
+        .outputs
+        .iter()
+        .map(|output| output.name.clone())
+        .collect();
+    wait_until("the export never ended", || {
+        studio.poll_arrangement_export();
+        studio.export_job.is_none()
+    });
+    assert_eq!(studio.error, None);
+    if held {
+        fs::write(folder.hold(), "").unwrap();
+    }
+    names
+        .iter()
+        .map(|name| samples(&target.join(name)))
+        .collect()
+}
+
+/// Every sample from the very first, which a value taken late would miss.
+fn assert_plays(file: &[f32], level: f64, what: &str) {
+    assert!(file.len() > 10_000, "{what}: {} samples", file.len());
+    let wrong = file
+        .iter()
+        .position(|sample| (sample - heard(level)).abs() > 0.001);
+    assert_eq!(
+        wrong.map(|at| (at, file[at])),
+        None,
+        "{what}: a sample that is not {}",
+        heard(level)
+    );
+}
+
+/// `job` changes nothing in the open song: not the song, not its undo steps, not
+/// whether it counts as changed, and not what the plug-ins still have to hand over.
+fn leaves_the_song_alone<T>(studio: &mut Studio, job: impl FnOnce(&mut Studio) -> T) -> T {
+    let unsaved = |studio: &Studio| {
+        let mut changed: Vec<_> = studio
+            .live_plugin_runtimes
+            .values()
+            .map(|runtime| (runtime.uid, runtime.changed_by_itself()))
+            .collect();
+        changed.sort_unstable();
+        (studio.pending_plugin_values(), changed)
+    };
+    note_history(studio);
+    let before = (
+        studio.project.clone(),
+        studio.history.undo_len(),
+        studio.dirty,
+        unsaved(studio),
+    );
+    let done = job(studio);
+    note_history(studio);
+    assert!(studio.project == before.0, "the song was changed");
+    assert_eq!(studio.history.undo_len(), before.1, "an undo step");
+    assert_eq!(studio.dirty, before.2, "the mark of a changed song");
+    assert_eq!(unsaved(studio), before.3, "what is not saved yet");
+    done
+}
+
+/// A clip without sound over the two beats, so that the channel can be rendered.
+fn with_clip(studio: &mut Studio, folder: &Folder, track: u64) -> u64 {
+    let wav = folder.0.join("silence.wav");
+    if !wav.exists() {
+        let pcm = vec![0.0; 48_000 * 2];
+        write_export_wav(
+            &wav,
+            48_000,
+            None,
+            DitherMode::Truncation,
+            std::iter::once(Ok(pcm)),
+        )
+        .unwrap();
+    }
+    let id = studio.next_id.max(1_000);
+    studio.next_id = id + 1;
+    let clip = printed_clip(id, wav, 0, 2 * PPQ);
+    studio.project.track_mut(track).unwrap().clips.push(clip);
+    id
+}
+
+/// What a bounce or a freeze of channel 1 wrote.
+fn print(studio: &mut Studio, folder: &Folder, purpose: TrackPrint) -> Vec<f32> {
+    let held = folder.hold().exists();
+    if held {
+        folder.release();
+    }
+    studio.print_track(1, purpose).unwrap();
+    let wav = studio.track_print_job.as_ref().unwrap().wav.clone();
+    wait_until("the render never ended", || {
+        studio.poll_track_print();
+        studio.track_print_job.is_none()
+    });
+    assert_eq!(studio.error, None);
+    if held {
+        fs::write(folder.hold(), "").unwrap();
+    }
+    samples(&wav)
+}
+
+#[test]
+fn an_export_after_stop_has_the_preset_of_the_window() {
+    with_open_window(|studio, folder| {
+        bracket(studio);
+        choose(studio, folder, "0.8 preset says", 0.9);
+        let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
+        assert_plays(&file[0], 0.9, "the mix");
+        let file = export(studio, folder, stems(&[1]));
+        assert_plays(&file[0], 0.9, "the stem");
+        // Play still asks for the preset: the export has not taken it away.
+        press_play(studio);
+        heard_and_saved(studio, folder, 0.9, "after the export");
+    });
+}
+
+#[test]
+fn an_export_while_playing_has_the_preset_of_the_window_and_leaves_the_song_alone() {
+    with_open_window(|studio, folder| {
+        bracket(studio);
+        press_play(studio);
+        until_it_runs(studio, folder);
+        let control = studio.plugin_control(1, 0).unwrap();
+        control.set_editor_state(EditorState::Open);
+        // The worker of the window before this one stays behind it.
+        choose(studio, folder, "0.8 preset says", 0.9);
+        let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
+        assert_plays(&file[0], 0.9, "the mix");
+    });
+}
+
+/// The knob is in no state: a stopped plug-in takes nothing from Rusty's card.
+/// The second stem has a plug-in that does not run at all, as after a start that
+/// failed.
+#[test]
+fn an_export_after_stop_has_the_knob_turned_on_the_card() {
+    for place in [Place::Channel, Place::Group, Place::Rack] {
+        with_stopped(place, |studio, folder| {
+            bracket(studio);
+            let track = &studio.project.tracks[0];
+            let mut plugin = track.live_inserts.first().cloned();
+            for rack in &track.racks {
+                rack.visit_plugins(&mut |insert, _| plugin = Some(insert.clone()));
+            }
+            let mut plugin = plugin.expect("the plug-in of channel 1");
+            plugin.uid = 43;
+            studio.plugin_starts.kept.restore(vec![PendingPluginValues {
+                track: 2,
+                insert: 43,
+                bundle: plugin.bundle.clone(),
+                class_id: plugin.class_id.clone(),
+                values: vec![(7, 0.7)],
+            }]);
+            let mut other = Track::new(2, "Other", TrackKind::Audio);
+            other.live_inserts.push(plugin);
+            studio.project.tracks.push(other);
+            studio.next_id = 100;
+            turn_knob(studio, place, &[0.5, 0.9]);
+            let files =
+                leaves_the_song_alone(studio, |studio| export(studio, folder, stems(&[1, 2])));
+            assert_plays(&files[0], 0.9, &format!("{place:?}: the first stem"));
+            assert_plays(&files[1], 0.7, &format!("{place:?}: the second stem"));
+            studio.project.tracks.pop();
+            plays_and_saves(studio, folder, 0.9);
+            assert_plays(
+                &export(studio, folder, mix())[0],
+                0.9,
+                &format!("{place:?}: playing"),
+            );
+        });
+    }
+}
+
+/// On a MIDI channel too, for the instrument and for the effect behind it.
+#[test]
+fn an_exported_instrument_has_the_knob_turned_on_the_card() {
+    let ran = super::super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        for (uid, turned) in [(42, 0.9), (43, 0.7)] {
+            let bundle = held(&folder, &clap, "midi");
+            folder.release();
+            let mut inserts = vec![insert(bundle.clone()), insert(bundle.clone())];
+            inserts[0].uid = 42;
+            inserts[1].uid = 43;
+            inserts[1].enabled = uid == 43;
+            let class_id = inserts[0].class_id.clone();
+            let mut studio = studio_with(inserts);
+            studio.project.tracks[0].kind = TrackKind::Midi;
+            bracket(&mut studio);
+            studio.plugin_starts.kept.restore(vec![PendingPluginValues {
+                track: 1,
+                insert: uid,
+                bundle,
+                class_id,
+                values: vec![(7, turned)],
+            }]);
+            let file = export(&mut studio, &folder, mix());
+            assert_plays(&file[0], turned, &format!("plug-in {uid}"));
+        }
+    });
+    assert!(ran);
+}
+
+/// One plug-in with `env` in its worker's environment, and values that only
+/// Rusty has.
+fn exported_with(env: &str, values: Vec<(u32, f64)>, lane: Option<f32>) -> Vec<f32> {
+    let mut file = Vec::new();
+    let ran = super::super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+        let bundle = folder.bundle(
+            "special",
+            &format!(
+                "shift 2; {env} exec '{worker}' \"$mode\" '{}' \"$@\"",
+                clap.display()
+            ),
+        );
+        let mut plugin = insert(bundle.clone());
+        plugin.uid = 42;
+        let class_id = plugin.class_id.clone();
+        let mut studio = studio_with(vec![plugin]);
+        bracket(&mut studio);
+        if let Some(value) = lane {
+            let mut lane = AutomationLane::new(AutomationTarget::PluginParam {
+                insert_uid: 42,
+                param_id: 7,
+            });
+            lane.set_point(MusicalTime::ZERO, value);
+            studio.project.tracks[0].automation.push(lane);
+        }
+        studio.plugin_starts.kept.restore(vec![PendingPluginValues {
+            track: 1,
+            insert: 42,
+            bundle,
+            class_id,
+            values: values.clone(),
+        }]);
+        file = export(&mut studio, &folder, mix()).remove(0);
+    });
+    assert!(ran);
+    file
+}
+
+/// Many plug-ins glide to a value that arrives while they play. The file starts
+/// where the knob is, as it does once the song's state holds the value.
+#[test]
+fn a_plugin_that_glides_starts_at_the_turned_knob() {
+    let file = exported_with("RUSTY_TEST_CLAP_GLIDE=1", vec![(7, 0.9)], None);
+    assert_plays(&file, 0.9, "from the first sample");
+}
+
+#[test]
+fn a_plugin_that_keeps_no_state_is_exported_with_the_turned_knob() {
+    let file = exported_with("RUSTY_TEST_CLAP_NO_STATE=1", vec![(7, 0.9)], None);
+    assert_plays(&file, 0.9, "from the first sample");
+}
+
+/// More than one block takes, and more than the queue to the plug-in holds.
+#[test]
+fn an_export_has_every_one_of_very_many_values() {
+    let mut values: Vec<_> = (1_000..1_400).map(|id| (id, 0.5)).collect();
+    values.push((7, 0.9));
+    for env in ["", "RUSTY_TEST_CLAP_NO_STATE=1"] {
+        assert_plays(&exported_with(env, values.clone(), None), 0.9, env);
+    }
+}
+
+/// As in the song that plays, automation moves the knob away from where a hand
+/// left it, from the first sample on.
+#[test]
+fn automation_wins_over_a_turned_knob_in_an_export() {
+    for env in ["", "RUSTY_TEST_CLAP_NO_STATE=1"] {
+        assert_plays(&exported_with(env, vec![(7, 0.9)], Some(0.6)), 0.6, env);
+    }
+}
+
+#[test]
+fn a_bounce_and_a_freeze_after_stop_have_the_preset_of_the_window() {
+    for purpose in [
+        TrackPrint::Bounce,
+        TrackPrint::BounceSelection,
+        TrackPrint::Freeze,
+    ] {
+        with_open_window(|studio, folder| {
+            bracket(studio);
+            with_clip(studio, folder, 1);
+            choose(studio, folder, "0.8 preset says", 0.9);
+            let file = print(studio, folder, purpose);
+            assert_plays(&file, 0.9, &format!("{purpose:?}"));
+        });
+    }
+}
+
+#[test]
+fn a_bounce_and_a_freeze_after_stop_have_the_knob_turned_on_the_card() {
+    for place in [Place::Channel, Place::Rack] {
+        for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
+            with_stopped(place, |studio, folder| {
+                with_clip(studio, folder, 1);
+                turn_knob(studio, place, &[0.5, 0.9]);
+                let file = print(studio, folder, purpose);
+                assert_plays(&file, 0.9, &format!("{place:?} {purpose:?}"));
+            });
+        }
+    }
+}
+
+/// The plug-in ends with the freeze. Without it the channel sounds as the frozen
+/// one did, also when the plug-in had told nobody of its change.
+#[test]
+fn a_channel_unfrozen_sounds_like_the_frozen_one() {
+    for playing in [false, true] {
+        with_open_window(|studio, folder| {
+            with_clip(studio, folder, 1);
+            if playing {
+                press_play(studio);
+                until_it_runs(studio, folder);
+                let control = studio.plugin_control(1, 0).unwrap();
+                control.set_editor_state(EditorState::Open);
+            }
+            choose(studio, folder, "0.8 preset", 0.9);
+            if playing {
+                // As if no frame had seen it move.
+                studio.forget_moved_plugin_params();
+                let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+                runtime.hand_set.borrow_mut().announced = None;
+            }
+            print(studio, folder, TrackPrint::Freeze);
+            if folder.hold().exists() {
+                folder.release();
+            }
+            let ctx = egui::Context::default();
+            wait_until("the frozen channel never played", || {
+                automated_frame(studio, &ctx);
+                studio.plugin_starts.pending().is_none() && studio.publication_rebuild_job.is_none()
+            });
+            if !playing {
+                press_play(studio);
+                until_answered(studio);
+                until_it_runs(studio, folder);
+            }
+            studio.change_frozen_track(1, false).unwrap();
+            studio.stop_playback();
+            assert_level(
+                project_level(&studio.project),
+                0.9,
+                &format!("playing {playing}: the unfrozen channel"),
+            );
+        });
+    }
+}
+
+/// It renders the clips alone, so no plug-in has a say in it.
+#[test]
+fn consolidate_asks_no_plugin() {
+    with_open_window(|studio, folder| {
+        let clip = with_clip(studio, folder, 1);
+        studio.arrangement_selection = vec![clip];
+        studio.selected_clip = Some(clip);
+        choose(studio, folder, "0.8 preset says", 0.9);
+        let worker = folder.pids()[0];
+        let asked = times_asked(folder, worker);
+        let silent = silence(folder);
+        let started = folder.pids().len();
+        let file = print(studio, folder, TrackPrint::Consolidate);
+        assert_plays(&file, 0.5, "the clip alone");
+        assert_eq!(times_asked(folder, worker), asked);
+        assert_eq!(folder.pids().len(), started);
+        fs::remove_file(silent).unwrap();
+    });
+}
+
+/// Nothing is left of the export: no file, no folder, no job.
+#[test]
+fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
+    silent_beside_healthy(|studio, folder, _silent| {
+        bracket(studio);
+        let target = target(folder);
+        let error = leaves_the_song_alone(studio, |studio| {
+            studio
+                .start_arrangement_export(mix(), Some(target.clone()))
+                .unwrap_err()
+        });
+        assert!(error.contains("silent on Audio"), "{error}");
+        assert!(!error.contains("window on Audio"), "it answered: {error}");
+        assert!(studio.export_job.is_none());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        with_clip(studio, folder, 1);
+        studio.project_path = Some(target.join("song.rusty"));
+        for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
+            let error = studio.print_track(1, purpose).unwrap_err();
+            assert!(error.contains("silent on Audio"), "{purpose:?}: {error}");
+            assert!(studio.track_print_job.is_none());
+        }
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    });
+}
+
+/// An empty answer is none when the song holds settings of the plug-in.
+#[test]
+fn an_export_with_a_plugin_that_hands_over_nothing_is_refused_by_name() {
+    with_open_window(|studio, folder| {
+        bracket(studio);
+        fs::write(window_of(folder).join("empty"), "").unwrap();
+        let error = studio
+            .start_arrangement_export(mix(), Some(target(folder)))
+            .unwrap_err();
+        assert!(error.contains("window on Audio"), "{error}");
+    });
+}
+
+/// A plug-in that is not heard in the file has no say in it.
+#[test]
+fn a_silent_plugin_that_is_not_heard_stops_no_export() {
+    for how in ["another stem", "a bounce", "muted", "off", "solo", "frozen"] {
+        silent_beside_healthy(|studio, folder, _silent| {
+            let project = &mut studio.project;
+            project
+                .tracks
+                .push(Track::new(2, "Other", TrackKind::Audio));
+            bracket(studio);
+            with_clip(studio, folder, 1);
+            with_clip(studio, folder, 2);
+            let mut options = mix();
+            let track = &mut studio.project.tracks[0];
+            match how {
+                "another stem" => options = stems(&[2]),
+                "muted" => track.muted = true,
+                "off" => track.live_inserts[1].enabled = false,
+                "solo" => studio.project.tracks[1].solo = true,
+                "frozen" => {
+                    track.frozen = Some(daw_core::FrozenRender {
+                        path: folder.0.join("silence.wav"),
+                        frames: 48_000,
+                    });
+                }
+                _ => {
+                    folder.release();
+                    studio.project_path = Some(folder.0.join("song.rusty"));
+                    studio.print_track(2, TrackPrint::Bounce).unwrap();
+                    return;
+                }
+            }
+            export(studio, folder, options);
+        });
+    }
+}
+
+/// A muted channel is heard through a send before its fader and as the key of a
+/// sidechain, and a stem of a return holds the channels that feed it.
+#[test]
+fn a_channel_heard_only_through_others_is_asked() {
+    let ids = |project: &Project, channel| {
+        let mut ids: Vec<u64> = sounding_channels(project, channel).into_iter().collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut project = Studio::empty_project();
+    for (id, kind) in [
+        (1, TrackKind::Audio),
+        (2, TrackKind::Audio),
+        (3, TrackKind::Return),
+        (4, TrackKind::Group),
+        (5, TrackKind::Audio),
+    ] {
+        project.tracks.push(Track::new(id, format!("{id}"), kind));
+    }
+    project.tracks[0].muted = true;
+    assert_eq!(ids(&project, None), [2, 3, 4, 5]);
+    project.tracks[0].sends.push(daw_core::TrackSend {
+        return_id: 3,
+        level: 0.5,
+        pre_fader: true,
+    });
+    assert_eq!(ids(&project, None), [1, 2, 3, 4, 5]);
+    assert_eq!(ids(&project, Some(3)), [1, 3]);
+    project.tracks[0].sends.clear();
+    let mut keyed: ClapLiveInsert = insert("/nowhere/Duck.clap".into());
+    keyed.uid = 9;
+    keyed.sidechain =
+        Some(serde_json::from_value(serde_json::json!({ "source_track": 1 })).unwrap());
+    project.tracks[1].live_inserts.push(keyed);
+    assert_eq!(ids(&project, None), [1, 2, 3, 4, 5]);
+    assert_eq!(ids(&project, Some(2)), [1, 2]);
+    project.tracks[4].group_id = Some(4);
+    assert_eq!(ids(&project, Some(4)), [4, 5]);
+    assert_eq!(ids(&project, Some(5)), [5]);
+}
+
+#[test]
+fn an_export_after_an_undo_has_the_undone_sound() {
+    with_open_window(|studio, folder| {
+        bracket(studio);
+        note_history(studio);
+        choose(studio, folder, "0.8 preset says", 0.9);
+        saved_file(studio, folder);
+        assert_level(project_level(&studio.project), 0.9, "the saved preset");
+        studio.history_step(false);
+        assert_level(project_level(&studio.project), 0.2, "the undone preset");
+        assert_plays(&export(studio, folder, mix())[0], 0.2, "a preset undone");
+        studio.history_step(true);
+        assert_plays(&export(studio, folder, mix())[0], 0.9, "and redone");
+    });
+    for place in [Place::Channel, Place::Rack] {
+        with_stopped(place, |studio, folder| {
+            bracket(studio);
+            note_history(studio);
+            turn_knob(studio, place, &[0.5, 0.9]);
+            studio.project.tracks[0]
+                .live_inserts
+                .iter_mut()
+                .for_each(|insert| {
+                    insert.last_touched = Some(7);
+                });
+            note_history(studio);
+            if place == Place::Rack {
+                // A rack marks no knob as touched, so its turn is no step yet.
+                studio.forget_unsaved_plugin_values(1, 42);
+            } else {
+                studio.history_step(false);
+            }
+            let file = export(studio, folder, mix());
+            assert_plays(&file[0], 0.2, &format!("{place:?}: a knob undone"));
+            turn_knob(studio, place, &[0.7]);
+            let file = export(studio, folder, mix());
+            assert_plays(&file[0], 0.7, &format!("{place:?}: turned after the undo"));
+        });
+    }
+}
+
+/// Whole way of one format: Play, Stop, a knob on Rusty's card, export. The file
+/// is the one that Play, Stop and a save give, sample by sample.
+fn a_turned_knob_is_exported(bundle: PathBuf, class_id: &str, param: u32) {
+    let folder = Folder::new();
+    let wav = folder.0.join("tone.wav");
+    let pcm = (0..96_000)
+        .map(|at| 0.1 + (at / 2 % 100) as f32 / 1_000.0)
+        .collect();
+    write_export_wav(
+        &wav,
+        48_000,
+        None,
+        DitherMode::Truncation,
+        std::iter::once(Ok(pcm)),
+    )
+    .unwrap();
+    let mut plugin = insert(bundle);
+    plugin.class_id = class_id.into();
+    plugin.uid = 42;
+    let mut studio = studio_with(vec![plugin]);
+    studio.backend = Backend::Alsa;
+    studio.next_id = 100;
+    let clip = printed_clip(50, wav, 0, 2 * PPQ);
+    studio.project.tracks[0].clips.push(clip);
+    bracket(&mut studio);
+    let ctx = egui::Context::default();
+    let mut play_and_stop = |studio: &mut Studio| {
+        press_play(studio);
+        until_it_runs(studio, &folder);
+        assert!(studio.playing, "{:?}", studio.error);
+        wait_until("the plug-in never took the value", || {
+            automated_frame(studio, &ctx);
+            studio.pending_plugin_values().is_empty()
+        });
+        studio.stop_playback();
+    };
+    play_and_stop(&mut studio);
+    let before = export(&mut studio, &folder, mix()).remove(0);
+    let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+    studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(param, 0.3));
+    studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Commit(param, 0.4));
+    assert!(!studio.pending_plugin_values().is_empty());
+    let turned = export(&mut studio, &folder, mix()).remove(0);
+    play_and_stop(&mut studio);
+    let file = saved_file(&mut studio, &folder);
+    assert!(file.pending_plugin_values.is_empty());
+    let saved = export(&mut studio, &folder, mix()).remove(0);
+    assert!(turned.iter().any(|sample| sample.abs() > 0.01), "silence");
+    assert!(turned != before, "the knob is not in the file");
+    assert!(turned == saved, "not the file that a save gives");
+    studio.stop_playback();
+}
+
+#[test]
+fn a_clap_knob_is_exported_as_a_save_would_have_it() {
+    let ran = super::super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        use_test_host(None);
+        a_turned_knob_is_exported(clap, "org.rusty.test.dc-param", 7);
+    });
+    assert!(ran);
+}
+
+#[test]
+fn an_lv2_knob_is_exported_as_a_save_would_have_it() {
+    let Some((_worker, bundle)) = super::super::super::live_clap_tests::lv2_fixture() else {
+        eprintln!("skipped: the LV2 fixture needs the worker and development headers");
+        return;
+    };
+    use_fake_worker();
+    use_test_host(None);
+    a_turned_knob_is_exported(bundle, "urn:rusty:test:lv2:stereo-gain", 4);
+}
+
+#[test]
+#[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+fn a_vst3_knob_is_exported_as_a_save_would_have_it() {
+    super::super::super::plugin_param_tests::with_required_fixture(|_| {
+        use_fake_worker();
+        use_test_host(None);
+        let bundle = std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle");
+        a_turned_knob_is_exported(bundle.into(), "", 0);
+    });
+}
