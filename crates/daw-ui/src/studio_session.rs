@@ -553,9 +553,6 @@ impl Studio {
             self.session_gate = None;
             self.session_stop_track(track);
         }
-        if self.keys_taken(ctx) {
-            return;
-        }
         let pressed = |key| ctx.input(|input| input.key_pressed(key)) && self.song_gets(ctx, key);
         let left = pressed(egui::Key::ArrowLeft);
         let right = pressed(egui::Key::ArrowRight);

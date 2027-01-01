@@ -204,7 +204,7 @@ pub(super) enum KeyUse {
 
 /// The widget that has the keyboard, and how it got it. egui knows only the
 /// widget.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Focused {
     widget: egui::Id,
     /// The frame in which the shortcuts first saw it.
@@ -215,7 +215,7 @@ struct Focused {
 }
 
 /// What stays from one frame to the next.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct KeyState {
     focused: Option<Focused>,
     /// Something was in front when this frame began. It keeps the keys to the
@@ -320,17 +320,20 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
         menus
             .flat_map(|(_, rects)| rects)
             .filter(|rect| {
-                rect.id != from
-                    && rect.enabled
+                rect.enabled
                     && rect.sense.is_focusable()
                     && rect.sense.senses_click()
+                    && !is_scroll_bar(rect)
             })
             .copied()
             .collect()
     });
-    // The ground of a menu takes clicks too. It is no row.
-    let centers: Vec<Pos2> = rows.iter().map(|row| row.rect.center()).collect();
-    rows.retain(|row| centers.iter().filter(|at| row.rect.contains(**at)).count() < 3);
+    // The ground of a menu takes clicks too. It lies around the rows.
+    let all = rows.clone();
+    let around = |row: &egui::WidgetRect, other: &egui::WidgetRect| {
+        row.rect.contains_rect(other.rect) && row.rect.area() > other.rect.area() + 1.0
+    };
+    rows.retain(|row| row.id != from && !all.iter().any(|other| around(row, other)));
     let middle = |row: &egui::WidgetRect| row.rect.center().y;
     if !lies_in_a_menu(ctx, from) {
         // From the button, up is the last row and every other way the first.
@@ -367,10 +370,17 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
         .map(|(_, row)| row)
 }
 
-/// The row that an arrow has just reached, if it is scrolled out of view.
-pub(super) fn row_out_of_view(ctx: &egui::Context) -> Option<Rect> {
+/// egui gives a scroll bar the keyboard like a button. Nothing shows it there.
+fn is_scroll_bar(widget: &egui::WidgetRect) -> bool {
+    widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) < 10.0
+}
+
+/// The row of the menu `menu` that an arrow has just reached, if it is scrolled
+/// out of view.
+pub(super) fn row_out_of_view(ctx: &egui::Context, menu: egui::LayerId) -> Option<Rect> {
     let (row, frame) = KeyState::load(ctx).walked_to?;
-    let place = place_of(ctx, row).filter(|_| frame == ctx.cumulative_frame_nr())?;
+    let place = place_of(ctx, row)
+        .filter(|place| frame == ctx.cumulative_frame_nr() && place.layer_id == menu)?;
     (!place.interact_rect.contains_rect(place.rect)).then_some(place.rect)
 }
 
@@ -467,7 +477,8 @@ impl Studio {
     /// something in front? Needed in every frame, or a button that was reached
     /// long ago would count as new at its first key.
     pub(super) fn begin_keys(&self, ctx: &egui::Context) {
-        let mut state = KeyState::load(ctx);
+        let before = KeyState::load(ctx);
+        let mut state = before;
         let frame = ctx.cumulative_frame_nr();
         let menu_open = egui::Popup::is_any_open(ctx);
         state.began_typing = std::mem::take(&mut state.typing).then_some(frame);
@@ -491,7 +502,9 @@ impl Studio {
         }
         state.menu_open = menu_open;
         state.front = self.opens_in_front(ctx).then_some(frame);
-        state.save(ctx);
+        if state != before {
+            state.save(ctx);
+        }
     }
 
     /// After everything was drawn. egui takes the keyboard from a text field at
@@ -501,8 +514,11 @@ impl Studio {
         let fresh = focused(ctx).is_some_and(|focused| {
             focused.clicked.is_none() && focused.since == ctx.cumulative_frame_nr()
         });
-        state.typing = fresh || text_field_has_keyboard(ctx);
-        state.save(ctx);
+        let typing = fresh || text_field_has_keyboard(ctx);
+        if typing != state.typing {
+            state.typing = typing;
+            state.save(ctx);
+        }
     }
 
     /// Whether Escape was pressed and is free: it did not close something in
@@ -569,15 +585,20 @@ impl Studio {
     /// arrows itself. Behind a question or a window it must let go. Tab may
     /// still walk to the window.
     pub(super) fn let_go_behind_a_window(&self, ctx: &egui::Context, key_pressed: bool) {
-        let Some(widget) = ctx.memory(|memory| memory.focused()) else {
+        if !key_pressed || !self.something_in_front(ctx) || text_field_has_keyboard(ctx) {
             return;
-        };
-        if key_pressed
-            && self.something_in_front(ctx)
-            && !text_field_has_keyboard(ctx)
-            && KeyState::load(ctx).opener != Some(widget)
-            && lies_behind(ctx, widget)
-        {
+        }
+        let widget = ctx.memory(|memory| memory.focused());
+        let behind = widget.is_none_or(|widget| {
+            KeyState::load(ctx).opener != Some(widget) && lies_behind(ctx, widget)
+        });
+        if !behind {
+            return;
+        }
+        // Tab and Space in one slow frame: Space would press what Tab reaches
+        // in this frame, and that can lie behind the window.
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        if let Some(widget) = widget {
             ctx.memory_mut(|memory| memory.surrender_focus(widget));
         }
     }

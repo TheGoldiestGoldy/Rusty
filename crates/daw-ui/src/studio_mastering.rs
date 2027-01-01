@@ -1568,12 +1568,6 @@ impl Studio {
         {
             return;
         }
-        let with = ctx.input(|input| input.modifiers);
-        match self.key_owner(ctx, egui::Key::Enter, with) {
-            KeyOwner::Song => {}
-            KeyOwner::Widget if ctx.memory(|memory| memory.has_focus(library_keyboard_id())) => {}
-            _ => return,
-        }
         let selected = self.library_selected.clone();
         let Some(id) = selected else { return };
         let over_library = self.library.panel.contains(
@@ -1585,6 +1579,12 @@ impl Studio {
         });
         if !enter {
             return;
+        }
+        let with = ctx.input(|input| input.modifiers);
+        match self.key_owner(ctx, egui::Key::Enter, with) {
+            KeyOwner::Song => {}
+            KeyOwner::Widget if ctx.memory(|memory| memory.has_focus(library_keyboard_id())) => {}
+            _ => return,
         }
         let action = if let Some(recipe) = id.strip_prefix("recipe:").and_then(|name| {
             MasteringRecipe::ALL

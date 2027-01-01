@@ -84,8 +84,13 @@ pub(super) fn scaled_device<R>(
 
 /// The window or panel that a layer belongs to: a zoomed face lies in the one
 /// that draws it.
-pub(super) fn window_of(ctx: &egui::Context, mut layer: egui::LayerId) -> egui::LayerId {
-    while let Some(parent) = ctx.data(|data| data.get_temp(layer.id.with("lies in"))) {
+pub(super) fn window_of(ctx: &egui::Context, layer: egui::LayerId) -> egui::LayerId {
+    ctx.memory(|memory| window_in(memory, layer))
+}
+
+/// `window_of` for a reader that has the memory open.
+pub(super) fn window_in(memory: &egui::Memory, mut layer: egui::LayerId) -> egui::LayerId {
+    while let Some(parent) = memory.data.get_temp(layer.id.with("lies in")) {
         layer = parent;
     }
     layer

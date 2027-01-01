@@ -624,10 +624,16 @@ pub(super) fn eg_wordmark(size: f32) -> FontId {
 
 /// Inside a menu or a drop-down list every row can be pressed, so a whole
 /// list in lamp red would shout. Rows are bone; the pointer row lights cobalt.
-/// A row that an arrow key has reached scrolls into view.
+/// In a list that scrolls, a row that an arrow key has reached comes into view.
 pub(super) fn eg_menu_body(ui: &mut egui::Ui) {
     ui.visuals_mut().widgets.inactive.fg_stroke.color = EG_BONE;
-    if let Some(row) = row_out_of_view(ui.ctx()) {
+    // Without a list of its own the request would scroll what lies around the
+    // button of the menu.
+    let scrolls = ui
+        .stack()
+        .iter()
+        .any(|part| part.kind() == Some(egui::UiKind::ScrollArea));
+    if scrolls && let Some(row) = row_out_of_view(ui.ctx(), ui.layer_id()) {
         ui.scroll_to_rect(row, None);
     }
 }
@@ -1952,7 +1958,7 @@ pub(super) fn eg_disclosure_row(
 
 /// The id of an `eg_window` that sets none of its own.
 pub(super) fn eg_window_id(title: &str) -> egui::Id {
-    egui::Id::new(("eg_window", title.to_owned()))
+    egui::Id::new(("eg_window", title))
 }
 
 /// Every floating window: black ground and smoke outline (from the theme),

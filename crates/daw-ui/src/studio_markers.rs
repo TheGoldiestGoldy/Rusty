@@ -1078,9 +1078,10 @@ impl Studio {
         marker_ui: &mut MarkerUiState,
     ) -> Option<Pos2> {
         marker_ui.begin_arrangement_frame(ctx);
-        let marker_add_key = !self.keys_taken(ctx)
-            && !self.show_devices
-            && ctx.input(|input| pressed_with(input, egui::Key::M, |with| !with.command));
+        let marker_add_key = ctx
+            .input(|input| pressed_with(input, egui::Key::M, |with| !with.command))
+            && !self.keys_taken(ctx)
+            && !self.show_devices;
         let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
         marker_ui.observe_project(&self.project.markers, marker_scope, marker_add_key);
         let marker_press = marker_pointer_press(ctx);

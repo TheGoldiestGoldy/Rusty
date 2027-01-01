@@ -5128,11 +5128,10 @@ impl Studio {
         if shortcuts.3 && shortcuts.4 {
             self.save_project(false);
         }
-        let in_front = self.something_in_front(ctx);
-        if shortcuts.3 && shortcuts.5 && !in_front {
+        if shortcuts.3 && shortcuts.5 && !self.something_in_front(ctx) {
             self.open_project();
         }
-        if shortcuts.3 && shortcuts.6 && !in_front {
+        if shortcuts.3 && shortcuts.6 && !self.something_in_front(ctx) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("source_search")));
         }
         if shortcuts.1 && self.song_gets(ctx, egui::Key::Tab) {

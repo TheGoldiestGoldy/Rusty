@@ -462,17 +462,16 @@ pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
         egui::Id::new("delete_clip_dialog"),
         eg_window_id("can't undo fully"),
     ];
-    let visible = ctx.memory(|memory| {
-        let free = memory.top_modal_layer().is_none();
-        free.then(|| memory.areas().visible_layer_ids())
-    });
-    visible.is_none_or(|layers| {
-        layers.into_iter().any(|layer| {
-            let window = window_of(ctx, layer);
-            window.order == egui::Order::Middle
-                && !stands_beside_the_edit(window.id)
-                && !questions.contains(&window.id)
-        })
+    // Asked many times in a frame: nothing here allocates.
+    ctx.memory(|memory| {
+        memory.top_modal_layer().is_some()
+            || memory.layer_ids().any(|layer| {
+                let window = window_in(memory, layer);
+                window.order == egui::Order::Middle
+                    && memory.areas().is_visible(&layer)
+                    && !stands_beside_the_edit(window.id)
+                    && !questions.contains(&window.id)
+            })
     })
 }
 

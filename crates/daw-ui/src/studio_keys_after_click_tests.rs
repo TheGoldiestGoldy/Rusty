@@ -62,7 +62,7 @@ fn after_each_click(mut check: impl FnMut(&str, &mut App)) {
     for (what, click) in clicks() {
         let mut app = song();
         click(&mut app);
-        assert!(app.ctx.wants_keyboard_input(), "{what}");
+        assert!(focused_widget(&app).is_some(), "{what} has the keyboard");
         let lane = app.channel_volume() + Vec2::new(900.0, 0.0);
         app.events(vec![Event::PointerMoved(lane)]);
         check(what, &mut app);
@@ -77,10 +77,14 @@ fn clip_start(app: &App) -> Option<i64> {
 #[test]
 fn space_is_the_transport_after_a_click_on_a_widget() {
     after_each_click(|what, app| {
+        let owner = focused_widget(app);
         app.studio.playing = true;
         app.tap(Key::Space, Modifiers::NONE);
         assert!(!app.studio.playing, "{what}");
         assert!(!app.studio.factory.previewer.is_active(), "{what}");
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(app.studio.playing, "{what}: and again");
+        assert_eq!(focused_widget(app), owner, "{what} keeps the keyboard");
     });
     // The song plays and the pointer is still on the sound.
     let mut app = song();
@@ -93,12 +97,14 @@ fn space_is_the_transport_after_a_click_on_a_widget() {
 #[test]
 fn letters_and_ctrl_shortcuts_reach_the_song_after_a_click_on_a_widget() {
     after_each_click(|what, app| {
+        let owner = focused_widget(app);
         app.tap(Key::M, Modifiers::NONE);
         assert_eq!(app.studio.project.markers.len(), 1, "{what}: M");
         app.undo();
         assert!(app.studio.project.markers.is_empty(), "{what}: Ctrl+Z");
         app.tap(Key::L, Modifiers::NONE);
         assert!(app.studio.project.arrangement_loop.is_some(), "{what}: L");
+        assert_eq!(focused_widget(app), owner, "{what} keeps the keyboard");
         app.tap(Key::Tab, Modifiers::NONE);
         assert!(app.studio.view == View::Session, "{what}: Tab");
     });
@@ -206,11 +212,14 @@ fn space_stays_with_a_button_that_was_reached_with_tab() {
     app.tap(Key::Tab, Modifiers::NONE);
     app.tap(Key::Tab, Modifiers::NONE);
     app.wait(0.1);
-    assert!(app.ctx.wants_keyboard_input(), "Tab reached a widget");
+    let owner = focused_widget(&app).expect("Tab reached a widget");
     assert!(!text_field_has_keyboard(&app.ctx));
     app.studio.playing = true;
-    app.tap(Key::Space, Modifiers::NONE);
-    assert!(app.studio.playing);
+    for _ in 0..2 {
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(app.studio.playing);
+        assert_eq!(focused_widget(&app), Some(owner), "it keeps the keyboard");
+    }
     // The first Tab also went to Session.
     app.studio.view = View::Arrangement;
     app.tap(Key::M, Modifiers::NONE);
@@ -416,6 +425,16 @@ fn plain_keys() -> Vec<Key> {
 /// The whole keyboard in one slow frame: plain, with Shift, with Ctrl and with
 /// both. Without the keys that do not touch the song: save, settings and help.
 fn whole_keyboard(enter: bool) -> Vec<Event> {
+    keyboard(enter, true)
+}
+
+/// The same without Tab and Escape, which take the keyboard from a widget by
+/// themselves, and without Enter.
+fn keyboard_that_leaves_the_focus() -> Vec<Event> {
+    keyboard(false, false)
+}
+
+fn keyboard(enter: bool, tab_and_escape: bool) -> Vec<Event> {
     let mut events = Vec::new();
     for with in [
         Modifiers::NONE,
@@ -426,6 +445,9 @@ fn whole_keyboard(enter: bool) -> Vec<Event> {
         let enter = enter.then_some(Key::Enter);
         for key in enter.into_iter().chain(plain_keys()) {
             if with.command && matches!(key, Key::S | Key::M | Key::Comma) {
+                continue;
+            }
+            if !tab_and_escape && matches!(key, Key::Tab | Key::Escape) {
                 continue;
             }
             events.push(key_event(key, true, false, with));
@@ -447,29 +469,37 @@ fn no_key_changes_the_song_behind_anything_open() {
     for (front, enter) in answering.chain(others) {
         let what = front.0;
         let mut app = song();
-        let mut behind = vec![None, Some(mute(&mut app)), Some(library_keyboard_id())];
-        app.click_pad(3);
-        behind.push(focused_widget(&app));
-        app.focus_grip();
-        behind.push(focused_widget(&app));
-        for (index, widget) in behind.into_iter().enumerate() {
-            open(&mut app, front);
-            if let Some(widget) = widget {
-                walk_to(&mut app, widget);
-            }
-            let before = state(&app);
-            app.events(whole_keyboard(enter));
-            app.wait(1.0);
-            assert!(state(&app) == before, "{what}, focus {index}");
-        }
-        // One key after the other, each with MUTE behind the window: for one
-        // question, one menu, Settings and a window.
+        // One question, one menu, Settings and a window: these leave the
+        // keyboard where it is, so that the keys have to take it away.
         let kinds = [
             "remove channel",
             "file menu",
             "settings",
             "a window that no list names",
         ];
+        let mut behind = vec![None, Some(mute(&mut app)), Some(library_keyboard_id())];
+        app.click_pad(3);
+        behind.push(focused_widget(&app));
+        app.focus_grip();
+        behind.push(focused_widget(&app));
+        for (index, widget) in behind.into_iter().enumerate() {
+            // Escape takes the keyboard from every widget, so first without it.
+            for keys in [keyboard_that_leaves_the_focus(), whole_keyboard(enter)] {
+                open(&mut app, front);
+                if let Some(widget) = widget {
+                    walk_to(&mut app, widget);
+                    // Some take the keyboard for a field or a button of their own.
+                    let there = focused_widget(&app) == Some(widget);
+                    assert!(there || !kinds.contains(&what), "{what}, focus {index}");
+                }
+                let before = state(&app);
+                let count = keys.len();
+                app.events(keys);
+                app.wait(1.0);
+                assert!(state(&app) == before, "{what}, focus {index}, {count}");
+            }
+        }
+        // One key after the other, each with MUTE behind the window.
         if !kinds.contains(&what) {
             continue;
         }
@@ -478,9 +508,13 @@ fn no_key_changes_the_song_behind_anything_open() {
             open(&mut app, front);
             walk_to(&mut app, mute);
             let before = state(&app);
-            app.tap(key, Modifiers::NONE);
-            app.wait(0.1);
-            assert!(state(&app) == before, "{what}, {key:?}");
+            // The first press takes the keyboard from MUTE. The second one
+            // finds nothing there.
+            for press in 1..=2 {
+                app.tap(key, Modifiers::NONE);
+                app.wait(0.1);
+                assert!(state(&app) == before, "{what}, {key:?}, press {press}");
+            }
         }
     }
 }
@@ -637,25 +671,6 @@ fn the_marker_list_opens_from_the_note_editor() {
     assert!(MarkerUiState::load(&app.ctx).list_open);
 }
 
-/// A menu that a key opened: its button keeps the keyboard, so that the arrows
-/// lead into the menu. None of it reaches the song.
-#[test]
-fn the_arrows_walk_through_a_menu_that_a_key_opened() {
-    let mut app = song();
-    let file = button(&mut app, "FILE");
-    walk_to(&mut app, file);
-    let before = state(&app);
-    app.tap(Key::Space, Modifiers::NONE);
-    app.wait(0.1);
-    assert!(egui::Popup::is_any_open(&app.ctx), "Space opens the menu");
-    app.tap(Key::ArrowDown, Modifiers::NONE);
-    app.wait(0.1);
-    let row = focused_widget(&app);
-    assert!(row.is_some() && row != Some(file), "a row has the keyboard");
-    assert!(egui::Popup::is_any_open(&app.ctx));
-    assert!(state(&app) == before);
-}
-
 /// A Gate clip plays while Enter is down, also when a window takes the keys.
 #[test]
 fn a_gate_clip_stops_when_the_key_is_let_go_behind_a_window() {
@@ -673,18 +688,26 @@ fn a_gate_clip_stops_when_the_key_is_let_go_behind_a_window() {
     assert!(app.studio.session_active.is_empty());
 }
 
-/// Each row of each menu, down to the last one and up again.
+/// Each row of each menu, down to the last one and up again. The keyboard stays
+/// in the menu, also where no further row is.
 #[test]
 fn the_arrows_reach_every_row_of_a_menu() {
-    for name in [
-        "FILE",
-        "EDIT",
-        "VIEW",
-        "PLUGINS",
-        "+ AUTOMATION",
-        "presets",
-        "Boom Kit",
-    ] {
+    let kits = daw_engine::drum_synth::factory_kits().len();
+    // With the least number of rows below each other.
+    let menus = [
+        ("FILE", 3),
+        ("EDIT", 3),
+        ("VIEW", 3),
+        ("PLUGINS", 3),
+        ("+ AUTOMATION", 3),
+        ("instrument automation", 1),
+        ("rack output", 1),
+        // This list scrolls.
+        ("Boom Kit", kits),
+        // Two lines of buttons.
+        ("presets", 1),
+    ];
+    for (name, least) in menus {
         let mut app = song();
         let mut legends = app.texts();
         legends.retain(|(text, _)| text == name);
@@ -708,51 +731,38 @@ fn the_arrows_reach_every_row_of_a_menu() {
             let place = place.unwrap();
             assert_eq!(place.interact_rect, place.rect, "{name}: in view");
             assert_eq!(place.layer_id.order, egui::Order::Foreground, "{name}");
-            (widget, place.rect.center().y)
+            widget
         };
-        let mut down: Vec<(egui::Id, f32)> = Vec::new();
-        loop {
-            app.tap(Key::ArrowDown, Modifiers::NONE);
+        let press = |app: &mut App, key| {
+            app.tap(key, Modifiers::NONE);
             app.wait(1.0);
-            let at = row(&app);
-            if down.last().is_some_and(|last| last.0 == at.0) {
+            row(app)
+        };
+        let mut down = vec![press(&mut app, Key::ArrowDown)];
+        loop {
+            let next = press(&mut app, Key::ArrowDown);
+            if down.last() == Some(&next) {
                 break;
             }
-            // The list of kits scrolls, so there the place says nothing.
-            let below = down.last().is_none_or(|last| last.1 < at.1);
-            assert!(below || name == "Boom Kit", "{name}: down");
-            assert!(down.iter().all(|seen| seen.0 != at.0), "{name}: twice");
-            down.push(at);
+            assert!(!down.contains(&next), "{name}: a row twice");
+            down.push(next);
         }
-        // This one has two lines of buttons, and the others one below the other.
-        let sideways = name == "presets";
-        let rows = if name == "Boom Kit" {
-            factory_kits().len()
-        } else {
-            3
-        };
-        assert!(sideways || down.len() >= rows, "{name}: {}", down.len());
+        assert!(down.len() >= least, "{name}: {} rows", down.len());
+        for _ in 0..2 {
+            let stays = press(&mut app, Key::ArrowDown);
+            assert_eq!(Some(&stays), down.last(), "{name}: below the last row");
+        }
         for wanted in down.iter().rev().skip(1) {
-            app.tap(Key::ArrowUp, Modifiers::NONE);
-            app.wait(1.0);
-            assert_eq!(row(&app).0, wanted.0, "{name}: up again");
+            assert_eq!(press(&mut app, Key::ArrowUp), *wanted, "{name}: up again");
         }
-        let mut last = row(&app).0;
-        for key in [
-            Key::ArrowRight,
-            Key::ArrowRight,
-            Key::ArrowRight,
-            Key::ArrowLeft,
-            Key::ArrowUp,
-            Key::ArrowUp,
-        ] {
-            app.tap(key, Modifiers::NONE);
-            app.events(vec![]);
-            let now = row(&app).0;
-            assert!(
-                !sideways || key == Key::ArrowUp || now != last,
-                "{name}: {key:?}"
-            );
+        for _ in 0..2 {
+            let stays = press(&mut app, Key::ArrowUp);
+            assert_eq!(stays, down[0], "{name}: above the first row");
+        }
+        let mut last = down[0];
+        for key in [Key::ArrowRight, Key::ArrowRight, Key::ArrowLeft] {
+            let now = press(&mut app, key);
+            assert!(name != "presets" || now != last, "{name}: {key:?}");
             last = now;
         }
         assert!(egui::Popup::is_any_open(&app.ctx), "{name} is still open");
@@ -832,9 +842,8 @@ fn the_keys_work_beside_every_page_of_the_devices_window() {
 /// Behind Settings no control of the Devices window takes a key.
 #[test]
 fn settings_keep_the_keys_from_the_devices_window() {
-    // A face of its own area, a plain one and a page without one.
-    for page in ["Ladder", "Piano", "SoundFont"] {
-        let mut app = devices(page);
+    for page in device_pages() {
+        let mut app = devices(&page);
         let controls: Vec<egui::Id> = app.ctx.viewport(|view| {
             let widgets = view.prev_pass.widgets.layers();
             widgets
@@ -847,7 +856,11 @@ fn settings_keep_the_keys_from_the_devices_window() {
         assert!(controls.len() > 3, "{page}: {} controls", controls.len());
         app.studio.settings.open = true;
         app.wait(0.1);
-        let before = (state(&app), app.studio.device_tab, app.studio.show_devices);
+        let shown = |app: &App| {
+            let menu = egui::Popup::is_any_open(&app.ctx);
+            (app.studio.device_tab, app.studio.show_devices, menu)
+        };
+        let before = (state(&app), shown(&app));
         for control in controls {
             walk_to(&mut app, control);
             if text_field_has_keyboard(&app.ctx) {
@@ -857,8 +870,7 @@ fn settings_keep_the_keys_from_the_devices_window() {
                 walk_to(&mut app, control);
                 app.tap(key, Modifiers::NONE);
             }
-            let after = (state(&app), app.studio.device_tab, app.studio.show_devices);
-            assert!(after == before, "{page}: {control:?}");
+            assert!((state(&app), shown(&app)) == before, "{page}: {control:?}");
         }
     }
 }
@@ -966,5 +978,40 @@ fn ctrl_x_takes_the_lit_marker_and_not_the_clip() {
         app.tap(Key::X, Modifiers::COMMAND);
         assert!(app.studio.project.markers.is_empty(), "library: {library}");
         assert!(clip_start(&app).is_some(), "library: {library}");
+    }
+}
+
+/// Tab still walks behind a window, so that it can reach the window. The key
+/// after it presses nothing there, also when both come in one slow frame.
+#[test]
+fn a_key_after_tab_presses_nothing_behind_a_window() {
+    let fronts: [Front; 2] = [
+        ("settings", |app| app.studio.settings.open = true),
+        ("a window that no list names", |app| {
+            app.another_window = Some("a new window");
+        }),
+    ];
+    for front in fronts {
+        for key in [Key::Space, Key::Enter, Key::ArrowRight] {
+            for one_frame in [false, true] {
+                let mut app = song();
+                app.studio.view = View::Session;
+                app.wait(0.1);
+                open(&mut app, front);
+                let before = state(&app);
+                let tab = key_event(Key::Tab, true, false, Modifiers::NONE);
+                let press = key_event(key, true, false, Modifiers::NONE);
+                if one_frame {
+                    app.events(vec![tab, press]);
+                } else {
+                    app.events(vec![tab]);
+                    assert!(focused_widget(&app).is_some(), "Tab reached something");
+                    app.events(vec![press]);
+                }
+                app.wait(0.1);
+                let what = front.0;
+                assert!(state(&app) == before, "{what}, {key:?}, {one_frame}");
+            }
+        }
     }
 }

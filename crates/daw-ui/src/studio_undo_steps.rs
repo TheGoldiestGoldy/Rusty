@@ -91,7 +91,9 @@ impl Studio {
         let widget = focused.filter(|_| typing.is_none());
         let old = hold.turn.take();
         // An arrow that moves a clip is no turn, whatever was clicked before.
-        let for_widget = TURN_KEYS.map(|key| !self.song_gets(ctx, key));
+        let pressed = ctx.input(|input| TURN_KEYS.map(|key| input.key_pressed(key)));
+        let for_widget: [bool; TURN_KEYS.len()] =
+            std::array::from_fn(|at| pressed[at] && !self.song_gets(ctx, TURN_KEYS[at]));
         let hold = &mut self.history.keyboard_hold;
         let (mut turned, mut anew, mut other) = (false, false, false);
         let (now, held, dragging) = ctx.input(|input| {
