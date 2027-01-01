@@ -769,7 +769,7 @@ fn acquiring_fresh_and_parked_drivers_seeds_monitor_before_start() {
     };
     let graph = studio.compiled_graph().unwrap();
     let first = studio
-        .acquire_driver(graph, &config)
+        .acquire_driver(graph, &config, None)
         .expect("private null ALSA route");
     assert_eq!(
         studio.mastering.sent_monitor,
@@ -782,7 +782,7 @@ fn acquiring_fresh_and_parked_drivers_seeds_monitor_before_start() {
     studio.mastering.mono = false;
     let graph = studio.compiled_graph().unwrap();
     let second = studio
-        .acquire_driver(graph, &config)
+        .acquire_driver(graph, &config, None)
         .expect("reuse parked route");
     assert!(
         Arc::ptr_eq(&telemetry, second.telemetry()),

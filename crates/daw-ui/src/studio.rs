@@ -3344,13 +3344,15 @@ impl Studio {
         // rate before starting the next playback stream. Publication applies
         // a rate that was already validated and must not query the server a
         // second time here.
+        let mut jack = None;
         if publication_opening_rate.is_none()
             && recording.is_none()
             && capture.is_none()
             && self.follows_stream_rate()
             && self.recorder.is_none()
         {
-            let rate = self.play_sample_rate();
+            let (rate, graph) = self.play_rate_and_jack_graph();
+            jack = graph;
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
             }
@@ -3393,7 +3395,7 @@ impl Studio {
             self.schedule = schedule;
         }
         let config = self.driver_config();
-        let acquired = self.acquire_driver(graph, &config);
+        let acquired = self.acquire_driver(graph, &config, jack);
         let Some(mut driver) = self.apply_error(acquired) else {
             self.playing = false;
             return;
@@ -3515,13 +3517,15 @@ impl Studio {
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
-            self.status = self.current_audio_driver().map_or_else(
-                || "playing".into(),
-                |driver| {
-                    let info = driver.info();
-                    playback_route_status(&info.backend, info.jack_route.as_ref())
-                },
-            );
+            self.status = self.audio_health.jack_line.take().unwrap_or_else(|| {
+                self.current_audio_driver().map_or_else(
+                    || "playing".into(),
+                    |driver| {
+                        let info = driver.info();
+                        playback_route_status(&info.backend, info.jack_route.as_ref())
+                    },
+                )
+            });
         }
     }
 
@@ -4845,6 +4849,10 @@ impl Studio {
                     ui.label(no_copy);
                 }
                 ui.separator();
+                if self.others_are_silent() {
+                    ui.label(egui::RichText::new("other programs are silent").color(EG_ASH));
+                    ui.separator();
+                }
                 if let Some(driver) = &self.driver {
                     ui.small(format!(
                         "{} • {} Hz • {}",

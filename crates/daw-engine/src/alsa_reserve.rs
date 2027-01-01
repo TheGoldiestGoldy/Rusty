@@ -9,7 +9,7 @@
 //! Control thread only. These are blocking D-Bus calls.
 
 use cpal::{DeviceId, HostId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use zbus::{Connection, block_on, connection::Builder};
@@ -52,6 +52,26 @@ impl Held {
 pub struct CardReservation {
     // Closing the connection releases the bus name.
     _bus: Connection,
+    /// Another program had the card and agreed to release it.
+    pub(crate) was_asked_for: bool,
+}
+
+/// Why a card could not be reserved.
+#[derive(Debug)]
+pub struct Refusal {
+    text: String,
+    /// The holder answered and keeps the card. Otherwise nobody answered.
+    pub(crate) kept: bool,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+fn unanswered(text: String) -> Refusal {
+    Refusal { text, kept: false }
 }
 
 /// The kernel card name in a hardware PCM address such as `hw:CARD=A6,DEV=0`.
@@ -72,26 +92,86 @@ fn card_index(name: &str) -> Option<u32> {
     link.to_str()?.strip_prefix("card")?.parse().ok()
 }
 
+/// The `status` texts of the card's PCMs. Their folders end in `p` for
+/// playback and `c` for capture; an empty `direction` reads both.
+fn pcm_statuses(index: u32, direction: &str) -> impl Iterator<Item = String> {
+    std::fs::read_dir(format!("/proc/asound/card{index}"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |pcm| {
+            let name = pcm.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("pcm") && name.ends_with(direction)
+        })
+        .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
+}
+
 /// Wait briefly for every PCM on the card to close.
 fn wait_until_closed(index: u32) {
-    let open = || {
-        let Ok(pcms) = std::fs::read_dir(format!("/proc/asound/card{index}")) else {
-            return false;
-        };
-        pcms.flatten()
-            .filter(|pcm| pcm.file_name().to_string_lossy().starts_with("pcm"))
-            .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
-            .flatten()
-            .flatten()
-            .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
-            .any(|status| status.trim() != "closed")
-    };
     for _ in 0..50 {
-        if !open() {
+        if pcm_statuses(index, "").all(|status| status.trim() == "closed") {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The thread that has a PCM open, from the PCM's `status` text.
+fn owner_thread(status: &str) -> Option<u32> {
+    field(status, "owner_pid")?
+        .parse()
+        .ok()
+        .filter(|id| *id != 0)
+}
+
+/// The value of a `name : value` line.
+fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
+}
+
+/// The program a thread belongs to.
+fn program_of(thread: u32) -> Option<String> {
+    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
+    let process: u32 = field(&status, "Tgid")?.parse().ok()?;
+    let name = std::fs::read_to_string(format!("/proc/{process}/comm")).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The program that plays on this card now. `None` when there is no single
+/// one to name.
+pub(crate) fn user_of(id: &DeviceId) -> Option<String> {
+    let index = card_name(id).and_then(card_index)?;
+    let mut users: BTreeSet<String> = pcm_statuses(index, "p")
+        .filter_map(|status| program_of(owner_thread(&status)?))
+        .collect();
+    let user = users.pop_first();
+    user.filter(|_| users.is_empty())
+}
+
+/// A card's name from `/proc/asound/cards`.
+fn listed_name(cards: &str, index: u32) -> Option<&str> {
+    cards.lines().find_map(|line| {
+        let (number, card) = line.trim_start().split_once(" [")?;
+        if number.parse() != Ok(index) {
+            return None;
+        }
+        let (_, name) = card.split_once("]: ")?.1.split_once(" - ")?;
+        Some(name.trim())
+    })
+}
+
+/// The name of the card behind a hardware PCM, such as `AIR 192 6`.
+pub(crate) fn card_label(id: &DeviceId) -> Option<String> {
+    let index = card_name(id).and_then(card_index)?;
+    let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
+    listed_name(&cards, index).map(str::to_owned)
 }
 
 /// The capture channel count a USB card declares, read without opening it, so
@@ -118,8 +198,9 @@ fn session_bus() -> zbus::Result<Connection> {
 
 /// Reserve the card behind a direct ALSA device. Software routes such as
 /// `default` need nothing, and a host without a session bus opens as before.
-/// An error means another program refused to give the card up.
-pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
+/// An error means another program refused to give the card up, or that the
+/// request got no answer.
+pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, Refusal> {
     static HELD: OnceLock<Mutex<BTreeMap<u32, Weak<CardReservation>>>> = OnceLock::new();
     let Some(index) = card_name(id).and_then(card_index) else {
         return Ok(None);
@@ -135,16 +216,20 @@ pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
     let Ok(bus) = session_bus() else {
         return Ok(None);
     };
-    take_name(&bus, index)?;
-    let reservation = Arc::new(CardReservation { _bus: bus });
+    let was_asked_for = take_name(&bus, index)?;
+    let reservation = Arc::new(CardReservation {
+        _bus: bus,
+        was_asked_for,
+    });
     held.insert(index, Arc::downgrade(&reservation));
     Ok(Some(reservation))
 }
 
-fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
+/// Returns whether another program had to be asked.
+fn take_name(bus: &Connection, index: u32) -> Result<bool, Refusal> {
     let name = format!("{INTERFACE}.Audio{index}");
     let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
-    let request = |flags: u32| -> Result<u32, String> {
+    let request = |flags: u32| -> Result<u32, Refusal> {
         block_on(bus.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
@@ -153,15 +238,15 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
             &(name.as_str(), flags),
         ))
         .and_then(|reply| reply.body().deserialize())
-        .map_err(|error| format!("reserve sound card {index}: {error}"))
+        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))
     };
     block_on(bus.object_server().at(path.as_str(), Held))
-        .map_err(|error| format!("reserve sound card {index}: {error}"))?;
+        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))?;
     // Queue for the name, so that releasing it hands it straight to us.
     // WirePlumber asks for it again at once, and never reclaims the card if it
     // wins and is then replaced.
     if matches!(request(0)?, PRIMARY_OWNER | ALREADY_OWNER) {
-        return Ok(());
+        return Ok(false);
     }
     let released: bool = block_on(bus.call_method(
         Some(name.as_str()),
@@ -171,7 +256,7 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
         &(PRIORITY),
     ))
     .and_then(|reply| reply.body().deserialize())
-    .map_err(|error| format!("ask for sound card {index}: {error}"))?;
+    .map_err(|error| unanswered(format!("ask for sound card {index}: {error}")))?;
     // Already ours through the queue, or replace a holder that waits for that.
     if released
         && matches!(
@@ -181,9 +266,12 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
     {
         // The holder can answer before its handle has finished closing.
         wait_until_closed(index);
-        return Ok(());
+        return Ok(true);
     }
-    Err(format!("another program is keeping sound card {index}"))
+    Err(Refusal {
+        text: format!("another program is keeping sound card {index}"),
+        kept: true,
+    })
 }
 
 #[cfg(test)]
@@ -213,6 +301,46 @@ mod tests {
                       Capture:\n  Interface 2\n    Channels: 4\n  Interface 2\n    Channels: 6\n";
         assert_eq!(capture_channels(stream), Some(6));
         assert_eq!(capture_channels("x\n\nPlayback:\n    Channels: 2\n"), None);
+    }
+
+    #[test]
+    fn the_program_using_a_card_is_read_from_its_status() {
+        let running = "state: RUNNING\nowner_pid   : 1145\ntrigger_time: 188226.320136000\n";
+        assert_eq!(owner_thread(running), Some(1145));
+        for nobody in [
+            "closed\n",
+            "",
+            "state: RUNNING\nowner_pid   : ",
+            "owner_pid",
+            "owner_pid   : 0\n",
+            "owner_pid   : 99999999999\n",
+            "owner_pid   : -3\n",
+        ] {
+            assert_eq!(owner_thread(nobody), None, "{nobody:?}");
+        }
+        // The status names a thread. The program is the process it runs in.
+        let program = program_of(std::process::id()).expect("this program has a name");
+        let from_a_thread = std::thread::Builder::new()
+            .name("data-loop.0".into())
+            // SAFETY: gettid takes no arguments and cannot fail.
+            .spawn(|| program_of(unsafe { libc::gettid() } as u32))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(from_a_thread, Some(program));
+        assert_eq!(program_of(u32::MAX), None);
+    }
+
+    #[test]
+    fn a_card_is_called_by_the_name_the_system_lists() {
+        let cards = " 1 [NVidia         ]: HDA-Intel - HDA NVidia\n\
+                     \x20                     HDA NVidia at 0x53080000 irq 17\n\
+                     \x203 [A6             ]: USB-Audio - AIR 192 6\n\
+                     \x20                     M-Audio AIR 192 6 at usb-0000:00:14.0-4, high speed\n";
+        assert_eq!(listed_name(cards, 3), Some("AIR 192 6"));
+        assert_eq!(listed_name(cards, 1), Some("HDA NVidia"));
+        assert_eq!(listed_name(cards, 2), None);
+        assert_eq!(listed_name("--- no soundcards ---\n", 0), None);
     }
 
     #[test]
@@ -270,12 +398,14 @@ mod tests {
         assert!(
             take_name(&bus, 91)
                 .unwrap_err()
+                .to_string()
                 .contains("keeping sound card 91")
         );
         take_name(&bus, 92).expect("an unheld card needs no request");
         assert!(
             take_name(&bus, 93)
                 .expect_err("a replaceable holder is still asked first")
+                .to_string()
                 .contains("keeping sound card 93")
         );
     }
