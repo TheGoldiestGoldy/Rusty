@@ -52,6 +52,26 @@ impl Held {
 pub struct CardReservation {
     // Closing the connection releases the bus name.
     _bus: Connection,
+    /// Another program had the card and agreed to release it.
+    pub(crate) was_asked_for: bool,
+}
+
+/// Why a card could not be reserved.
+#[derive(Debug)]
+pub struct Refusal {
+    text: String,
+    /// The holder answered and keeps the card. Otherwise nobody answered.
+    pub(crate) kept: bool,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+fn unanswered(text: String) -> Refusal {
+    Refusal { text, kept: false }
 }
 
 /// The kernel card name in a hardware PCM address such as `hw:CARD=A6,DEV=0`.
@@ -178,8 +198,9 @@ fn session_bus() -> zbus::Result<Connection> {
 
 /// Reserve the card behind a direct ALSA device. Software routes such as
 /// `default` need nothing, and a host without a session bus opens as before.
-/// An error means another program refused to give the card up.
-pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
+/// An error means another program refused to give the card up, or that the
+/// request got no answer.
+pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, Refusal> {
     static HELD: OnceLock<Mutex<BTreeMap<u32, Weak<CardReservation>>>> = OnceLock::new();
     let Some(index) = card_name(id).and_then(card_index) else {
         return Ok(None);
@@ -195,16 +216,20 @@ pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
     let Ok(bus) = session_bus() else {
         return Ok(None);
     };
-    take_name(&bus, index)?;
-    let reservation = Arc::new(CardReservation { _bus: bus });
+    let was_asked_for = take_name(&bus, index)?;
+    let reservation = Arc::new(CardReservation {
+        _bus: bus,
+        was_asked_for,
+    });
     held.insert(index, Arc::downgrade(&reservation));
     Ok(Some(reservation))
 }
 
-fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
+/// Returns whether another program had to be asked.
+fn take_name(bus: &Connection, index: u32) -> Result<bool, Refusal> {
     let name = format!("{INTERFACE}.Audio{index}");
     let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
-    let request = |flags: u32| -> Result<u32, String> {
+    let request = |flags: u32| -> Result<u32, Refusal> {
         block_on(bus.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
@@ -213,15 +238,15 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
             &(name.as_str(), flags),
         ))
         .and_then(|reply| reply.body().deserialize())
-        .map_err(|error| format!("reserve sound card {index}: {error}"))
+        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))
     };
     block_on(bus.object_server().at(path.as_str(), Held))
-        .map_err(|error| format!("reserve sound card {index}: {error}"))?;
+        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))?;
     // Queue for the name, so that releasing it hands it straight to us.
     // WirePlumber asks for it again at once, and never reclaims the card if it
     // wins and is then replaced.
     if matches!(request(0)?, PRIMARY_OWNER | ALREADY_OWNER) {
-        return Ok(());
+        return Ok(false);
     }
     let released: bool = block_on(bus.call_method(
         Some(name.as_str()),
@@ -231,7 +256,7 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
         &(PRIORITY),
     ))
     .and_then(|reply| reply.body().deserialize())
-    .map_err(|error| format!("ask for sound card {index}: {error}"))?;
+    .map_err(|error| unanswered(format!("ask for sound card {index}: {error}")))?;
     // Already ours through the queue, or replace a holder that waits for that.
     if released
         && matches!(
@@ -241,9 +266,12 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
     {
         // The holder can answer before its handle has finished closing.
         wait_until_closed(index);
-        return Ok(());
+        return Ok(true);
     }
-    Err(format!("another program is keeping sound card {index}"))
+    Err(Refusal {
+        text: format!("another program is keeping sound card {index}"),
+        kept: true,
+    })
 }
 
 #[cfg(test)]
@@ -370,12 +398,14 @@ mod tests {
         assert!(
             take_name(&bus, 91)
                 .unwrap_err()
+                .to_string()
                 .contains("keeping sound card 91")
         );
         take_name(&bus, 92).expect("an unheld card needs no request");
         assert!(
             take_name(&bus, 93)
                 .expect_err("a replaceable holder is still asked first")
+                .to_string()
                 .contains("keeping sound card 93")
         );
     }

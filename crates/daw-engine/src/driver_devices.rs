@@ -12,6 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::health::OutputLoss;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceChoice {
     pub id: DeviceId,
@@ -320,14 +322,53 @@ impl JackRoute {
     /// The programs behind the linked ports, each once, as JACK names them.
     pub fn peer_clients(&self) -> Vec<String> {
         let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let mut clients: Vec<String> = Vec::new();
-        for peer in routes.iter().flat_map(|(_, peers)| peers) {
-            let client = peer.split_once(':').map_or(peer.as_str(), |(name, _)| name);
-            if !clients.iter().any(|known| known == client) {
-                clients.push(client.to_owned());
-            }
+        clients_of(routes.iter().flat_map(|(_, peers)| peers))
+    }
+
+    /// What is wrong with the links in `graph`, and the programs at their
+    /// other ends. `None` while every known link holds.
+    pub fn broken(&self, graph: &JackGraph) -> Option<(OutputLoss, Vec<String>)> {
+        if self.connected(graph) {
+            return None;
         }
-        clients
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut missing = Vec::new();
+        for (port, peers) in routes.iter() {
+            let Some(now) = graph.connections(port) else {
+                // Rusty's own port is gone. That says nothing about the others.
+                return Some((OutputLoss::LinkLost, Vec::new()));
+            };
+            missing.extend(peers.iter().filter(|peer| !now.contains(peer)));
+        }
+        let gone = missing
+            .iter()
+            .copied()
+            .filter(|peer| !graph.ports.contains_key(*peer));
+        let gone = clients_of(gone);
+        Some(if gone.is_empty() {
+            (OutputLoss::LinkCut, clients_of(missing))
+        } else {
+            (OutputLoss::LinkLost, gone)
+        })
+    }
+
+    /// Follow links somebody made by hand: if Rusty's ports lead to a port
+    /// this route does not know, the links in `graph` become the route.
+    pub fn take_over(&self, graph: &JackGraph) -> bool {
+        let mut routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut moved = false;
+        let mut linked = Vec::with_capacity(routes.len());
+        for (port, peers) in routes.iter() {
+            let Some(now) = graph.connections(port) else {
+                return false;
+            };
+            moved |= now.iter().any(|peer| !peers.contains(peer));
+            linked.push((port.clone(), now.to_vec()));
+        }
+        if moved {
+            *routes = linked;
+        }
+        moved
     }
 
     /// Channel-ordered JACK source peers for route compatibility checks.
@@ -453,6 +494,18 @@ impl JackRoute {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = restored;
         Ok(())
     }
+}
+
+/// The program of each port, as JACK names it, each once.
+fn clients_of<'a>(ports: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut clients: Vec<String> = Vec::new();
+    for port in ports {
+        let client = port.split_once(':').map_or(port.as_str(), |(name, _)| name);
+        if !clients.iter().any(|known| known == client) {
+            clients.push(client.to_owned());
+        }
+    }
+    clients
 }
 
 static JACK_CONTROL_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -865,6 +918,45 @@ mod tests {
             ["X", "Y Z"]
         );
         assert!(clients(&[&[], &[]]).is_empty());
+    }
+
+    #[test]
+    fn a_broken_link_is_blamed_on_the_port_that_is_gone() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let both = [names(&["A:l", "B:l"]), names(&["A:r", "B:r"])];
+        let graph = |links: &[Vec<String>], there: &[&str]| {
+            let own = links.iter().enumerate();
+            let mut ports: BTreeMap<_, _> = own
+                .map(|(index, links)| (format!("saved:in_{index}"), links.clone()))
+                .collect();
+            ports.extend(there.iter().map(|port| ((*port).to_owned(), vec![])));
+            JackGraph {
+                sample_rate: 48_000,
+                ports,
+                stereo_destination: None,
+            }
+        };
+        let route = JackRoute::from_channel_peers(&both);
+        let everything = ["A:l", "A:r", "B:l", "B:r"];
+        assert_eq!(route.broken(&graph(&both, &everything)), None);
+        let only_a = [names(&["A:l"]), names(&["A:r"])];
+        assert_eq!(
+            route.broken(&graph(&only_a, &["A:l", "A:r"])),
+            Some((OutputLoss::LinkLost, names(&["B"])))
+        );
+        assert_eq!(
+            route.broken(&graph(&only_a, &everything)),
+            Some((OutputLoss::LinkCut, names(&["B"])))
+        );
+        // Fewer links are no new ones. Another port is.
+        assert!(!route.take_over(&graph(&only_a, &everything)));
+        assert_eq!(route.peer_clients(), ["A", "B"]);
+        let moved = graph(&[names(&["C:l"]), names(&["C:r"])], &everything);
+        assert!(route.take_over(&moved));
+        assert_eq!(route.peer_clients(), ["C"]);
+        assert_eq!(route.broken(&moved), None);
     }
 
     #[test]

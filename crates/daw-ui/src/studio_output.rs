@@ -8,6 +8,7 @@
 // startup so the first Play is fast too.
 
 use super::*;
+use daw_engine::OutputLoss;
 use daw_engine::driver::{JackGraph, JackRoute};
 
 /// Whether an open output stream is kept running silently between plays.
@@ -36,16 +37,31 @@ pub(super) fn parked_route_matches(
     fallback_reason.is_none() && actual_backend == format!("{requested:?}")
 }
 
-/// Whether Play needs a new stream on JACK instead of the parked one. A stream
-/// keeps its links while nothing plays, also when the port behind them was
-/// replaced by a new one of the same name. And only a new stream links itself
-/// to a port that has come since. A port that is still away needs no new
-/// stream: the parked one reports it.
-fn jack_links_are_outdated(route: &JackRoute, server: &JackGraph) -> bool {
-    if route.connected(server) {
-        route.peer_clients().is_empty()
+/// What a look at the server says about the links of a stream.
+pub(super) enum JackLinks {
+    Hold,
+    /// Somebody led them elsewhere by hand. The stream's route follows.
+    Moved,
+    /// Nothing plays, and links to these programs are gone although their ports
+    /// are there. Play makes them again.
+    Loose(String),
+    Broken(OutputLoss, String),
+}
+
+/// While nothing plays, a missing link is no loss: a cord is taken out before
+/// it goes in elsewhere. And a port can be replaced by one of the same name.
+pub(super) fn jack_links(route: &JackRoute, server: &JackGraph, stopped: bool) -> JackLinks {
+    let Some((loss, clients)) = route.broken(server) else {
+        return JackLinks::Hold;
+    };
+    if stopped && route.take_over(server) {
+        return JackLinks::Moved;
+    }
+    let clients = clients.join(", ");
+    if stopped && loss == OutputLoss::LinkCut {
+        JackLinks::Loose(clients)
     } else {
-        route.endpoints_present(server)
+        JackLinks::Broken(loss, clients)
     }
 }
 
@@ -159,22 +175,28 @@ impl Studio {
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
             let healthy = !parked.driver.telemetry().health.stopped();
-            let info = parked.driver.info();
-            let outdated = info.jack_route.as_ref().filter(|route| {
-                alive
-                    && healthy
-                    && config.backend_preference == Backend::Jack
-                    && jack
-                        .or_else(JackGraph::open)
-                        .is_some_and(|server| jack_links_are_outdated(route, &server))
+            let route = parked
+                .driver
+                .info()
+                .jack_route
+                .as_ref()
+                .filter(|_| alive && healthy && config.backend_preference == Backend::Jack);
+            let links = route.and_then(|route| {
+                let server = jack.or_else(JackGraph::open)?;
+                Some((route, jack_links(route, &server, true)))
             });
-            if let Some(route) = outdated
-                && !route.peer_clients().is_empty()
-            {
-                self.audio_health.jack_output_to_restore = Some(route.clone());
-            }
-            let outdated = outdated.is_some();
-            if !alive || !healthy || outdated {
+            let (moved, outdated) = match links {
+                Some((_, JackLinks::Moved)) => (true, false),
+                // Only a new stream links itself to a port that has come since.
+                Some((route, JackLinks::Hold)) => (false, route.peer_clients().is_empty()),
+                Some((route, JackLinks::Loose(_))) => {
+                    self.audio_health.jack_output_to_restore = Some(route.clone());
+                    (false, true)
+                }
+                // A port is still away. The stream reports it as it plays.
+                Some((_, JackLinks::Broken(..))) | None => (false, false),
+            };
+            if !alive || !healthy || moved || outdated {
                 self.settings.confirmed_input_calibrations.clear();
             }
             if alive

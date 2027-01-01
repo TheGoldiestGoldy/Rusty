@@ -17,11 +17,14 @@ use crate::engine::RenderEngine;
 pub enum OutputLoss {
     #[default]
     Unknown,
-    /// The server ended, or closed this client.
-    ServerStopped,
+    /// The server closed the connection: it ended, or threw only Rusty out.
+    /// JACK reports both the same way.
+    ConnectionClosed,
     RateChanged,
     /// The stream runs, but a port it was linked to went away.
     LinkLost,
+    /// The stream runs and the port is there, but the link is gone.
+    LinkCut,
 }
 
 /// Shared between the audio callback, the cpal error callback and the UI.
@@ -76,9 +79,10 @@ impl StreamHealth {
     pub fn output_loss(&self) -> OutputLoss {
         let loss = self.loss.load(Ordering::Relaxed);
         [
-            OutputLoss::ServerStopped,
+            OutputLoss::ConnectionClosed,
             OutputLoss::RateChanged,
             OutputLoss::LinkLost,
+            OutputLoss::LinkCut,
         ]
         .into_iter()
         .find(|known| *known as u8 == loss)
@@ -95,7 +99,7 @@ impl StreamHealth {
         self.stream_errors.fetch_add(1, Ordering::Relaxed);
         if is_device_lost(error) {
             self.lose_output(match error.kind() {
-                cpal::ErrorKind::DeviceNotAvailable => OutputLoss::ServerStopped,
+                cpal::ErrorKind::DeviceNotAvailable => OutputLoss::ConnectionClosed,
                 cpal::ErrorKind::StreamInvalidated => OutputLoss::RateChanged,
                 _ => OutputLoss::Unknown,
             });
@@ -348,14 +352,14 @@ mod tests {
         assert_eq!(health.output_loss(), OutputLoss::RateChanged);
 
         let health = after(cpal::ErrorKind::DeviceNotAvailable);
-        assert_eq!(health.output_loss(), OutputLoss::ServerStopped);
+        assert_eq!(health.output_loss(), OutputLoss::ConnectionClosed);
         assert!(health.stopped());
 
         let health = after(cpal::ErrorKind::Xrun);
         assert_eq!(health.output_loss(), OutputLoss::Unknown);
         assert!(!health.stopped());
-        health.lose_output(OutputLoss::LinkLost);
-        assert_eq!(health.output_loss(), OutputLoss::LinkLost);
+        health.lose_output(OutputLoss::LinkCut);
+        assert_eq!(health.output_loss(), OutputLoss::LinkCut);
         assert!(health.stopped());
     }
 

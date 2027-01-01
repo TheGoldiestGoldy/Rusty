@@ -522,7 +522,7 @@ pub(super) struct DeviceProbe {
         Arc<daw_engine::EngineTelemetry>,
         daw_engine::driver::JackGraph,
     )>,
-    pub(super) output_loss: Option<Arc<daw_engine::EngineTelemetry>>,
+    pub(super) output_links: Option<(Arc<daw_engine::EngineTelemetry>, JackLinks)>,
 }
 
 #[derive(Clone)]
@@ -538,7 +538,7 @@ impl LostOutput {
     pub(super) fn refusal(&self) -> String {
         let label = &self.label;
         if self.backend == Backend::Jack {
-            format!("{label} is not back yet. press play when it is, or choose another output.")
+            format!("{label} is not ready yet. press play when it is, or choose another output.")
         } else {
             format!(
                 "waiting for playback output {label}. reconnect it or choose another audio route."
@@ -553,6 +553,10 @@ pub(super) struct AudioHealthState {
     /// What the user still has to read about a lost device. Display only.
     pub(super) loss: Option<LossNotice>,
     pub(super) leaving_port: Option<LeavingPort>,
+    /// The programs at the other end of the links that were just lost.
+    jack_gone: String,
+    /// The links that are loose while nothing plays, already reported.
+    jack_loose: Option<String>,
     pub(super) jack_destination: Option<String>,
     /// The JACK graph has no playback ports because PulseAudio holds the cards.
     pub(super) jack_without_cards: bool,
@@ -603,6 +607,14 @@ impl Studio {
     pub(super) fn alsa_takes_a_card(&self) -> bool {
         let output = self.settings.alsa_output.as_ref();
         output.is_some_and(|id| alsa_card(id).is_some())
+    }
+
+    /// The open output is a card that no other program can play on now.
+    pub(super) fn others_are_silent(&self) -> bool {
+        self.current_audio_driver().is_some_and(|driver| {
+            let id: Option<cpal::DeviceId> = driver.info().device_id.parse().ok();
+            !driver.telemetry().health.stopped() && id.as_ref().and_then(alsa_card).is_some()
+        })
     }
 
     pub(super) fn audio_take_active(&self) -> bool {
@@ -1408,12 +1420,8 @@ impl Studio {
             };
             let jack = (backend == Backend::Jack).then(|| health.output_loss());
             // JACK's output is one name for every port. What left has its own.
-            let left = info
-                .jack_route
-                .as_ref()
-                .filter(|_| jack == Some(daw_engine::OutputLoss::LinkLost))
-                .map(|route| route.peer_clients().join(", "))
-                .filter(|clients| !clients.is_empty());
+            let left = Some(std::mem::take(&mut self.audio_health.jack_gone))
+                .filter(|clients| jack.is_some() && !clients.is_empty());
             let why = jack.map_or_else(String::new, |loss| {
                 format!(", {loss:?} {}", left.as_deref().unwrap_or_default())
             });
@@ -1624,6 +1632,7 @@ impl Studio {
         let read_rate = self.backend == Backend::PulseAudio;
         #[cfg(feature = "native-pipewire")]
         let pipewire = self.settings.open.then(|| self.pipewire.clone());
+        let stopped = !self.playing && !self.audio_take_active();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("rusty-device-probe".into())
@@ -1635,14 +1644,15 @@ impl Studio {
                         .is_some_and(|lost| lost.backend == Backend::Jack))
                 .then(daw_engine::driver::JackGraph::open)
                 .flatten();
-                let output_loss = graph.as_ref().and_then(|graph| {
+                let output_links = graph.as_ref().and_then(|graph| {
                     for (clock, route) in jack_inputs {
                         if !route.connected(graph) {
                             clock.note_device_failure();
                         }
                     }
                     jack_output.as_ref().and_then(|(telemetry, route)| {
-                        (!route.as_ref()?.connected(graph)).then(|| Arc::clone(telemetry))
+                        let links = jack_links(route.as_ref()?, graph, stopped);
+                        Some((Arc::clone(telemetry), links))
                     })
                 });
                 let outputs = list_outputs.then(|| {
@@ -1700,7 +1710,7 @@ impl Studio {
                         None => Some((telemetry, graph?)),
                         Some(_) => None,
                     }),
-                    output_loss,
+                    output_links,
                 };
                 let _ = tx.send(probe);
             });
@@ -1764,10 +1774,24 @@ impl Studio {
         if jack_route_restored {
             self.note_output_clock_reconfiguration("the JACK output route was restored.");
         }
-        if let Some(telemetry) = probe.output_loss {
-            let health = &telemetry.health;
-            health.lose_output(daw_engine::OutputLoss::LinkLost);
+        let mut loose = None;
+        match probe.output_links {
+            Some((_, JackLinks::Moved)) => {
+                self.settings.confirmed_input_calibrations.clear();
+            }
+            Some((_, JackLinks::Loose(clients))) => loose = Some(clients),
+            Some((telemetry, JackLinks::Broken(loss, clients))) => {
+                self.audio_health.jack_gone = clients;
+                telemetry.health.lose_output(loss);
+            }
+            Some((_, JackLinks::Hold)) | None => {}
         }
+        if let Some(clients) = &loose
+            && self.audio_health.jack_loose != loose
+        {
+            self.status = format!("the link to \"{clients}\" is cut. play links it again.");
+        }
+        self.audio_health.jack_loose = loose;
         if let Some(returned) = probe.returned_capture
             && self
                 .audio_health
@@ -1789,13 +1813,17 @@ impl Studio {
             }
             self.audio_health.lost_device = None;
             let loss = self.audio_health.loss.as_ref();
+            let cut = loss.is_some_and(LossNotice::link_was_cut);
             self.status = if loss.is_some_and(LossNotice::keeps_leaving) {
                 format!("\"{label}\" is back for now.")
+            } else if cut {
+                format!("press play to link \"{label}\" again.")
             } else {
                 format!("\"{label}\" is back. press play.")
             };
-            // Reopen the MIDI monitoring stream right away.
-            if !self.midi_connections.is_empty() {
+            // Reopen the MIDI monitoring stream right away. A link that somebody
+            // may have taken out by hand waits for Play.
+            if !cut && !self.midi_connections.is_empty() {
                 self.start_monitor_driver();
             }
         }

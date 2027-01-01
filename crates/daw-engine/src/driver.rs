@@ -510,14 +510,14 @@ impl AudioDriver {
         }
     }
 
-    /// Let a test treat its silent output as one on JACK with these links.
+    /// Let a test treat its silent output as another device.
     #[cfg(feature = "test-gates")]
     #[doc(hidden)]
-    pub fn pretend_jack(&mut self, route: JackRoute) {
-        self.info.backend = format!("{:?}", Backend::Jack);
-        self.info.device = "JACK Output".into();
-        self.info.device_id = cpal::DeviceId::new(cpal::HostId::Jack, "output").to_string();
-        self.info.jack_route = Some(route);
+    pub fn pretend(&mut self, backend: Backend, device: &str, id: &str, route: Option<JackRoute>) {
+        self.info.backend = format!("{backend:?}");
+        self.info.device = device.into();
+        self.info.device_id = cpal::DeviceId::new(host_id(backend), id).to_string();
+        self.info.jack_route = route;
     }
 
     pub fn fallback_reason(&self) -> Option<&str> {
@@ -770,10 +770,12 @@ where
         .map_err(|error| {
             if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
                 let id = info.device_id.parse().ok();
+                let (request, detail) = asked(&card);
                 return DriverError::Cpal(failure(report_alsa_busy(
                     id.as_ref(),
                     &info.device,
-                    asked(&card),
+                    request,
+                    detail,
                 )));
             }
             DriverError::Cpal(failure(format!(
@@ -886,33 +888,60 @@ pub fn jack_rate_and_graph() -> Option<(u32, Option<JackGraph>)> {
     Some((rate, None))
 }
 
+/// How the request for a busy card ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardRequest {
+    /// A program was asked and has the card all the same.
+    Kept,
+    /// No program was there to ask.
+    NotMade,
+    Unanswered,
+}
+
 /// Who has the card, and the ways out.
-fn alsa_busy(card: &str, user: Option<&str>) -> String {
+fn alsa_busy(card: &str, user: Option<&str>, request: CardRequest) -> String {
+    if user.is_none() && request == CardRequest::Unanswered {
+        return format!(
+            "{card} did not open: the request for it got no answer. choose pulseaudio in OUTPUT \
+             to go on, or press play to try again."
+        );
+    }
+    let user = user.unwrap_or("another program");
+    let kept = if request == CardRequest::Kept {
+        ", which did not let go"
+    } else {
+        ""
+    };
     format!(
-        "{card} is in use by {}, which did not let go. choose pulseaudio in OUTPUT to go on, \
-         or close that program and press play.",
-        user.unwrap_or("another program")
+        "{card} is in use by {user}{kept}. choose pulseaudio in OUTPUT to go on, or close that \
+         program and press play."
     )
 }
 
 /// The message for a busy ALSA output. The log gets what the message leaves
-/// out: how the request for the card ended.
-fn report_alsa_busy(id: Option<&cpal::DeviceId>, name: &str, request: &str) -> String {
+/// out: how the request for the card ended, in `detail`.
+fn report_alsa_busy(
+    id: Option<&cpal::DeviceId>,
+    name: &str,
+    request: CardRequest,
+    detail: &str,
+) -> String {
     let user = id.and_then(crate::alsa_reserve::user_of);
     eprintln!(
-        "ALSA output busy: {}, {request}, in use by {}",
+        "ALSA output busy: {}, {detail}, in use by {}",
         id.map_or(name, cpal::DeviceId::id),
         user.as_deref().unwrap_or("no program that can be named")
     );
     let card = id.and_then(crate::alsa_reserve::card_label);
-    alsa_busy(card.as_deref().unwrap_or(name), user.as_deref())
+    alsa_busy(card.as_deref().unwrap_or(name), user.as_deref(), request)
 }
 
-/// How the request for a card ended that could still not be opened.
-fn asked(card: &Option<Arc<CardReservation>>) -> &'static str {
+/// How the request for a card went that could still not be opened.
+fn asked(card: &Option<Arc<CardReservation>>) -> (CardRequest, &'static str) {
     match card {
-        Some(_) => "card request granted",
-        None => "no card request made",
+        Some(card) if card.was_asked_for => (CardRequest::Kept, "card request granted"),
+        Some(_) => (CardRequest::NotMade, "no holder to ask for the card"),
+        None => (CardRequest::NotMade, "no card request made"),
     }
 }
 
@@ -983,7 +1012,18 @@ fn select_device(
         }
         // Ask the sound server for the card before anything opens its PCM.
         card = crate::alsa_reserve::reserve(wanted).map_err(|error| {
-            DriverError::NoDevice(report_alsa_busy(Some(wanted), wanted.id(), &error))
+            let request = if error.kept {
+                CardRequest::Kept
+            } else {
+                CardRequest::Unanswered
+            };
+            let detail = error.to_string();
+            DriverError::NoDevice(report_alsa_busy(
+                Some(wanted),
+                wanted.id(),
+                request,
+                &detail,
+            ))
         })?;
         let device = match (host_id, wanted.id()) {
             (cpal::HostId::Alsa, "default") | (cpal::HostId::Jack, "output") => {
@@ -1035,7 +1075,8 @@ fn select_device(
             Err(e) => {
                 last_error = if backend == Backend::Alsa && e.kind() == cpal::ErrorKind::DeviceBusy
                 {
-                    report_alsa_busy(selected_id.as_ref(), &name, asked(&card))
+                    let (request, detail) = asked(&card);
+                    report_alsa_busy(selected_id.as_ref(), &name, request, detail)
                 } else {
                     format!("{backend:?}/{name}: {e}")
                 };
@@ -1415,15 +1456,33 @@ mod tests {
 
     #[test]
     fn a_busy_card_names_the_program_and_the_way_out() {
+        let out = "choose pulseaudio in OUTPUT to go on, or close that program and press play.";
+        for (user, request, words) in [
+            (
+                Some("pulseaudio"),
+                CardRequest::Kept,
+                "pulseaudio, which did not let go",
+            ),
+            (
+                None,
+                CardRequest::Kept,
+                "another program, which did not let go",
+            ),
+            // Nobody was asked, so nobody refused.
+            (Some("aplay"), CardRequest::NotMade, "aplay"),
+            (None, CardRequest::NotMade, "another program"),
+            (Some("aplay"), CardRequest::Unanswered, "aplay"),
+        ] {
+            assert_eq!(
+                alsa_busy("AIR 192 6", user, request),
+                format!("AIR 192 6 is in use by {words}. {out}")
+            );
+        }
+        // A failed request does not show that a program has the card.
         assert_eq!(
-            alsa_busy("AIR 192 6", Some("pulseaudio")),
-            "AIR 192 6 is in use by pulseaudio, which did not let go. choose pulseaudio in \
-             OUTPUT to go on, or close that program and press play."
-        );
-        assert_eq!(
-            alsa_busy("AIR 192 6", None),
-            "AIR 192 6 is in use by another program, which did not let go. choose pulseaudio in \
-             OUTPUT to go on, or close that program and press play."
+            alsa_busy("AIR 192 6", None, CardRequest::Unanswered),
+            "AIR 192 6 did not open: the request for it got no answer. choose pulseaudio in \
+             OUTPUT to go on, or press play to try again."
         );
     }
 

@@ -37,7 +37,10 @@ fn parked_on_jack(links: &[Vec<String>]) -> (Studio, JackRoute) {
     studio.warm_output_once();
     let route = JackRoute::from_channel_peers(links);
     let parked = studio.parked_driver.as_mut().expect("private ALSA output");
-    parked.driver.pretend_jack(route.clone());
+    let links = Some(route.clone());
+    parked
+        .driver
+        .pretend(Backend::Jack, "JACK Output", "output", links);
     studio.backend = Backend::Jack;
     (studio, route)
 }
@@ -81,12 +84,80 @@ fn a_parked_jack_stream_that_never_had_a_port_is_opened_again() {
     assert!(play_reuses(&mut studio, server(&bridge(), true)));
 }
 
+/// What the regular look at the JACK server finds, and what follows from it.
+fn look_at(studio: &mut Studio, server: &JackGraph) {
+    let driver = studio.current_audio_driver().unwrap();
+    let route = driver.info().jack_route.as_ref().unwrap();
+    let links = jack_links(route, server, !studio.playing);
+    let output_links = Some((Arc::clone(driver.telemetry()), links));
+    studio.apply_device_probe(DeviceProbe {
+        output_links,
+        ..DeviceProbe::default()
+    });
+    studio.poll_audio_health(&egui::Context::default());
+}
+
+#[test]
+fn links_made_by_hand_while_stopped_are_kept() {
+    let hand = peers(["Speakers:in_1", "Speakers:in_2"]);
+    let (mut studio, route) = parked_on_jack(&bridge());
+    assert!(play_reuses(&mut studio, server(&hand, true)));
+    assert!(studio.audio_health.jack_output_to_restore.is_none());
+    // The check during playback goes by the new links.
+    assert!(route.connected(&server(&hand, true)));
+    assert_eq!(route.peer_clients(), ["Speakers"]);
+
+    // With Settings open or a keyboard connected Rusty looks while he patches:
+    // the cord is out, then it is in elsewhere.
+    let (mut studio, route) = parked_on_jack(&bridge());
+    look_at(&mut studio, &server(&[vec![], vec![]], true));
+    assert!(studio.current_audio_driver().is_some(), "the stream closed");
+    assert_eq!(
+        studio.status,
+        "the link to \"Bridge\" is cut. play links it again."
+    );
+    look_at(&mut studio, &server(&hand, true));
+    assert_eq!(route.peer_clients(), ["Speakers"]);
+    assert!(play_reuses(&mut studio, server(&hand, true)));
+}
+
+#[test]
+fn a_cord_taken_out_while_playing_is_not_called_a_port_that_left() {
+    let (mut studio, _) = parked_on_jack(&bridge());
+    studio.playing = true;
+    look_at(&mut studio, &server(&[vec![], vec![]], true));
+    assert!(!studio.playing);
+    let words = [
+        "the link to \"Bridge\" was cut. playback stopped.",
+        "",
+        "next: press play. that links it again.",
+    ];
+    assert_eq!(studio.loss_notice_text().unwrap(), words);
+    studio.apply_device_probe(DeviceProbe {
+        returned_output: Some(cpal::DeviceId::new(cpal::HostId::Jack, "output")),
+        ..DeviceProbe::default()
+    });
+    assert_eq!(studio.loss_notice_text().unwrap(), words);
+    assert_eq!(studio.status, "press play to link \"Bridge\" again.");
+}
+
+#[test]
+fn of_two_outputs_only_the_one_that_left_is_named() {
+    let both = [
+        vec!["Bridge:send_FL".into(), "HDMI:l".into()],
+        vec!["Bridge:send_FR".into(), "HDMI:r".into()],
+    ];
+    let (mut studio, _) = parked_on_jack(&both);
+    studio.playing = true;
+    look_at(&mut studio, &server(&bridge(), true));
+    let headline = "\"HDMI\" left JACK. playback stopped.";
+    assert_eq!(studio.loss_notice_text().unwrap()[0], headline);
+}
+
 #[test]
 fn a_port_that_left_jack_is_named_wherever_rusty_speaks_of_it() {
     let (mut studio, _) = parked_on_jack(&bridge());
-    let output = Arc::clone(studio.current_audio_driver().unwrap().telemetry());
-    output.health.lose_output(OutputLoss::LinkLost);
-    studio.poll_audio_health(&egui::Context::default());
+    look_at(&mut studio, &server(&[vec![], vec![]], false));
     let headline = "\"Bridge\" left JACK. playback stopped.";
     assert_eq!(studio.loss_notice_text().unwrap()[0], headline);
     assert_eq!(studio.error.as_deref(), Some(headline));
@@ -96,7 +167,7 @@ fn a_port_that_left_jack_is_named_wherever_rusty_speaks_of_it() {
     let too_early = studio.acquire_driver(graph, &config, None).err();
     assert_eq!(
         too_early.as_deref(),
-        Some("Bridge is not back yet. press play when it is, or choose another output.")
+        Some("Bridge is not ready yet. press play when it is, or choose another output.")
     );
 
     studio.error = too_early;
@@ -167,4 +238,36 @@ fn the_output_menu_says_before_the_click_that_alsa_silences_other_programs() {
     );
     // ALSA's own default goes through the sound server and takes no card.
     assert_eq!(menu(None), ["alsa · low latency", "pulseaudio · buffered"]);
+}
+
+#[test]
+fn the_status_line_says_that_other_programs_are_silent_on_a_card() {
+    let line = |id: &str| {
+        let ctx = eg_test_context();
+        let (mut studio, _) = parked_on_jack(&bridge());
+        let mut parked = studio.parked_driver.take().unwrap();
+        parked
+            .driver
+            .pretend(Backend::Alsa, "AIR 192 6, USB Audio", id, None);
+        studio.backend = Backend::Alsa;
+        studio.driver = Some(parked.driver);
+        studio.playing = true;
+        studio.status = "playing through Alsa".into();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 640.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| studio.status_bar(ctx));
+        let shown = ctx.run(input(), |ctx| studio.status_bar(ctx));
+        shown.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "other programs are silent" => {
+                Some(text.pos.x + text.galley.rect.right())
+            }
+            _ => None,
+        })
+    };
+    let right = line("sysdefault:CARD=A6,DEV=0").expect("the words are missing");
+    assert!(right < 980.0, "cut off in his window: {right}");
+    // ALSA's own default goes through the sound server and takes no card.
+    assert_eq!(line("default"), None);
 }
