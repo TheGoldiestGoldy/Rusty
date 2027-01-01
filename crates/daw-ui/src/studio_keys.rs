@@ -295,7 +295,9 @@ impl Studio {
     pub(super) fn key_owner(&self, ctx: &egui::Context, key: Key, with: Modifiers) -> KeyOwner {
         let focused = focused(ctx);
         let fresh = focused.is_some_and(|focused| {
-            focused.clicked.is_none() && focused.since == ctx.cumulative_frame_nr()
+            focused.clicked.is_none()
+                && focused.since == ctx.cumulative_frame_nr()
+                && focused.widget != library_keyboard_id()
         });
         if fresh || text_field_has_keyboard(ctx) {
             // A number box is no text field before it is drawn.
@@ -411,8 +413,8 @@ impl Studio {
     /// song must not take the keyboard to the next widget.
     pub(super) fn settle_arrows(&self, ctx: &egui::Context) {
         let (pressed, with) = ctx.input(|input| {
-            let pressed = ARROWS.iter().chain(&JUMPS).copied();
-            let pressed = pressed.filter(|key| input.key_pressed(*key)).next_back();
+            let mut keys = ARROWS.iter().chain(&JUMPS).copied();
+            let pressed = keys.rfind(|key| input.key_pressed(*key));
             (pressed, input.modifiers)
         });
         let Some(key) = pressed else { return };

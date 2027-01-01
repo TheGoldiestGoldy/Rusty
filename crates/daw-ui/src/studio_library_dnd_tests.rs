@@ -13200,7 +13200,11 @@ fn history_noop_and_failed_steps_do_not_reject_pending_midi_drop() {
         "{}",
         studio.status
     );
-    assert_eq!(studio.history.position(), position_before);
+    assert_eq!(
+        studio.history.position(),
+        position_before + 1,
+        "the drop is the only step"
+    );
 }
 
 #[test]
