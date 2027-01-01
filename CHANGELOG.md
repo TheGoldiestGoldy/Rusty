@@ -2,13 +2,18 @@
 
 ## Unreleased · A plug-in's own window
 
-- A knob you turn in a plug-in's own window while the song is stopped is saved with the song, heard after Play, and still there when you delete the plug-in and press Ctrl+Z. Before, Rusty heard of it only when the song played again, and a save kept the old value. One case is still open: if you press Play within about 0.2 seconds of letting go while stopped, the song can start with the value just before the last one. Wait a moment, or press Ctrl+S first.
+- A preset you choose in a plug-in's own window is heard after Play and saved with the song. So is everything else you set there: the mouse wheel, a double-click that resets a knob, buttons and menus. It does not matter whether the song played or stood still when you did it, or whether you press Play, Record, a Session clip or a key on your keyboard next. Before, Play brought the old sound back unless you had pressed Ctrl+S.
+- Play asks the plug-ins while it loads the new ones, so it starts as soon as before. One that does not answer in time holds nothing up. It plays its earlier settings, and Rusty tells you which one it is and to set it again.
+- A preset that Play takes over is one undo step, as it is when you save. Pressing Play with a plug-in's window open changes nothing in the undo list if you changed nothing in the window.
+- If you press Play while Rusty still waits for a plug-in of an earlier Delete, the other plug-ins of that channel play what you last chose in them. Before, the song could hold the new preset while the old one played.
+- A knob you turn in a plug-in's own window while the song is stopped is saved with the song, heard after Play, and still there when you delete the plug-in and press Ctrl+Z. Before, Rusty heard of it only when the song played again, and a save kept the old value.
 - Ctrl+S right after you let go of the knob, or right after Stop, holds the last value. It can take a quarter of a second longer then.
 - After a drag while the song plays, Stop and then Play start with the value where you let go of the knob. Before, they could bring back a value from the middle of the drag.
 - A knob you turn on Rusty's own card stays there when the plug-in's window reports an earlier position of it late.
-- While the song is stopped, this also holds for the mouse wheel, a double-click that resets a knob, buttons and menus.
-- While the song plays, a knob you drag is kept. With some plug-ins (LSP's CLAP versions, for example) the wheel, a double-click, buttons and menus are not kept yet when you press Stop and then Play. Drag the knob, or press Ctrl+S before you press Stop.
-- A preset you choose in the plug-in's window while stopped is kept by Ctrl+S, whole, also after knobs you turned in that window before it. A knob you turned on Rusty's own card while stopped still wins over a preset chosen after it, as before: press Play once before you choose the preset. If you choose a preset and press Play without saving first, the old sound still plays, except that the knob you touched last in the window can have the preset's value.
+- Known issues:
+  - A knob you turned on Rusty's own card while stopped still wins over a preset you choose after it in the plug-in's window. Press Play once before you choose the preset.
+  - If you press Play while Rusty waits for a plug-in of a Delete that does not answer, a preset you have just chosen in another plug-in of that channel can be lost. Rusty tells you when that happens.
+  - If your song plays from an external clock, its Start waits for nobody. Press Ctrl+S after you choose a preset, or press Play in Rusty once. Rusty names a plug-in that started with its earlier settings.
 
 ## Unreleased · One Ctrl+Z, one step
 
