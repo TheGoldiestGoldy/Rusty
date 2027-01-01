@@ -1,8 +1,8 @@
 # Rusty Agent Report: 2026-12-31 / Delete and Backspace for drum pads and the parts of a rack
 
-> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed twice on this computer (APPROVE on `977ad89` and on `dc00177`, no must fix). This head adds only the status line for Ctrl+Z behind a window, which the second review suggested, and waits for its recheck. Not pushed, not merged, not installed.
+> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed twice on this computer (APPROVE on `977ad89` and on `dc00177`, no must fix). After that came the status line for Ctrl+Z behind a window, which the second review suggested, and the zbus 6.12.0 update of board item B18, merged in. This head waits for its recheck. Not pushed, not merged, not installed.
 > **Workspace:** `~/checkouts/x2-delete`, branch `claude/x2-pads-and-rack-parts`, with `main` `e35b12a` merged in
-> **Agent and date:** Claude (omp), writers X2Prep and then X2Finish, 31 December 2026. Board item X2, choices decided as board decision D025.
+> **Agent and date:** Claude (omp), writers X2Prep and then X2Finish, 31 December 2026, and LandX2, 1 January 2027. Board item X2, choices decided as board decision D025.
 
 ## 1. What I implemented
 
@@ -22,7 +22,7 @@ Paths are relative to `crates/daw-ui/src/` unless they start with `daw-core`.
 | "ask before deleting · paused" | `studio_delete_warnings.rs` | One click switches the questions off for good, the next one on. | Working |
 | Session clip menu | `studio_clip_management.rs`, `studio_session.rs`, `studio_arrange_row.rs` | No "colour" and no "crossfade curve" row; Rusty says "updated" and marks the song changed only when a clip changed. | Working |
 | Step grid | `studio_device_remove.rs`, `studio.rs` | Delete and Backspace change nothing, as before, and the status line says "click a step to remove it." | Working |
-| Undo while something that is not a text field has the keyboard | `studio.rs`, `studio_device_remove.rs` (`text_field_has_keyboard`, `window_keeps_keys`) | Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y reach the song unless a text field has the keyboard, or a question, a menu or a window is in front. Before, any focused widget kept them: after a click on a pad, on a device grip or in the library list, undo did nothing until a click somewhere else. Found in the app: "pad, Delete, Ctrl+Z" did nothing while the tests, which called undo directly, passed. | Working |
+| Undo while something that is not a text field has the keyboard | `studio.rs`, `studio_device_remove.rs` (`text_field_has_keyboard`, `window_keeps_keys`, `undo_or_redo_key`) | Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y reach the song unless a text field has the keyboard, or a question, a menu or a window is in front. Before, any focused widget kept them: after a click on a pad, on a device grip or in the library list, undo did nothing until a click somewhere else. Found in the app: "pad, Delete, Ctrl+Z" did nothing while the tests, which called undo directly, passed. | Working |
 
 Decisions I took, and why:
 
@@ -136,7 +136,11 @@ Design rubric, as menus and a highlight on existing device faces (rows 4, 5 and 
 | App | the release build on a private display and sound server: pad, Delete, Ctrl+Z, Backspace, Ctrl+Z; pad knob, Delete, Ctrl+Z; pad menu; Session clip menu; a chain's instrument, Delete, Ctrl+Z; typing in the search field, Ctrl+Z. Closed with the window's close request; the app and its sound server and display ended. | Verified, see section 2. Chain, chain device, only chain, rack row menu, box menu, "paused" and the step grid: verified on the build of `c6adb93`. After the review, on the build of `09108a7`: a right-click on a knob, the face, a third control and the header of JUNE-6, LDR-3 and Rusty Tines 73; the one-row menu of SYN-1; Ctrl+Z with a menu open and after it closed; pad, Delete, Ctrl+Z; CLEAR, Ctrl+Z. The Devices window on a drum channel: looked at on the build of `9430948`. |
 | Audio output | no listening, no sound card | Not tested |
 
-The numbers above are of `09108a7`, from the same script that ran again on the two heads after it: `dc00177` added only pictures and this report (`gates-final-2/`), and the last head adds the status line for Ctrl+Z behind a window (`gates-final-3/`; the extended test failed first, `logs/red-status-line.log`). The logs are in `~/.local/state/rusty-launch-run/x2-20261231/`. Round one ran the same way: on `9a410b3` for the numbers and on `977ad89`, which differed in the formatting of three test lines, one removed picture, the CHANGELOG line about undo and this report (4142 passed then).
+The numbers above are of `09108a7`, from the same script that ran again on the two heads after it: `dc00177` added only pictures and this report (`gates-final-2/`), and `5304f4b` the status line for Ctrl+Z behind a window (`gates-final-3/`; the extended test failed first, `logs/red-status-line.log`).
+
+`5304f4b` was written by the run's coordinator, not by a writer. LandX2 judged it as a stranger's patch: its wording is kept, but it stayed silent behind the note tools of the piano roll and behind the question about unsaved changes. Both now say the same, from one function, `undo_or_redo_key`. The extended test failed first for the note tool (`logs/red-note-tool-and-question.log`); the question was not seen failing by itself. Then 126 undo and redo tests passed, 0 failed. The numbers of the final head, with zbus 6.12.0, are in `gates-final-4/` and in the pull request, because this file is part of that head.
+
+The logs are in `~/.local/state/rusty-launch-run/x2-20261231/`. Round one ran the same way: on `9a410b3` for the numbers and on `977ad89`, which differed in the formatting of three test lines, one removed picture, the CHANGELOG line about undo and this report (4142 passed then).
 
 ## 4. Known issues and limitations
 
@@ -147,7 +151,7 @@ The numbers above are of `09108a7`, from the same script that ran again on the t
 - In a rack, a right-click on a knob opens the knob's "map to macro" menu, as before; the part's menu is on its name row.
 - Clips, notes, points and markers deleted during the wait for a plug-in still say "still removing …".
 - On JUNE-6, LDR-3 and Rusty Tines 73 the box menu needs the header band or the 8 px edge. The X of the box and Delete remove them as before.
-- Ctrl+Z does nothing behind a question, an open menu or a window in front, also behind one that only stands there, such as "export complete". The status line says "undo ignored: close the open menu or window first". Added after the second review; shown by the test with the real RECOVER SESSION window, not yet by a picture.
+- Ctrl+Z does nothing behind a question, an open menu or a window in front, also behind one that only stands there, such as "export complete". The status line says "undo ignored: close the open menu or window first". In the one frame after a window closes, egui still counts it, so a press then is ignored with the same words; the next press works. Added after the second review; shown by the test with the real RECOVER SESSION window, not yet by a picture.
 - Listening and a real sound card: not tested.
 
 ## 5. What remains

@@ -4864,6 +4864,7 @@ impl Studio {
 
     fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
+            self.undo_or_redo_key(ctx);
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -4910,20 +4911,7 @@ impl Studio {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
-        let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
-        let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
-        // A grip or the drum pads can have the keyboard after a Delete. Only
-        // a text field undoes for itself. Behind a question, a menu or a
-        // window the keys are not meant for the song, as Delete is not.
-        if (command_z || command_y) && !tool_modal && !text_field_has_keyboard(ctx) {
-            let redo = (command_z && shortcuts.2) || command_y;
-            if self.window_keeps_keys(ctx) {
-                let step = if redo { "redo" } else { "undo" };
-                self.status = format!("{step} ignored: close the open menu or window first");
-            } else {
-                self.history_step(redo);
-            }
-        }
+        self.undo_or_redo_key(ctx);
         // Arrangement/editor keyboard map. Plain letters are ignored while a
         // text field or search box owns the keyboard.
         let keys = ctx.input(|input| {

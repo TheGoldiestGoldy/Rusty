@@ -445,9 +445,10 @@ fn a_failed_autosave_after_a_recovery_is_tried_again() {
 }
 
 /// The rows of RECOVER SESSION hold the keyboard and are no text field. Undo
-/// and redo must not change the song behind that window, as Delete does not.
+/// and redo must not change the song behind that window, as Delete does not,
+/// and the status line says why. So it is behind a note tool and a question.
 #[test]
-fn undo_and_redo_leave_the_song_alone_behind_the_recover_window() {
+fn undo_and_redo_behind_a_window_leave_the_song_alone_and_say_why() {
     use egui::{Event, Key, Modifiers};
     let dir = root("undo-behind");
     let mut studio = studio_in(&dir);
@@ -495,6 +496,8 @@ fn undo_and_redo_leave_the_song_alone_behind_the_recover_window() {
         let _ = ctx.run(input, |ctx| {
             studio.editor_shortcuts(ctx);
             studio.sessions_window(ctx);
+            studio.draw_piano_tool_dialog(ctx);
+            studio.new_project_window(ctx);
         });
     };
     let ctrl = Modifiers::COMMAND;
@@ -504,23 +507,41 @@ fn undo_and_redo_leave_the_song_alone_behind_the_recover_window() {
     frame(&mut studio, Modifiers::NONE, None);
     frame(&mut studio, Modifiers::NONE, None);
     assert!(ctx.wants_keyboard_input(), "a row has the keyboard");
-    for (modifiers, key, step) in [
-        (ctrl, Key::Z, "undo"),
-        (ctrl, Key::Y, "redo"),
-        (redo, Key::Z, "redo"),
-    ] {
-        studio.status.clear();
-        frame(&mut studio, modifiers, Some(key));
-        frame(&mut studio, Modifiers::NONE, None);
-        assert_eq!(now(&studio), (0.5, pan), "{key:?} behind the window");
-        assert_eq!(
-            studio.status,
-            format!("{step} ignored: close the open menu or window first")
-        );
-    }
-
-    // Without the window the same keys reach the song.
+    let refused = |studio: &mut Studio, front: &str| {
+        for (modifiers, key, step) in [
+            (ctrl, Key::Z, "undo"),
+            (ctrl, Key::Y, "redo"),
+            (redo, Key::Z, "redo"),
+        ] {
+            studio.status.clear();
+            frame(studio, modifiers, Some(key));
+            frame(studio, Modifiers::NONE, None);
+            assert_eq!(now(studio), (0.5, pan), "{key:?} behind {front}");
+            assert_eq!(
+                studio.status,
+                format!("{step} ignored: close the open menu or window first"),
+                "{key:?} behind {front}"
+            );
+        }
+    };
+    refused(&mut studio, "recover session");
     studio.recovery.show_sessions = false;
+
+    // These two also hold the other shortcuts, by rules of their own.
+    studio.detail = Detail::Clip;
+    studio.selected_clip = Some(9);
+    studio.piano_tool_dialog = Some((9, PianoToolDialog::Transform(PianoTool::Legato)));
+    frame(&mut studio, Modifiers::NONE, None);
+    refused(&mut studio, "a note tool");
+    assert!(studio.piano_tool_dialog.take().is_some());
+    studio.selected_clip = None;
+
+    studio.new_project_prompt = Some(NewProjectTarget::Blank);
+    frame(&mut studio, Modifiers::NONE, None);
+    refused(&mut studio, "the question about unsaved changes");
+    assert!(studio.new_project_prompt.take().is_some());
+
+    // Without a window the same keys reach the song.
     frame(&mut studio, Modifiers::NONE, None);
     frame(&mut studio, Modifiers::NONE, None);
     frame(&mut studio, ctrl, Some(Key::Y));

@@ -476,6 +476,34 @@ impl Studio {
         self.delete_question_open() || dialog_or_menu_open(ctx)
     }
 
+    /// Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y. A grip or the drum pads can have the
+    /// keyboard after a Delete; only a text field undoes for itself. Behind a
+    /// question, a menu or a window the keys are not meant for the song, and
+    /// Rusty says so: the window may only stand there, and silence would look
+    /// like a broken undo.
+    pub(super) fn undo_or_redo_key(&mut self, ctx: &egui::Context) {
+        let (undo, redo) = ctx.input(|input| {
+            let command = input.modifiers.command;
+            let z = command && input.key_pressed(egui::Key::Z);
+            let y = command && input.key_pressed(egui::Key::Y);
+            let shift = input.modifiers.shift;
+            (z && !shift, z && shift || y)
+        });
+        if !(undo || redo) || text_field_has_keyboard(ctx) {
+            return;
+        }
+        // These two count from the frame that opens them, before egui does.
+        if self.asks_about_unsaved_work()
+            || self.piano_tool_dialog.is_some()
+            || self.window_keeps_keys(ctx)
+        {
+            let step = if redo { "redo" } else { "undo" };
+            self.status = format!("{step} ignored: close the open menu or window first");
+        } else {
+            self.history_step(redo);
+        }
+    }
+
     /// Delete or Backspace was pressed outside a text field. While a menu or a
     /// dialog is open the key is not meant for the song behind it.
     pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
