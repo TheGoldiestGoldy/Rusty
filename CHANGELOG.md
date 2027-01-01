@@ -2,7 +2,7 @@
 
 ## Unreleased · Notes as fast as you click
 
-- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one.
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a busy computer no longer costs notes, except in a rare hold-up of a second.
 - The name of the chord has its own strip above the grid, in line with the keys. The grid no longer jumps while chords are named, or when the hundredth note is added.
 - COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
 - A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
