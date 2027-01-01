@@ -516,6 +516,7 @@ fn draw_row_lane(
                             ui.ctx(),
                             Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
                         );
+                        repaint::await_second_click(ui.ctx());
                     } else {
                         actions.seek_to = Some(frame);
                     }

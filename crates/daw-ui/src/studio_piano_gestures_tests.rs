@@ -1109,6 +1109,16 @@ fn a_frame_that_takes_long_between_the_two_clicks_does_not_cost_the_note() {
         roll.frame(0.02, vec![]);
         assert_eq!(roll.made(), [(62, 3 * PPQ)], "{both_in_one_frame}");
     }
+    // The same when nothing else keeps the window drawing.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    for _ in 0..4 {
+        roll.frame(0.033, vec![]);
+    }
+    roll.frame(0.6, vec![button(pos, true), button(pos, false)]);
+    roll.frame(0.02, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
     // Two slow clicks with the program at ease are no double-click.
     let mut roll = FastRoll::new(1400.0, &[GUIDE]);
     let pos = roll.cell(62, 3);
@@ -1122,7 +1132,7 @@ fn a_frame_that_takes_long_between_the_two_clicks_does_not_cost_the_note() {
     let mut roll = FastRoll::new(1400.0, &[GUIDE]);
     let pos = roll.cell(62, 3);
     roll.click(pos);
-    for _ in 0..10 {
+    for _ in 0..16 {
         roll.frame(0.02, vec![]);
     }
     roll.frame(0.5, vec![Event::PointerMoved(pos)]);

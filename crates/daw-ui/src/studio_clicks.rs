@@ -44,6 +44,7 @@ pub(super) fn clicks_on(response: &egui::Response) -> Vec<Pos2> {
 /// and only for that one, so that more clicks add nothing.
 pub(super) fn second_click(ctx: &egui::Context, surface: egui::Id, pos: Pos2) -> bool {
     let now = repaint::click_time(ctx);
+    repaint::await_second_click(ctx);
     let (delay, travel) = ctx.options(|options| {
         let input = &options.input_options;
         (input.max_double_click_delay, input.max_click_dist)

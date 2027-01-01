@@ -14,6 +14,8 @@ const AWAY: Duration = Duration::from_millis(100);
 /// A key press reaches the meters and pad lights through the audio thread, so
 /// the window keeps drawing for this long after input.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How long after a click a second one can make it a double-click.
+const SECOND_CLICK: Duration = Duration::from_millis(300);
 /// A frame that was due and came later than this was held up.
 const HELD_UP: f32 = 0.1;
 
@@ -27,6 +29,8 @@ struct Pace {
     due: bool,
     /// Seconds in which the program was held up, since it started.
     held_up: f64,
+    /// The last click that a second one can follow.
+    clicked: f64,
 }
 
 fn pace_id() -> egui::Id {
@@ -40,6 +44,7 @@ fn pace(ctx: &egui::Context) -> Pace {
         last_input: f64::NEG_INFINITY,
         due: false,
         held_up: 0.0,
+        clicked: f64::NEG_INFINITY,
     })
 }
 
@@ -67,18 +72,34 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     let before = pace(ctx);
     let last_input = if input { now } else { before.last_input };
     let held_up = passed > HELD_UP && (before.due && !before.away || at_once > HELD_UP);
-    let due = live || (audio && now - last_input < SETTLE.as_secs_f64());
+    let due = live
+        || (audio && now - last_input < SETTLE.as_secs_f64())
+        || now - before.clicked < SECOND_CLICK.as_secs_f64();
     let pace = Pace {
         live,
         away: minimized || !(focused || other_window),
         last_input,
         due,
         held_up: before.held_up + if held_up { f64::from(passed) } else { 0.0 },
+        clicked: before.clicked,
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
     if due {
         motion(ctx);
     }
+}
+
+/// A second click may follow. The window keeps drawing until it is too late
+/// for it, so that `click_time` notices when the program is held up.
+pub(super) fn await_second_click(ctx: &egui::Context) {
+    let now = ctx.input(|input| input.time);
+    let pace = Pace {
+        due: true,
+        clicked: now,
+        ..pace(ctx)
+    };
+    ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
+    motion(ctx);
 }
 
 /// The time for two clicks that belong together: it stands still while the
