@@ -12,7 +12,8 @@
 //!   Rusty knows, or whose window was open since its settings were last stored.
 //! - Each plug-in has a question of its own, so a silent one costs only itself.
 //! - The request runs when every new plug-in is ready, but not before a question
-//!   has had `FLOOR`. What is not answered by then is dropped and named.
+//!   has had `FLOOR`, or `AGAIN`. What is not answered by then is dropped and
+//!   named.
 //! - An answer goes into the song, never to a worker already started from the
 //!   older settings. Such a worker is started again, or the song keeps what the
 //!   worker has.
@@ -32,6 +33,10 @@ type InsertAt = (u64, u64);
 /// Rusty first looked at the started plug-ins this long after the press before
 /// it asked anyone. An answer takes 5 ms, hardly ever more than this.
 const FLOOR: Duration = Duration::from_millis(33);
+/// A plug-in that changes while the request waits is asked when all else is
+/// ready, so nothing runs beside that question. Before, Rusty stood still for it
+/// until the answer came, for 1.2 s at most.
+const AGAIN: Duration = Duration::from_millis(100);
 /// Rusty hears from a stopped plug-in ten times a second. What a question
 /// itself brought to light is reported by then.
 const TAIL: Duration = Duration::from_millis(150);
@@ -43,6 +48,8 @@ struct Question {
     /// A value had moved before. Put back when no answer comes.
     moved: bool,
     since: Instant,
+    /// The request waits this long for the answer.
+    patience: Duration,
     /// None while the plug-in still answers someone else, a Delete say.
     states: Option<StateCollection>,
 }
@@ -79,7 +86,7 @@ impl Asking {
 
     /// How much longer a question holds the request.
     pub(super) fn holds(&self) -> Option<Duration> {
-        let left = |question: &Question| FLOOR.checked_sub(question.since.elapsed());
+        let left = |question: &Question| question.patience.checked_sub(question.since.elapsed());
         self.open.iter().filter_map(left).max()
     }
 
@@ -112,11 +119,11 @@ impl Asking {
         self.ending.drain(..).for_each(StateCollection::finish);
     }
 
-    /// The time a question holds the request counts from now.
+    /// As if Play were pressed in a while: until then, every question holds.
     #[cfg(test)]
-    pub(super) fn since_now(&mut self) {
+    pub(super) fn pressed_in(&mut self, a_while: Duration) {
         for question in &mut self.open {
-            question.since = Instant::now();
+            question.since = Instant::now() + a_while;
         }
     }
 }
@@ -126,7 +133,7 @@ impl Studio {
     /// request starts to wait.
     pub(super) fn ask_changed_plugins(&mut self) {
         self.poll_native_plugin_edits();
-        self.ask_plugins(|_, _| true);
+        self.ask_plugins(FLOOR, |_, _| true);
     }
 
     /// Ask once more those that said so since the request waits, when all else
@@ -146,13 +153,13 @@ impl Studio {
             })
             .map(|(&at, _)| at)
             .collect();
-        self.ask_plugins(|starts, at| starts.announced.get(&at) == Some(&true));
+        self.ask_plugins(AGAIN, |starts, at| starts.announced.get(&at) == Some(&true));
         for (at, said) in &mut self.plugin_starts.announced {
             *said &= busy.contains(at);
         }
     }
 
-    fn ask_plugins(&mut self, which: impl Fn(&PluginStarts, InsertAt) -> bool) {
+    fn ask_plugins(&mut self, patience: Duration, which: impl Fn(&PluginStarts, InsertAt) -> bool) {
         if self.current_audio_driver().is_none() {
             return;
         }
@@ -183,6 +190,7 @@ impl Studio {
                             control: runtime.control.clone(),
                             moved: moved == Some(true),
                             since: Instant::now(),
+                            patience,
                             states: None,
                         });
                     }
@@ -345,8 +353,7 @@ impl Studio {
                     let worker = runtime.control.worker_id();
                     let asking = &self.plugin_starts.asking;
                     let silent = asking.asks(worker) || asking.failed.contains(&worker);
-                    if insert.enabled
-                        && *runtime.continues.borrow() == insert.state
+                    if *runtime.continues.borrow() == insert.state
                         && runtime.is_ahead_of_the_song(silent)
                     {
                         let plugin = self.plugin_manager.scanned_name(insert);

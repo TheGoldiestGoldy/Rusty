@@ -60,6 +60,17 @@ fn choose(studio: &mut Studio, folder: &Folder, what: &str, level: f64) {
     studio.poll_native_plugin_edits();
 }
 
+/// Frames until every plug-in asked has answered. The new ones are still held, so
+/// no test depends on which of the two is faster.
+fn until_answered(studio: &mut Studio) {
+    let ctx = egui::Context::default();
+    wait_until("a plug-in never answered", || {
+        studio.poll_native_plugin_edits();
+        studio.poll_plugin_starts(&ctx);
+        !studio.plugin_starts.asking.waiting()
+    });
+}
+
 /// Frames until the request has run and its stream plays.
 fn until_it_runs(studio: &mut Studio, folder: &Folder) {
     if folder.hold().exists() {
@@ -83,6 +94,7 @@ fn running_level(studio: &Studio, index: usize) -> f64 {
 
 /// The plug-in that plays now has `level`, and so has the song once saved.
 fn heard_and_saved(studio: &mut Studio, folder: &Folder, level: f64, what: &str) {
+    until_answered(studio);
     until_it_runs(studio, folder);
     assert_level(
         Some(running_level(studio, 0)),
@@ -126,6 +138,7 @@ fn a_preset_chosen_while_stopped_is_heard_after_play() {
                 choose(studio, folder, preset, 0.9);
                 assert!(studio.dirty, "the file does not have the preset");
                 start(studio, how);
+                wait_until("the new one never started", || folder.pids().len() == 2);
                 heard_and_saved(studio, folder, 0.9, &format!("{how:?}, {preset}"));
                 // The first one, one for the press and one from the answer.
                 assert_eq!(folder.pids().len(), 3, "{how:?}, {preset}");
@@ -225,6 +238,7 @@ fn a_hidden_change_is_kept_while_the_window_is_open() {
             note_history(studio);
             let steps = studio.history.undo_len();
             press_play(studio);
+            until_answered(studio);
             until_it_runs(studio, folder);
             assert_eq!(hidden(&studio.project.tracks[0].live_inserts[0]), [5]);
             let control = studio.plugin_control(1, 0).unwrap();
@@ -265,6 +279,7 @@ fn a_preset_that_play_hears_is_one_undo_step() {
         // An edit before Play stays a step of its own.
         studio.project.tracks[0].name = "Renamed".into();
         press_play(studio);
+        until_answered(studio);
         until_it_runs(studio, folder);
         note_history(studio);
         assert_eq!(studio.history.undo_len(), steps + 2);
@@ -272,6 +287,21 @@ fn a_preset_that_play_hears_is_one_undo_step() {
         studio.history_step(false);
         assert_level(project_level(&studio.project), 0.2, "after undo");
         assert_eq!(studio.project.tracks[0].name, "Renamed");
+    });
+}
+
+/// Play ends the old worker of a bypassed plug-in too, and starts none for it.
+#[test]
+fn a_preset_chosen_in_a_bypassed_plugin_is_kept() {
+    with_open_window(|studio, folder| {
+        choose(studio, folder, "0.8 preset", 0.9);
+        studio.project.tracks[0].live_inserts[0].enabled = false;
+        press_play(studio);
+        until_answered(studio);
+        until_it_runs(studio, folder);
+        assert!(studio.live_plugin_runtimes.is_empty());
+        assert_level(project_level(&studio.project), 0.9, "the song");
+        assert_eq!(studio.error, None);
     });
 }
 
@@ -351,6 +381,12 @@ fn silent_beside_healthy(test: impl Fn(&mut Studio, &Folder, &Path)) {
 fn a_silent_plugin_does_not_cost_its_neighbours_preset() {
     silent_beside_healthy(|studio, folder, _silent| {
         press_play(studio);
+        let ctx = egui::Context::default();
+        wait_until("the healthy one never answered", || {
+            studio.poll_plugin_starts(&ctx);
+            project_level(&studio.project).is_some_and(|level| level > 0.8)
+        });
+        assert!(!studio.playing && studio.plugin_starts.keeps_settings());
         until_it_runs(studio, folder);
         assert!(studio.playing);
         assert_level(Some(running_level(studio, 0)), 0.9, "the healthy one");
@@ -708,7 +744,10 @@ fn a_plugin_that_starts_faster_than_the_old_one_answers_keeps_the_preset() {
         wait_until("the new plug-in never started", || {
             studio.plugin_starts.slots.iter_mut().all(Slot::poll)
         });
-        studio.plugin_starts.asking.since_now();
+        studio
+            .plugin_starts
+            .asking
+            .pressed_in(Duration::from_secs(5));
         let ctx = egui::Context::default();
         studio.poll_plugin_starts(&ctx);
         assert!(!studio.playing, "it did not wait");
