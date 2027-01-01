@@ -3747,7 +3747,6 @@ impl Studio {
             }
         }
         let had_results = !results.is_empty();
-        let free = !ctx.input(|input| input.pointer.any_down());
         if disconnected {
             if let Some(mut worker) = self.library.pad_load.drop_classify.worker.take() {
                 let contexts = worker.drain_contexts();
@@ -3762,18 +3761,13 @@ impl Studio {
             self.library.pad_load.drop_classify.outstanding = 0;
             self.status = "drop classifier stopped".into();
         }
-        for (index, result) in results.into_iter().enumerate() {
+        for result in results {
             self.library.pad_load.drop_classify.outstanding = self
                 .library
                 .pad_load
                 .drop_classify
                 .outstanding
                 .saturating_sub(1);
-            // One drop is one undo step, also when a slow frame delivers
-            // several. A held fader keeps its own step open.
-            if index > 0 && free {
-                self.close_undo_step();
-            }
             self.apply_os_drop_classified(result);
         }
         if had_results {
@@ -4180,20 +4174,7 @@ impl Studio {
             .finish_os_pad_gesture(result.context.drop_seq);
     }
 
-    /// One drop is one undo step. The button that let it go can be down again
-    /// in the same frame, and would hold the step open.
     pub(super) fn apply_library_drop_at(
-        &mut self,
-        target: Option<u64>,
-        item: LibraryItem,
-        position: DeviceInsertPosition,
-    ) {
-        self.close_undo_step();
-        self.place_library_item(target, item, position);
-        self.close_undo_step();
-    }
-
-    fn place_library_item(
         &mut self,
         target: Option<u64>,
         item: LibraryItem,
