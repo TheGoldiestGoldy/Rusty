@@ -6,7 +6,7 @@
 - This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
 - The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
 - What you have undone is not in the file.
-- If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, and no file or folder is made. Press Play and try again. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
+- If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, for example "can't export: TubeEqBtw on KNOB did not answer. press play, then try again.", and no file or folder is made. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
 - An export or a bounce changes nothing in your song: no undo step, and the song does not count as changed because of it. Before, an export while the song played stored the plug-ins' settings in the song.
 - Consolidate asks no plug-in, because it renders the clips without the channel's devices.
 - Known issues:

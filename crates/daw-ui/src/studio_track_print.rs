@@ -335,12 +335,12 @@ impl Studio {
             track.frozen = None;
         } else {
             let heard = sounding_channels(&render, None);
-            let done = if purpose == TrackPrint::Freeze {
-                "frozen"
+            let job = if purpose == TrackPrint::Freeze {
+                "freeze"
             } else {
-                "bounced"
+                "bounce"
             };
-            self.take_plugin_sounds(&mut render, &heard, done)?;
+            self.take_plugin_sounds(&mut render, &heard, job)?;
         }
         if purpose == TrackPrint::Freeze {
             // Its running plug-ins end with the freeze, and unfreeze brings them

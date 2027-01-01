@@ -11,18 +11,18 @@ impl Studio {
     /// Ask the plug-ins of the `heard` channels and store their sound in `render`.
     /// One that does not answer is named, and the render must not start: without
     /// its settings the file would have an older sound. With a plug-in that stays
-    /// silent the window waits for `STATE_TIMEOUT`, as a save does. `done` is the
-    /// word for what the render would have done: "exported", say.
+    /// silent the window waits for `STATE_TIMEOUT`, as a save does. `job` is the
+    /// verb for the render: "export", say.
     pub(super) fn take_plugin_sounds(
         &mut self,
         render: &mut Project,
         heard: &HashSet<u64>,
-        done: &str,
+        job: &str,
     ) -> Result<(), String> {
         if self.plugin_starts.closing.is_some() || self.plugin_starts.removals.waiting() {
-            return Err(
-                "rusty is still keeping your plug-in settings. try again in a moment.".into(),
-            );
+            return Err(format!(
+                "can't {job} yet: rusty is still keeping your plug-in settings. try again in a moment."
+            ));
         }
         // Play may be asking the same plug-ins.
         self.plugin_starts.asking.pause();
@@ -54,8 +54,9 @@ impl Studio {
                         Some(&self.plugin_manager),
                     );
                     if asked.is_err() || held && insert.state.is_none() {
+                        // Its name as it stands on its box.
                         let plugin = self.plugin_manager.scanned_name(insert);
-                        silent.push(format!("{} on {name}", plugin.to_lowercase()));
+                        silent.push(format!("{plugin} on {name}"));
                         return;
                     }
                     if insert.state.is_some() {
@@ -88,7 +89,7 @@ impl Studio {
         };
         if let Some(names) = names {
             return Err(format!(
-                "{names} did not answer, so nothing was {done}: the file would not have what you set last. press play, then try again."
+                "can't {job}: {names} did not answer. press play, then try again."
             ));
         }
         render.pending_plugin_values = pending;

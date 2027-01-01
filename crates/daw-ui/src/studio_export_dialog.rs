@@ -558,7 +558,7 @@ impl Studio {
             .iter()
             .flat_map(|output| sounding_channels(&project, output.channel))
             .collect();
-        self.take_plugin_sounds(&mut project, &heard, "exported")?;
+        self.take_plugin_sounds(&mut project, &heard, "export")?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos());

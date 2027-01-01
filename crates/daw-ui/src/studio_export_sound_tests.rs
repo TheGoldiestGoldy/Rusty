@@ -514,16 +514,23 @@ fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
                 .start_arrangement_export(mix(), Some(target.clone()))
                 .unwrap_err()
         });
-        assert!(error.contains("silent on Audio"), "{error}");
-        assert!(!error.contains("window on Audio"), "it answered: {error}");
+        // The healthy one beside it answered and is not named.
+        assert_eq!(
+            error,
+            "can't export: silent on Audio did not answer. press play, then try again."
+        );
         assert!(studio.export_job.is_none());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 
         with_clip(studio, folder, 1);
         studio.project_path = Some(target.join("song.rusty"));
-        for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
+        for (purpose, job) in [
+            (TrackPrint::Bounce, "bounce"),
+            (TrackPrint::Freeze, "freeze"),
+        ] {
             let error = studio.print_track(1, purpose).unwrap_err();
-            assert!(error.contains("silent on Audio"), "{purpose:?}: {error}");
+            let said = format!("can't {job}: silent on Audio did not answer.");
+            assert!(error.starts_with(&said), "{error}");
             assert!(studio.track_print_job.is_none());
         }
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
