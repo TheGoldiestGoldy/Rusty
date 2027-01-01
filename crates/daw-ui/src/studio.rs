@@ -4901,8 +4901,11 @@ impl Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
-        let library_preview =
-            shortcuts.0 && !ctx.wants_keyboard_input() && self.library_space_preview(ctx);
+        let space = shortcuts.0
+            && !keys_taken(ctx)
+            && !widget_keeps_space(ctx)
+            && !self.library_keeps_space(ctx);
+        let library_preview = space && self.library_space_preview(ctx);
         let piano_shortcut = self.handle_piano_shortcut(ctx);
         let clipboard = self.handle_editor_clipboard_shortcut(ctx);
         if let Some(text) = self.editor_clipboard_text.take() {
@@ -4915,7 +4918,7 @@ impl Studio {
         // Ctrl+N works in every editor mode, including the computer MIDI
         // keyboard, but never steals the key from a text field or a modal.
         let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
-        if command_n && !tool_modal && !ctx.wants_keyboard_input() {
+        if command_n && !tool_modal && !keys_taken(ctx) {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
@@ -4948,13 +4951,13 @@ impl Studio {
                 input.key_pressed(egui::Key::Z),
             )
         });
-        if !tool_modal && !ctx.wants_keyboard_input() {
+        if !tool_modal && !keys_taken(ctx) {
             self.handle_midi_capture_shortcut(ctx);
         }
         if keys.5 && !keys.0 && !tool_modal {
             self.delete_device_key(ctx);
         }
-        if !piano_shortcut && !clipboard && !tool_modal && !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !clipboard && !tool_modal && !keys_taken(ctx) {
             let (
                 command,
                 shift,
@@ -4982,6 +4985,12 @@ impl Studio {
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
             let steps_own_keys = midi_owns_keys && self.displayed_detail() == Detail::DrumSequencer;
             let window_open = self.settings.open || self.show_devices;
+            let arrow = key_left || key_right || key_up || key_down;
+            let arrows_free = command || !self.widget_keeps_arrows(ctx);
+            if arrow && arrows_free {
+                // egui would take the keyboard to the next widget.
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
             if command {
                 if key_d && !midi_owns_keys && !window_open {
                     self.edit_shortcut(false, false, false, true);
@@ -5075,12 +5084,12 @@ impl Studio {
                     }
                     ctx.request_repaint();
                 }
-                if key_home {
+                if key_home && arrows_free {
                     self.seek_to_frame(0);
                 }
                 // Arrows move the selected clips on the grid; with no clip
                 // selected they keep seeking the playhead.
-                if !steps_own_keys {
+                if arrows_free && !steps_own_keys {
                     let moved_clip = if key_left || key_right {
                         self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
                     } else if key_up || key_down {
@@ -5105,7 +5114,7 @@ impl Studio {
         if shortcuts.3 && shortcuts.6 {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("source_search")));
         }
-        if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.1 && !keys_taken(ctx) && !widget_keeps_space(ctx) {
             if shortcuts.2 {
                 let next = match self.displayed_detail() {
                     Detail::Clip => Detail::DrumSequencer,
@@ -5123,12 +5132,20 @@ impl Studio {
                 self.change_view(next);
             }
         }
-        if !tool_modal
-            && shortcuts.0
-            && !library_preview
-            && !ctx.wants_keyboard_input()
-            && !self.piano_holds_space(ctx)
-        {
+        if !tool_modal && space && !library_preview && !self.piano_holds_space(ctx) {
+            // Not also for the widget that was clicked last.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Space,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+            });
             if self.playing {
                 self.stop_playback();
             } else {

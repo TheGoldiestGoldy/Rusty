@@ -4886,7 +4886,7 @@ impl Studio {
     /// Notes travel the same router, recording and hardware-throw path as a
     /// hardware port.
     pub(super) fn computer_keyboard_input(&mut self, ctx: &egui::Context) {
-        let typing = ctx.wants_keyboard_input();
+        let typing = keys_taken(ctx);
         let focused = ctx.input(|input| input.focused);
         if !self.computer_keyboard {
             if !typing

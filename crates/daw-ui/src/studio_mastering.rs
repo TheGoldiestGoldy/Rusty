@@ -1568,8 +1568,7 @@ impl Studio {
         {
             return;
         }
-        if ctx.wants_keyboard_input()
-            && !ctx.memory(|memory| memory.has_focus(library_keyboard_id()))
+        if widget_keeps_space(ctx) && !ctx.memory(|memory| memory.has_focus(library_keyboard_id()))
         {
             return;
         }

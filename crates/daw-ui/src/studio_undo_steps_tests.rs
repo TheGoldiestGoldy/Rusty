@@ -880,3 +880,6 @@ fn a_typed_tempo_and_a_turned_knob_are_separate_steps() {
     app.undo();
     assert!(app.studio.project == before);
 }
+
+#[path = "studio_keys_after_click_tests.rs"]
+mod keys_after_click_tests;
