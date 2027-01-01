@@ -877,6 +877,24 @@ impl Studio {
         PianoEdit::Insert(clip.id, notes)
     }
 
+    /// Put a note or the chord stamp at each place, each as an undo step of its
+    /// own: the button may be down again, and would hold the step open.
+    fn draw_notes(&mut self, clip: u64, scale: ScaleDefinition, places: Vec<(u8, i64)>) -> bool {
+        let mut drawn = false;
+        for (pitch, tick) in places {
+            // The note before this one is in the clip now.
+            let Some(clip) = self.piano_clip(clip).cloned() else {
+                break;
+            };
+            let roll = self.piano_roll(&clip);
+            let edit = self.draw_or_stamp_note(&clip, scale, pitch, tick);
+            self.close_undo_step();
+            drawn |= self.apply_piano_edit(&roll, edit);
+            self.close_undo_step();
+        }
+        drawn
+    }
+
     pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
@@ -886,6 +904,8 @@ impl Studio {
         let mut changed_scale = false;
         let original_row_height = self.piano_view.row_height();
         let mut action: Option<PianoEdit> = None;
+        // The notes that double-clicks made. A slow frame can hold several.
+        let mut drawn: Vec<(u8, i64)> = Vec::new();
         let mut finish_gesture = false;
         let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
         let playhead = self.piano_playhead(&roll, clip);
@@ -1773,44 +1793,42 @@ impl Studio {
                         self.piano_rubber = None;
                     }
                 }
-                // A click on the pinned ruler sets the paste line. It never
-                // draws a note, and the line stays until the clip changes.
-                if canvas_response.clicked()
-                    && let Some(pos) = canvas_response.interact_pointer_pos()
-                    && pos.x >= rect.left() + PIANO_KEY_W
-                    && pos.y >= pinned_top
-                    && pos.y < pinned_top + PIANO_RULER_H
-                {
-                    let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
-                    if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
-                        let tick = roll.active_offset().saturating_add(local);
-                        self.piano_insertion = Some(tick);
-                        self.status = format!(
-                            "paste line at tick {tick}. ctrl+v pastes the copied notes here."
-                        );
-                    } else {
-                        self.piano_insertion = None;
-                        self.status = "click at or after the active clip's start.".into();
+                for pos in clicks_on(&canvas_response) {
+                    // A click on the pinned ruler sets the paste line. It never
+                    // draws a note, and the line stays until the clip changes.
+                    if pos.x >= rect.left() + PIANO_KEY_W
+                        && pos.y >= pinned_top
+                        && pos.y < pinned_top + PIANO_RULER_H
+                    {
+                        let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
+                        if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
+                            let tick = roll.active_offset().saturating_add(local);
+                            self.piano_insertion = Some(tick);
+                            self.status = format!(
+                                "paste line at tick {tick}. ctrl+v pastes the copied notes here."
+                            );
+                        } else {
+                            self.piano_insertion = None;
+                            self.status = "click at or after the active clip's start.".into();
+                        }
                     }
-                }
-                // Empty grid: one click moves the paste line, two make a note.
-                if canvas_response.clicked()
-                    && let Some(pos) = canvas_response.interact_pointer_pos()
-                    && grid_visible.contains(pos)
-                    && pos.y >= rect.top() + PIANO_RULER_H
-                    // In stamp mode the notes take no clicks of their own.
-                    && !note_rects.iter().any(|(_, body)| body.contains(pos))
-                {
+                    // Empty grid: one click moves the paste line, two make a note.
+                    if !grid_visible.contains(pos)
+                        || pos.y < rect.top() + PIANO_RULER_H
+                        // In stamp mode the notes take no clicks of their own.
+                        || note_rects.iter().any(|(_, body)| body.contains(pos))
+                    {
+                        continue;
+                    }
                     let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
                     let tick = roll.placement_tick(raw, quantum, self.piano_snap);
-                    let double = canvas_response.double_clicked();
-                    if self.piano_view.empty_grid_click(ui.ctx(), pos, double) {
+                    if second_click(ui.ctx(), canvas_response.id, pos) {
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / row_height).floor() as usize;
                         if let Some(&pitch) = rows.get(row)
                             && let Some(tick) = tick
                             && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
                         {
-                            action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
+                            drawn.push((pitch, tick));
                         }
                     } else if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                         self.piano_selection.clear();
@@ -1887,9 +1905,8 @@ impl Studio {
             self.piano_note_owned = true;
             self.edit_focus = EditFocus::Clips;
         }
-        if let Some(action) = action
-            && self.apply_piano_edit(&roll, action)
-        {
+        let edited = action.is_some_and(|action| self.apply_piano_edit(&roll, action));
+        if self.draw_notes(clip.id, scale, drawn) || edited {
             self.piano_keyboard_focus = true;
             self.piano_note_owned = true;
             self.edit_focus = EditFocus::Clips;

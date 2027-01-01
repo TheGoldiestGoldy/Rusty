@@ -810,3 +810,228 @@ fn a_box_selection_follows_a_trimmed_note_that_grows() {
         })
     );
 }
+
+// ------------------------------------------------- notes as fast as he clicks
+
+/// Notes go here: ten beats and ten pitches, all in view. The one note of the
+/// clip lies behind them and says where the rows are.
+const TOP_PITCH: u8 = 64;
+const GUIDE: (u8, i64, i64) = (60, 14 * PPQ, 240);
+
+/// The piano roll with a clock that the test turns, closing the undo step at
+/// the end of each frame as the app does.
+struct FastRoll {
+    studio: Studio,
+    clip: u64,
+    ctx: egui::Context,
+    time: f64,
+    width: f32,
+}
+
+impl FastRoll {
+    fn new(width: f32, notes: &[(u8, i64, i64)]) -> Self {
+        let (mut studio, clip, ctx) = gesture_studio(notes);
+        studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(16 * PPQ);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_zoom = 92.0;
+        studio.playhead_frame = studio.tick_to_frame(20 * PPQ);
+        let mut roll = Self {
+            studio,
+            clip,
+            ctx,
+            time: 10.0,
+            width,
+        };
+        for _ in 0..3 {
+            roll.frame(1.0, vec![]);
+        }
+        roll
+    }
+
+    fn frame(&mut self, seconds: f64, events: Vec<Event>) -> egui::FullOutput {
+        self.time += seconds;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(self.width, 750.0),
+            )),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        self.ctx.run(input, |ctx| {
+            studio.close_finished_undo_step(ctx);
+            studio.editor_shortcuts(ctx);
+            let clip = studio.piano_editable_clip().cloned().expect("an open clip");
+            egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
+            let held = studio.undo_step_stays_open(ctx, Instant::now());
+            let selection = studio.editor_selection();
+            studio
+                .history
+                .observe_frame(&mut studio.project, selection, held, true);
+        })
+    }
+
+    /// Ten pixels into `beat`, in the middle of the row of `pitch`.
+    fn cell(&mut self, pitch: u8, beat: i64) -> Pos2 {
+        let output = self.frame(0.0, vec![]);
+        let guide = bodies(&output, PIANO_ROW_H)
+            .into_iter()
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .expect("the guide note is in view");
+        let beats = beat - GUIDE.1 / PPQ;
+        let rows = f32::from(GUIDE.0) - f32::from(pitch);
+        Pos2::new(
+            guide.left() + beats as f32 * 92.0 + 10.0,
+            guide.center().y + rows * PIANO_ROW_H,
+        )
+    }
+
+    /// Button down for 33 ms, and up. It takes 33 ms.
+    fn click(&mut self, pos: Pos2) {
+        self.frame(0.0, vec![Event::PointerMoved(pos), button(pos, true)]);
+        self.frame(0.033, vec![button(pos, false)]);
+    }
+
+    /// A double-click with 100 ms between its two presses. It takes `period`.
+    fn double_click(&mut self, pos: Pos2, period: f64) {
+        self.click(pos);
+        self.frame(0.04, vec![]);
+        self.frame(0.027, vec![]);
+        self.click(pos);
+        let left = period - 0.133;
+        self.frame(left / 2.0, vec![]);
+        self.frame(left / 2.0, vec![]);
+    }
+
+    /// The pitch and start of every note except the guide.
+    fn made(&self) -> Vec<(u8, i64)> {
+        clip_notes(&self.studio, self.clip)
+            .iter()
+            .map(|note| (note.pitch, note.start.ticks()))
+            .filter(|&note| note != (GUIDE.0, GUIDE.1))
+            .collect()
+    }
+}
+
+fn places(count: usize) -> Vec<(u8, i64)> {
+    (0..count)
+        .map(|index| (TOP_PITCH - (index / 10) as u8, (index % 10) as i64))
+        .collect()
+}
+
+#[test]
+fn every_fast_and_every_slow_double_click_makes_its_note() {
+    for count in [8, 100] {
+        for period in [0.2, 0.31, 0.45, 0.65] {
+            let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+            let mut wanted = Vec::new();
+            for (pitch, beat) in places(count) {
+                let pos = roll.cell(pitch, beat);
+                roll.double_click(pos, period);
+                wanted.push((pitch, beat * PPQ));
+            }
+            wanted.sort_by_key(|&(pitch, start)| (start, pitch));
+            let made = roll.made();
+            assert_eq!(made.len(), count, "{count} pairs, {period} s apart");
+            assert_eq!(made, wanted, "{count} pairs, {period} s apart");
+        }
+    }
+}
+
+#[test]
+fn each_fast_double_click_is_one_undo_step() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    for (pitch, beat) in places(8) {
+        let pos = roll.cell(pitch, beat);
+        roll.double_click(pos, 0.31);
+    }
+    assert_eq!(roll.studio.history.undo_len(), 8);
+    for left in (0..8).rev() {
+        roll.studio.history_step(false);
+        assert_eq!(roll.made().len(), left);
+    }
+    assert!(!roll.studio.history.can_undo());
+}
+
+#[test]
+fn a_click_at_another_place_just_before_does_not_cost_the_note() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let elsewhere = roll.cell(56, 9);
+    let pos = roll.cell(62, 3);
+    for (pitch, beat, seconds) in [(62, 3, 0.267), (61, 5, 0.05)] {
+        roll.click(elsewhere);
+        roll.frame(seconds, vec![]);
+        let pos = Pos2::new(
+            pos.x + (beat - 3) as f32 * 92.0,
+            pos.y + f32::from(62 - pitch) * PIANO_ROW_H,
+        );
+        roll.double_click(pos, 1.0);
+        assert!(roll.made().contains(&(pitch, beat * PPQ)), "{seconds}");
+    }
+    assert_eq!(roll.made().len(), 2);
+}
+
+/// A slow frame hands over several clicks together.
+#[test]
+fn clicks_that_arrive_in_one_frame_all_count() {
+    let pair = |pos: Pos2| {
+        [
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+            button(pos, true),
+            button(pos, false),
+        ]
+    };
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let first = roll.cell(62, 3);
+    let second = roll.cell(59, 6);
+    roll.frame(1.0, pair(first).into());
+    roll.frame(0.02, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+
+    // Two notes in one frame, and the button goes down again in it.
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let mut events: Vec<_> = pair(first).into();
+    events.extend(pair(second));
+    events.extend([Event::PointerMoved(first), button(first, true)]);
+    roll.frame(1.0, events);
+    roll.frame(0.02, vec![button(first, false)]);
+    roll.frame(1.0, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ), (59, 6 * PPQ)]);
+    assert_eq!(roll.studio.history.undo_len(), 2, "each is one step");
+    roll.studio.history_step(false);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)], "the last one goes first");
+}
+
+#[test]
+fn the_note_goes_where_the_button_came_up() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.click(pos);
+    roll.frame(0.067, vec![Event::PointerMoved(pos), button(pos, true)]);
+    let away = pos + Vec2::new(184.0, 2.0 * PIANO_ROW_H);
+    roll.frame(0.033, vec![button(pos, false), Event::PointerMoved(away)]);
+    roll.frame(1.0, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+}
+
+/// A short note leaves most of its cell empty, so the next quick click still
+/// lands on empty grid.
+#[test]
+fn more_quick_clicks_on_one_place_still_make_one_note() {
+    for clicks in 2..=7 {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        roll.studio.choose_piano_division(EditDivision::Quarter);
+        roll.studio.piano_note_length = PianoGrid::ThirtySecond;
+        let pos = roll.cell(62, 3) + Vec2::new(70.0, 0.0);
+        for _ in 0..clicks {
+            roll.click(pos);
+            roll.frame(0.067, vec![]);
+        }
+        assert_eq!(roll.made(), [(62, 3 * PPQ)], "{clicks} clicks");
+    }
+}

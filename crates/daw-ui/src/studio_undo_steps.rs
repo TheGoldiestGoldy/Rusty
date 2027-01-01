@@ -156,7 +156,15 @@ impl Studio {
     /// The press or the Tab that takes it may begin the next edit, so the number
     /// is closed as a step of its own at once.
     pub(super) fn close_left_number(&mut self) {
-        if self.history.keyboard_hold.left && !self.undo_burst_holds(Instant::now()) {
+        if self.history.keyboard_hold.left {
+            self.close_undo_step();
+        }
+    }
+
+    /// What was edited up to here is a step of its own. A live TAP burst or a
+    /// LATCH write goes on.
+    pub(super) fn close_undo_step(&mut self) {
+        if !self.undo_burst_holds(Instant::now()) {
             let selection = self.editor_selection();
             self.history.observe(&mut self.project, selection, false);
         }
