@@ -2,7 +2,7 @@
 
 > **Date:** 1 January 2027
 > **Goal:** B28. Space and the other shortcuts work right after a click on anything that is not a text field. No key acts on the song behind a question, a menu or an open window. Each import is one undo step.
-> **Status:** STATUS
+> **Status:** Implemented, tested locally and seen in the compiled app. Not reviewed, not merged, not installed.
 
 ## 1. Who gets a key
 
@@ -31,7 +31,23 @@ Each drop closes the undo step before and after it. Returns are put in order bef
 
 ## 4. Checks
 
-CHECKS
+| What | Result |
+| :-- | :-- |
+| The walk, `no_key_changes_the_song_behind_anything_open` | 17 things in front (three kinds of questions, note tool, dialogs, Settings, menus, a window no list names), each with five places for the keyboard behind it and the whole keyboard with four sets of modifiers. Nothing in the song changes. Four of them also key by key with MUTE behind. |
+| The riskiest case: a question is open and MUTE behind it has the keyboard | `enter_answers_the_question_and_presses_nothing_behind_it`: Enter answers, MUTE stays as it was. Without letting go, Enter pressed MUTE and the question stayed. |
+| Counter-check | With nothing open the same keys do their work, and a MUTE key reached with Tab takes Space. |
+| Red first | The repairs were taken out in two rounds: 5 and 8 tests failed. |
+| App, release build of `67f903f`, private display | Right after a click on a sound: Space plays, M adds a marker, Delete says "delete ignored: click what you want to delete first". Behind the remove question: Space, M, Ctrl+D, arrows, L, K and Tab change nothing. Behind Settings: Space says "play ignored: close the open menu or window first". Enter in the question removes the channel, and one Ctrl+Z brings it back. "." and Delete take the marker and not the clip. |
+| App, imports | Three files dropped from the file manager with the cursor in the search field: one Ctrl+Z each. A sound dropped above a return: gone after one Ctrl+Z, and undo does not get stuck. |
+| Every gate on the final head | In the handoff `B28.md`, because this file is part of that head. |
+
+![A question, and Settings with the line about Space](keys-and-imports/question-and-settings.webp)
+
+![After a click on a sound: the song plays, and Delete says why it does nothing](keys-and-imports/after-a-click-on-a-sound.webp)
+
+Two existing tests were adapted. `history_noop_and_failed_steps_do_not_reject_pending_midi_drop` expected no undo step after a drop: now the drop is one. `velocity_select_all_clears_obsolete_band_span` pressed Ctrl+C in the same frame in which its menu window still counted as open: it now waits one frame.
+
+Not tried in the app: the Session and the mixer by hand, the marker list with Tab, two quick drags onto Session slots (covered by a test), sound, and the owner's own desktop.
 
 ## 5. Known limits
 
