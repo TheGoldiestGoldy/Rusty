@@ -115,6 +115,11 @@ impl Removals {
         self.waiting.is_some()
     }
 
+    /// Whether one begins at the next look.
+    pub(super) fn follow(&self) -> bool {
+        !self.next.is_empty() && self.lossy.is_none()
+    }
+
     /// The closing plug-ins that did not say what they sound like; None for
     /// all of them.
     pub(super) fn closing_lost(&mut self, plugins: Option<&[(u64, u64)]>) {
@@ -169,9 +174,9 @@ impl Studio {
         if self.plugin_starts.closing.is_none() {
             let requests = self.request_plugin_states(tracks, &going, &mut lost);
             if !requests.is_empty() {
-                states =
-                    StateCollection::start(self.project_generation, self.sample_rate, requests)
-                        .ok();
+                let wake = self.plugin_starts.wake.clone();
+                let (project, rate) = (self.project_generation, self.sample_rate);
+                states = StateCollection::start(project, rate, requests, wake).ok();
                 if states.is_none() {
                     lost.extend(going.iter());
                 }
@@ -197,22 +202,26 @@ impl Studio {
         true
     }
 
-    /// Another removal is asked for while one waits for its plug-ins. It
-    /// follows in its turn. The same one again is one removal. False when
-    /// nothing waits: the caller removes now.
+    /// Another removal is asked for while one waits for its plug-ins, or while
+    /// Play asks some. It follows in its turn. The same one again is one
+    /// removal. False when nothing waits: the caller removes now.
     pub(super) fn follows(&mut self, what: &Removal) -> bool {
         let removals = &self.plugin_starts.removals;
-        let Some(waiting) = &removals.waiting else {
+        if removals.waiting.is_none() && !self.plugin_starts.asking.waiting() {
             return false;
-        };
-        let known = !waiting.cancelled && waiting.what == *what || removals.next.contains(what);
-        let first = if waiting.cancelled {
-            None
-        } else {
-            self.removal_name(&waiting.what)
-        };
+        }
+        let waiting = removals.waiting.as_ref();
+        let waiting = waiting.filter(|waiting| !waiting.cancelled);
+        let known =
+            waiting.is_some_and(|waiting| waiting.what == *what) || removals.next.contains(what);
+        let first = waiting.and_then(|waiting| self.removal_name(&waiting.what));
         if known {
-            return self.still_removing();
+            if !self.still_removing()
+                && let Some(name) = self.removal_name(what)
+            {
+                self.status = format!("still removing {name}…");
+            }
+            return true;
         }
         if let Some(second) = self.removal_name(what) {
             self.status = match first {
@@ -232,7 +241,7 @@ impl Studio {
             return;
         }
         repaint::after(ctx, repaint::MOTION);
-        if removals.lossy.is_some() {
+        if removals.lossy.is_some() || self.plugin_starts.asking.waiting() {
             return;
         }
         let Some(what) = removals.next.pop_front() else {
@@ -353,8 +362,12 @@ impl Studio {
                     );
                     self.history.absorb(&mut self.project);
                     if !again.is_empty()
-                        && let Ok(states) =
-                            StateCollection::start(waiting.project, self.sample_rate, again)
+                        && let Ok(states) = StateCollection::start(
+                            waiting.project,
+                            self.sample_rate,
+                            again,
+                            self.plugin_starts.wake.clone(),
+                        )
                     {
                         waiting.asked_again = true;
                         waiting.states = Some(states);
@@ -397,6 +410,8 @@ impl Studio {
                     };
                     let before = insert.state.clone();
                     let unsaved = runtime.unsaved_values();
+                    // Storing it takes the mark away.
+                    let by_itself = runtime.changed_by_itself();
                     let stored = runtime.store_state(insert, reply);
                     let mut missing = stored.is_err();
                     let newer = stored == Ok(true) && (streams || runtime.has_announced_state());
@@ -415,7 +430,7 @@ impl Studio {
                             (id, insert.uid),
                             &before,
                             &insert.state,
-                            &unsaved,
+                            (!by_itself).then_some(&unsaved),
                         );
                     }
                     Ok(())
@@ -474,9 +489,10 @@ impl Studio {
         true
     }
 
-    /// Rusty closes now, so a waiting removal does not happen. Its plug-ins
-    /// can be asked again when this returns.
+    /// Rusty closes now, so a waiting removal does not happen, and Play hears no
+    /// answer. Their plug-ins can be asked again when this returns.
     pub(super) fn end_removal_wait(&mut self) {
+        self.plugin_starts.asking.finish();
         let waiting = self.plugin_starts.removals.waiting.take();
         if let Some(states) = waiting.and_then(|waiting| waiting.states) {
             states.finish();

@@ -12,6 +12,12 @@ use daw_core::plugin_state::PendingPluginValues;
 use std::collections::BTreeSet;
 use std::task::Poll;
 
+#[cfg(test)]
+thread_local! {
+    /// As if the computer could not start another thread.
+    pub(super) static TEST_NO_STATE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A plug-in asked what it sounds like now.
 pub(super) struct StateRequest {
     request: daw_engine::plugin_state_request::PluginStateRequest,
@@ -51,8 +57,8 @@ struct ReplayCheck {
 
 /// What plug-ins sound like, collected on a thread of its own so that no frame
 /// waits. All of them were asked at once and share one deadline, however many
-/// there are. Dropping it lets go of the plug-ins, which can then be asked
-/// again.
+/// there are. `wake` draws a frame when the thread has something for it.
+/// Dropping it lets go of the plug-ins, which can then be asked again.
 pub(super) struct StateCollection {
     pub(super) project: u64,
     checks: std::sync::mpsc::Receiver<ReplayCheck>,
@@ -71,6 +77,7 @@ impl StateCollection {
         project: u64,
         rate: u32,
         requests: Vec<StateRequest>,
+        wake: Option<egui::Context>,
     ) -> Result<Self, String> {
         let (sender, replies) = std::sync::mpsc::sync_channel(1);
         let (ask, checks) = std::sync::mpsc::channel();
@@ -79,11 +86,20 @@ impl StateCollection {
         let deadline = Instant::now() + STATE_TIMEOUT;
         let dropped = Arc::new(AtomicBool::new(false));
         let given_up = Arc::clone(&dropped);
+        #[cfg(test)]
+        if TEST_NO_STATE_THREAD.with(std::cell::Cell::get) {
+            return Err("no thread".into());
+        }
         std::thread::Builder::new()
             .name("rusty-plugin-states".into())
             .spawn(move || {
                 #[cfg(test)]
                 studio_plugin_start::use_test_host(host);
+                let look = || {
+                    if let Some(window) = &wake {
+                        window.request_repaint();
+                    }
+                };
                 let mut answers = HashMap::with_capacity(requests.len());
                 for request in requests {
                     const STEP: Duration = Duration::from_millis(20);
@@ -115,6 +131,7 @@ impl StateCollection {
                                     reply,
                                 })
                                 .map_err(|_| "project closed")?;
+                                look();
                                 answer
                                     .recv_timeout(STATE_TIMEOUT)
                                     .map_err(|_| "plug-in permission check timed out")?
@@ -135,6 +152,7 @@ impl StateCollection {
                     );
                 }
                 let _ = sender.send(answers);
+                look();
             })
             .map_err(|error| format!("could not keep plug-in settings: {error}"))?;
         Ok(Self {
@@ -187,11 +205,20 @@ pub(super) struct HandSet {
     capture_due: bool,
     /// The knob that is being turned on Rusty's own card, until it is let go.
     held: Option<u32>,
-    /// The plug-in said its state changed, a preset in its window say, and no
-    /// capture has stored that yet.
-    announced: bool,
-    /// How often it has said so.
+    /// The plug-in changed by itself, a preset in its window say, and no capture
+    /// has stored that yet. Since when.
+    pub(super) announced: Option<Instant>,
+    /// How often it has said so, or moved a value.
     announcements: u32,
+    /// It moved a value. That is no automation, which a word alone can be.
+    pub(super) moved: bool,
+    /// When its state was last stored.
+    pub(super) stored: Option<Instant>,
+    /// Its window was open since then. What is set in it may not be told.
+    window: bool,
+    /// Undo, or a preset of Rusty's own, has replaced its state in the project.
+    /// It goes on with what it had, and that alone is nothing new.
+    replaced: bool,
 }
 
 impl HandSet {
@@ -230,8 +257,14 @@ impl LivePluginRuntime {
         })
     }
 
-    /// Store an answer in the insert it came from. Undo or a newer preset wins
-    /// the race: then the project already holds what counts. True when the
+    /// Undo or a newer preset wins the race against an answer: then the project
+    /// already holds what counts.
+    pub(super) fn accepts(&self, insert: &ClapLiveInsert, reply: &StateReply) -> bool {
+        insert.state == reply.before && *self.continues.borrow() == reply.continues
+    }
+
+    /// Store an answer in the insert it came from, if it still `accepts` it. An
+    /// empty one is no answer when the project holds a state. True when the
     /// plug-in has changed since it was asked, so that a new answer would tell
     /// more. What changed stays unsaved until then.
     pub(super) fn store_state(
@@ -239,10 +272,13 @@ impl LivePluginRuntime {
         insert: &mut ClapLiveInsert,
         reply: StateReply,
     ) -> Result<bool, String> {
-        if insert.state != reply.before || *self.continues.borrow() != reply.continues {
+        if !self.accepts(insert, &reply) {
             return Ok(false);
         }
         let snapshot = reply.result?;
+        if snapshot.state.is_none() && insert.state.is_some() {
+            return Err("it handed over no settings".into());
+        }
         insert.class_id = snapshot.class_id;
         insert.state = snapshot.state;
         self.continues.replace(insert.state.clone());
@@ -262,8 +298,9 @@ impl LivePluginRuntime {
                 hand_set.announcements != reply.asked.announcements,
             )
         };
-        if !announced {
-            self.state_stored();
+        self.state_stored();
+        if announced {
+            self.hand_set.borrow_mut().announced = Some(Instant::now());
         }
         if insert.state.is_some() {
             self.values_saved_except(&unsaved);
@@ -314,16 +351,62 @@ impl LivePluginRuntime {
 
     pub(super) fn state_announced(&self) {
         let mut hand_set = self.hand_set.borrow_mut();
-        hand_set.announced = true;
+        hand_set.announced.get_or_insert_with(Instant::now);
         hand_set.announcements = hand_set.announcements.wrapping_add(1);
+        hand_set.replaced = false;
     }
 
     pub(super) fn state_stored(&self) {
-        self.hand_set.borrow_mut().announced = false;
+        let mut hand_set = self.hand_set.borrow_mut();
+        hand_set.announced = None;
+        hand_set.moved = false;
+        hand_set.stored = Some(Instant::now());
+        hand_set.window = self.window_is_open();
+        hand_set.replaced = false;
+    }
+
+    /// Take what the plug-in has told since the last look. Whether it changed by
+    /// itself.
+    pub(super) fn take_notices(&self) -> bool {
+        // A window closed again is not forgotten.
+        self.hand_set.borrow_mut().window |= self.window_is_open();
+        let moved = self.control.take_moved_notice();
+        let said = self.control.take_dirty_notice() || moved;
+        if said {
+            self.state_announced();
+            self.hand_set.borrow_mut().moved |= moved;
+        }
+        said
     }
 
     pub(super) fn has_announced_state(&self) -> bool {
-        self.hand_set.borrow().announced
+        self.hand_set.borrow().announced.is_some()
+    }
+
+    fn window_is_open(&self) -> bool {
+        let state = self.control.editor_state();
+        matches!(state, EditorState::Open | EditorState::Opening)
+    }
+
+    /// Whether the plug-in may hold something that neither the project nor the
+    /// values set by hand have: it said so, or its window was open.
+    pub(super) fn changed_by_itself(&self) -> bool {
+        let hand_set = self.hand_set.borrow();
+        hand_set.announced.is_some()
+            || !hand_set.replaced && self.window_was_open(&hand_set)
+            || self.control.notice_waiting()
+    }
+
+    /// Since its state was stored, or now.
+    fn window_was_open(&self, hand_set: &HandSet) -> bool {
+        hand_set.window || self.window_is_open()
+    }
+
+    /// Whether nothing but its word speaks for a change: it moved no value, and
+    /// its window was closed.
+    pub(super) fn only_says_so(&self) -> bool {
+        let hand_set = self.hand_set.borrow();
+        !(hand_set.moved || self.control.move_waiting() || self.window_was_open(&hand_set))
     }
 
     /// Store the unsaved values once the plug-in has them.
@@ -530,6 +613,11 @@ impl Studio {
 
     /// A preset, undo or redo replaces everything set by hand before it.
     pub(super) fn forget_unsaved_plugin_values(&mut self, track: u64, uid: u64) {
+        self.forget_values_of_plugin(track, uid, true);
+    }
+
+    /// `new_sound`: what the running plug-in has is not what the project wants.
+    fn forget_values_of_plugin(&mut self, track: u64, uid: u64, new_sound: bool) {
         self.plugin_starts.kept.0.remove(&(track, uid));
         self.plugin_starts.forget_changed((track, uid));
         if let Some(runtime) = self
@@ -539,16 +627,22 @@ impl Studio {
         {
             runtime.unsaved_values();
             runtime.values_saved();
-            let mut hand_set = runtime.hand_set.borrow_mut();
-            hand_set.capture_due = false;
-            hand_set.announced = false;
+            runtime.hand_set.borrow_mut().capture_due = false;
+            if new_sound {
+                // What it said so far was about the sound it had.
+                runtime.take_notices();
+                let mut hand_set = runtime.hand_set.borrow_mut();
+                hand_set.announced = None;
+                hand_set.moved = false;
+                hand_set.replaced = true;
+            }
         }
     }
 
     /// Undo and redo win over values set before them, in each insert that the
     /// step changed. Other inserts keep theirs.
     pub(super) fn forget_values_before_history_step(&mut self, before: &Project) {
-        let changed: Vec<(u64, u64)> = {
+        let changed: Vec<(u64, u64, bool)> = {
             let mut old = HashMap::new();
             for track in &before.tracks {
                 visit_inserts(track, |insert| {
@@ -559,15 +653,20 @@ impl Studio {
             for track in &self.project.tracks {
                 visit_inserts(track, |insert| {
                     let at = (track.id, insert.uid);
-                    if old.get(&at).is_some_and(|old| *old != insert) {
-                        changed.push(at);
+                    if let Some(old) = old.get(&at).filter(|old| **old != insert) {
+                        // A knob turned in the window while stopped is in no state
+                        // yet: its step holds only which one it was. A bypass
+                        // taken back is no other sound.
+                        let new_sound =
+                            old.state != insert.state || old.last_touched != insert.last_touched;
+                        changed.push((track.id, insert.uid, new_sound));
                     }
                 });
             }
             changed
         };
-        for (track, uid) in changed {
-            self.forget_unsaved_plugin_values(track, uid);
+        for (track, uid, new_sound) in changed {
+            self.forget_values_of_plugin(track, uid, new_sound);
         }
     }
 
@@ -589,6 +688,8 @@ impl Studio {
         if callback.is_none() || !self.live_plugin_runtimes.values().any(held) {
             return;
         }
+        // Play may just have let go of a question to the same plug-in.
+        self.plugin_starts.asking.finish();
         // A take that still runs would grow by the time spent here.
         let recording = self.audio_capture_active() || self.session_performance.is_some();
         let rate = self.sample_rate;
@@ -630,6 +731,8 @@ impl Studio {
         if self.current_audio_driver().is_none() {
             return;
         }
+        // Play may be asking them already. They are asked again, for good.
+        self.plugin_starts.asking.finish();
         self.poll_native_plugin_edits();
         let mut requests = Vec::new();
         for track in &mut self.project.tracks {
@@ -654,7 +757,9 @@ impl Studio {
             self.audio_health.unkept_plugins.extend(unkept);
         }
         if !requests.is_empty() {
-            match StateCollection::start(self.project_generation, self.sample_rate, requests) {
+            let wake = self.plugin_starts.wake.clone();
+            match StateCollection::start(self.project_generation, self.sample_rate, requests, wake)
+            {
                 Ok(closing) => self.plugin_starts.begin_closing(closing),
                 Err(error) => self.audio_health.unkept_plugins.push(error),
             }
@@ -739,6 +844,7 @@ impl Studio {
         if callback.is_none()
             || self.publication_rebuild_job.is_some()
             || self.plugin_starts.removals.waiting()
+            || self.plugin_starts.asking.waiting()
         {
             return;
         }

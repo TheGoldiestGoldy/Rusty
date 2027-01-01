@@ -215,9 +215,8 @@ impl Studio {
                 let Some(runtime) = running(insert) else {
                     continue;
                 };
-                if runtime.control.take_dirty_notice() {
+                if runtime.take_notices() {
                     self.dirty = true;
-                    runtime.state_announced();
                     self.plugin_starts.state_announced((track.id, insert.uid));
                 }
                 if let Some((sequence, id)) = runtime.control.take_touched_notice() {
@@ -226,12 +225,9 @@ impl Studio {
             }
             for rack in &track.racks {
                 rack.visit_plugins(&mut |insert, _instrument| {
-                    let Some(runtime) =
-                        running(insert).filter(|runtime| runtime.control.take_dirty_notice())
-                    else {
+                    if !running(insert).is_some_and(LivePluginRuntime::take_notices) {
                         return;
-                    };
-                    runtime.state_announced();
+                    }
                     self.dirty = true;
                     self.plugin_starts.state_announced((track.id, insert.uid));
                     self.presets.current.remove(
@@ -278,10 +274,9 @@ impl Studio {
             .live_plugin_runtimes
             .values()
             .filter(|runtime| {
-                runtime
-                    .control
-                    .with_params(|table| table.dirty)
-                    .unwrap_or(false)
+                // Asking a plug-in takes the first mark away, its answer both.
+                let moved = runtime.control.with_params(|table| table.dirty);
+                moved == Some(true) || runtime.has_announced_state()
             })
             .map(|runtime| runtime.track)
             .collect();
@@ -659,7 +654,7 @@ impl Studio {
         if parked && !runtime.has_announced_state() {
             return;
         }
-        if self.plugin_starts.removals.waiting() {
+        if self.plugin_starts.removals.waiting() || self.plugin_starts.asking.waiting() {
             // It is being asked already. The value stays unsaved until then.
             runtime.capture_later();
             return;
