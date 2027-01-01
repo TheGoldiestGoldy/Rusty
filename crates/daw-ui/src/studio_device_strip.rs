@@ -316,9 +316,12 @@ pub(super) struct BoxMenuRows<'a> {
 
 /// The right-click menu of a device's box: the actions of its header keys,
 /// each with the key that does the same. Returns the row that was clicked.
+/// `opens` says whether this frame's right-click was on a place of the box
+/// that opens it.
 pub(super) fn box_menu(
     frame: &egui::Response,
     name: Option<&egui::Response>,
+    opens: bool,
     rows: BoxMenuRows<'_>,
 ) -> Option<BoxMenu> {
     let mut picked = None;
@@ -331,7 +334,20 @@ pub(super) fn box_menu(
         Some(name) => frame.union(name.clone()),
         None => frame.clone(),
     };
-    eg_context_menu(&on_box, kind, &head, |ui| {
+    // As `Response::context_menu`, with the caller's word on where it opens.
+    let open = if opens {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if on_box.clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    let popup = egui::Popup::menu(&on_box)
+        .open_memory(open)
+        .at_pointer_fixed();
+    eg_context_popup(popup, kind, &head, |ui| {
+        // A rule parts rows that differ, not the head from a single row.
+        let mut above = false;
         let mut row = |ui: &mut egui::Ui, item: EgMenuItem<'_>, help: &str, action| {
             if ui.add(item).help("DEVICE", help).clicked() {
                 picked = Some(action);
@@ -342,13 +358,17 @@ pub(super) fn box_menu(
             let label = if on { "turn off" } else { "turn on" };
             let help = "let the sound pass this device unchanged, or use it again.";
             row(ui, EgMenuItem::new(label), help, BoxMenu::Power);
+            above = true;
         }
         if rows.can_group {
             let help = "put the highlighted effects into one rack.";
             let item = EgMenuItem::new("group").keys("ctrl+g");
             row(ui, item, help, BoxMenu::Group);
+            above = true;
         }
-        eg_menu_rule(ui);
+        if above {
+            eg_menu_rule(ui);
+        }
         let help = rows
             .lock
             .unwrap_or("remove what is highlighted. undo restores it.");
@@ -358,6 +378,29 @@ pub(super) fn box_menu(
         });
     });
     picked
+}
+
+/// JUNE-6, LDR-3 and Rusty Tines 73 keep their faces as they are: nothing of
+/// the workstation opens from inside them.
+pub(super) fn keeps_its_face(track: &Track) -> bool {
+    let kept = [
+        daw_core::JUNE6_BANK,
+        daw_core::LDR3_BANK,
+        daw_core::TINES73_BANK,
+    ];
+    let instrument = track.instrument.as_ref();
+    instrument.is_some_and(|instrument| kept.contains(&instrument.bank.as_str()))
+}
+
+/// Whether the pointer of a click on the box `frame` is on its header band or
+/// its edge, not on the face inside.
+pub(super) fn on_header_or_edge(frame: &egui::Response) -> bool {
+    let face = frame
+        .rect
+        .shrink(BOX_PAD)
+        .with_min_y(frame.rect.top() + HEADER_HEIGHT);
+    let at = frame.interact_pointer_pos();
+    at.is_some_and(|at| !face.contains(at))
 }
 
 /// The first row of a box. What follows starts under the header band. `grip`

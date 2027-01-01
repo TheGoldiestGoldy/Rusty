@@ -1231,7 +1231,8 @@ impl Studio {
                             picked = Some((device, click));
                         }
                         // A right-click highlights what its menu is about.
-                        if !lit && frame.secondary_clicked() {
+                        let opens = frame.secondary_clicked();
+                        if !lit && opens {
                             picked = Some((device, BoxClick::Control));
                         }
                         let rows = BoxMenuRows {
@@ -1242,7 +1243,7 @@ impl Studio {
                             can_group: false,
                             lock: remove_lock,
                         };
-                        if let Some(row) = box_menu(&frame, None, rows) {
+                        if let Some(row) = box_menu(&frame, None, opens, rows) {
                             menu_row = Some((device, row));
                         }
                         if device_close(ui, device, frame.rect, remove_lock) {

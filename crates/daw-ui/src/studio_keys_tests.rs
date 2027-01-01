@@ -403,3 +403,37 @@ fn ctrl_z_reaches_the_song_after_a_click_in_the_library() {
     assert!(desk.ctx.wants_keyboard_input() && !desk.typing());
     assert!(desk.ctrl_z_reaches_the_song(draw));
 }
+
+/// Redo takes the same way as undo: Ctrl+Y and Ctrl+Shift+Z reach the song
+/// from a focused knob, and stay in a number box.
+#[test]
+fn redo_follows_the_rule_of_undo() {
+    let again = CTRL | Modifiers::SHIFT;
+    let mut desk = Desk::new(|_| {});
+    let mut value = 0.3;
+    let draw: Draw = &mut |_, ctx| alone(ctx, |ui| eg_knob(ui, &mut value, 40.0, false));
+    desk.idle(draw);
+    let knob = alone_at(&desk).0;
+    desk.ctx.memory_mut(|memory| memory.request_focus(knob));
+    desk.idle(draw);
+    for (modifiers, key) in [(CTRL, Key::Y), (again, Key::Z)] {
+        assert!(desk.ctrl_z_reaches_the_song(draw));
+        desk.frame(modifiers, tap(key, modifiers).into(), draw);
+        let volume = desk.studio.project.tracks[0].volume;
+        assert_eq!(volume, 0.5, "{key:?} redoes from the knob");
+    }
+
+    let mut desk = Desk::new(|_| {});
+    desk.studio.history_step(false);
+    let mut number = 4.0;
+    let draw: Draw = &mut |_, ctx| alone(ctx, |ui| ui.add(egui::DragValue::new(&mut number)));
+    desk.idle(draw);
+    desk.click(alone_at(&desk).1.center(), draw);
+    assert!(desk.typing(), "the number box has the keyboard");
+    for (modifiers, key) in [(CTRL, Key::Y), (again, Key::Z)] {
+        desk.frame(modifiers, tap(key, modifiers).into(), draw);
+        desk.idle(draw);
+        let volume = desk.studio.project.tracks[0].volume;
+        assert_eq!(volume, desk.before, "{key:?} stays in the number box");
+    }
+}

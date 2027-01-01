@@ -469,3 +469,50 @@ fn a_box_clicked_after_a_chain_is_what_delete_removes() {
     strip.key(egui::Key::Delete);
     assert!(strip.studio.project.tracks[0].racks.is_empty());
 }
+
+/// CLEAR resets every pad that has something to reset. Here the layers were
+/// applied empty over the sample the pad kept, so the pad plays nothing.
+#[test]
+fn clear_resets_a_pad_with_empty_layers_over_a_kept_sample() {
+    for by_key in [true, false] {
+        let mut strip = drum_strip();
+        let instrument = strip.studio.project.tracks[0].instrument.as_mut();
+        let rack = instrument.unwrap().drum_rack.as_mut().unwrap();
+        rack.pads[2].layers = Some(Box::new(DrumLayers::default()));
+        assert!(rack.pads[2].sample.is_some() && rack.pads[2].audible_sample().is_none());
+        strip.studio.history = ProjectHistory::new(&strip.studio.project);
+        let before = strip.studio.project.clone();
+        click_pad(&mut strip, 2);
+        if by_key {
+            strip.key(egui::Key::Delete);
+        } else {
+            let geometry = strip.studio.drum_ui.pad_drop_geometry.as_ref();
+            let pad = geometry.unwrap().visible_pad_rects[2].center();
+            right_click(&mut strip, pad);
+            let shapes = strip.frame(vec![]);
+            strip.click(center(&shapes, "clear pad"));
+        }
+        let pad = &pads(&strip)[2];
+        let status = &strip.studio.status;
+        assert!(pad.sample.is_none() && pad.layers.is_none(), "{status}");
+        assert!(status.starts_with("cleared pad 03"), "{status}");
+        one_undo(&mut strip);
+        assert!(strip.studio.project == before);
+    }
+}
+
+/// Once the lit chain is gone, EDIT still speaks of a chain and offers
+/// nothing: this channel has no pad to clear.
+#[test]
+fn edit_delete_names_the_chain_after_it_went() {
+    let mut strip = rack_strip(2);
+    let at = reach(&mut strip, "Chain 2");
+    strip.click(at);
+    let (label, _, enabled) = strip.studio.delete_target(&strip.ctx, false);
+    assert_eq!((label, enabled), ("delete chain", true));
+    strip.key(egui::Key::Delete);
+    assert_eq!(rack(&strip).chains.len(), 1);
+    strip.frame(vec![]);
+    let (label, _, enabled) = strip.studio.delete_target(&strip.ctx, false);
+    assert_eq!((label, enabled), ("delete chain", false));
+}

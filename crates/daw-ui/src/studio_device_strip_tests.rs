@@ -6,7 +6,7 @@ use egui::{Event, PointerButton, RawInput};
 const WINDOW: Vec2 = Vec2::new(2400.0, 1100.0);
 
 pub(in crate::studio) struct Strip {
-    ctx: egui::Context,
+    pub(in crate::studio) ctx: egui::Context,
     pub(in crate::studio) studio: Studio,
     track: u64,
     pub(in crate::studio) modifiers: egui::Modifiers,
@@ -1529,4 +1529,124 @@ fn a_click_on_the_name_of_a_master_effect_highlights_it() {
     }
     strip.key(egui::Key::Delete);
     assert!(strip.studio.project.master.effects.is_empty());
+}
+
+/// While a menu is open, Ctrl+Z is not meant for the song behind it, as
+/// Delete is not.
+#[test]
+fn ctrl_z_leaves_the_song_alone_while_a_menu_is_open() {
+    use BuiltinEffectKind::{Compressor, Eq3};
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&[Eq3, Compressor]));
+    strip.studio.history = ProjectHistory::new(&strip.studio.project);
+    let before = strip.studio.project.tracks[0].volume;
+    strip.studio.project.tracks[0].volume = 0.5;
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    strip.frame(vec![]);
+    assert!(egui::Popup::is_any_open(&strip.ctx), "the menu is open");
+    strip.ctrl_z();
+    assert_eq!(strip.studio.project.tracks[0].volume, 0.5);
+    strip.key(egui::Key::Escape);
+    strip.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&strip.ctx), "the menu is closed");
+    strip.ctrl_z();
+    assert_eq!(strip.studio.project.tracks[0].volume, before);
+}
+
+/// A MIDI channel whose instrument is the first preset of `kind`.
+fn synth_strip(kind: BuiltinKind) -> Strip {
+    Strip::new(TrackKind::Midi, 420.0, move |track| {
+        let preset = &kind.presets()[0];
+        let values = preset.values.to_vec();
+        track.instrument = Some(BuiltinInstrument::native(kind.bank(), preset.name, values));
+    })
+}
+
+/// The lines across a menu between its head and the row `row`.
+fn rules_above(shapes: &[egui::epaint::ClippedShape], head: &str, row: &str) -> usize {
+    let texts = texts(shapes);
+    // The menu is painted last.
+    let place = |legend: &str| {
+        let found = texts.iter().rev().find(|(text, ..)| text == legend);
+        found.unwrap_or_else(|| panic!("no {legend:?}")).1
+    };
+    let (head, row) = (place(head), place(row));
+    let mut lines = 0;
+    let mut stack: Vec<_> = shapes.iter().map(|clipped| &clipped.shape).collect();
+    while let Some(shape) = stack.pop() {
+        match shape {
+            egui::Shape::LineSegment { points, .. } => {
+                let [a, b] = *points;
+                let level = (a.y - b.y).abs() < 0.5;
+                let between = a.y > head.bottom() && a.y < row.top();
+                let across = a.x.min(b.x) <= row.left() && a.x.max(b.x) >= row.right();
+                lines += usize::from(level && between && across);
+            }
+            egui::Shape::Vec(shapes) => stack.extend(shapes),
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// A rule parts rows that differ. A menu with the one row "remove" has only
+/// the rule under its head.
+#[test]
+fn a_box_menu_with_one_row_has_no_rule_above_it() {
+    let mut strip = synth_strip(BuiltinKind::Poly);
+    let shapes = strip.frame(vec![]);
+    right_click(&mut strip, center(&shapes, "instrument"));
+    let shapes = strip.frame(vec![]);
+    assert!(row_texts(&shapes).iter().any(|text| text == "remove"));
+    assert_eq!(rules_above(&shapes, "instrument", "remove"), 1);
+
+    let kinds = [BuiltinEffectKind::Eq3, BuiltinEffectKind::Compressor];
+    let mut strip = Strip::new(TrackKind::Audio, 420.0, effects(&kinds));
+    let shown = boxes(&strip.frame(vec![]));
+    right_click(&mut strip, shown[2].left_center() + Vec2::new(4.0, 0.0));
+    let shapes = strip.frame(vec![]);
+    assert!(row_texts(&shapes).iter().any(|text| text == "turn off"));
+    assert_eq!(rules_above(&shapes, "effect", "remove"), 2);
+}
+
+/// JUNE-6, LDR-3 and Rusty Tines 73 keep their faces to themselves. A
+/// right-click anywhere on the face does what it did before there was a box
+/// menu: the menu does not open and the box is not highlighted. The menu
+/// opens from the header band and the edge of the box.
+#[test]
+fn the_box_menu_of_june_ldr_and_tines_opens_only_from_the_header_or_the_edge() {
+    for kind in [BuiltinKind::June, BuiltinKind::Ladder, BuiltinKind::Tines] {
+        let mut strip = synth_strip(kind);
+        let focus = strip.studio.edit_focus;
+        let frame = boxes(&strip.frame(vec![]))[0];
+        let zoom = frame.height() / DEVICE_HEIGHT;
+        let top = frame.min + Vec2::new(BOX_PAD, HEADER_HEIGHT) * zoom;
+        let face = Rect::from_min_max(top, frame.max - Vec2::splat(BOX_PAD * zoom));
+        let bank = kind.bank();
+        let mut from_header = 0;
+        let mut y = frame.top() + 3.0;
+        while y < frame.bottom() {
+            let mut x = frame.left() + 3.0;
+            while x < frame.right() {
+                let at = Pos2::new(x, y);
+                let on_face = face.shrink(2.0).contains(at);
+                right_click(&mut strip, at);
+                let lit = strip.studio.edit_focus != focus;
+                assert!(!(on_face && lit), "{bank}: {at:?} highlighted the box");
+                if egui::Popup::is_any_open(&strip.ctx) {
+                    let rows = row_texts(&strip.frame(vec![]));
+                    let ours = rows.iter().any(|text| text == "remove")
+                        && rows.iter().any(|text| text == "DEL");
+                    assert!(!(on_face && ours), "{bank}: the box menu opened at {at:?}");
+                    from_header += usize::from(ours);
+                    strip.key(egui::Key::Escape);
+                    strip.frame(vec![]);
+                }
+                strip.studio.edit_focus = focus;
+                x += 18.0;
+            }
+            y += 18.0;
+        }
+        assert!(from_header > 0, "{bank}: the header opens the menu");
+    }
 }

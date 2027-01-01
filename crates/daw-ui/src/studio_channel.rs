@@ -405,6 +405,10 @@ impl Studio {
         }
         let (_, selected) = self.selected_devices(&ctx);
         let lock = self.device_lock(track_id);
+        let tracks = &self.project.tracks;
+        let kept_face = tracks
+            .iter()
+            .any(|track| track.id == track_id && keeps_its_face(track));
         let mut picked = None;
         // A part inside a box that the pointer went for. It is the target
         // then, not the box around it.
@@ -496,9 +500,14 @@ impl Studio {
                                 {
                                     picked = Some((device, click));
                                 }
-                                // A right-click highlights what its menu is about.
+                                // A right-click highlights what its menu is
+                                // about. The face of a kept synth opens none.
                                 let on_name = name.as_ref().is_some_and(|n| n.secondary_clicked());
-                                if !lit && (frame.secondary_clicked() || on_name) {
+                                let kept = kept_face && device == StripDevice::Instrument;
+                                let on_frame = frame.secondary_clicked()
+                                    && (!kept || on_header_or_edge(&frame));
+                                let opens = on_frame || on_name;
+                                if !lit && opens {
                                     picked = Some((device, BoxClick::Control));
                                 }
                                 if let Some((kind, called, on)) = &menu {
@@ -510,7 +519,8 @@ impl Studio {
                                         can_group: lit && can_group,
                                         lock,
                                     };
-                                    if let Some(row) = box_menu(&frame, name.as_ref(), rows) {
+                                    if let Some(row) = box_menu(&frame, name.as_ref(), opens, rows)
+                                    {
                                         menu_row = Some((device, row));
                                     }
                                 }

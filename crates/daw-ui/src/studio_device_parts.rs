@@ -206,7 +206,7 @@ impl Studio {
         let place = slot + 1;
         // A bank that was never used has no pads yet.
         let sound = rack.pad(bank, slot);
-        let Some(pad) = sound.filter(|pad| pad.audible_sample().is_some()) else {
+        let Some(pad) = sound.filter(|pad| pad_has_sound(pad)) else {
             self.status = format!("pad {place:02} is empty.");
             return;
         };
@@ -218,8 +218,12 @@ impl Studio {
     }
 
     fn take_out_rack_part(&mut self, owner: u64, part: RackPart) {
+        // A part that waited its turn can have gone with its channel or its
+        // rack. There is nothing to remove then, and nothing to say.
+        let Some(name) = self.part_name(owner, PartRef::Rack(part)) else {
+            return;
+        };
         let going = Removal::Part(owner, PartRef::Rack(part)).plugins(&self.project);
-        let name = self.part_name(owner, PartRef::Rack(part));
         let track = match self.project.without_rack_part(owner, part) {
             Ok(track) => track,
             Err(reason) => {
@@ -227,7 +231,6 @@ impl Studio {
                 return;
             }
         };
-        let Some(name) = name else { return };
         let rack = self.project.tracks.iter().find(|t| t.id == owner);
         let rack = rack.and_then(|track| track.racks.iter().find(|rack| rack.holds_part(part)));
         if let Some(uid) = rack.map(|rack| rack.uid) {

@@ -93,6 +93,17 @@ pub(super) fn pad_reset_gain(pad: &DrumPad) -> f32 {
     pad.sample.as_ref().and_then(mixed_gain).unwrap_or(1.0)
 }
 
+/// Whether `replace_pad_sound` without a sample would change the pad: what
+/// CLEAR has to reset. Keep the two side by side.
+pub(super) fn pad_has_sound(pad: &DrumPad) -> bool {
+    pad.sample.is_some()
+        || pad.layers.is_some()
+        || pad.region.is_some()
+        || pad.fade_in_ms != 0
+        || pad.fade_out_ms != 0
+        || pad.reversed
+}
+
 /// Put another sound on a pad, or none. A pad that still has its place in the
 /// mix moves to the new sound's; a volume the user set stays.
 pub(super) fn replace_pad_sound(

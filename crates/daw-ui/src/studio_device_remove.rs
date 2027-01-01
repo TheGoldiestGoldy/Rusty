@@ -418,17 +418,19 @@ impl Studio {
                 "remove the selected devices. undo restores them.",
                 !self.selected_devices(ctx).1.is_empty(),
             ),
-            EditFocus::Part { .. } => {
-                let (label, help) = match self.part_target() {
-                    Some((_, PartRef::Rack(RackPart::Chain(_)))) => (
+            // Named by what was highlighted, also once it is gone: the row
+            // is then off, and does not speak of another kind of thing.
+            EditFocus::Part { part, .. } => {
+                let (label, help) = match part {
+                    DevicePart::Rack(RackPart::Chain(_)) => (
                         "delete chain",
                         "remove the highlighted chain with what is in it. undo restores it.",
                     ),
-                    Some((_, PartRef::Rack(_))) => (
+                    DevicePart::Rack(_) => (
                         "delete device",
                         "remove the highlighted device from its chain. undo restores it.",
                     ),
-                    _ => (
+                    DevicePart::Pad => (
                         "clear pad",
                         "empty the highlighted pad. its knobs stay. undo restores its sound.",
                     ),
@@ -466,10 +468,18 @@ impl Studio {
                 )
     }
 
+    /// Whether a question, a menu or a window in front keeps Delete,
+    /// Backspace, undo and redo away from the song behind it. The Devices
+    /// window and the others that `dialog_or_menu_open` lets pass edit the
+    /// song themselves.
+    pub(super) fn window_keeps_keys(&self, ctx: &egui::Context) -> bool {
+        self.delete_question_open() || dialog_or_menu_open(ctx)
+    }
+
     /// Delete or Backspace was pressed outside a text field. While a menu or a
     /// dialog is open the key is not meant for the song behind it.
     pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
-        if self.delete_question_open() || dialog_or_menu_open(ctx) {
+        if self.window_keeps_keys(ctx) {
             return;
         }
         // One press in a frame. After a slow frame two can arrive together,

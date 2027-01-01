@@ -2594,6 +2594,110 @@ fn a_second_delete_during_the_wait_follows_the_first() {
     assert!(ran);
 }
 
+/// A rack on `track`, behind its plug-ins: rack 19, chain 20, a delay 21.
+fn delay_rack(track: &mut Track) {
+    let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+    delay.uid = 21;
+    let mut chain = daw_core::device_rack::RackChain::new(20);
+    chain.devices.push(RackDevice::Builtin(Box::new(delay)));
+    track.racks.push(DeviceRack {
+        uid: 19,
+        kind: RackKind::Audio,
+        selector: 0,
+        chains: vec![chain],
+        macros: Default::default(),
+    });
+    let inserts = track.live_inserts.iter();
+    let mut effects: Vec<_> = inserts
+        .map(|insert| TrackEffectRef::Plugin(insert.uid))
+        .collect();
+    effects.push(TrackEffectRef::Rack(19));
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        effects,
+        ..Default::default()
+    });
+}
+
+fn delay_is_here(studio: &Studio, track: u64) -> bool {
+    let mut tracks = studio.project.tracks.iter();
+    let track = tracks.find(|found| found.id == track);
+    track.is_some_and(|track| !track.racks[0].chains[0].devices.is_empty())
+}
+
+/// A part of a rack on another channel, deleted while the first Delete still
+/// waits, goes in its turn and is an undo step of its own.
+#[test]
+fn a_rack_part_deleted_during_the_wait_follows_the_first() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        delay_rack(&mut studio.project.tracks[1]);
+        studio.project.validate_racks().unwrap();
+        studio.history = ProjectHistory::new(&studio.project);
+        let before = studio.project.clone();
+        remove_first(&mut studio, false);
+        studio.remove_part(2, PartRef::Rack(RackPart::Device(21)));
+        assert!(studio.project == before, "nothing goes meanwhile");
+        assert!(
+            studio.status.ends_with(", then DELAY…"),
+            "{}",
+            studio.status
+        );
+        fs::remove_file(&hold).unwrap();
+        let ctx = egui::Context::default();
+        wait_until("the part never went", || {
+            studio.poll_plugin_starts(&ctx);
+            !delay_is_here(&studio, 2)
+        });
+        assert!(!first_is_here(&studio), "the first went first");
+        let selection = studio.editor_selection();
+        let history = &mut studio.history;
+        history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 2, "a step each");
+        studio.history_step(false);
+        assert!(delay_is_here(&studio, 2), "the delay is back");
+        assert!(!first_is_here(&studio));
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+/// A part that waits behind the Delete of its own channel has gone with the
+/// channel when its turn comes. Rusty has nothing to say about it.
+#[test]
+fn a_rack_part_queued_behind_its_own_channel_goes_with_it_quietly() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, hold) = silent_plugins(&folder, &clap, 1, false);
+        delay_rack(&mut studio.project.tracks[0]);
+        studio.project.validate_racks().unwrap();
+        studio.history = ProjectHistory::new(&studio.project);
+        remove_first(&mut studio, true);
+        studio.remove_part(1, PartRef::Rack(RackPart::Device(21)));
+        fs::remove_file(&hold).unwrap();
+        until_gone(&mut studio, true);
+        let said = studio.status.clone();
+        let ctx = egui::Context::default();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            studio.poll_plugin_starts(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!studio.plugin_starts.removals.waiting(), "nothing waits");
+        assert_eq!(studio.status, said, "nothing new is said");
+        assert!(!said.contains("not found"), "{said}");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let selection = studio.editor_selection();
+        let history = &mut studio.history;
+        history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 1, "one step: the channel");
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
 /// Undo during the wait takes back what was pressed last: the Delete that
 /// waits its turn. The first one still happens.
 #[test]

@@ -4913,8 +4913,13 @@ impl Studio {
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
         // A grip or the drum pads can have the keyboard after a Delete. Only
-        // a text field undoes for itself.
-        if !tool_modal && !text_field_has_keyboard(ctx) && (command_z || command_y) {
+        // a text field undoes for itself. Behind a question, a menu or a
+        // window the keys are not meant for the song, as Delete is not.
+        if (command_z || command_y)
+            && !tool_modal
+            && !text_field_has_keyboard(ctx)
+            && !self.window_keeps_keys(ctx)
+        {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
         }

@@ -443,3 +443,81 @@ fn a_failed_autosave_after_a_recovery_is_tried_again() {
     ));
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The rows of RECOVER SESSION hold the keyboard and are no text field. Undo
+/// and redo must not change the song behind that window, as Delete does not.
+#[test]
+fn undo_and_redo_leave_the_song_alone_behind_the_recover_window() {
+    use egui::{Event, Key, Modifiers};
+    let dir = root("undo-behind");
+    let mut studio = studio_in(&dir);
+    let track = Track::new(1, "Keys", TrackKind::Midi);
+    let (volume, pan) = (track.volume, track.pan);
+    studio.project.tracks.push(track);
+    studio.history = ProjectHistory::new(&studio.project);
+    let step = |studio: &mut Studio, edit: fn(&mut Track)| {
+        edit(&mut studio.project.tracks[0]);
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+    };
+    step(&mut studio, |track| track.volume = 0.5);
+    step(&mut studio, |track| track.pan = 0.25);
+    // One step can be undone and one redone.
+    studio.history_step(false);
+    let now = |studio: &Studio| {
+        (
+            studio.project.tracks[0].volume,
+            studio.project.tracks[0].pan,
+        )
+    };
+    assert_eq!(now(&studio), (0.5, pan));
+
+    let ctx = eg_test_context();
+    let frame = |studio: &mut Studio, modifiers: Modifiers, key: Option<Key>| {
+        let events = key.into_iter().flat_map(|key| {
+            [true, false].map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 720.0))),
+            focused: true,
+            modifiers,
+            events: events.collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            studio.editor_shortcuts(ctx);
+            studio.sessions_window(ctx);
+        });
+    };
+    let ctrl = Modifiers::COMMAND;
+    let redo = Modifiers::COMMAND | Modifiers::SHIFT;
+    studio.recovery.pending_sessions = vec![session(dir.join("s"), "S")];
+    studio.recovery.show_sessions = true;
+    frame(&mut studio, Modifiers::NONE, None);
+    frame(&mut studio, Modifiers::NONE, None);
+    assert!(ctx.wants_keyboard_input(), "a row has the keyboard");
+    for (modifiers, key) in [(ctrl, Key::Z), (ctrl, Key::Y), (redo, Key::Z)] {
+        frame(&mut studio, modifiers, Some(key));
+        frame(&mut studio, Modifiers::NONE, None);
+        assert_eq!(now(&studio), (0.5, pan), "{key:?} behind the window");
+    }
+
+    // Without the window the same keys reach the song.
+    studio.recovery.show_sessions = false;
+    frame(&mut studio, Modifiers::NONE, None);
+    frame(&mut studio, Modifiers::NONE, None);
+    frame(&mut studio, ctrl, Some(Key::Y));
+    assert_eq!(now(&studio), (0.5, 0.25), "redo");
+    frame(&mut studio, ctrl, Some(Key::Z));
+    frame(&mut studio, ctrl, Some(Key::Z));
+    assert_eq!(now(&studio), (volume, pan), "undo");
+    let _ = fs::remove_dir_all(&dir);
+}
