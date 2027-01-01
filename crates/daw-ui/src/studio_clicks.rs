@@ -43,23 +43,21 @@ pub(super) fn clicks_on(response: &egui::Response) -> Vec<Pos2> {
 /// Count a click on `surface`. True for the second quick click on one place,
 /// and only for that one, so that more clicks add nothing.
 pub(super) fn second_click(ctx: &egui::Context, surface: egui::Id, pos: Pos2) -> bool {
-    let now = repaint::click_time(ctx);
-    repaint::await_second_click(ctx);
+    let now = ctx.input(|input| input.time);
     let (delay, travel) = ctx.options(|options| {
         let input = &options.input_options;
         (input.max_double_click_delay, input.max_click_dist)
     });
-    ctx.data_mut(|data| {
-        let last = data.get_temp_mut_or::<LastClick>(
-            egui::Id::new("last click"),
-            (egui::Id::NULL, f64::NEG_INFINITY, pos, false),
-        );
-        let (on, at, place, counted) = *last;
-        let again =
-            on == surface && now - at <= delay + f64::EPSILON && place.distance(pos) <= travel;
-        *last = (surface, now, pos, again);
-        again && !counted
-    })
+    let id = egui::Id::new("last click");
+    let last = ctx.data(|data| data.get_temp::<LastClick>(id));
+    let run = last.filter(|(on, at, place, _)| {
+        *on == surface
+            && place.distance(pos) <= travel
+            && repaint::second_click_in_time(ctx, at + delay + f64::EPSILON)
+    });
+    repaint::await_second_click(ctx);
+    ctx.data_mut(|data| data.insert_temp::<LastClick>(id, (surface, now, pos, run.is_some())));
+    run.is_some_and(|(_, _, _, counted)| !counted)
 }
 
 /// Whether `response` was double-clicked in this frame, whatever was clicked

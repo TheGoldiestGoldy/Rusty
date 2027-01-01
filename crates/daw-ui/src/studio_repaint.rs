@@ -16,6 +16,8 @@ const AWAY: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(250);
 /// How long after a click a second one can make it a double-click.
 const SECOND_CLICK: Duration = Duration::from_millis(300);
+/// Clicks that were made further apart than this never belong together.
+const APART: f64 = 0.6;
 /// A frame that was due and came later than this was held up.
 const HELD_UP: f32 = 0.1;
 
@@ -27,10 +29,14 @@ struct Pace {
     last_input: f64,
     /// This frame asked for the next one.
     due: bool,
-    /// Seconds in which the program was held up, since it started.
+    /// How long before this frame its input can have been made.
+    late: f64,
+    /// Seconds in which the program was held up since the last click that a
+    /// second one can follow.
     held_up: f64,
-    /// The last click that a second one can follow.
+    /// The frame of that click, and the earliest time at which it was made.
     clicked: f64,
+    earliest: Option<f64>,
 }
 
 fn pace_id() -> egui::Id {
@@ -43,8 +49,10 @@ fn pace(ctx: &egui::Context) -> Pace {
         away: false,
         last_input: f64::NEG_INFINITY,
         due: false,
+        late: 0.0,
         held_up: 0.0,
         clicked: f64::NEG_INFINITY,
+        earliest: None,
     })
 }
 
@@ -72,6 +80,7 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     let before = pace(ctx);
     let last_input = if input { now } else { before.last_input };
     let held_up = passed > HELD_UP && (before.due && !before.away || at_once > HELD_UP);
+    let late = f64::from(if held_up { passed } else { passed.min(HELD_UP) });
     let due = live
         || (audio && now - last_input < SETTLE.as_secs_f64())
         || now - before.clicked < SECOND_CLICK.as_secs_f64();
@@ -80,8 +89,10 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
         away: minimized || !(focused || other_window),
         last_input,
         due,
-        held_up: before.held_up + if held_up { f64::from(passed) } else { 0.0 },
+        late,
+        held_up: before.held_up + if held_up { late } else { 0.0 },
         clicked: before.clicked,
+        earliest: before.earliest,
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
     if due {
@@ -89,24 +100,31 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     }
 }
 
-/// A second click may follow. The window keeps drawing until it is too late
-/// for it, so that `click_time` notices when the program is held up.
+/// A click that a second one can follow. The window keeps drawing until it is
+/// too late for that, so that a hold-up shows.
 pub(super) fn await_second_click(ctx: &egui::Context) {
     let now = ctx.input(|input| input.time);
+    let before = pace(ctx);
     let pace = Pace {
         due: true,
+        held_up: 0.0,
         clicked: now,
-        ..pace(ctx)
+        earliest: Some(now - before.late),
+        ..before
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
     motion(ctx);
 }
 
-/// The time for two clicks that belong together: it stands still while the
-/// program is held up. What he did meanwhile comes late, all at once, and
-/// nobody knows when he did it.
-pub(super) fn click_time(ctx: &egui::Context) -> f64 {
-    ctx.input(|input| input.time) - pace(ctx).held_up
+/// Whether a click of this frame still belongs to the last one, which was
+/// good until `deadline`. The time in which the program was held up does not
+/// count: what he did meanwhile comes late, all at once. But nobody knows when
+/// he did it, so clicks that can be further apart than `APART` stay single: no
+/// note is better than one he did not ask for.
+pub(super) fn second_click_in_time(ctx: &egui::Context, deadline: f64) -> bool {
+    let now = ctx.input(|input| input.time);
+    let pace = pace(ctx);
+    now - pace.held_up <= deadline && pace.earliest.is_none_or(|earliest| now - earliest <= APART)
 }
 
 /// Whether a small detail, a blink or a sway, may move in this frame. Nothing

@@ -9,7 +9,8 @@ pub(super) const PIANO_NAMES: [&str; 12] = [
 pub(super) const PIANO_ROW_H: f32 = 18.0;
 /// Height of the selected-note controls above the grid.
 const PIANO_NOTE_STRIP_H: f32 = 28.0;
-const PIANO_CHORD_STRIP_H: f32 = 20.0;
+/// The most the chord name takes at the right end of the note strip.
+const PIANO_CHORD_W: f32 = 240.0;
 /// GROOVE with its box, its knob and COMMIT GROOVE.
 const PIANO_GROOVE_W: f32 = 340.0;
 pub(super) const PIANO_RULER_H: f32 = 22.0;
@@ -1103,12 +1104,12 @@ impl Studio {
         let mut timing_slot = None;
         // Exactly this tall with or without a note, so selecting never moves
         // the grid under the pointer.
-        let (strip, _) = ui.allocate_exact_size(
+        let (note_strip, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), PIANO_NOTE_STRIP_H),
             Sense::hover(),
         );
         let strip = egui::UiBuilder::new()
-            .max_rect(strip)
+            .max_rect(note_strip)
             .layout(egui::Layout::left_to_right(egui::Align::Center));
         ui.scope_builder(strip, |ui| {
             // Without this an empty strip gives its height back.
@@ -1188,32 +1189,6 @@ impl Studio {
                 .color(EG_AMBER),
             );
         }
-        // The chord's own strip, always there and always this tall, so naming a
-        // chord never moves the grid under the pointer.
-        let (strip, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), PIANO_CHORD_STRIP_H),
-            Sense::hover(),
-        );
-        response.help(
-            "CHORD",
-            "names the note selection, or the notes sounding under the playhead.",
-        );
-        // In line with the keys and the grid below it.
-        eg_label(
-            ui.painter(),
-            strip.left_center() + Vec2::new(8.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            "CHORD",
-            EG_ASH,
-        );
-        let chord = self.piano_chord(&roll, playhead, &groove);
-        ui.painter().text(
-            strip.left_center() + Vec2::new(PIANO_KEY_W + 5.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            chord.as_deref().unwrap_or("—"),
-            eg_mono(12.0),
-            if chord.is_some() { EG_EMBER } else { EG_ASH },
-        );
         let bar_ticks = self.bar_ticks().max(1);
         let bar_beats = bar_ticks as f32 / PPQ as f32;
         let bars = (1 + roll.span.saturating_sub(1) / bar_ticks).max(8);
@@ -1875,15 +1850,24 @@ impl Studio {
             scroll_output.state.offset.y,
             scroll_output.inner_rect.height(),
         );
+        let mut taken = note_strip.left();
         if let Some((id, tick, pos)) = timing_slot {
-            ui.painter().text(
+            let timing = ui.painter().text(
                 pos,
                 egui::Align2::LEFT_CENTER,
                 self.note_timing_label(&roll, id, tick),
                 eg_mono(10.0),
                 EG_ASH,
             );
+            taken = timing.right().max(pos.x);
         }
+        // A toolbar that does not fit makes the strip wider than the window.
+        let end = note_strip.right().min(ui.clip_rect().right() - EG_GRID);
+        let room = Rect::from_x_y_ranges(
+            (taken + 12.0).max(end - PIANO_CHORD_W)..=end,
+            note_strip.y_range(),
+        );
+        paint_chord_name(ui, room, self.piano_chord(&roll, playhead, &groove));
         // A zoom that arrives during a note drag waits until the drag ends.
         let zoom_result = if self.piano_note_drag.is_some() {
             if zoom_result.is_some() {
@@ -1945,6 +1929,48 @@ impl Studio {
             self.edit_focus = EditFocus::Clips;
         }
     }
+}
+
+/// The chord's name, at the right end of `room`. A name that is too long ends
+/// with "…" and stands whole in its help.
+fn paint_chord_name(ui: &mut egui::Ui, room: Rect, chord: Option<String>) {
+    if !room.is_positive() {
+        return;
+    }
+    let help = "names the note selection, or the notes sounding under the playhead.";
+    let (name, color, help) = match chord {
+        Some(name) => {
+            let help = format!("{name}. {help}");
+            (name, EG_EMBER, help)
+        }
+        None => ("—".into(), EG_ASH, help.to_owned()),
+    };
+    let text =
+        |text: &str, size| egui::WidgetText::from(egui::RichText::new(text).font(eg_mono(size)));
+    let name = text(&name, 12.0).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        room.width(),
+        eg_mono(12.0),
+    );
+    let at = egui::Align2::RIGHT_CENTER.anchor_size(room.right_center(), name.size());
+    let legend = text("CHORD", 9.0).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        eg_mono(9.0),
+    );
+    let before = egui::Align2::RIGHT_CENTER
+        .anchor_size(at.left_center() - Vec2::new(8.0, 0.0), legend.size());
+    // The word only where the whole name leaves room for it.
+    let mut shown = at;
+    if before.left() >= room.left() {
+        shown = shown.union(before);
+        ui.painter().galley(before.min, legend, EG_ASH);
+    }
+    ui.painter().galley(at.min, name, color);
+    ui.interact(shown, ui.id().with("piano_chord"), Sense::hover())
+        .help("CHORD", help);
 }
 
 #[cfg(test)]

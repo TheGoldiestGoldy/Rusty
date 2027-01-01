@@ -471,13 +471,13 @@ fn draw_row_lane(
             );
             if !over_clip {
                 actions.clicked_empty_lane = true;
-                let now = repaint::click_time(ui.ctx());
+                let now = ui.ctx().input(|input| input.time);
                 // The seek that waits is the first click: on this
                 // lane, a moment ago and near this one.
                 let create_clip = kind == TrackKind::Midi
                     && state.pending_seek.is_some_and(|pending| {
                         pending.track == id
-                            && now <= pending.deadline
+                            && repaint::second_click_in_time(ui.ctx(), pending.deadline)
                             && pending.position.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
                     });
                 if !plain_click {

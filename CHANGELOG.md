@@ -2,13 +2,10 @@
 
 ## Unreleased · Notes as fast as you click
 
-- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a busy computer no longer costs notes, except in a rare hold-up of a second.
-- The name of the chord has its own strip above the grid, in line with the keys. The grid no longer jumps while chords are named, or when the hundredth note is added.
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a short hold-up of the computer between the two clicks costs no note. Two clicks made more than 0.6 s apart never make one.
+- The name of the chord has a fixed place above the grid, at the right end of the strip with the selected note. A name that does not fit ends with "…" and stands whole in the help when you point at it. The grid no longer jumps while chords are named, or when the hundredth note is added.
 - COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
 - A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
-- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Delete, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. The arrow keys stay with the library list, the grip and the knob, and the letters and digits on the pads still play them.
-- After a click on a library sound, Space plays and stops the song. While the song is stopped and the pointer is still over the library, Space plays the sound, as before.
-- Each import is one Ctrl+Z, also when several quick ones arrive together. Files dropped together are one.
 
 ## Unreleased · A plug-in's own window
 

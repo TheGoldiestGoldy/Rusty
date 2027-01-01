@@ -820,34 +820,64 @@ fn a_double_click_opens_the_channel_in_the_mixer_and_in_session() {
     }
 }
 
+impl Rows {
+    /// A frame as the app starts it, with something that moves.
+    fn live_frame(&mut self, seconds: f64, events: Vec<egui::Event>) {
+        self.time += seconds;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        let _ = self.ctx.run(input, |ctx| {
+            repaint::begin_frame(ctx, true, false, false);
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+        });
+    }
+}
+
 /// The program stands still between the two clicks on an empty lane.
 #[test]
 fn a_frame_that_takes_long_between_two_clicks_does_not_cost_the_clip() {
     let mut rows = Rows::new();
     let lane = rows.on_head(1, 700.0, 45.0);
-    let frame = |rows: &mut Rows, seconds: f64, events: Vec<egui::Event>| {
-        rows.time += seconds - 0.01;
-        let ctx = rows.ctx.clone();
-        // The app starts each frame with this.
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, rows.size)),
-            time: Some(rows.time + 0.01),
-            events,
-            ..Default::default()
-        };
-        rows.time += 0.01;
-        let studio = &mut rows.studio;
-        let _ = ctx.run(input, |ctx| {
-            studio.begin_paced_frame(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
-        });
-    };
-    frame(&mut rows, 1.0, vec![egui::Event::PointerMoved(lane)]);
-    frame(&mut rows, 0.02, vec![button(lane, true)]);
-    frame(&mut rows, 0.03, vec![button(lane, false)]);
-    frame(&mut rows, 0.6, vec![button(lane, true)]);
-    frame(&mut rows, 0.03, vec![button(lane, false)]);
-    frame(&mut rows, 0.02, vec![]);
+    rows.live_frame(0.03, vec![egui::Event::PointerMoved(lane)]);
+    rows.live_frame(0.02, vec![button(lane, true)]);
+    rows.live_frame(0.03, vec![button(lane, false)]);
+    rows.live_frame(0.45, vec![button(lane, true)]);
+    rows.live_frame(0.03, vec![button(lane, false)]);
+    rows.live_frame(0.02, vec![]);
     assert_eq!(rows.track(1).clips.len(), 2);
     assert_eq!(rows.studio.playhead_frame, 0, "and the playhead stays");
+}
+
+/// Every frame comes late. Two clicks two seconds apart make no clip, and the
+/// first one moves the playhead without waiting for the second.
+#[test]
+fn slow_clicks_make_no_clip_however_slow_the_frames_are() {
+    for frame in [0.11, 0.15, 0.3, 0.5] {
+        let mut rows = Rows::new();
+        let lane = rows.on_head(1, 700.0, 45.0);
+        for _ in 0..4 {
+            rows.live_frame(frame, vec![egui::Event::PointerMoved(lane)]);
+        }
+        rows.live_frame(frame, vec![button(lane, true)]);
+        rows.live_frame(frame, vec![button(lane, false)]);
+        let clicked = rows.time;
+        while rows.studio.playhead_frame == 0 {
+            rows.live_frame(frame, vec![]);
+            let waited = rows.time - clicked;
+            assert!(waited < 0.6 + frame, "{frame} s a frame: waits {waited} s");
+        }
+        while rows.time < clicked + 2.0 {
+            rows.live_frame(frame, vec![]);
+        }
+        rows.live_frame(frame, vec![button(lane, true)]);
+        rows.live_frame(frame, vec![button(lane, false)]);
+        rows.live_frame(frame, vec![]);
+        assert_eq!(rows.track(1).clips.len(), 1, "{frame} s a frame");
+    }
 }

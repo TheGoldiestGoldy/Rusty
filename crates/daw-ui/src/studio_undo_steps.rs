@@ -165,6 +165,8 @@ impl Studio {
     /// LATCH write goes on.
     pub(super) fn close_undo_step(&mut self) {
         if !self.undo_burst_holds(Instant::now()) {
+            // As at the end of the frame. Later it would be a step of its own.
+            self.project.keep_returns_last();
             let selection = self.editor_selection();
             self.history.observe(&mut self.project, selection, false);
         }

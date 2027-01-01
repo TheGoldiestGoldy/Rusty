@@ -593,10 +593,9 @@ impl Studio {
             frame, deadline, ..
         }) = self.pending_empty_lane_seek
         {
-            let now = repaint::click_time(ui.ctx());
-            let primary_down = ui.input(|input| input.pointer.primary_down());
-            if now < deadline {
-                repaint::after(ui.ctx(), Duration::from_secs_f64(deadline - now));
+            let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
+            if now < deadline || repaint::second_click_in_time(ui.ctx(), deadline) {
+                repaint::after(ui.ctx(), Duration::from_secs_f64((deadline - now).max(0.0)));
             } else if !primary_down {
                 self.seek_to_frame(frame);
                 ui.ctx().request_repaint();
