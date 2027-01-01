@@ -728,6 +728,12 @@ pub(super) fn process_start_time(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
+/// The song's file as a lock names it. Another window compares it from its own
+/// working directory.
+pub(super) fn lock_path(path: Option<&Path>) -> Option<PathBuf> {
+    path.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 /// Best effort: a lock is written for crash detection, never for correctness.
 pub(super) fn write_session_lock(
     dir: &Path,
@@ -743,8 +749,7 @@ pub(super) fn write_session_lock(
         pid: std::process::id(),
         start_time,
         project: project.to_string(),
-        // Another window compares it from its own working directory.
-        path: path.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
+        path: lock_path(path),
         written: unix_now(),
     };
     let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;

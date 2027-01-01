@@ -462,6 +462,12 @@ fn a_failed_autosave_does_not_cancel_the_next_take() {
         let line = status_line(&take.ctx, &mut take.studio);
         assert!(line.contains("autosave warning"), "{line}");
     }
+    take.studio.error = Some("something about the take".into());
+    let line = status_line(&take.ctx, &mut take.studio);
+    let at = |text| line.find(text).expect(text);
+    let (red, warning) = (at("something about the take"), at("autosave warning"));
+    assert!(red < warning, "it pushes the red message aside: {line}");
+    take.studio.error = None;
 
     // The next one that works ends the warning.
     fs::remove_file(&autosaves).unwrap();

@@ -6415,7 +6415,7 @@ impl Studio {
         recovery_failure: bool,
     ) -> PublicationOutcome {
         let recovery_warning = recovery_failure.then(|| {
-            "recording finalizer thread could not start; recovery retried and completed. queued restart is disabled; review the saved takes."
+            "recording finalizer thread could not start; recovery retried and completed. queued restart is disabled; review the takes that were kept."
                 .to_string()
         });
         let mut outcome = if secondary.is_empty() {
@@ -6610,7 +6610,8 @@ impl Studio {
                                     "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the take that was kept.".into()
+                                    "audio capture was interrupted. review the take that was kept."
+                                        .into()
                                 }
                             }
                         });
@@ -7347,7 +7348,8 @@ impl Studio {
                                     "{existing} audio capture was interrupted. review the take that was kept."
                                 ),
                                 None => {
-                                    "audio capture was interrupted. review the take that was kept.".into()
+                                    "audio capture was interrupted. review the take that was kept."
+                                        .into()
                                 }
                             }
                         });

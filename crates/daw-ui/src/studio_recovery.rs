@@ -183,6 +183,15 @@ impl RecoveryState {
             self.current_lock_dir = None;
             return Ok(());
         }
+        // Writing waits for the disk, and the window with it, also when an
+        // autosave ends during a take. A lock that says the same already stays.
+        if self.current_lock_dir.as_ref() == Some(&dir)
+            && read_session_lock(&dir).is_some_and(|lock| {
+                lock.project == project_name && lock.path == lock_path(project_path)
+            })
+        {
+            return Ok(());
+        }
         write_session_lock(&dir, project_name, project_path)?;
         self.current_lock_dir = Some(dir);
         Ok(())

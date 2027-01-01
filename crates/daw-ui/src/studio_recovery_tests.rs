@@ -164,6 +164,44 @@ fn an_autosave_runs_during_an_audio_take() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Writing the lock waits for the disk, and the window with it. So an
+/// autosave during a take leaves a lock alone that says the same already.
+#[test]
+fn an_autosave_does_not_write_the_same_lock_again() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = root("same-lock");
+    let mut studio = studio_in(&dir);
+    studio.project_path = Some(dir.join("Song.rusty"));
+    studio.write_own_lock();
+    let folder = studio.autosave_dir();
+    let inode = || fs::metadata(folder.join("session.lock")).unwrap().ino();
+    let first = inode();
+
+    studio.recorder = Some(crate::studio::studio_drum_kits::drum_kits_tests::audio_take(1));
+    studio.dirty = true;
+    studio.recovery.forget_autosaved_revision();
+    studio.recovery.last_autosave = Instant::now() - Duration::from_secs(61);
+    finish_autosave(&mut studio);
+    assert_eq!(inode(), first, "the same lock was written again");
+    assert!(lock_is_ours(&folder));
+
+    // What it says has changed: the name, the file, or that it is gone.
+    studio.project.name = "Renamed".into();
+    studio.write_own_lock();
+    assert_ne!(inode(), first);
+    assert_eq!(read_session_lock(&folder).unwrap().project, "Renamed");
+    fs::remove_file(folder.join("session.lock")).unwrap();
+    studio.write_own_lock();
+    assert!(lock_is_ours(&folder));
+    let other = dir.join("Other.rusty");
+    studio.project_path = Some(other.clone());
+    studio.write_own_lock();
+    let lock = read_session_lock(&studio.autosave_dir()).unwrap();
+    assert_eq!(lock.path, Some(other));
+    assert!(!folder.join("session.lock").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn quitting_a_saved_song_writes_no_autosave_and_releases_the_lock() {
     let dir = root("quit-clean");

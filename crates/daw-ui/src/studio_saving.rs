@@ -575,18 +575,14 @@ impl Studio {
         }
     }
 
-    /// What becomes of the saves that were asked for, and why there is no
-    /// recovery copy if the last one failed.
-    pub(super) fn save_line(&self) -> Option<String> {
-        let line = self.asked_save_line();
-        let no_copy = self.recovery.saves.no_copy.as_ref();
-        let Some(no_copy) = no_copy.filter(|no_copy| self.error.as_ref() != Some(no_copy)) else {
-            return line;
-        };
-        Some(line.map_or_else(|| no_copy.clone(), |line| format!("{line} {no_copy}")))
+    /// Why there is no recovery copy, unless the red message says it.
+    pub(super) fn no_copy_line(&self) -> Option<&str> {
+        let no_copy = self.recovery.saves.no_copy.as_deref()?;
+        (self.error.as_deref() != Some(no_copy)).then_some(no_copy)
     }
 
-    fn asked_save_line(&self) -> Option<String> {
+    /// What becomes of the saves that were asked for.
+    pub(super) fn save_line(&self) -> Option<String> {
         let name = |path: &Path| {
             let name = path.file_name().unwrap_or_default();
             name.to_string_lossy().into_owned()
