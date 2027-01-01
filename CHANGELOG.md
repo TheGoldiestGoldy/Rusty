@@ -6,7 +6,17 @@
 - Ctrl+S right after you let go of the knob, or right after Stop, holds the last value. It can take a quarter of a second longer then.
 - Play starts with the value where you let go of a knob. Before, after a drag while the song played, Stop and Play could bring back a value from the middle of the drag.
 - A knob you turn on Rusty's own card stays there when the plug-in's window reports an earlier position of it late.
-- This is for CLAP and VST3 plug-ins. A preset you choose in the plug-in's window while stopped is kept by Ctrl+S too. If you press Play without saving first, the old one still plays.
+- While the song is stopped, this also holds for the mouse wheel, a double-click that resets a knob, buttons and menus.
+- While the song plays, a knob you drag is kept. With some plug-ins (LSP's CLAP versions, for example) the wheel, a double-click, buttons and menus are not kept yet when you press Stop and then Play. Drag the knob, or press Ctrl+S before you press Stop.
+- A preset you choose in the plug-in's window while stopped is kept by Ctrl+S, whole, also after knobs you turned before it. If you press Play without saving first, the old sound still plays.
+
+## Unreleased · One Ctrl+Z, one step
+
+- One Ctrl+Z takes back one edit, whatever you clicked before. After a click on a drum pad, on the grip of a device or on another control that keeps the keyboard, everything you did next went into one undo step: two deleted pads came back together, and a deleted sound took the knob you had turned before it along.
+- A held or quickly pressed arrow key on a knob is one step. So are a typed name, a typed number, a TAP burst and an automation write, as before.
+- A press anywhere else leaves a text field or a number box, also when that press turns a knob, and what you typed just before it still counts. Ctrl+Z then belongs to the song again. Before, the field kept the keyboard until a click without a drag.
+- Ctrl+V pastes a copied channel also when nothing was on the system clipboard. Before, it did nothing until you had copied some text somewhere. As with copied clips, a short text such as "rusty channels · 1" takes the place of what was on the system clipboard.
+- The same holds for copied automation points: Ctrl+V now pastes them also when the system clipboard was empty.
 
 ## Unreleased · Delete for drum pads and the parts of a rack
 
