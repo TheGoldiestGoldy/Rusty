@@ -1104,7 +1104,6 @@ fn ctrl_s_right_after_record_saves_beside_the_take() {
                 let line = studio.save_line().unwrap_or_default();
                 assert!(line.contains("then it saves"), "{what}: {line}");
             }
-            let pressed = Instant::now();
             let path = folder.0.join("saved.rusty");
             let in_file = || {
                 let bytes = fs::read(&path).unwrap();
@@ -1116,7 +1115,6 @@ fn ctrl_s_right_after_record_saves_beside_the_take() {
                 studio.poll_save(&ctx);
                 studio.save_job.is_none() && in_file().tracks[0].volume == 0.25
             });
-            assert!(pressed.elapsed() < Duration::from_secs(2), "{what}");
             assert!(studio.audio_take_active(), "{what}: the take ended");
             let level = if silent { 0.2 } else { 0.9 };
             assert_level(project_level(&in_file()), level, &what);

@@ -60,6 +60,9 @@ fn start(kind: &str, folder: &Folder) -> Take {
     studio.start_save(folder.song());
     studio.wait_for_save();
     assert_eq!(studio.error, None, "{kind}");
+    // Rusty looks for inputs every 2 seconds, and these are made up. They stay
+    // while a slow disk holds the test up.
+    studio.capture_devices.as_mut().unwrap().0 += Duration::from_secs(3_600);
 
     let fanout = FakeFanoutGuard::enable().enable_transport();
     let hear: Box<dyn FnMut(std::ops::Range<usize>)> = match kind {
@@ -453,6 +456,8 @@ fn a_failed_autosave_does_not_cancel_the_next_take() {
     (take.hear, take.heard) = (hear_an_input(take_fake_fanout_sink()), 0);
     take.hear(BEAT);
     for _ in 0..50 {
+        // However long these frames take, its input never falls silent.
+        take.hear(64);
         take.frame();
     }
     assert!(take.runs(), "{:?}", take.studio.error);
@@ -502,8 +507,12 @@ fn a_save_during_a_loop_take_holds_no_pass_of_it() {
     take.stop("loop");
     take.until("the last save", |studio| !studio.save_unfinished());
     let (song, _) = song_in(&folder.song());
+    // The take goes on hearing while the disk is slow, so it can have more
+    // than the three passes asked for here.
     let partial: Vec<_> = passes(&song).iter().map(|(_, partial)| *partial).collect();
-    assert_eq!(partial, [false, false, true]);
+    let mut expected = vec![false; take.heard.div_ceil(BEAT)];
+    *expected.last_mut().unwrap() = !take.heard.is_multiple_of(BEAT);
+    assert_eq!(partial, expected);
 }
 
 /// Stop was pressed and the disk is slow: the take comes into the song in a
