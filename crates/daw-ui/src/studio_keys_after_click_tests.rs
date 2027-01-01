@@ -688,12 +688,29 @@ fn a_gate_clip_stops_when_the_key_is_let_go_behind_a_window() {
     assert!(app.studio.session_active.is_empty());
 }
 
+/// What takes a click in the open menus, but for their ground and a scroll
+/// bar: the rows.
+fn rows_of_the_menus(app: &App) -> Vec<egui::WidgetRect> {
+    app.ctx.viewport(|view| {
+        let menus = view.prev_pass.widgets.layers();
+        menus
+            .filter(|(layer, _)| layer.order == egui::Order::Foreground)
+            .flat_map(|(layer, rects)| {
+                let ground = layer.id.with("move");
+                rects.iter().filter(move |rect| rect.id != ground)
+            })
+            .filter(|rect| rect.enabled && rect.sense.senses_click() && !rect.sense.senses_drag())
+            .copied()
+            .collect()
+    })
+}
+
 /// Each row of each menu, down to the last one and up again. The keyboard stays
 /// in the menu, also where no further row is.
 #[test]
 fn the_arrows_reach_every_row_of_a_menu() {
     let kits = daw_engine::drum_synth::factory_kits().len();
-    // With the least number of rows below each other.
+    // With the least number of rows.
     let menus = [
         ("FILE", 3),
         ("EDIT", 3),
@@ -704,8 +721,8 @@ fn the_arrows_reach_every_row_of_a_menu() {
         ("rack output", 1),
         // This list scrolls.
         ("Boom Kit", kits),
-        // Two lines of buttons.
-        ("presets", 1),
+        // Two lines of buttons. Down reaches one of each line.
+        ("presets", 2),
     ];
     for (name, least) in menus {
         let mut app = song();
@@ -731,6 +748,12 @@ fn the_arrows_reach_every_row_of_a_menu() {
             let place = place.unwrap();
             assert_eq!(place.interact_rect, place.rect, "{name}: in view");
             assert_eq!(place.layer_id.order, egui::Order::Foreground, "{name}");
+            let rows = rows_of_the_menus(app);
+            assert!(rows.iter().any(|row| row.id == widget), "{name}: a row");
+            let around = |other: &egui::WidgetRect| {
+                other.id != widget && place.rect.contains_rect(other.rect)
+            };
+            assert!(!rows.iter().any(around), "{name}: not the ground of rows");
             widget
         };
         let press = |app: &mut App, key| {
@@ -747,7 +770,16 @@ fn the_arrows_reach_every_row_of_a_menu() {
             assert!(!down.contains(&next), "{name}: a row twice");
             down.push(next);
         }
-        assert!(down.len() >= least, "{name}: {} rows", down.len());
+        // The rows of this menu, without those of a menu that opens beside it.
+        let rows = rows_of_the_menus(&app);
+        let menu = rows.iter().find(|row| row.id == down[0]).unwrap().layer_id;
+        let rows = rows.iter().filter(|row| row.layer_id == menu).count();
+        assert!(rows >= least, "{name}: {rows} rows");
+        if name == "presets" {
+            assert!(down.len() >= least, "{name}: {} rows", down.len());
+        } else {
+            assert_eq!(down.len(), rows, "{name}: every row");
+        }
         for _ in 0..2 {
             let stays = press(&mut app, Key::ArrowDown);
             assert_eq!(Some(&stays), down.last(), "{name}: below the last row");
@@ -917,7 +949,7 @@ fn recording_into_a_slot(begun: bool) -> App {
 /// begun, and only when it is not for something else.
 #[test]
 fn escape_never_ends_a_running_take() {
-    let ways: [(&str, fn(&mut App)); 5] = [
+    let ways: [Front; 5] = [
         ("nothing", |_| {}),
         ("a menu", |app| open_menu(app, "VIEW")),
         ("a question", |app| app.studio.track_delete = vec![TRACK]),

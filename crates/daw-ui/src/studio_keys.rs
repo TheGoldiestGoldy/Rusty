@@ -311,29 +311,34 @@ fn lies_in_a_menu(ctx: &egui::Context, widget: egui::Id) -> bool {
 fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::WidgetRect> {
     let start = place_of(ctx, from)?;
     let preview = egui::Id::new("factory_preview_overlay");
-    let mut rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
+    // A scroll bar is as thin as this at most. egui gives it the keyboard like
+    // a button, and nothing shows it there.
+    let thin = ctx.style().spacing.scroll.bar_width + 2.0;
+    let scroll_bar = |widget: &egui::WidgetRect| {
+        widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) <= thin
+    };
+    let rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
         let menus = view
             .prev_pass
             .widgets
             .layers()
             .filter(|(layer, _)| layer.order == egui::Order::Foreground && layer.id != preview);
         menus
-            .flat_map(|(_, rects)| rects)
+            .flat_map(|(layer, rects)| {
+                // The ground of a menu takes clicks too. egui names it so.
+                let ground = layer.id.with("move");
+                rects.iter().filter(move |rect| rect.id != ground)
+            })
             .filter(|rect| {
-                rect.enabled
+                rect.id != from
+                    && rect.enabled
                     && rect.sense.is_focusable()
                     && rect.sense.senses_click()
-                    && !is_scroll_bar(rect)
+                    && !scroll_bar(rect)
             })
             .copied()
             .collect()
     });
-    // The ground of a menu takes clicks too. It lies around the rows.
-    let all = rows.clone();
-    let around = |row: &egui::WidgetRect, other: &egui::WidgetRect| {
-        row.rect.contains_rect(other.rect) && row.rect.area() > other.rect.area() + 1.0
-    };
-    rows.retain(|row| row.id != from && !all.iter().any(|other| around(row, other)));
     let middle = |row: &egui::WidgetRect| row.rect.center().y;
     if !lies_in_a_menu(ctx, from) {
         // From the button, up is the last row and every other way the first.
@@ -368,11 +373,6 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
         .filter_map(|row| Some((distance(&row)?, row)))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, row)| row)
-}
-
-/// egui gives a scroll bar the keyboard like a button. Nothing shows it there.
-fn is_scroll_bar(widget: &egui::WidgetRect) -> bool {
-    widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) < 10.0
 }
 
 /// The row of the menu `menu` that an arrow has just reached, if it is scrolled
