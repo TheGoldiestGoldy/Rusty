@@ -71,6 +71,8 @@ pub(super) fn eg_menu_rows(ui: &mut egui::Ui) {
 /// A dim line of text between rows.
 pub(super) fn eg_menu_note(ui: &mut egui::Ui, text: &str) {
     ui.horizontal(|ui| {
+        // A menu is measured before it is shown, and a row counts for less then.
+        ui.set_min_height(ui.spacing().interact_size.y);
         ui.add_space(ui.spacing().button_padding.x);
         ui.label(egui::RichText::new(text).font(eg_mono(10.0)).color(EG_ASH));
         ui.add_space(ui.spacing().button_padding.x);

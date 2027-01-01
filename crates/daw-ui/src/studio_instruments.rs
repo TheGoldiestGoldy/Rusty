@@ -254,8 +254,10 @@ impl Studio {
             self.publication_opening_aborted = Some(self.sample_rate);
             return;
         }
+        let mut jack = None;
         if publication_opening_rate.is_none() && self.follows_stream_rate() {
-            let rate = self.play_sample_rate();
+            let (rate, graph) = self.play_rate_and_jack_graph();
+            jack = graph;
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
             }
@@ -268,7 +270,7 @@ impl Studio {
             return;
         };
         let config = self.driver_config();
-        let acquired = self.acquire_driver(graph, &config);
+        let acquired = self.acquire_driver(graph, &config, jack);
         let Some(mut driver) = self.apply_error(acquired) else {
             return;
         };
