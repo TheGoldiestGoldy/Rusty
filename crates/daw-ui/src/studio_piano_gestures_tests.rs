@@ -1035,3 +1035,47 @@ fn more_quick_clicks_on_one_place_still_make_one_note() {
         assert_eq!(roll.made(), [(62, 3 * PPQ)], "{clicks} clicks");
     }
 }
+
+// --------------------------------------------- the grid stays where it is
+
+/// The chord name follows the selection and the notes under the playhead.
+#[test]
+fn naming_a_chord_never_moves_the_grid() {
+    let chord = [60, 63, 66].map(|pitch| (pitch, 0, PPQ));
+    for width in (900..=1700).step_by(20) {
+        let mut roll = FastRoll::new(width as f32, &chord);
+        let top = |roll: &mut FastRoll| {
+            roll.frame(0.1, vec![]);
+            let output = roll.frame(0.1, vec![]);
+            let name = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.text().contains("C diminished"),
+                _ => false,
+            });
+            (ruler_rect(&output).top(), name)
+        };
+        let (rest, named) = top(&mut roll);
+        assert!(!named);
+        let clip = roll.clip;
+        select(&mut roll.studio, clip, &[0, 1, 2]);
+        let selected = top(&mut roll);
+        roll.studio.piano_selection.clear();
+        roll.studio.piano_selected = None;
+        roll.studio.playhead_frame = 0;
+        let sounding = top(&mut roll);
+        assert_eq!(selected, (rest, true), "{width} px, selected");
+        assert_eq!(sounding, (rest, true), "{width} px, under the playhead");
+    }
+}
+
+/// The count of the notes gets longer while he adds them.
+#[test]
+fn the_hundredth_note_never_moves_the_grid() {
+    for width in (900..=1700).step_by(20) {
+        let notes: Vec<_> = (0..100).map(|n| (60, 120 * n, 100)).collect();
+        let tops = [&notes[..99], &notes[..]].map(|notes| {
+            let mut roll = FastRoll::new(width as f32, notes);
+            ruler_rect(&roll.frame(0.1, vec![])).top()
+        });
+        assert_eq!(tops[0], tops[1], "{width} px");
+    }
+}

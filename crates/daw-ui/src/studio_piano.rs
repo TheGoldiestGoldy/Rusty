@@ -9,6 +9,7 @@ pub(super) const PIANO_NAMES: [&str; 12] = [
 pub(super) const PIANO_ROW_H: f32 = 18.0;
 /// Height of the selected-note controls above the grid.
 const PIANO_NOTE_STRIP_H: f32 = 28.0;
+const PIANO_CHORD_STRIP_H: f32 = 20.0;
 pub(super) const PIANO_RULER_H: f32 = 22.0;
 pub(super) const PIANO_KEY_W: f32 = 58.0;
 
@@ -940,13 +941,11 @@ impl Studio {
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
             eg_heading(ui, "PIANO ROLL", eg_display(13.0), EG_PHOSPHOR);
-            ui.label(egui::RichText::new(format!("{:02} NOTES", roll.notes.len()))
+            // As wide with 2 notes as with 9999, so that no new note wraps the keys.
+            let count = format!("{:02} NOTES", roll.notes.len());
+            ui.label(egui::RichText::new(format!("{count:<10}"))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of editable notes in the open clips.");
-            let chord = self.piano_chord(&roll, playhead, &groove);
-            ui.label(egui::RichText::new(format!("CHORD {}", chord.as_deref().unwrap_or("—")))
-                .font(eg_mono(9.5)).color(if chord.is_some() { EG_EMBER } else { EG_ASH }))
-                .help("CHORD", "names the note selection, or the notes sounding under the playhead.");
             if roll.clips.len() > 1 && let Some(active) = roll.clips.last() {
                 egui::ComboBox::from_id_salt("piano_active_clip")
                     .selected_text(egui::RichText::new(&active.label).color(active.color))
@@ -1181,6 +1180,32 @@ impl Studio {
                 .color(EG_AMBER),
             );
         }
+        // The chord's own strip, always there and always this tall, so naming a
+        // chord never moves the grid under the pointer.
+        let (strip, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), PIANO_CHORD_STRIP_H),
+            Sense::hover(),
+        );
+        response.help(
+            "CHORD",
+            "names the note selection, or the notes sounding under the playhead.",
+        );
+        // In line with the keys and the grid below it.
+        eg_label(
+            ui.painter(),
+            strip.left_center() + Vec2::new(8.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "CHORD",
+            EG_ASH,
+        );
+        let chord = self.piano_chord(&roll, playhead, &groove);
+        ui.painter().text(
+            strip.left_center() + Vec2::new(PIANO_KEY_W + 5.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            chord.as_deref().unwrap_or("—"),
+            eg_mono(12.0),
+            if chord.is_some() { EG_EMBER } else { EG_ASH },
+        );
         let bar_ticks = self.bar_ticks().max(1);
         let bar_beats = bar_ticks as f32 / PPQ as f32;
         let bars = (1 + roll.span.saturating_sub(1) / bar_ticks).max(8);
