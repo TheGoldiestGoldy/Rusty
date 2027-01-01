@@ -492,3 +492,40 @@ fn channel_menu_lists_copy_duplicate_paste_before_rename() {
     let rename = source.find("rename channel…").unwrap();
     assert!(menu < rename);
 }
+
+/// Without text on the system clipboard the window hands Ctrl+V to nobody, so
+/// a copy has to leave some there, as a clip copy does.
+#[test]
+fn a_copied_channel_pastes_when_the_system_clipboard_was_empty() {
+    for from_menu in [false, true] {
+        let (mut studio, source) = rich_studio();
+        let channels = studio.project.tracks.len();
+        studio.click_track_header(source, false);
+        let ctx = egui::Context::default();
+        let mut clipboard = String::new();
+        let mut frame = |studio: &mut Studio, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| studio.editor_shortcuts(ctx));
+            for command in output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    clipboard = text;
+                }
+            }
+            clipboard.clone()
+        };
+        if from_menu {
+            studio.apply_track_action(TrackAction::CopyChannel(source));
+            frame(&mut studio, vec![]);
+        } else {
+            frame(&mut studio, vec![egui::Event::Copy]);
+        }
+        assert!(studio.status.contains("ctrl+v pastes it"));
+        let text = frame(&mut studio, vec![]);
+        assert_eq!(text, "rusty channels · 1", "from the menu: {from_menu}");
+        frame(&mut studio, vec![egui::Event::Paste(text)]);
+        assert_eq!(studio.project.tracks.len(), channels + 1);
+    }
+}

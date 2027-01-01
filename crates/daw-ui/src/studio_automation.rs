@@ -2393,16 +2393,14 @@ impl Studio {
                         .map(|point| (point.time.ticks(), point.value, point.segment))
                         .collect();
                     if !points.is_empty() {
+                        let count = points.len();
                         self.automation_clipboard = Some(AutomationClipboard {
                             target: l.target,
                             points,
                         });
-                        self.status = format!(
-                            "copied {} automation point(s)",
-                            self.automation_clipboard
-                                .as_ref()
-                                .map_or(0, |c| c.points.len())
-                        );
+                        self.editor_clipboard_text =
+                            Some(format!("rusty automation points · {count}"));
+                        self.status = format!("copied {count} automation point(s)");
                     }
                 }
                 false

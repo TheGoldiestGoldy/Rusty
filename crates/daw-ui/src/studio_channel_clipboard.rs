@@ -222,6 +222,7 @@ impl Studio {
                 several.len()
             ),
         };
+        self.editor_clipboard_text = Some(format!("rusty channels · {}", copied.len()));
         self.channel_clipboard = Some(copied);
     }
 

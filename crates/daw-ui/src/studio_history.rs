@@ -10,7 +10,7 @@
 // allocates nothing unless a track really changed.
 //
 // A continuous slider/drag or text-entry gesture still creates ONE entry
-// when pointer and text focus are released. Every entry stores the editor
+// when it ends; `studio_undo_steps.rs` says when that is. Every entry stores the editor
 // selection, so undoing a delete restores the deleted clip.
 //
 // History depth is bounded by memory (HISTORY_MEMORY_LIMIT), not by count.
@@ -80,6 +80,7 @@ pub(super) struct ProjectHistory {
     /// compare revisions instead of whole projects.
     pub(super) revision: u64,
     pub(super) checked: Instant,
+    pub(super) keyboard_hold: KeyboardHold,
 }
 
 impl ProjectHistory {
@@ -100,6 +101,7 @@ impl ProjectHistory {
             memory_limit: HISTORY_MEMORY_LIMIT,
             revision: 0,
             checked: Instant::now(),
+            keyboard_hold: KeyboardHold::default(),
         }
     }
 
