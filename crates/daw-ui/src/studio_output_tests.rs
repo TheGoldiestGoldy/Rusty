@@ -99,6 +99,7 @@ fn a_port_that_left_jack_is_named_wherever_rusty_speaks_of_it() {
         Some("Bridge is not back yet. press play when it is, or choose another output.")
     );
 
+    studio.error = too_early;
     let lost = studio.audio_health.lost_device.clone();
     let comes_back = |studio: &mut Studio| {
         studio.audio_health.lost_device = lost.clone();
@@ -110,6 +111,7 @@ fn a_port_that_left_jack_is_named_wherever_rusty_speaks_of_it() {
         studio.status.clone()
     };
     assert_eq!(comes_back(&mut studio), "\"Bridge\" is back. press play.");
+    assert_eq!(studio.error, None, "what the early Play was told is over");
     // Play does not help with a port that leaves over and over.
     studio.note_jack_loss("Bridge".into(), OutputLoss::LinkLost, false, Instant::now());
     assert_eq!(comes_back(&mut studio), "\"Bridge\" is back for now.");
@@ -137,7 +139,17 @@ fn the_output_menu_says_before_the_click_that_alsa_silences_other_programs() {
         let (_, output) = closed.iter().find(|(text, _)| text == "PULSE").unwrap();
         top_bar_click(&ctx, &mut studio, *output);
         top_bar_frame(&ctx, &mut studio, vec![]);
-        let mut open = rows(top_bar_frame(&ctx, &mut studio, vec![]));
+        let open = top_bar_frame(&ctx, &mut studio, vec![]);
+        // The line makes the menu taller. Its last row is still shown whole.
+        let last_row = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "pipewire / jack" => {
+                let row = text.galley.rect.translate(text.pos.to_vec2());
+                Some(shape.clip_rect.contains_rect(row))
+            }
+            _ => None,
+        };
+        assert_eq!(open.shapes.iter().find_map(last_row), Some(true));
+        let mut open = rows(open);
         open.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
         let names = open.into_iter().map(|(text, _)| text);
         names

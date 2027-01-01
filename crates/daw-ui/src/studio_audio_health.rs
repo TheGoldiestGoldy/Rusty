@@ -533,6 +533,20 @@ pub(super) struct LostOutput {
     pub(super) jack_route: Option<daw_engine::driver::JackRoute>,
 }
 
+impl LostOutput {
+    /// Why Play does not start while the output is away.
+    pub(super) fn refusal(&self) -> String {
+        let label = &self.label;
+        if self.backend == Backend::Jack {
+            format!("{label} is not back yet. press play when it is, or choose another output.")
+        } else {
+            format!(
+                "waiting for playback output {label}. reconnect it or choose another audio route."
+            )
+        }
+    }
+}
+
 /// UI-side audio health state.
 #[derive(Default)]
 pub(super) struct AudioHealthState {
@@ -1769,6 +1783,10 @@ impl Studio {
         };
         if probe.returned_output.is_some() && probe.returned_output == lost.id {
             let label = lost.label.clone();
+            // What a Play pressed too early was told is no longer true.
+            if self.error == Some(lost.refusal()) {
+                self.error = None;
+            }
             self.audio_health.lost_device = None;
             let loss = self.audio_health.loss.as_ref();
             self.status = if loss.is_some_and(LossNotice::keeps_leaving) {

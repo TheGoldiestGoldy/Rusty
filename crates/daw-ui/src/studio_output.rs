@@ -150,17 +150,7 @@ impl Studio {
         if let Some(lost) = &self.audio_health.lost_device {
             // A missing output is not the new buffer's fault.
             self.audio_health.buffer_trial = None;
-            return Err(if lost.backend == Backend::Jack {
-                format!(
-                    "{} is not back yet. press play when it is, or choose another output.",
-                    lost.label
-                )
-            } else {
-                format!(
-                    "waiting for playback output {}. reconnect it or choose another audio route.",
-                    lost.label
-                )
-            });
+            return Err(lost.refusal());
         }
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
