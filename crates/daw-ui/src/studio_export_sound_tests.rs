@@ -193,6 +193,39 @@ fn an_export_while_playing_has_the_preset_of_the_window_and_leaves_the_song_alon
     });
 }
 
+/// With a MIDI keyboard connected the engine goes on after Stop, with plug-ins of
+/// its own. An export is the same before it runs, while its plug-ins load and after.
+#[test]
+fn an_export_beside_the_monitor_has_what_was_set_last() {
+    for loading in [true, false] {
+        with_open_window(|studio, folder| {
+            bracket(studio);
+            let window = window_of(folder);
+            if !loading {
+                studio.start_monitor_driver();
+                until_it_runs(studio, folder);
+                assert!(!studio.playing && studio.driver.is_some());
+                let control = studio.plugin_control(1, 0).unwrap();
+                control.set_editor_state(EditorState::Open);
+                choose(studio, folder, "0.8 preset says", 0.9);
+            } else {
+                choose_in(studio, &window, "0.8 preset says", 0.9);
+                studio.start_monitor_driver();
+                assert!(studio.plugin_starts.pending().is_some());
+            }
+            let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
+            assert_plays(&file[0], 0.9, &format!("loading {loading}: the preset"));
+            turn_knob(studio, Place::Channel, &[0.5, 0.7]);
+            let file = export(studio, folder, mix());
+            assert_plays(&file[0], 0.7, &format!("loading {loading}: the knob"));
+            if folder.hold().exists() {
+                folder.release();
+            }
+            wait_for_plugin_starts(studio);
+        });
+    }
+}
+
 /// The knob is in no state: a stopped plug-in takes nothing from Rusty's card.
 /// The second stem has a plug-in that does not run at all, as after a start that
 /// failed.
