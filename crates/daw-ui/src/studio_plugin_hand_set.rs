@@ -274,7 +274,7 @@ impl LivePluginRuntime {
         Ok(turned || announced)
     }
 
-    fn note_unsaved_values(&self) {
+    pub(super) fn note_unsaved_values(&self) {
         let now = self.control.manual_parameter_values().unwrap_or_default();
         let mut hand_set = self.hand_set.borrow_mut();
         let hand_set = &mut *hand_set;

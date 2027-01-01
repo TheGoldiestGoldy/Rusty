@@ -3986,6 +3986,14 @@ impl PluginImpl {
 }
 
 impl PluginInternal for PluginImpl {
+    fn has_editor_edits(&self) -> bool {
+        self.component_handler.as_ref().is_some_and(|handler| {
+            handler
+                .parameter_changes
+                .try_lock()
+                .is_ok_and(|edits| !edits.is_empty())
+        })
+    }
     fn remaining_input_event_capacity(&self) -> usize {
         self.input_events.remaining_capacity()
     }

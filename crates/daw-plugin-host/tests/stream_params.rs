@@ -155,6 +155,11 @@ fn spawn_transport_flags(
     if let Some(gate) = gate {
         command.env("RUSTY_TEST_CLAP_STATE_GATE", gate);
     }
+    start(command)
+}
+
+/// Start the worker and read what it announces.
+fn start(mut command: Command) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -458,6 +463,347 @@ fn wait_for_control_reply(
         std::thread::sleep(Duration::from_millis(1));
     }
     reply
+}
+
+/// A worker whose plug-in has the fixture's window without a display, on either
+/// transport, driven as the app drives it.
+struct Windowed {
+    folder: PathBuf,
+    worker: Worker,
+    ring: Option<HostShm>,
+    sequence: u64,
+    /// What the worker has told Rusty so far.
+    report: Vec<PluginParamValue>,
+    notices: Vec<u8>,
+}
+
+impl Drop for Windowed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.folder.parent().unwrap());
+    }
+}
+
+impl Windowed {
+    fn start(shared: bool, name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!(
+            "rusty-clap-window-{}-{name}-{shared}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let ring = shared.then(|| HostShm::create(48_000).unwrap().0);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+        command
+            .arg(if shared {
+                "stream-clap-shm-effect"
+            } else {
+                "stream-clap-effect"
+            })
+            .arg(fixture_clap())
+            .arg(rusty_test_clap::PLUGIN_ID)
+            .arg("48000")
+            .env("RUSTY_TEST_CLAP_WINDOW", &folder);
+        if let Some(ring) = &ring {
+            ring.configure_child(&mut command).unwrap();
+        }
+        let worker = start(command).0;
+        Self {
+            // The plug-in made its window's folder when it was created.
+            folder: folder.join(worker.child.id().to_string()),
+            worker,
+            ring,
+            sequence: 0,
+            report: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    fn told(&mut self, reply: Reply) -> Option<Vec<u8>> {
+        self.report.extend(reply.report);
+        self.notices.extend(reply.notices);
+        reply.state
+    }
+
+    /// One block of the playing stream. Returns the state, when this reply
+    /// holds it.
+    fn play(&mut self) -> Option<Vec<u8>> {
+        let transport = PluginTransport {
+            flags: daw_engine::live_plugin::transport_flags::PLAYING,
+            ..PluginTransport::default()
+        };
+        let Some(ring) = self.ring.as_mut() else {
+            let mut packet = vec![0];
+            packet.extend_from_slice(&transport.encode());
+            packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
+            self.worker.input.write_all(&packet).unwrap();
+            self.worker.input.flush().unwrap();
+            let mut reply = [0_u8; 1 + AUDIO_BYTES];
+            self.worker.output.read_exact(&mut reply).unwrap();
+            let reply = read_trailers(&mut self.worker, reply[0]);
+            return self.told(reply);
+        };
+        let mut audio = LiveAudioBlock::new(self.sequence);
+        self.sequence += 1;
+        audio.transport = transport;
+        let sequence = ring.publish(&audio, 0).unwrap();
+        ring.wait_done(sequence, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let flags = ring.output_flags(sequence);
+        if flags & FLAG_PARAMS_REPORT != 0 {
+            let report = decode_param_report(&read_sized(&mut self.worker.output));
+            self.report.extend(report.unwrap());
+        }
+        let state = (flags & FLAG_STATE_REPLY != 0).then(|| {
+            let mut marker = [0];
+            self.worker.output.read_exact(&mut marker).unwrap();
+            assert_eq!(marker, [STATE_SAVED_MARKER]);
+            read_sized(&mut self.worker.output)
+        });
+        if flags & FLAG_EDITOR_NOTICES != 0 {
+            let notices = read_notices(&mut self.worker.output).unwrap();
+            self.notices
+                .extend(notices.iter().map(|notice| notice.kind));
+        }
+        state
+    }
+
+    /// Stop parks the stream: from here on the worker gets control packets
+    /// only. No stream leaves a gap this long between two of its blocks.
+    fn park(&self) {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    /// One control packet. Returns the state, when this reply holds it.
+    fn control(&mut self, opcode: u8) -> Option<Vec<u8>> {
+        self.worker
+            .input
+            .write_all(&[OPCODE_CONTROL | opcode])
+            .unwrap();
+        self.worker.input.flush().unwrap();
+        let mut status = [0];
+        self.worker.output.read_exact(&mut status).unwrap();
+        assert_ne!(status[0] & STATUS_CONTROL, 0);
+        let reply = read_trailers(&mut self.worker, status[0]);
+        self.told(reply)
+    }
+
+    /// Ask the plug-in what it sounds like, as a save does: one request, then
+    /// a packet every 5 ms. Returns Level.
+    fn saved_level(&mut self) -> f64 {
+        let mut state = self.control(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.is_none() {
+            assert!(Instant::now() < deadline, "the plug-in never answered");
+            std::thread::sleep(Duration::from_millis(5));
+            state = self.control(0);
+        }
+        level_of(state.unwrap())
+    }
+
+    /// The same while the stream plays: a block after every packet.
+    fn saved_level_playing(&mut self) -> f64 {
+        let mut state = self.control(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.is_none() {
+            assert!(Instant::now() < deadline, "the plug-in never answered");
+            state = self.play().or_else(|| self.control(0));
+        }
+        level_of(state.unwrap())
+    }
+
+    /// Leave `name` for the window and wait until it has taken it.
+    fn order(&self, name: &str, text: &str) {
+        let part = self.folder.join(format!("{name}.part"));
+        std::fs::write(&part, text).unwrap();
+        std::fs::rename(part, self.folder.join(name)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.folder.join(name).exists() {
+            assert!(Instant::now() < deadline, "the window never took {name}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Move the mouse in the window. Returns once the plug-in has asked for
+    /// the block it needs to take the value.
+    fn turn(&self, steps: &str) {
+        self.order("turn", steps);
+    }
+
+    /// How many blocks the plug-in has run, and how many of them playing.
+    fn blocks(&self) -> (u64, u64) {
+        self.order("count", "");
+        let text = std::fs::read_to_string(self.folder.join("blocks")).unwrap();
+        let mut counts = text.split(' ').map(|count| count.parse().unwrap());
+        (counts.next().unwrap(), counts.next().unwrap())
+    }
+}
+
+/// Level in a state of the fixture.
+fn level_of(state: Vec<u8>) -> f64 {
+    f64::from_le_bytes(state[..8].try_into().unwrap())
+}
+
+/// Nothing but the plug-in's window moves a knob while the stream is parked.
+#[test]
+fn a_parked_plugin_that_moves_one_knob_without_a_gesture_was_touched() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "flick");
+        stream.play();
+        // While the stream plays, a value alone can be automation.
+        stream.turn("0.2 click");
+        stream.play();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.report.iter().any(|value| value.id == 7) {
+            assert!(Instant::now() < deadline, "Level was never reported");
+            stream.control(0);
+        }
+        assert!(!stream.notices.contains(&notice::PARAM_TOUCHED));
+        stream.park();
+        stream.turn("0.8 click");
+        assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
+        // The touch comes with the value.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.notices.contains(&notice::PARAM_TOUCHED) {
+            assert!(Instant::now() < deadline, "no touch, shared: {shared}");
+            stream.control(0);
+        }
+    }
+}
+
+/// The value of a block is reported an exchange later. A plug-in that always
+/// asks has run its next block by then.
+#[test]
+fn a_plugin_that_asks_for_ever_still_tells_of_a_knob_without_a_gesture() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "asks-flick");
+        std::fs::write(stream.folder.join("asks"), "").unwrap();
+        stream.play();
+        stream.park();
+        stream.turn("0.8 click");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.notices.contains(&notice::PARAM_TOUCHED) {
+            assert!(Instant::now() < deadline, "no touch, shared: {shared}");
+            stream.control(0);
+            // As often as Rusty looks at an open window.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// He stops, turns a knob in the plug-in's window and saves, all at once.
+#[test]
+fn a_save_right_after_stop_waits_for_the_block_the_plugin_is_owed() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "at-once");
+        let before = Instant::now();
+        stream.play();
+        stream.turn("0.2 0.8 end");
+        assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
+        // The worker cannot know that the stream has stopped before no block
+        // of it came for 250 ms, and a silent one before that could be heard.
+        assert!(before.elapsed() >= Duration::from_millis(250));
+        assert_eq!(stream.blocks(), (2, 1), "shared memory: {shared}");
+    }
+}
+
+#[test]
+fn a_save_while_playing_takes_the_value_from_the_next_block_of_the_stream() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "playing");
+        stream.play();
+        stream.turn("0.2 0.8 end");
+        assert_eq!(stream.saved_level_playing(), 0.8, "shared memory: {shared}");
+        let (blocks, playing) = stream.blocks();
+        assert_eq!(blocks, playing, "a silent block between playing ones");
+    }
+}
+
+#[test]
+fn a_parked_plugin_saves_what_its_window_set_last() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "saves");
+        stream.play();
+        stream.park();
+        // The save comes right after the mouse button, and the plug-in takes
+        // a value from its window only in a block.
+        stream.turn("0.2 0.5 0.8 end");
+        assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
+        // It got one block for that, with the transport stopped, and the
+        // block told Rusty what the window had moved.
+        assert_eq!(stream.blocks(), (2, 1), "shared memory: {shared}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.report.iter().any(|value| value.id == 7) {
+            assert!(Instant::now() < deadline, "Level was never reported");
+            stream.control(0);
+        }
+        let level = stream.report.iter().find(|value| value.id == 7).unwrap();
+        assert!((level.value - 0.9).abs() < 1e-9, "plain 0.8 in -1..1");
+        assert!(stream.notices.contains(&notice::PARAM_TOUCHED));
+    }
+}
+
+#[test]
+fn a_parked_plugin_that_asks_for_nothing_runs_no_block() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "quiet");
+        stream.play();
+        stream.park();
+        for _ in 0..3 {
+            assert_eq!(stream.saved_level(), 0.0);
+            stream.control(OPCODE_REFRESH);
+        }
+        assert_eq!(stream.blocks(), (1, 1), "shared memory: {shared}");
+    }
+}
+
+#[test]
+fn a_plugin_that_asks_for_ever_gets_a_block_per_save_and_ten_a_second() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "asks");
+        std::fs::write(stream.folder.join("asks"), "").unwrap();
+        // While the stream plays, its own blocks are all the plug-in gets:
+        // a block of silence between two of them would be heard.
+        for _ in 0..20 {
+            stream.play();
+            assert_eq!(stream.saved_level_playing(), 0.0);
+        }
+        let (played, playing) = stream.blocks();
+        assert_eq!(played, playing, "a silent block between playing ones");
+        stream.park();
+        // Parked: each save gives it a block at once.
+        let started = Instant::now();
+        for saves in 1..=2 {
+            stream.saved_level();
+            // The window has asked again by the time it answers.
+            assert_eq!(stream.blocks().0, played + saves, "shared: {shared}");
+        }
+        // Otherwise ten a second at most, while a save polls every 5 ms.
+        while started.elapsed() < Duration::from_secs(1) {
+            stream.control(0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (blocks, still_playing) = stream.blocks();
+        let more = blocks - played - 2;
+        assert!((3..=10).contains(&more), "{more} more blocks in a second");
+        assert_eq!(still_playing, playing, "a parked block was playing");
+    }
+}
+
+#[test]
+fn a_request_from_before_stop_runs_no_block_afterwards() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "left");
+        std::fs::write(stream.folder.join("asks"), "").unwrap();
+        stream.play();
+        // The window has asked by the time it answers.
+        stream.blocks();
+        std::fs::remove_file(stream.folder.join("asks")).unwrap();
+        stream.blocks();
+        stream.play();
+        stream.park();
+        assert_eq!(stream.saved_level(), 0.0);
+        stream.control(OPCODE_REFRESH);
+        assert_eq!(stream.blocks(), (2, 2), "shared memory: {shared}");
+    }
 }
 
 #[test]
