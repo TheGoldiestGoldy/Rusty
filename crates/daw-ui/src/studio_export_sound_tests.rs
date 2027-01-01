@@ -177,6 +177,12 @@ fn an_export_after_stop_has_the_preset_of_the_window() {
         assert_plays(&file[0], 0.9, "the mix");
         let file = export(studio, folder, stems(&[1]));
         assert_plays(&file[0], 0.9, "the stem");
+        let whole = ExportOptions {
+            until_silence: false,
+            ..ExportOptions::default()
+        };
+        let file = export(studio, folder, whole);
+        assert_plays(&file[0], 0.9, "the whole song");
         // Play still asks for the preset: the export has not taken it away.
         press_play(studio);
         heard_and_saved(studio, folder, 0.9, "after the export");
