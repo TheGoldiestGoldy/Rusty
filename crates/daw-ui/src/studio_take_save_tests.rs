@@ -346,6 +346,36 @@ fn a_disk_that_stands_still_for_8_seconds_costs_a_take_nothing() {
     }
 }
 
+/// All of it at once: passes that are finished, a save in the middle, and a
+/// writer that falls 8 seconds behind.
+#[test]
+fn a_loop_take_keeps_every_pass_beside_a_save_and_a_disk_that_stands_still() {
+    let folder = Folder::new("loop-still");
+    let mut take = start("loop", &folder);
+    take.hear(2 * BEAT + BEAT / 2);
+    set_volume(&mut take.studio, 0.5);
+    take.studio.save_project(false);
+    assert!(take.hear_while_the_disk_stands_still(), "a pass is torn");
+    take.until("the save", |studio| studio.save_job.is_none());
+    assert!(take.runs(), "{:?}", take.studio.error);
+    let (song, parts) = song_in(&folder.song());
+    assert_eq!((song.tracks[0].volume, parts), (0.5, 0));
+
+    take.studio.recovery.restart_autosave_clock();
+    let before = take.studio.recovery.last_autosave_file();
+    take.stop("loop");
+    take.assert_whole("loop");
+    let all = passes(&take.studio.project);
+    assert_eq!(all.len(), take.heard.div_ceil(BEAT));
+    take.until("the autosave", |studio| {
+        studio.recovery.last_autosave_file() != before
+    });
+    let written = take.studio.recovery.last_autosave_file().unwrap();
+    assert_eq!(passes(&song_in(&written).0), all);
+    take.until("the last save", |studio| !studio.save_unfinished());
+    assert_eq!(passes(&song_in(&folder.song()).0), all);
+}
+
 /// The sound is in its own file, but the song does not hold it yet.
 #[test]
 fn a_finished_take_is_not_called_saved_before_the_song_holds_it() {
