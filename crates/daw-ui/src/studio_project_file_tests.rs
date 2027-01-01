@@ -33,6 +33,7 @@ fn hold(studio: &Studio, song: &Path, pid: u32, start_time: u64) {
     let lock = SessionLock {
         pid,
         start_time,
+        boot: None,
         project: "Song".into(),
         path: Some(song.to_path_buf()),
         written: unix_now(),
