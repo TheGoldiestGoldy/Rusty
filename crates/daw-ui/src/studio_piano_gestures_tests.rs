@@ -1079,3 +1079,14 @@ fn the_hundredth_note_never_moves_the_grid() {
         assert_eq!(tops[0], tops[1], "{width} px");
     }
 }
+
+/// A box at the right edge does not wrap by itself, and hid the key behind it.
+#[test]
+fn commit_groove_is_in_the_window_at_every_width() {
+    for width in (1000..=1900).step_by(20) {
+        let mut roll = FastRoll::new(width as f32, &[GUIDE]);
+        let output = roll.frame(0.1, vec![]);
+        let key = text_shape_center(&output, "COMMIT GROOVE").expect("the key");
+        assert!(key.x + 50.0 < width as f32, "{width} px: {key:?}");
+    }
+}

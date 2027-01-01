@@ -10,6 +10,8 @@ pub(super) const PIANO_ROW_H: f32 = 18.0;
 /// Height of the selected-note controls above the grid.
 const PIANO_NOTE_STRIP_H: f32 = 28.0;
 const PIANO_CHORD_STRIP_H: f32 = 20.0;
+/// GROOVE with its box, its knob and COMMIT GROOVE.
+const PIANO_GROOVE_W: f32 = 340.0;
 pub(super) const PIANO_RULER_H: f32 = 22.0;
 pub(super) const PIANO_KEY_W: f32 = 58.0;
 
@@ -1064,7 +1066,13 @@ impl Studio {
                     .help("CHORD STAMP", "double-click empty grid to stamp this chord. click here or press esc to exit.").clicked() {
                 self.piano_stamp = None;
             }
-            ui.add_space(EG_GRID);
+            // All of it on one line: a box at the edge does not wrap by itself,
+            // and the key behind it would lie outside the window.
+            if ui.available_size_before_wrap().x < PIANO_GROOVE_W {
+                ui.end_row();
+            } else {
+                ui.add_space(EG_GRID);
+            }
             self.clip_groove_section(ui, clip);
         });
 
