@@ -4915,13 +4915,14 @@ impl Studio {
         // A grip or the drum pads can have the keyboard after a Delete. Only
         // a text field undoes for itself. Behind a question, a menu or a
         // window the keys are not meant for the song, as Delete is not.
-        if (command_z || command_y)
-            && !tool_modal
-            && !text_field_has_keyboard(ctx)
-            && !self.window_keeps_keys(ctx)
-        {
+        if (command_z || command_y) && !tool_modal && !text_field_has_keyboard(ctx) {
             let redo = (command_z && shortcuts.2) || command_y;
-            self.history_step(redo);
+            if self.window_keeps_keys(ctx) {
+                let step = if redo { "redo" } else { "undo" };
+                self.status = format!("{step} ignored: close the open menu or window first");
+            } else {
+                self.history_step(redo);
+            }
         }
         // Arrangement/editor keyboard map. Plain letters are ignored while a
         // text field or search box owns the keyboard.

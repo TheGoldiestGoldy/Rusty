@@ -1,6 +1,6 @@
 # Rusty Agent Report: 2026-12-31 / Delete and Backspace for drum pads and the parts of a rack
 
-> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed once on this computer (APPROVE on `977ad89`, no must fix); the last fixes that review named are in this head and wait for its recheck. Not pushed, not merged, not installed.
+> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed twice on this computer (APPROVE on `977ad89` and on `dc00177`, no must fix). This head adds only the status line for Ctrl+Z behind a window, which the second review suggested, and waits for its recheck. Not pushed, not merged, not installed.
 > **Workspace:** `~/checkouts/x2-delete`, branch `claude/x2-pads-and-rack-parts`, with `main` `e35b12a` merged in
 > **Agent and date:** Claude (omp), writers X2Prep and then X2Finish, 31 December 2026. Board item X2, choices decided as board decision D025.
 
@@ -136,7 +136,7 @@ Design rubric, as menus and a highlight on existing device faces (rows 4, 5 and 
 | App | the release build on a private display and sound server: pad, Delete, Ctrl+Z, Backspace, Ctrl+Z; pad knob, Delete, Ctrl+Z; pad menu; Session clip menu; a chain's instrument, Delete, Ctrl+Z; typing in the search field, Ctrl+Z. Closed with the window's close request; the app and its sound server and display ended. | Verified, see section 2. Chain, chain device, only chain, rack row menu, box menu, "paused" and the step grid: verified on the build of `c6adb93`. After the review, on the build of `09108a7`: a right-click on a knob, the face, a third control and the header of JUNE-6, LDR-3 and Rusty Tines 73; the one-row menu of SYN-1; Ctrl+Z with a menu open and after it closed; pad, Delete, Ctrl+Z; CLEAR, Ctrl+Z. The Devices window on a drum channel: looked at on the build of `9430948`. |
 | Audio output | no listening, no sound card | Not tested |
 
-The numbers above are of `09108a7`, the code of this head, from the same script that ran again on the final head; that head adds only pictures and this report. The logs of the final run are in `~/.local/state/rusty-launch-run/x2-20261231/gates-final-2/`. Round one ran the same way: on `9a410b3` for the numbers and on `977ad89`, which differed in the formatting of three test lines, one removed picture, the CHANGELOG line about undo and this report (4142 passed then).
+The numbers above are of `09108a7`, from the same script that ran again on the two heads after it: `dc00177` added only pictures and this report (`gates-final-2/`), and the last head adds the status line for Ctrl+Z behind a window (`gates-final-3/`; the extended test failed first, `logs/red-status-line.log`). The logs are in `~/.local/state/rusty-launch-run/x2-20261231/`. Round one ran the same way: on `9a410b3` for the numbers and on `977ad89`, which differed in the formatting of three test lines, one removed picture, the CHANGELOG line about undo and this report (4142 passed then).
 
 ## 4. Known issues and limitations
 
@@ -147,7 +147,7 @@ The numbers above are of `09108a7`, the code of this head, from the same script 
 - In a rack, a right-click on a knob opens the knob's "map to macro" menu, as before; the part's menu is on its name row.
 - Clips, notes, points and markers deleted during the wait for a plug-in still say "still removing …".
 - On JUNE-6, LDR-3 and Rusty Tines 73 the box menu needs the header band or the 8 px edge. The X of the box and Delete remove them as before.
-- Ctrl+Z behind a question, an open menu or a window such as RECOVER SESSION does nothing, and Rusty does not say why.
+- Ctrl+Z does nothing behind a question, an open menu or a window in front, also behind one that only stands there, such as "export complete". The status line says "undo ignored: close the open menu or window first". Added after the second review; shown by the test with the real RECOVER SESSION window, not yet by a picture.
 - Listening and a real sound card: not tested.
 
 ## 5. What remains

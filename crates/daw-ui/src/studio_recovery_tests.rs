@@ -504,10 +504,19 @@ fn undo_and_redo_leave_the_song_alone_behind_the_recover_window() {
     frame(&mut studio, Modifiers::NONE, None);
     frame(&mut studio, Modifiers::NONE, None);
     assert!(ctx.wants_keyboard_input(), "a row has the keyboard");
-    for (modifiers, key) in [(ctrl, Key::Z), (ctrl, Key::Y), (redo, Key::Z)] {
+    for (modifiers, key, step) in [
+        (ctrl, Key::Z, "undo"),
+        (ctrl, Key::Y, "redo"),
+        (redo, Key::Z, "redo"),
+    ] {
+        studio.status.clear();
         frame(&mut studio, modifiers, Some(key));
         frame(&mut studio, Modifiers::NONE, None);
         assert_eq!(now(&studio), (0.5, pan), "{key:?} behind the window");
+        assert_eq!(
+            studio.status,
+            format!("{step} ignored: close the open menu or window first")
+        );
     }
 
     // Without the window the same keys reach the song.
