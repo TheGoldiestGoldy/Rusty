@@ -95,6 +95,20 @@ fn assert_plays(file: &[f32], level: f64, what: &str) {
     );
 }
 
+/// The song, its undo steps and whether it counts as changed.
+fn song_as_it_is(studio: &mut Studio) -> (Project, usize, bool) {
+    note_history(studio);
+    let steps = studio.history.undo_len();
+    (studio.project.clone(), steps, studio.dirty)
+}
+
+fn assert_song_is(studio: &mut Studio, before: &(Project, usize, bool)) {
+    let now = song_as_it_is(studio);
+    assert!(now.0 == before.0, "the song was changed");
+    assert_eq!(now.1, before.1, "an undo step");
+    assert_eq!(now.2, before.2, "the mark of a changed song");
+}
+
 /// `job` changes nothing in the open song: not the song, not its undo steps, not
 /// whether it counts as changed, and not what the plug-ins still have to hand over.
 fn leaves_the_song_alone<T>(studio: &mut Studio, job: impl FnOnce(&mut Studio) -> T) -> T {
@@ -107,19 +121,10 @@ fn leaves_the_song_alone<T>(studio: &mut Studio, job: impl FnOnce(&mut Studio) -
         changed.sort_unstable();
         (studio.pending_plugin_values(), changed)
     };
-    note_history(studio);
-    let before = (
-        studio.project.clone(),
-        studio.history.undo_len(),
-        studio.dirty,
-        unsaved(studio),
-    );
+    let before = (song_as_it_is(studio), unsaved(studio));
     let done = job(studio);
-    note_history(studio);
-    assert!(studio.project == before.0, "the song was changed");
-    assert_eq!(studio.history.undo_len(), before.1, "an undo step");
-    assert_eq!(studio.dirty, before.2, "the mark of a changed song");
-    assert_eq!(unsaved(studio), before.3, "what is not saved yet");
+    assert_song_is(studio, &before.0);
+    assert_eq!(unsaved(studio), before.1, "what is not saved yet");
     done
 }
 
@@ -190,6 +195,35 @@ fn an_export_while_playing_has_the_preset_of_the_window_and_leaves_the_song_alon
         choose(studio, folder, "0.8 preset says", 0.9);
         let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
         assert_plays(&file[0], 0.9, "the mix");
+    });
+}
+
+/// Two knobs turned in the window, then a preset chosen there. The file has the
+/// preset, not a knob from before it.
+#[test]
+fn an_export_has_a_preset_chosen_after_knobs_in_the_window() {
+    with_open_window(|studio, folder| {
+        bracket(studio);
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        turn_in_window(folder, "0.8 end");
+        wait_until("the card never showed the first knob", || {
+            card_shows(&control, 0.9)
+        });
+        turn_in_window(folder, "f0.4");
+        wait_until("the card never showed the second knob", || {
+            card_shows_param(&control, 8, 0.7)
+        });
+        studio.poll_native_plugin_edits();
+        assert!(!studio.pending_plugin_values().is_empty());
+        turn_in_window(folder, "-0.2 preset");
+        let before = song_as_it_is(studio);
+        let file = export(studio, folder, mix());
+        assert_song_is(studio, &before);
+        assert_plays(&file[0], 0.4, "the preset");
+        // Asked for the file, the plug-in has told Rusty of the preset. Play and a
+        // save take it over as they do without an export.
+        press_play(studio);
+        heard_and_saved(studio, folder, 0.4, "after the export");
     });
 }
 
@@ -496,6 +530,32 @@ fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
     });
 }
 
+/// While a Delete waits for the plug-ins' settings, they answer nobody else. The
+/// export says that, and blames no plug-in.
+#[test]
+fn an_export_waits_its_turn_behind_a_delete_that_asks() {
+    let ran = super::super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let (mut studio, _hold) = silent_plugins(&folder, &clap, 2, true);
+        bracket(&mut studio);
+        remove_first(&mut studio, false);
+        assert!(studio.plugin_starts.removals.waiting());
+        let target = target(&folder);
+        let error = studio
+            .start_arrangement_export(mix(), Some(target.clone()))
+            .unwrap_err();
+        assert!(
+            error.contains("still keeping your plug-in settings"),
+            "{error}"
+        );
+        assert!(studio.export_job.is_none());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
 /// An empty answer is none when the song holds settings of the plug-in.
 #[test]
 fn an_export_with_a_plugin_that_hands_over_nothing_is_refused_by_name() {
@@ -585,6 +645,12 @@ fn a_channel_heard_only_through_others_is_asked() {
     project.tracks[4].group_id = Some(4);
     assert_eq!(ids(&project, Some(4)), [4, 5]);
     assert_eq!(ids(&project, Some(5)), [5]);
+    // The same key for a plug-in inside a rack.
+    let keyed = project.tracks[1].live_inserts.pop().unwrap();
+    assert_eq!(ids(&project, Some(2)), [2]);
+    rack_with(&mut project.tracks[1], keyed);
+    assert_eq!(ids(&project, None), [1, 2, 3, 4, 5]);
+    assert_eq!(ids(&project, Some(2)), [1, 2]);
 }
 
 #[test]
@@ -654,7 +720,7 @@ fn a_turned_knob_is_exported(bundle: PathBuf, class_id: &str, param: u32) {
     studio.project.tracks[0].clips.push(clip);
     bracket(&mut studio);
     let ctx = egui::Context::default();
-    let mut play_and_stop = |studio: &mut Studio| {
+    let play_and_stop = |studio: &mut Studio| {
         press_play(studio);
         until_it_runs(studio, &folder);
         assert!(studio.playing, "{:?}", studio.error);
@@ -703,8 +769,12 @@ fn an_lv2_knob_is_exported_as_a_save_would_have_it() {
 }
 
 #[test]
-#[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+#[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness, and RUSTY_VST3_TEST_GATE"]
 fn a_vst3_knob_is_exported_as_a_save_would_have_it() {
+    assert!(
+        std::env::var_os("RUSTY_VST3_TEST_GATE").is_some(),
+        "without a folder in RUSTY_VST3_TEST_GATE the fixture hands over no state"
+    );
     super::super::super::plugin_param_tests::with_required_fixture(|_| {
         use_fake_worker();
         use_test_host(None);

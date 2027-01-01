@@ -11,11 +11,13 @@ impl Studio {
     /// Ask the plug-ins of the `heard` channels and store their sound in `render`.
     /// One that does not answer is named, and the render must not start: without
     /// its settings the file would have an older sound. With a plug-in that stays
-    /// silent the window waits for `STATE_TIMEOUT`, as a save does.
+    /// silent the window waits for `STATE_TIMEOUT`, as a save does. `done` is the
+    /// word for what the render would have done: "exported", say.
     pub(super) fn take_plugin_sounds(
         &mut self,
         render: &mut Project,
         heard: &HashSet<u64>,
+        done: &str,
     ) -> Result<(), String> {
         if self.plugin_starts.closing.is_some() || self.plugin_starts.removals.waiting() {
             return Err(
@@ -52,7 +54,8 @@ impl Studio {
                         Some(&self.plugin_manager),
                     );
                     if asked.is_err() || held && insert.state.is_none() {
-                        silent.push(format!("{} on {name}", plugin_name(insert)));
+                        let plugin = self.plugin_manager.scanned_name(insert);
+                        silent.push(format!("{} on {name}", plugin.to_lowercase()));
                         return;
                     }
                     if insert.state.is_some() {
@@ -74,10 +77,18 @@ impl Studio {
                 rack.visit_plugins_mut(&mut |insert, _instrument| each(insert));
             }
         }
-        if !silent.is_empty() {
+        let names = match silent.as_slice() {
+            [] => None,
+            [one] => Some(one.clone()),
+            [first, second, third, more @ ..] if !more.is_empty() => Some(format!(
+                "{first}, {second}, {third} and {} more",
+                more.len()
+            )),
+            [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
+        };
+        if let Some(names) = names {
             return Err(format!(
-                "nothing was rendered: {} did not hand over the latest settings. press play, check the sound, then try again.",
-                silent.join(" and ")
+                "{names} did not answer, so nothing was {done}: the file would not have what you set last. press play, then try again."
             ));
         }
         render.pending_plugin_values = pending;

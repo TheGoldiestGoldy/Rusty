@@ -1,5 +1,20 @@
 # Rusty changelog
 
+## Unreleased · An export has the sound you set
+
+- What you set last in a plug-in is in the exported file, in a bounce and in a frozen channel: a knob on Rusty's own card, and a knob or a preset in the plug-in's own window. It no longer matters whether the song played or stood still when you set it. Before, once the song had been played and stopped, the file had the plug-in's earlier sound, and the line at the bottom still said "exported 1 file(s)". Only Play and Stop before the export helped. With a MIDI keyboard connected it did not happen.
+- This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
+- The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
+- What you have undone is not in the file.
+- If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, and no file or folder is made. Press Play and try again. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
+- An export or a bounce changes nothing in your song: no undo step, and the song does not count as changed because of it. Before, an export while the song played stored the plug-ins' settings in the song.
+- Consolidate asks no plug-in, because it renders the clips without the channel's devices.
+- Known issues:
+  - With a plug-in that does not answer, the window stands still for up to 1.2 s for each such plug-in before Rusty says so, as it does at Ctrl+S.
+  - A plug-in that never answers stops every export, bounce and freeze it is heard in, until you turn it off or replace it. Rusty does not yet offer to export with its earlier settings.
+  - A plug-in whose knob you turned on Rusty's card while the song stood still loads twice for each exported file, so such an export takes a little longer.
+  - As at Play, a knob you turned on Rusty's own card while stopped wins over a preset you choose after it in the plug-in's window.
+
 ## Unreleased · JACK and ALSA say what happened
 
 - When playback on JACK stops, Rusty names what left, for example "M-Audio AIR PulseAudio Output" left JACK, and says when it is back. Before, it told you to reconnect "JACK Output", which is nothing you can find or plug in. If you press Play too early, the line that refuses it goes away once the output is back.

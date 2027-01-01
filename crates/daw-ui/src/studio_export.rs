@@ -594,10 +594,26 @@ fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
 /// one can be: through a send, an input tap, a drum pad or as a sidechain key.
 pub(super) fn sounding_channels(project: &Project, channel: Option<u64>) -> HashSet<u64> {
     let mut inputs = channel_inputs(project);
-    for (keyed, _, source) in resolved_sidechains(project) {
-        inputs.entry(keyed).or_default().push(source);
-    }
     for track in &project.tracks {
+        // Every key that is set, also one the graph leaves out: asking one
+        // plug-in too many costs a moment, one too few an older sound.
+        let mut key = |set: &Option<daw_core::model::SidechainConfig>| {
+            if let Some(set) = set {
+                inputs.entry(track.id).or_default().push(set.source_track);
+            }
+        };
+        track
+            .effects
+            .iter()
+            .for_each(|effect| key(&effect.sidechain));
+        track
+            .live_inserts
+            .iter()
+            .for_each(|insert| key(&insert.sidechain));
+        for rack in &track.racks {
+            rack.visit_audio_effects(&mut |effect| key(&effect.sidechain));
+            rack.visit_plugins(&mut |insert, _instrument| key(&insert.sidechain));
+        }
         project.has_drum_pad_output(track, |bus| {
             inputs.entry(bus).or_default().push(track.id);
             false
