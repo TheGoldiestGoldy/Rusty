@@ -1629,7 +1629,7 @@ impl Studio {
                     };
                     let pressed = !library_drag_active && response.is_pointer_button_down_on();
                     if pressed || (!library_drag_active && response.clicked_by(egui::PointerButton::Primary)) {
-                        focus_by_click(ui.ctx(), grid_id);
+                        grid_response.request_focus();
                     }
                     // The seven pads outside the 3x3 map still play from the
                     // keyboard once focus reaches them with Tab.
@@ -1769,8 +1769,9 @@ impl Studio {
                 let focused = grid_response.has_focus();
                 self.drum_ui.keyboard_focus = focused;
                 let mut audition_start: Option<(egui::Key, usize)> = None;
-                // The map keys off focus alone: a focused text field takes
-                // focus away from the grid.
+                // Any focused widget makes `wants_keyboard_input` true, the
+                // grid itself included, so the map keys off focus alone: a
+                // focused text field takes focus away from the grid.
                 let typing = self.computer_keyboard;
                 if focused && !typing {
                     ui.input(|input| {

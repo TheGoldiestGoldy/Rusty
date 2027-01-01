@@ -368,7 +368,7 @@ impl Studio {
             return;
         }
         if self.can_group_devices(ui.ctx(), track_id)
-            && !keys_taken(ui.ctx())
+            && !ui.ctx().wants_keyboard_input()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
         {
             self.group_selected_native_devices(ui.ctx(), track_id);
@@ -713,7 +713,7 @@ impl Studio {
             ui.data_mut(|data| data.insert_temp(egui::Id::new(("grip", effect)), shown));
         }
         if grip.clicked() {
-            focus_by_click(ui.ctx(), grip.id);
+            grip.request_focus();
         }
         let picked = grip.clicked() || grip.gained_focus();
         if can_reorder {
@@ -734,7 +734,6 @@ impl Studio {
             // Keep focus on the grip even on the first key frame after a
             // click. Tab still traverses widgets.
             ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-            focus_by_keys(ui.ctx());
             let pressed = |key| ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key));
             let earlier = pressed(egui::Key::ArrowLeft);
             let later = pressed(egui::Key::ArrowRight);

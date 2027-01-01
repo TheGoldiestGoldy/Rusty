@@ -813,7 +813,7 @@ impl Studio {
                 }
             }
         }
-        if self.detail != Detail::Clip || keys_taken(ctx) {
+        if self.detail != Detail::Clip || ctx.wants_keyboard_input() {
             return false;
         }
         // A quick Alt+arrow can release Alt before the frame ends. Use the
@@ -860,10 +860,6 @@ impl Studio {
         ]
         .into_iter()
         .position(|key| held(key) && !self.computer_keyboard_owns_key(key));
-        if (vertical != 0 || horizontal != 0) && !modifiers.command && self.widget_keeps_arrows(ctx)
-        {
-            return false;
-        }
         let command = modifiers.command && !modifiers.alt;
         // Ctrl/Cmd with either arrow pair moves by an octave; plain Up/Down by a semitone.
         // Alt keeps the established arrow time nudge, and Shift keeps its
@@ -1020,7 +1016,9 @@ impl Studio {
     }
 
     pub(super) fn midi_detail_has_keys(&self, ctx: &egui::Context) -> bool {
-        self.piano_tool_dialog.is_none() && !keys_taken(ctx) && self.midi_detail_owns_edits()
+        self.piano_tool_dialog.is_none()
+            && !ctx.wants_keyboard_input()
+            && self.midi_detail_owns_edits()
     }
 
     /// Match the visible page in detail_panel for both menu and keyboard.
@@ -1195,7 +1193,7 @@ impl Studio {
     /// Deliver each gesture to one owner. Native clipboard events and their
     /// command-key equivalents can arrive together in the same frame.
     pub(super) fn handle_editor_clipboard_shortcut(&mut self, ctx: &egui::Context) -> bool {
-        if self.piano_tool_dialog.is_some() || keys_taken(ctx) {
+        if self.piano_tool_dialog.is_some() || ctx.wants_keyboard_input() {
             return false;
         }
         let (copy, cut, paste) = ctx.input(|input| {

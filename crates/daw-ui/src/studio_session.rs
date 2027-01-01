@@ -544,21 +544,16 @@ impl Studio {
     /// plays while the key is held), Shift+Enter launches the scene, and 1-9
     /// launch scenes 1-9 while Session has focus.
     pub(super) fn session_keys(&mut self, ui: &egui::Ui) {
-        let ctx = ui.ctx();
-        if keys_taken(ctx) {
+        if ui.ctx().wants_keyboard_input() {
             return;
         }
-        let arrows = !self.widget_keeps_arrows(ctx);
-        let launch = !widget_keeps_space(ctx);
-        // While the drum pads have the keyboard, the digits play them.
-        let pads = self.drum_ui.grid_has_focus(ctx) && !self.computer_keyboard;
         let (left, right, up, down, enter, enter_down, shift) = ui.input(|input| {
             (
-                arrows && input.key_pressed(egui::Key::ArrowLeft),
-                arrows && input.key_pressed(egui::Key::ArrowRight),
-                arrows && input.key_pressed(egui::Key::ArrowUp),
-                arrows && input.key_pressed(egui::Key::ArrowDown),
-                launch && input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Enter),
                 input.key_down(egui::Key::Enter),
                 pressed_with(input, egui::Key::Enter, |with| with.shift),
             )
@@ -577,9 +572,7 @@ impl Studio {
             egui::Key::Num9,
         ]
         .map(|key| {
-            !pads
-                && ui.input(|input| input.key_pressed(key))
-                && !self.computer_keyboard_owns_key(key)
+            ui.input(|input| input.key_pressed(key)) && !self.computer_keyboard_owns_key(key)
         });
         if left {
             self.move_session_slot(-1, 0);
