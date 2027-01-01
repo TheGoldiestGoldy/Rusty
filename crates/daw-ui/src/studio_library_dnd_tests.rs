@@ -16798,18 +16798,25 @@ fn two_quick_drags_from_the_library_are_two_undo_steps() {
 
 /// Two slots of the Session, the second drag begun in the frame of the drop.
 #[test]
-fn two_quick_drags_onto_session_slots_are_two_undo_steps() {
+fn two_quick_midi_drags_onto_session_slots_are_two_undo_steps() {
     let dir = std::env::temp_dir().join(format!("rusty-two-slots-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let _scratch = ScratchDir(dir.clone());
-    let (mut studio, track) = audio_drop_studio(View::Session, true);
-    let track = track.unwrap();
+    let source = Studio::with_sample_rate(48_000);
+    let (bytes, _) = source.midi_export_bytes(true).unwrap();
+    let mut studio = midi_drop_studio("two slots");
+    studio.view = View::Session;
+    let track = 1;
+    studio
+        .project
+        .tracks
+        .push(Track::new(track, "KEYS", TrackKind::Midi));
     let scenes = studio.project.session.as_ref().unwrap().scenes.clone();
     studio.history = ProjectHistory::new(&studio.project);
     for (name, scene) in ["one", "two"].into_iter().zip(scenes) {
-        let file = dir.join(format!("{name}.wav"));
-        write_test_wav(&file, 2_400, 48_000);
-        studio.drop_on_session_slot(track, Some(scene), LibraryItem::Sample(file));
+        let file = dir.join(format!("{name}.mid"));
+        fs::write(&file, &bytes).unwrap();
+        studio.drop_on_session_slot(track, Some(scene), LibraryItem::Midi(file));
         let selection = studio.editor_selection();
         studio.history.observe(&mut studio.project, selection, true);
     }
