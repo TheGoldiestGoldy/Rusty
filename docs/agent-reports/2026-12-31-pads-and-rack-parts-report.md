@@ -1,8 +1,8 @@
 # Rusty Agent Report: 2026-12-31 / Delete and Backspace for drum pads and the parts of a rack
 
-> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed twice on this computer (APPROVE on `977ad89` and on `dc00177`, no must fix). After that came the status line for Ctrl+Z behind a window, which the second review suggested, and the zbus 6.12.0 update of board item B18, merged in. This head waits for its recheck. Not pushed, not merged, not installed.
-> **Workspace:** `~/checkouts/x2-delete`, branch `claude/x2-pads-and-rack-parts`, with `main` `e35b12a` merged in
-> **Agent and date:** Claude (omp), writers X2Prep and then X2Finish, 31 December 2026, and LandX2, 1 January 2027. Board item X2, choices decided as board decision D025.
+> **Status:** Implemented and tested locally, seen in the compiled app. Reviewed four times on this computer by X2Review (APPROVE on `977ad89`, `dc00177`, `5304f4b` and `6f0d5db`). After `6f0d5db` only this report changed. Pull request #444 is open at `5304f4b`; the later commits are not pushed yet. Not merged, not installed.
+> **Workspace:** `~/checkouts/x2-delete`, branch `claude/x2-pads-and-rack-parts`, with `main` `13232e7` merged in
+> **Agent and date:** Claude (omp), writers X2Prep and then X2Finish, 31 December 2026, and LandX2 and then X2Land, 1 January 2027. Board item X2, choices decided as board decision D025.
 
 ## 1. What I implemented
 
@@ -138,7 +138,15 @@ Design rubric, as menus and a highlight on existing device faces (rows 4, 5 and 
 
 The numbers above are of `09108a7`, from the same script that ran again on the two heads after it: `dc00177` added only pictures and this report (`gates-final-2/`), and `5304f4b` the status line for Ctrl+Z behind a window (`gates-final-3/`; the extended test failed first, `logs/red-status-line.log`).
 
-`5304f4b` was written by the run's coordinator, not by a writer. LandX2 judged it as a stranger's patch: its wording is kept, but it stayed silent behind the note tools of the piano roll and behind the question about unsaved changes. Both now say the same, from one function, `undo_or_redo_key`. The extended test failed first for the note tool (`logs/red-note-tool-and-question.log`); the question was not seen failing by itself. Then 126 undo and redo tests passed, 0 failed. The numbers of the final head, with zbus 6.12.0, are in `gates-final-4/` and in the pull request, because this file is part of that head.
+`5304f4b` was written by the run's coordinator, not by a writer. LandX2 judged it as a stranger's patch: its wording is kept, but it stayed silent behind the note tools of the piano roll and behind the question about unsaved changes. Both now say the same, from one function, `undo_or_redo_key`. The extended test failed first for the note tool (`logs/red-note-tool-and-question.log`); the question was not seen failing by itself. Then 126 undo and redo tests passed, 0 failed. X2Land, the last writer, judged that change (`342eeaa`) again and kept it as it was.
+
+What ran on which commit at the end:
+
+- `5304f4b`: the whole workspace, 4151 passed, 0 failed (`gates-final-3/`).
+- `31115e5`, the zbus 6.12.0 update alone: the engine tests, 1141 passed, 0 failed.
+- `6f0d5db`, both together: format, layout, licences, scripts, workspace Clippy and `rt_no_alloc` passed (`gates-final-4/`). The whole test run was refused there for lack of storage.
+- `5e2543f`, the merge of `main` with the same files as `6f0d5db`: all `daw-ui` tests, 2435 passed, 0 failed (`gates-x2land/`); the recorder test named above again passed only alone.
+- The final head, which adds only this report: the whole run is left to GitHub's checks on pull request #444. It did not run on this computer.
 
 The logs are in `~/.local/state/rusty-launch-run/x2-20261231/`. Round one ran the same way: on `9a410b3` for the numbers and on `977ad89`, which differed in the formatting of three test lines, one removed picture, the CHANGELOG line about undo and this report (4142 passed then).
 
@@ -160,9 +168,10 @@ The owner's look: a pad and Delete, a chain and a device in a rack, the box menu
 
 ## 6. Git state and deliverables
 
-- Branch `claude/x2-pads-and-rack-parts`, base `main` `e35b12a3977823418160d5286d50c85fcdcaaec9`, merged in twice without a rebase. The exact head and tree are in the handoff `~/Desktop/Rusty-Launch-Reset/run/handoffs/X2.md` and in the pull request, because this file is part of the head.
-- Committed: yes. Pushed: no. One branch, one pull request to come after the review.
+- Branch `claude/x2-pads-and-rack-parts`, base `main` `13232e754645113fd10ecfa5d54d2d99f273bd72`, merged in without a rebase. The exact head and tree are in the handoff `~/Desktop/Rusty-Launch-Reset/run/handoffs/X2.md` and in the pull request, because this file is part of the head.
+- Committed: yes. Pushed: up to `5304f4b`, pull request #444. The later commits are not pushed yet.
 - Changed: `CHANGELOG.md`; `crates/daw-core/src/device_rack.rs`; in `crates/daw-ui/src/`: `studio.rs`, `studio_arrange_row.rs`, `studio_channel.rs`, `studio_channel_clipboard.rs`, `studio_clip_management.rs`, `studio_delete_warnings.rs`, `studio_device_parts.rs` (new), `studio_device_racks.rs`, `studio_device_remove.rs`, `studio_device_strip.rs`, `studio_devices.rs`, `studio_drum_kits.rs`, `studio_drum_rack.rs`, `studio_plugin_removal.rs`, `studio_rack_editor.rs`, `studio_session.rs`, and the tests `studio_clip_edit_tests.rs`, `studio_delete_warnings_tests.rs`, `studio_device_parts_tests.rs` (new), `studio_device_strip_tests.rs`, `studio_keys_tests.rs`, `studio_menu_tests.rs`, `studio_plugin_start_tests.rs`, `studio_recovery_tests.rs`, `studio_step_sequencer_tests.rs`; this report and `docs/agent-reports/pads-and-rack-parts/` (20 pictures).
+- Came in with the zbus update (pull request #445, now in `main`): `Cargo.lock`, `crates/daw-engine/Cargo.toml`, `THIRD_PARTY_LICENSES.txt`, `docs/DEPENDENCIES.md`, `docs/agent-reports/2027-01-01-zbus-0752-report.md`.
 - No new dependency, no change to the project file format, no new preference file, no new field in `Studio`.
 - Privacy: the pictures show a test song in a throwaway home. The report and the pictures were read for names, paths and secrets; none.
 
