@@ -4904,8 +4904,8 @@ impl Studio {
         let clipboard = self.handle_editor_clipboard_shortcut(ctx);
         if let Some(text) = self.editor_clipboard_text.take() {
             // egui-winit only forwards Paste when the system clipboard is
-            // non-empty, so a copy of notes, clips or channels leaves a short
-            // description there.
+            // non-empty, so a copy of notes, clips, channels or automation
+            // points leaves a short description there.
             ctx.copy_text(text);
         }
         let tool_modal = self.piano_tool_dialog.is_some();

@@ -718,3 +718,49 @@ fn automation_lane_copy_paste_rejects_a_different_parameter() {
     );
     assert!(studio.status.contains("different parameter"));
 }
+
+/// Without text on the system clipboard the window hands Ctrl+V to nobody, so
+/// a copy of points has to leave some there, as a clip copy does.
+#[test]
+fn copied_points_paste_when_the_system_clipboard_was_empty() {
+    for from_menu in [false, true] {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track = midi_track(&studio);
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        for step in 0..5 {
+            lane.set_point(MusicalTime::from_ticks(step * 480), 0.2);
+        }
+        studio.project.track_mut(track).unwrap().automation = vec![lane];
+        studio.apply_automation_edit(AutomationEdit::Select {
+            track,
+            lane: 0,
+            points: vec![1, 2],
+        });
+        studio.playhead_frame = studio.tick_to_frame(20_000);
+        let ctx = egui::Context::default();
+        let mut clipboard = String::new();
+        let mut frame = |studio: &mut Studio, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| studio.editor_shortcuts(ctx));
+            for command in output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    clipboard = text;
+                }
+            }
+            clipboard.clone()
+        };
+        if from_menu {
+            studio.apply_automation_edit(AutomationEdit::CopyPoints { track, lane: 0 });
+        } else {
+            frame(&mut studio, vec![egui::Event::Copy]);
+        }
+        let text = frame(&mut studio, vec![]);
+        assert_eq!(text, "rusty automation points · 2", "menu: {from_menu}");
+        frame(&mut studio, vec![egui::Event::Paste(text)]);
+        let points = &studio.project.track_mut(track).unwrap().automation[0].points;
+        assert_eq!(points.len(), 7, "{}", studio.status);
+    }
+}
