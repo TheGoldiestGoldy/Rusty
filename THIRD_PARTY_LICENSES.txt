@@ -138,7 +138,7 @@ GNU Compiler Collection runtime (libgcc_s)
   Source: https://gcc.gnu.org/
 
 
-PART 3. RUST CRATES (288)
+PART 3. RUST CRATES (287)
 ------------------------
 
 ab_glyph 0.2.32
@@ -1693,17 +1693,17 @@ yoke-derive 0.8.4
   Repository: https://github.com/unicode-org/icu4x
   LICENSE: [f367c1b8e1aa]
 
-zbus 6.10.0
+zbus 6.12.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
 
-zbus_macros 6.11.0
+zbus_macros 6.12.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
 
-zbus_utils 6.2.1
+zbus_utils 6.3.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zbus/
   LICENSE: [260e4ff3fc49]
@@ -1762,17 +1762,12 @@ zmij 1.0.23
   Repository: https://github.com/dtolnay/zmij
   LICENSE-MIT: [23f18e03dc49]
 
-zocket 0.2.2
-  Licence: MIT
-  Repository: https://github.com/z-galaxy/zocket
-  LICENSE: [b4c00db7dba8]
-
 zocket 0.3.0
   Licence: MIT
   Repository: https://github.com/z-galaxy/zocket
   LICENSE: [b4c00db7dba8]
 
-zoter 0.3.0
+zoter 0.3.1
   Licence: MIT
   Repository: https://github.com/z-galaxy/zoter
   LICENSE: [a76d10f66235]
