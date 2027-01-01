@@ -642,6 +642,28 @@ fn level_of(state: Vec<u8>) -> f64 {
     f64::from_le_bytes(state[..8].try_into().unwrap())
 }
 
+/// Nothing but the plug-in's window moves a knob while the stream is parked.
+#[test]
+fn a_parked_plugin_that_moves_one_knob_without_a_gesture_was_touched() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "flick");
+        stream.play();
+        // While the stream plays, a value alone can be automation.
+        stream.turn("0.2 click");
+        stream.play();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.report.iter().any(|value| value.id == 7) {
+            assert!(Instant::now() < deadline, "Level was never reported");
+            stream.control(0);
+        }
+        assert!(!stream.notices.contains(&notice::PARAM_TOUCHED));
+        stream.park();
+        stream.turn("0.8 click");
+        assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
+        assert!(stream.notices.contains(&notice::PARAM_TOUCHED));
+    }
+}
+
 /// He stops, turns a knob in the plug-in's window and saves, all at once.
 #[test]
 fn a_save_right_after_stop_waits_for_the_block_the_plugin_is_owed() {

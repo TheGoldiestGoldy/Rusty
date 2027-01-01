@@ -1698,6 +1698,21 @@ fn a_knob_turned_in_the_plugins_window_while_stopped_is_heard_after_play() {
     });
 }
 
+/// A turn so quick that the button was down and up again between two of the
+/// ten blocks a second: LSP's plug-ins then leave out the gesture.
+#[test]
+fn a_knob_flicked_in_the_plugins_window_while_stopped_is_heard_after_play() {
+    with_window(|studio, folder| {
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        control.set_editor_state(EditorState::Open);
+        turn_in_window(folder, "0.5 0.8 click");
+        wait_until("the card never showed the value", || {
+            card_shows(&control, 0.9)
+        });
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
 #[test]
 fn a_knob_turned_in_the_plugins_window_while_playing_is_heard_after_stop_and_play() {
     with_window(|studio, folder| {

@@ -297,8 +297,10 @@ impl Gui {
 ///
 /// - `turn`: the mouse moved. It holds Level values, of which the next block
 ///   takes the last, and `end` where the mouse button is let go. The first
-///   value begins the gesture. The file goes once the window has asked for a
-///   block.
+///   value begins the gesture. With `click` the button was down and up again
+///   before the next block, which then holds the value of Level alone, without
+///   a gesture, as LSP's plug-ins do it. The file goes once the window has
+///   asked for a block.
 /// - `asks`: while it exists, the window asks for a block at every tick.
 /// - `slow`: while it exists, a block takes 300 ms.
 /// - `count`: the window writes into `blocks` how many blocks ran and how many
@@ -310,6 +312,7 @@ struct Window {
     /// What the next block takes: a value, and whether the gesture ends.
     moved: std::sync::Mutex<(Option<f64>, bool)>,
     dragging: AtomicBool,
+    clicked: AtomicBool,
     blocks: AtomicU64,
     playing: AtomicU64,
 }
@@ -324,6 +327,7 @@ impl Window {
             for step in steps.iter().flat_map(|text| text.split_whitespace()) {
                 match step.parse::<f64>() {
                     Ok(level) => moved.0 = Some(level),
+                    Err(_) if step == "click" => self.clicked.store(true, Ordering::Release),
                     Err(_) => moved.1 = true,
                 }
             }
@@ -370,15 +374,17 @@ impl Window {
             return;
         };
         if let Some(level) = level {
-            if !self.dragging.swap(true, Ordering::AcqRel) {
+            let clicked = self.clicked.swap(false, Ordering::AcqRel);
+            if !clicked && !self.dragging.swap(true, Ordering::AcqRel) {
                 push_gesture(process.out_events, CLAP_EVENT_PARAM_GESTURE_BEGIN);
             }
             state.level = level.clamp(-1.0, 1.0);
             state.follower = -state.level;
             // SAFETY: the host's output list is valid for the call.
-            unsafe {
-                push_value(process.out_events, 0, LEVEL, state.level);
-                push_value(process.out_events, 0, FOLLOWER, state.follower);
+            unsafe { push_value(process.out_events, 0, LEVEL, state.level) };
+            if !clicked {
+                // SAFETY: as above.
+                unsafe { push_value(process.out_events, 0, FOLLOWER, state.follower) };
             }
         }
         if end && self.dragging.swap(false, Ordering::AcqRel) {
@@ -1543,6 +1549,7 @@ unsafe extern "C" fn factory_create(
             timer: AtomicU32::new(0),
             moved: Default::default(),
             dragging: AtomicBool::new(false),
+            clicked: AtomicBool::new(false),
             blocks: AtomicU64::new(0),
             playing: AtomicU64::new(0),
         }),

@@ -1288,6 +1288,19 @@ fn audio_loop(
                     )
                     .map_err(|e| format!("Live CLAP block without a stream: {e}"))?;
                 collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+                // A quick turn can begin and end between two of these blocks,
+                // and LSP's plug-ins then leave out the gesture. No automation
+                // runs here, so one knob that moved alone was turned by hand.
+                if gestures.is_empty()
+                    && let Some(&(id, _)) = touched.first()
+                    && touched.iter().all(|&(other, _)| other == id)
+                    && infos.get(&id).is_some_and(PluginParamInfo::automatable)
+                {
+                    gestures.push(daw_engine::plugin_editor::Notice {
+                        kind: daw_engine::plugin_editor::notice::PARAM_TOUCHED,
+                        value: id,
+                    });
+                }
             }
             asked && !runs
         }};
