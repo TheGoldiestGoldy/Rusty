@@ -182,12 +182,11 @@ pub(super) fn capture_insert(
         .then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime, replay)?;
-    // Some say that they changed for automation too, so that counts once. A
-    // value that moved is no automation.
-    let only_said_again = starts.announced.get(&at) == Some(&false)
+    // Some say that they changed for automation too, so that counts once.
+    let for_automation = starts.announced.get(&at) == Some(&false)
         && runtime.control.has_automation()
-        && !runtime.has_moved();
-    let by_itself = runtime.changed_by_itself() && !only_said_again;
+        && runtime.only_says_so();
+    let by_itself = runtime.changed_by_itself() && !for_automation;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
     if insert.state.is_none() {

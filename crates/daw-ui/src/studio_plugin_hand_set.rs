@@ -393,13 +393,20 @@ impl LivePluginRuntime {
     pub(super) fn changed_by_itself(&self) -> bool {
         let hand_set = self.hand_set.borrow();
         hand_set.announced.is_some()
-            || !hand_set.replaced && (hand_set.window || self.window_is_open())
+            || !hand_set.replaced && self.window_was_open(&hand_set)
             || self.control.notice_waiting()
     }
 
-    /// Whether the plug-in moved a value by itself since its state was stored.
-    pub(super) fn has_moved(&self) -> bool {
-        self.hand_set.borrow().moved || self.control.move_waiting()
+    /// Since its state was stored, or now.
+    fn window_was_open(&self, hand_set: &HandSet) -> bool {
+        hand_set.window || self.window_is_open()
+    }
+
+    /// Whether nothing but its word speaks for a change: it moved no value, and
+    /// its window was closed.
+    pub(super) fn only_says_so(&self) -> bool {
+        let hand_set = self.hand_set.borrow();
+        !(hand_set.moved || self.control.move_waiting() || self.window_was_open(&hand_set))
     }
 
     /// Store the unsaved values once the plug-in has them.
@@ -609,8 +616,8 @@ impl Studio {
         self.forget_values_of_plugin(track, uid, true);
     }
 
-    /// `new_state`: the project holds another state of it now.
-    fn forget_values_of_plugin(&mut self, track: u64, uid: u64, new_state: bool) {
+    /// `new_sound`: what the running plug-in has is not what the project wants.
+    fn forget_values_of_plugin(&mut self, track: u64, uid: u64, new_sound: bool) {
         self.plugin_starts.kept.0.remove(&(track, uid));
         self.plugin_starts.forget_changed((track, uid));
         if let Some(runtime) = self
@@ -621,7 +628,7 @@ impl Studio {
             runtime.unsaved_values();
             runtime.values_saved();
             runtime.hand_set.borrow_mut().capture_due = false;
-            if new_state {
+            if new_sound {
                 // What it said so far was about the sound it had.
                 runtime.take_notices();
                 let mut hand_set = runtime.hand_set.borrow_mut();
@@ -647,15 +654,19 @@ impl Studio {
                 visit_inserts(track, |insert| {
                     let at = (track.id, insert.uid);
                     if let Some(old) = old.get(&at).filter(|old| **old != insert) {
-                        // A bypass taken back is no other sound.
-                        changed.push((track.id, insert.uid, old.state != insert.state));
+                        // A knob turned in the window while stopped is in no state
+                        // yet: its step holds only which one it was. A bypass
+                        // taken back is no other sound.
+                        let new_sound =
+                            old.state != insert.state || old.last_touched != insert.last_touched;
+                        changed.push((track.id, insert.uid, new_sound));
                     }
                 });
             }
             changed
         };
-        for (track, uid, new_state) in changed {
-            self.forget_values_of_plugin(track, uid, new_state);
+        for (track, uid, new_sound) in changed {
+            self.forget_values_of_plugin(track, uid, new_sound);
         }
     }
 

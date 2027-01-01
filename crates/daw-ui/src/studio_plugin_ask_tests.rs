@@ -344,6 +344,21 @@ fn what_was_undone_while_playing_does_not_come_back_with_play() {
     }
 }
 
+/// The step of a knob dragged in the window holds only which knob it was: the
+/// value is not in the song yet.
+#[test]
+fn a_drag_in_the_window_undone_while_stopped_does_not_come_back_with_play() {
+    with_open_window(|studio, folder| {
+        note_history(studio);
+        choose(studio, folder, "0.2 0.5 0.8 end", 0.9);
+        assert_level(project_level(&studio.project), 0.2, "not stored yet");
+        note_history(studio);
+        studio.history_step(false);
+        press_play(studio);
+        heard_and_saved(studio, folder, 0.2, "the drag was undone");
+    });
+}
+
 /// Only a step that changes the sound takes the preset back.
 #[test]
 fn undoing_a_bypass_keeps_the_preset_chosen_before() {
@@ -387,14 +402,35 @@ fn played_with_automation(studio: &mut Studio, folder: &Folder) {
 /// again: the song must not hold one and the plug-in play the other.
 #[test]
 fn two_saves_while_play_waits_keep_the_song_and_the_sound_together() {
+    two_saves_while_play_waits([("0.8 preset h5", Some(0.9)), ("0 preset h6", Some(0.5))]);
+}
+
+/// Two samples loaded, say: the plug-in tells only that it changed.
+#[test]
+fn two_saves_of_what_no_knob_shows_keep_the_song_and_the_sound_together() {
+    two_saves_while_play_waits([("h5 says", None), ("h6 says", None)]);
+}
+
+/// What he does in the window, and what the card shows then. The state holds 5
+/// after the first and 6 after the second.
+fn two_saves_while_play_waits(choices: [(&str, Option<f64>); 2]) {
     with_open_window(|studio, folder| {
         played_with_automation(studio, folder);
         let window = window_of(folder);
         press_play(studio);
         until_answered(studio);
         let ctx = egui::Context::default();
-        for (what, level, byte) in [("0.8 preset h5", 0.9, 5), ("0 preset h6", 0.5, 6)] {
-            choose_in(studio, &window, what, level);
+        for ((what, level), byte) in choices.into_iter().zip([5, 6]) {
+            if let Some(level) = level {
+                choose_in(studio, &window, what, level);
+            } else {
+                window_order_in(&window, "turn", what);
+                wait_until("the plug-in never said so", || {
+                    studio.poll_native_plugin_edits();
+                    let mut running = studio.live_plugin_runtimes.values();
+                    running.any(LivePluginRuntime::has_announced_state)
+                });
+            }
             let file = saved_file(studio, folder);
             assert_eq!(hidden(&file.tracks[0].live_inserts[0]), [byte], "{what}");
             // A new one starts from what was just saved.
