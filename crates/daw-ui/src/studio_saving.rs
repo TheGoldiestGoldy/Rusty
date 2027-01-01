@@ -594,6 +594,7 @@ impl Studio {
                 format!(" {}.", error.trim_end_matches('.'))
             }
         };
+        const KEEPS_SETTINGS: &str = "rusty is keeping your plug-in settings, then it saves.";
         let saves = &self.recovery.saves;
         let next = saves.next.first();
         if let Some(job) = &self.save_job {
@@ -623,7 +624,13 @@ impl Studio {
                     ));
                 }
                 if !next.after_take {
-                    "recording. rusty saves when the take ends."
+                    if self.plugin_starts.keeps_settings() && !self.recorder_is_finalizing() {
+                        // Record asked a plug-in a moment ago. The take itself
+                        // is in nobody's way.
+                        KEEPS_SETTINGS
+                    } else {
+                        "recording. rusty saves when the take ends."
+                    }
                 } else if self.has_unsaved_work() {
                     "your newest changes and this take are not in the file yet. rusty saves when the take ends."
                 } else {
@@ -638,7 +645,7 @@ impl Studio {
                     ));
                 }
             } else if self.plugin_starts.keeps_settings() {
-                "rusty is keeping your plug-in settings, then it saves."
+                KEEPS_SETTINGS
             } else {
                 return None;
             };

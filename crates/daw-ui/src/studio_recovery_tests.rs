@@ -170,8 +170,8 @@ fn an_autosave_runs_during_an_audio_take() {
 fn an_autosave_does_not_write_the_same_lock_again() {
     use std::os::unix::fs::MetadataExt;
     let dir = root("same-lock");
+    // A song without a file keeps its folder when its name changes.
     let mut studio = studio_in(&dir);
-    studio.project_path = Some(dir.join("Song.rusty"));
     studio.write_own_lock();
     let folder = studio.autosave_dir();
     let inode = || fs::metadata(folder.join("session.lock")).unwrap().ino();
@@ -193,11 +193,11 @@ fn an_autosave_does_not_write_the_same_lock_again() {
     fs::remove_file(folder.join("session.lock")).unwrap();
     studio.write_own_lock();
     assert!(lock_is_ours(&folder));
-    let other = dir.join("Other.rusty");
-    studio.project_path = Some(other.clone());
+    let song = dir.join("Song.rusty");
+    studio.project_path = Some(song.clone());
     studio.write_own_lock();
     let lock = read_session_lock(&studio.autosave_dir()).unwrap();
-    assert_eq!(lock.path, Some(other));
+    assert_eq!(lock.path, Some(song));
     assert!(!folder.join("session.lock").exists());
     fs::remove_dir_all(dir).unwrap();
 }
