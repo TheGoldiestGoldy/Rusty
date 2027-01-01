@@ -40,8 +40,9 @@ pub(super) fn parked_route_matches(
 /// What a look at the server says about the links of a stream.
 pub(super) enum JackLinks {
     Hold,
-    /// Somebody led them elsewhere by hand. The stream's route follows.
-    Moved,
+    /// Somebody led them elsewhere by hand. The stream's route follows. Says
+    /// where the sound goes now.
+    Moved(String),
     /// Nothing plays, and links to these programs are gone although their ports
     /// are there. Play makes them again.
     Loose(String),
@@ -50,12 +51,24 @@ pub(super) enum JackLinks {
 
 /// While nothing plays, a missing link is no loss: a cord is taken out before
 /// it goes in elsewhere. And a port can be replaced by one of the same name.
+///
+/// A link that was made while the route was already broken, unseen, can be a
+/// moved cord or an addition. It counts as moved, and the words say so.
 pub(super) fn jack_links(route: &JackRoute, server: &JackGraph, stopped: bool) -> JackLinks {
     let Some((loss, clients)) = route.broken(server) else {
         return JackLinks::Hold;
     };
     if stopped && route.take_over(server) {
-        return JackLinks::Moved;
+        let now = route.peer_clients();
+        let left: Vec<_> = clients
+            .into_iter()
+            .filter(|old| !now.contains(old))
+            .collect();
+        let mut line = format!("playing to \"{}\"", now.join(", "));
+        if !left.is_empty() {
+            line.push_str(&format!(", no longer to \"{}\"", left.join(", ")));
+        }
+        return JackLinks::Moved(line + ".");
     }
     let clients = clients.join(", ");
     if stopped && loss == OutputLoss::LinkCut {
@@ -168,6 +181,8 @@ impl Studio {
             self.audio_health.buffer_trial = None;
             return Err(lost.refusal());
         }
+        self.audio_health.jack_line = None;
+        let mut line = None;
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
         if let Some(parked) = self.parked_driver.take() {
@@ -186,10 +201,14 @@ impl Studio {
                 Some((route, jack_links(route, &server, true)))
             });
             let (moved, outdated) = match links {
-                Some((_, JackLinks::Moved)) => (true, false),
+                Some((_, JackLinks::Moved(words))) => {
+                    line = Some(words);
+                    (true, false)
+                }
                 // Only a new stream links itself to a port that has come since.
                 Some((route, JackLinks::Hold)) => (false, route.peer_clients().is_empty()),
-                Some((route, JackLinks::Loose(_))) => {
+                Some((route, JackLinks::Loose(clients))) => {
+                    line = Some(format!("linked to \"{clients}\" again."));
                     self.audio_health.jack_output_to_restore = Some(route.clone());
                     (false, true)
                 }
@@ -224,6 +243,7 @@ impl Studio {
                     Ok(()) => {
                         self.seed_master_monitor_for_driver(&mut driver)?;
                         self.spatial_ui.activate(spatial, true);
+                        self.tell_jack_links(line);
                         return Ok(driver);
                     }
                     Err(returned) => graph = *returned,
@@ -233,7 +253,17 @@ impl Studio {
         let mut driver = self.open_playback_route(graph, config)?;
         self.seed_master_monitor_for_driver(&mut driver)?;
         self.spatial_ui.activate(spatial, false);
+        self.tell_jack_links(line);
         Ok(driver)
+    }
+
+    /// Say what became of the links that were not as Rusty left them.
+    fn tell_jack_links(&mut self, line: Option<String>) {
+        self.audio_health.jack_loose = None;
+        if let Some(line) = &line {
+            self.status.clone_from(line);
+        }
+        self.audio_health.jack_line = line;
     }
 
     pub(super) fn open_playback_route(

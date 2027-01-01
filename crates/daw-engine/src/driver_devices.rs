@@ -251,11 +251,16 @@ type JackPorts = Vec<(String, Vec<String>)>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "JackPorts", into = "JackPorts")]
-pub struct JackRoute(Arc<Mutex<JackPorts>>);
+pub struct JackRoute(
+    Arc<Mutex<JackPorts>>,
+    /// Links somebody added beside those of the route, for each port. Playback
+    /// does not depend on them, but a new stream gets them too.
+    Arc<Mutex<Vec<Vec<String>>>>,
+);
 
 impl From<JackPorts> for JackRoute {
     fn from(ports: JackPorts) -> Self {
-        Self(Arc::new(Mutex::new(ports)))
+        Self(Arc::new(Mutex::new(ports)), Arc::default())
     }
 }
 
@@ -296,7 +301,7 @@ impl JackRoute {
                 Some((port, peers))
             })
             .collect();
-        (routes.len() == channels && channels != 0).then(|| Self(Arc::new(Mutex::new(routes))))
+        (routes.len() == channels && channels != 0).then(|| routes.into())
     }
 
     /// Confirm CPAL's initial client slots are connected to the expected
@@ -329,6 +334,7 @@ impl JackRoute {
     /// other ends. `None` while every known link holds.
     pub fn broken(&self, graph: &JackGraph) -> Option<(OutputLoss, Vec<String>)> {
         if self.connected(graph) {
+            self.remember_added(graph);
             return None;
         }
         let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -352,21 +358,53 @@ impl JackRoute {
         })
     }
 
+    /// While the route holds, every other link was added beside it. Known as
+    /// that, it is not taken for a moved one when the route breaks.
+    fn remember_added(&self, graph: &JackGraph) {
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let added = routes
+            .iter()
+            .map(|(port, peers)| {
+                let now = graph.connections(port).unwrap_or_default().iter();
+                now.filter(|peer| !peers.contains(peer)).cloned().collect()
+            })
+            .collect();
+        *self.1.lock().unwrap_or_else(|error| error.into_inner()) = added;
+    }
+
+    /// What a new stream is linked to: the route, and of the added links those
+    /// whose ports are there.
+    fn to_restore(&self, graph: &JackGraph) -> Vec<Vec<String>> {
+        let mut wanted = self.peer_channels();
+        let added = self.1.lock().unwrap_or_else(|error| error.into_inner());
+        for (peers, added) in wanted.iter_mut().zip(added.iter()) {
+            let there = added.iter().filter(|peer| graph.ports.contains_key(*peer));
+            peers.extend(there.cloned());
+        }
+        wanted
+    }
+
     /// Follow links somebody made by hand: if Rusty's ports lead to a port
-    /// this route does not know, the links in `graph` become the route.
+    /// that is neither in this route nor was added beside it, the links in
+    /// `graph` become the route.
     pub fn take_over(&self, graph: &JackGraph) -> bool {
         let mut routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut added = self.1.lock().unwrap_or_else(|error| error.into_inner());
         let mut moved = false;
         let mut linked = Vec::with_capacity(routes.len());
-        for (port, peers) in routes.iter() {
+        for (index, (port, peers)) in routes.iter().enumerate() {
             let Some(now) = graph.connections(port) else {
                 return false;
             };
-            moved |= now.iter().any(|peer| !peers.contains(peer));
+            let added = added.get(index).map_or(&[][..], Vec::as_slice);
+            moved |= now
+                .iter()
+                .any(|peer| !peers.contains(peer) && !added.contains(peer));
             linked.push((port.clone(), now.to_vec()));
         }
         if moved {
             *routes = linked;
+            added.clear();
         }
         moved
     }
@@ -393,8 +431,8 @@ impl JackRoute {
             .iter()
             .enumerate()
             .map(|(index, peers)| (format!("saved:in_{index}"), peers.clone()))
-            .collect();
-        Self(Arc::new(Mutex::new(routes)))
+            .collect::<JackPorts>();
+        routes.into()
     }
 
     /// An empty manual patch is valid while waiting for the user, but
@@ -479,14 +517,17 @@ impl JackRoute {
         }
         let mut restored = Vec::with_capacity(current.len());
         let mut changes = Vec::new();
-        for ((port, connected), (_, peers)) in current.into_iter().zip(expected) {
+        let wanted = previous.to_restore(&graph);
+        for (((port, connected), (_, known)), peers) in
+            current.into_iter().zip(expected).zip(wanted)
+        {
             for peer in connected.iter().filter(|peer| !peers.contains(peer)) {
                 changes.push(JackConnection::new(&port, peer, capture, false));
             }
             for peer in peers.iter().filter(|peer| !connected.contains(peer)) {
                 changes.push(JackConnection::new(&port, peer, capture, true));
             }
-            restored.push((port, peers));
+            restored.push((port, known));
         }
         if !changes.is_empty() {
             jack_control(&JackRequest::Restore(changes))?;
@@ -960,11 +1001,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_stream_also_gets_the_added_links_whose_ports_are_there() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let route = JackRoute::from_channel_peers(&[names(&["A:l"]), names(&["A:r"])]);
+        let mut graph = JackGraph {
+            sample_rate: 48_000,
+            ports: BTreeMap::from([
+                ("saved:in_0".into(), names(&["A:l", "Rec:l"])),
+                ("saved:in_1".into(), names(&["A:r"])),
+                ("A:l".into(), vec![]),
+                ("A:r".into(), vec![]),
+                ("Rec:l".into(), vec![]),
+            ]),
+            stereo_destination: None,
+        };
+        assert_eq!(route.broken(&graph), None);
+        assert_eq!(route.peer_clients(), ["A"], "playback depends on A alone");
+        for port in ["saved:in_0", "saved:in_1"] {
+            graph.ports.insert(port.into(), vec![]);
+        }
+        let both = [names(&["A:l", "Rec:l"]), names(&["A:r"])];
+        assert_eq!(route.to_restore(&graph), both);
+        graph.ports.remove("Rec:l");
+        assert_eq!(route.to_restore(&graph), [names(&["A:l"]), names(&["A:r"])]);
+    }
+
+    #[test]
     fn manual_stereo_links_are_learned_and_loss_is_distinct_from_waiting() {
-        let route = JackRoute(Arc::new(Mutex::new(vec![
-            ("out_0".into(), vec![]),
-            ("out_1".into(), vec![]),
-        ])));
+        let route = JackRoute::from(vec![("out_0".into(), vec![]), ("out_1".into(), vec![])]);
         let mut graph = JackGraph {
             sample_rate: 48000,
             ports: route.0.lock().unwrap().iter().cloned().collect(),

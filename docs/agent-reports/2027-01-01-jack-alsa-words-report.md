@@ -8,7 +8,7 @@
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
-| First Play after a cable pull | `studio_output.rs`, `studio_audio_health.rs`, `studio.rs`, `studio_instruments.rs`, `driver.rs` | A stopped JACK stream is reused only if its links still exist. Play already reads the server's graph for the sample rate and passes it on. If the port was replaced, Play opens a new stream and restores the earlier links once. A stream that never had a port is opened again too, because only a new stream links itself. Links moved by hand while nothing plays become the route and are kept. | Working |
+| First Play after a cable pull | `studio_output.rs`, `studio_audio_health.rs`, `studio.rs`, `studio_instruments.rs`, `driver.rs` | A stopped JACK stream is reused only if its links still exist. Play already reads the server's graph for the sample rate and passes it on. If the port was replaced, Play opens a new stream and restores the earlier links once. A stream that never had a port is opened again too, because only a new stream links itself. Links moved by hand while nothing plays become the route and are kept. Links added beside the route are remembered, so that they do not hide a lost one. | Working |
 | Why JACK stopped | `health.rs`, `driver_devices.rs`, `studio_loss_notice.rs`, `studio_audio_health.rs` | The stream keeps its reason: port gone, link cut, rate changed, connection closed. The notice names only programs whose ports are gone and counts losses of the same one within 30 seconds of each other. From the second on it names the ways out, until the port has stayed for 30 seconds. The log line has the reason too. | Working |
 | Who has the card | `alsa_reserve.rs`, `driver.rs` | A busy card names the program that plays on it, read from `/proc/asound`. "did not let go" is said only of a program that was asked. The log also gets how the request for the card ended. | Working |
 | Before the click | `studio_views.rs`, `studio_settings.rs`, `studio_audio_health.rs`, `studio_menu.rs` | The OUTPUT menu, the driver keys and the ALSA output list say that other programs go silent. While a card is open, the status line says so too (D021). | Working |
@@ -39,7 +39,7 @@ Design rubric, rows that apply to a status line and a menu: live readout 2, one-
 
 ## 3. Verification
 
-Every new test was seen failing on the earlier behaviour: 5 in `daw-engine`, 9 in `daw-ui`, and 10 more for the findings of the review. Two faults were found only in the running app and then got a check that failed first: the menu cut off its last row, and the refusal of an early Play stayed after the output was back (that one was seen failing in the app).
+Every new test was seen failing on the earlier behaviour: 5 in `daw-engine`, 9 in `daw-ui`, and 15 more for the findings of two reviews. Two faults were found only in the running app and then got a check that failed first: the menu cut off its last row, and the refusal of an early Play stayed after the output was back (that one was seen failing in the app).
 
 | Check | Procedure | Observed result |
 | --- | --- | --- |
@@ -48,6 +48,8 @@ Every new test was seen failing on the earlier behaviour: 5 in `daw-engine`, 9 i
 | Play pressed too early | Same | Refused with a reason. 1 press after the return, 2 of 2. The red line is gone by then |
 | Bridge that loops every 5 s | Owner's earlier bridge, 5 stops | The port is replaced so fast that only the link is missing. First stop: "the link to … was cut". From the second: "keeps breaking, N times now" with the way out |
 | Cords moved to another output while stopped | Two links moved by hand, one Play | Plays through the new one, the links stay. Before: the old links came back |
+| A recorder added by hand, then the output's port replaced while stopped | One Play | Both are linked and play; the status line says so |
+| The same, the output still away | One Play | The missing output is named |
 | Cord taken out while playing | The port stays | "the link to "AIR" was cut" |
 | Two outputs, one leaves | Linked by hand, then Play | Only that one is named |
 | Server stopped and started, rate changed, port replaced, port late | One press each | Plays after 1 press, each |
@@ -57,8 +59,26 @@ Every new test was seen failing on the earlier behaviour: 5 in `daw-engine`, 9 i
 | Whole test run, Clippy, format, layout, licences, script tests, `rt_no_alloc` | The commands in `AGENTS.md` | Results for the exact head are in the pull request |
 | Audio output | A real AIR 192\|6, a real cable, hearing | **Not tested** |
 
+What Play does and what stands on the screen, for every state of the links. "Known" are the links Rusty plays through. "Added before" are links made by hand beside them, seen while all known ones held. Each row is a case of `every_state_of_the_links_has_one_answer`.
+
+| Known links | Other links | Port of the missing one | Stopped, then Play | Playing |
+| --- | --- | --- | --- | --- |
+| all there | none, added, or an added one gone | | plays on, the usual status | plays on |
+| none there | none | there | links it again, `linked to "A" again.` | stops, `the link to "A" was cut` |
+| none there | none | away | stops at once, `"A" left JACK` | stops, the same words |
+| none there | added before | there | links both again, `linked to "A" again.` | stops, `the link to "A" was cut`; Play links both |
+| none there | added before | away | stops at once, `"A" left JACK` | stops, the same words |
+| none there | moved | there or away | stays where it was put, `playing to "R", no longer to "A".` | stops, cut or left; Play needs A back |
+| some there | none or added before | there | links all again, `linked to "B" again.` | stops, `the link to "B" was cut` |
+| some there | none or added before | away | stops at once, `"B" left JACK` | stops, the same words |
+| some there | moved | there or away | stays as it was put, `playing to "A, R", no longer to "B".` | stops, cut or left |
+
+While nothing plays and Rusty looks at the links (Settings open, or a keyboard or input connected), a missing link to a port that is there only changes the status line. A port that left closes the stream and is named.
+
 ## 4. Known issues and limitations
 
+- A link made between two looks, while a known one went at the same time, cannot be told from a moved cord. Rusty treats it as moved, and the status line says what it no longer plays to.
+- Somebody who adds an output, plays, and then takes the first cord out while stopped gets the first one back at Play. It looks the same as a replaced port. The status line says so.
 - A real jackd server is not installed here, so it was not tried.
 - A cord only taken out while stopped looks the same as a replaced port. Play puts it back.
 - A cord moved while the song plays stops playback, and Play puts the earlier link back.

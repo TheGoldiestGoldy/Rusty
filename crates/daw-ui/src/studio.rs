@@ -3514,13 +3514,15 @@ impl Studio {
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
-            self.status = self.current_audio_driver().map_or_else(
-                || "playing".into(),
-                |driver| {
-                    let info = driver.info();
-                    playback_route_status(&info.backend, info.jack_route.as_ref())
-                },
-            );
+            self.status = self.audio_health.jack_line.take().unwrap_or_else(|| {
+                self.current_audio_driver().map_or_else(
+                    || "playing".into(),
+                    |driver| {
+                        let info = driver.info();
+                        playback_route_status(&info.backend, info.jack_route.as_ref())
+                    },
+                )
+            });
         }
     }
 

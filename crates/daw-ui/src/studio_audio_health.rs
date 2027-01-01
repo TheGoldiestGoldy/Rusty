@@ -556,7 +556,9 @@ pub(super) struct AudioHealthState {
     /// The programs at the other end of the links that were just lost.
     jack_gone: String,
     /// The links that are loose while nothing plays, already reported.
-    jack_loose: Option<String>,
+    pub(super) jack_loose: Option<String>,
+    /// What Play just did about links that had changed, for its status line.
+    pub(super) jack_line: Option<String>,
     pub(super) jack_destination: Option<String>,
     /// The JACK graph has no playback ports because PulseAudio holds the cards.
     pub(super) jack_without_cards: bool,
@@ -1776,7 +1778,7 @@ impl Studio {
         }
         let mut loose = None;
         match probe.output_links {
-            Some((_, JackLinks::Moved)) => {
+            Some((_, JackLinks::Moved(_))) => {
                 self.settings.confirmed_input_calibrations.clear();
             }
             Some((_, JackLinks::Loose(clients))) => loose = Some(clients),
@@ -1786,12 +1788,18 @@ impl Studio {
             }
             Some((_, JackLinks::Hold)) | None => {}
         }
-        if let Some(clients) = &loose
-            && self.audio_health.jack_loose != loose
-        {
-            self.status = format!("the link to \"{clients}\" is cut. play links it again.");
+        let loose_line =
+            |clients: &String| format!("the link to \"{clients}\" is cut. play links it again.");
+        if self.audio_health.jack_loose != loose {
+            let told = self.audio_health.jack_loose.as_ref().map(loose_line);
+            if let Some(line) = loose.as_ref().map(loose_line) {
+                self.status = line;
+            } else if told.as_ref() == Some(&self.status) {
+                // The link is back, or the cord is in elsewhere.
+                self.status = "ready".into();
+            }
+            self.audio_health.jack_loose = loose;
         }
-        self.audio_health.jack_loose = loose;
         if let Some(returned) = probe.returned_capture
             && self
                 .audio_health

@@ -4,7 +4,7 @@
 
 - When playback on JACK stops, Rusty names what left, for example "M-Audio AIR PulseAudio Output" left JACK, and says when it is back. Before, it told you to reconnect "JACK Output", which is nothing you can find or plug in. If you press Play too early, the line that refuses it goes away once the output is back.
 - If only the link was cut, for example because you took a cord out in a patchbay, Rusty says that instead. Of several outputs it names only the one that left.
-- Cords you move by hand in a patchbay while nothing plays stay where you put them. Before, Rusty put the old ones back.
+- Cords you move by hand in a patchbay while nothing plays stay where you put them, and after Play the line at the bottom says where the sound goes now. Before, Rusty put the old ones back. A recorder you add beside your output stays linked too, also when your output was away for a moment.
 - If the same port leaves again within half a minute, Rusty says how often it has happened and what helps: choose pulseaudio in OUTPUT, or restart the program behind that port. A changed sample rate and a closed connection to JACK have words of their own.
 - After a cable pull while the song was stopped, the first Play works. Before, it stopped at once and only the second one played. A port that was missing when Rusty opened is used by the next Play, too.
 - When another program keeps the sound card, Rusty names the program and what you can do. Before, it said the output was busy and to free it "in the other app". The log says how Rusty's request for the card ended.

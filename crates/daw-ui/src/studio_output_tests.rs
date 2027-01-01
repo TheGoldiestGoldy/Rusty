@@ -117,6 +117,7 @@ fn links_made_by_hand_while_stopped_are_kept() {
         "the link to \"Bridge\" is cut. play links it again."
     );
     look_at(&mut studio, &server(&hand, true));
+    assert_eq!(studio.status, "ready", "the link is not cut any more");
     assert_eq!(route.peer_clients(), ["Speakers"]);
     assert!(play_reuses(&mut studio, server(&hand, true)));
 }
@@ -270,4 +271,130 @@ fn the_status_line_says_that_other_programs_are_silent_on_a_card() {
     assert!(right < 980.0, "cut off in his window: {right}");
     // ALSA's own default goes through the sound server and takes no card.
     assert_eq!(line("default"), None);
+}
+
+/// Every state of the links: those Rusty plays through (all, some or none
+/// there), others beside them (none, added before, or moved), stopped and
+/// playing, with the missing port there or away.
+#[test]
+fn every_state_of_the_links_has_one_answer() {
+    let links = |names: &str| -> Vec<Vec<String>> {
+        ["l", "r"]
+            .map(|side| {
+                names
+                    .split_whitespace()
+                    .map(move |name| format!("{name}:{side}"))
+            })
+            .map(Iterator::collect)
+            .to_vec()
+    };
+    let server = |linked: &str, there: &str| -> JackGraph {
+        let mut ports = serde_json::Map::new();
+        for (index, peers) in links(linked).into_iter().enumerate() {
+            ports.insert(format!("saved:in_{index}"), serde_json::json!(peers));
+        }
+        for port in links(there).concat() {
+            ports.insert(port, serde_json::json!([]));
+        }
+        serde_json::from_value(serde_json::json!({
+            "sample_rate": 48_000, "ports": ports, "stereo_destination": null,
+        }))
+        .unwrap()
+    };
+    let answer = |links: JackLinks| match links {
+        JackLinks::Hold => "holds".to_owned(),
+        JackLinks::Moved(line) => line,
+        JackLinks::Loose(clients) => format!("link {clients} again"),
+        JackLinks::Broken(OutputLoss::LinkLost, clients) => format!("{clients} left"),
+        JackLinks::Broken(_, clients) => format!("{clients} cut"),
+    };
+    for (route, seen, now, there, stopped, playing) in [
+        // All there.
+        ("A", "A", "A", "A R", "holds", "holds"),
+        ("A", "A", "A R", "A R", "holds", "holds"),
+        ("A", "A R", "A", "A", "holds", "holds"),
+        // None there.
+        ("A", "A", "", "A", "link A again", "A cut"),
+        ("A", "A", "", "", "A left", "A left"),
+        ("A", "A R", "R", "A R", "link A again", "A cut"),
+        ("A", "A R", "R", "R", "A left", "A left"),
+        (
+            "A",
+            "A",
+            "R",
+            "A R",
+            "playing to \"R\", no longer to \"A\".",
+            "A cut",
+        ),
+        (
+            "A",
+            "A",
+            "R",
+            "R",
+            "playing to \"R\", no longer to \"A\".",
+            "A left",
+        ),
+        // Some there.
+        ("A B", "A B", "A", "A B", "link B again", "B cut"),
+        ("A B", "A B", "A", "A", "B left", "B left"),
+        ("A B", "A B R", "A R", "A B R", "link B again", "B cut"),
+        ("A B", "A B R", "A R", "A R", "B left", "B left"),
+        (
+            "A B",
+            "A B",
+            "A R",
+            "A B R",
+            "playing to \"A, R\", no longer to \"B\".",
+            "B cut",
+        ),
+        (
+            "A B",
+            "A B",
+            "A R",
+            "A R",
+            "playing to \"A, R\", no longer to \"B\".",
+            "B left",
+        ),
+    ] {
+        for (stands, expected) in [(true, stopped), (false, playing)] {
+            let peers = JackRoute::from_channel_peers(&links(route));
+            let before = jack_links(&peers, &server(seen, "A B R"), false);
+            assert!(matches!(before, JackLinks::Hold));
+            let found = answer(jack_links(&peers, &server(now, there), stands));
+            assert_eq!(
+                found, expected,
+                "{route} {seen} {now} {there} stopped {stands}"
+            );
+            if expected.starts_with("playing to") {
+                let again = jack_links(&peers, &server(now, there), false);
+                assert!(matches!(again, JackLinks::Hold), "the check would stop it");
+            }
+        }
+    }
+}
+
+/// A recorder was added beside the output by hand. Then the output's port was
+/// replaced while nothing played.
+#[test]
+fn an_added_output_does_not_hide_a_replaced_port() {
+    let (mut studio, _) = parked_on_jack(&bridge());
+    let both = [
+        vec!["Bridge:send_FL".into(), "Rec:l".into()],
+        vec!["Bridge:send_FR".into(), "Rec:r".into()],
+    ];
+    look_at(&mut studio, &server(&both, true));
+    let only_rec = peers(["Rec:l", "Rec:r"]);
+    assert!(!play_reuses(&mut studio, server(&only_rec, true)));
+    assert!(studio.audio_health.jack_output_to_restore.is_some());
+}
+
+#[test]
+fn play_says_where_the_sound_goes_after_a_cord_was_moved() {
+    let hand = peers(["Speakers:in_1", "Speakers:in_2"]);
+    let (mut studio, _) = parked_on_jack(&bridge());
+    look_at(&mut studio, &server(&[vec![], vec![]], true));
+    assert!(play_reuses(&mut studio, server(&hand, true)));
+    let line = "playing to \"Speakers\", no longer to \"Bridge\".";
+    assert_eq!(studio.status, line);
+    assert_eq!(studio.audio_health.jack_line.as_deref(), Some(line));
 }
