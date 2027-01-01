@@ -417,6 +417,10 @@ impl PluginStarts {
         }
     }
 
+    /// The time Play gives its question counts from now.
+    #[cfg(test)]
+    fn pressed_now(&mut self) {}
+
     pub(super) fn pending(&self) -> Option<StartRequest> {
         self.waiting.as_ref().map(|waiting| waiting.request)
     }

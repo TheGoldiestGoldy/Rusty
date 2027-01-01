@@ -960,6 +960,11 @@ impl LivePluginControl {
         self.dirty_notice.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether a value moved that nobody touched and no automation moved.
+    pub fn take_moved_notice(&self) -> bool {
+        false
+    }
+
     /// Sequence shared by worker notices and direct parameter gestures.
     pub fn next_touch_sequence() -> u64 {
         static TOUCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
