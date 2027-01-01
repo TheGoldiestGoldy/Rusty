@@ -383,7 +383,9 @@ static LIVE_STATE_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// Write a saved state blob to a private temporary file for the child to load
 /// at startup. The child reads it before announcing readiness, so the parent
-/// removes the file immediately afterwards. Never called from the audio thread.
+/// removes the file immediately afterwards. It is not synced to the disk: it
+/// means nothing after a crash, and Play would wait seconds on a busy disk.
+/// Never called from the audio thread.
 fn write_live_state_file(bytes: &[u8]) -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let counter = LIVE_STATE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -399,7 +401,6 @@ fn write_live_state_file(bytes: &[u8]) -> Result<PathBuf, String> {
         .map_err(|e| format!("create plugin state tempfile {}: {e}", path.display()))?;
     let result = file
         .write_all(bytes)
-        .and_then(|()| file.sync_all())
         .map_err(|e| format!("write plugin state tempfile: {e}"));
     drop(file);
     if let Err(err) = result {
