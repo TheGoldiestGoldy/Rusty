@@ -1234,10 +1234,13 @@ fn audio_loop(
 
     // A parked plug-in asked for a block: silence in, no events, the transport
     // where it stopped, and the output thrown away. What the block moved is
-    // collected as after any other. See `idle_block`.
+    // collected as after any other. True while the plug-in still waits for its
+    // block. See `idle_block`.
     macro_rules! idle_block {
-        ($wants_state:expr) => {
-            if restart.state.process_requested.load(Ordering::Acquire) && idle.due($wants_state) {
+        () => {{
+            let asked = restart.state.process_requested.load(Ordering::Acquire);
+            let runs = asked && idle.due();
+            if runs {
                 restart
                     .state
                     .process_requested
@@ -1286,7 +1289,8 @@ fn audio_loop(
                     .map_err(|e| format!("Live CLAP block without a stream: {e}"))?;
                 collect_clap_feedback(&out_events, &mut touched, &mut gestures);
             }
-        };
+            asked && !runs
+        }};
     }
 
     crate::worker_link::raise_for_playback(shm.is_some());
@@ -1306,13 +1310,15 @@ fn audio_loop(
                         None
                     };
                     touched.clear();
-                    idle_block!(opcode & 1 != 0);
+                    if opcode & 1 != 0 {
+                        idle.save_asked();
+                    }
+                    let owed = idle_block!();
                     out_events.clear();
                     restart.flush(&mut out_events);
                     collect_clap_feedback(&out_events, &mut touched, &mut gestures);
                     let mut jobs = Vec::with_capacity(3);
-                    let want_state = opcode & 1 != 0;
-                    if want_state {
+                    if idle.save_now(owed) {
                         jobs.push(MainJob::SaveState);
                     }
                     if opcode & OPCODE_REFRESH != 0 || !touched.is_empty() {
@@ -1378,7 +1384,9 @@ fn audio_loop(
             idle.played();
             let processor = restart.processor();
             let flags = job.input_flags();
-            let want_state = flags & daw_engine::live_shm::FLAG_WANT_STATE != 0;
+            if flags & daw_engine::live_shm::FLAG_WANT_STATE != 0 {
+                idle.save_asked();
+            }
             let refresh = flags & daw_engine::live_shm::FLAG_WANT_REFRESH != 0;
             let transport = job
                 .transport()
@@ -1541,7 +1549,7 @@ fn audio_loop(
             }
             collect_clap_feedback(&out_events, &mut touched, &mut gestures);
             let mut jobs = Vec::with_capacity(2);
-            if want_state {
+            if idle.save_now(false) {
                 jobs.push(MainJob::SaveState);
             }
             if !touched.is_empty() || refresh {
@@ -1803,8 +1811,12 @@ fn audio_loop(
             collect_clap_feedback(&out_events, &mut touched, &mut gestures);
         }
 
+        if opcode & 1 != 0 {
+            idle.save_asked();
+        }
+        let mut owed = false;
         if control {
-            idle_block!(opcode & 1 != 0);
+            owed = idle_block!();
             out_events.clear();
             restart.flush(&mut out_events);
             collect_clap_feedback(&out_events, &mut touched, &mut gestures);
@@ -1815,9 +1827,8 @@ fn audio_loop(
         // Main-thread work: answers that the plug-in's own thread rules
         // keep off this thread. An editor command never makes audio wait.
         let refresh = opcode & OPCODE_REFRESH != 0;
-        let want_state = opcode & 1 != 0;
         let mut jobs = Vec::with_capacity(3);
-        if want_state {
+        if idle.save_now(owed) {
             jobs.push(MainJob::SaveState);
         }
         if !touched.is_empty() || refresh {

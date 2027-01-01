@@ -1327,16 +1327,46 @@ def check_edit_feedback(executable, bundle, directory):
 
 def check_window_edit_while_stopped(executable, bundle, directory):
     directory.mkdir()
+    # Playing, recording and inside a loop from 4 to 8 quarter notes.
+    transport = struct.pack("<BBBB8dQi", 7, 4, 4, 0, 120.0, 4.0, 2.0, 4.0, 4.0, 8.0, 2.0, 4.0, 96_000, 1)
+    # kPlaying, kCycleActive and kRecording of the VST3 ProcessContext.
+    rolling = 1 << 1 | 1 << 2 | 1 << 3
+
+    def saved():
+        state = worker.snapshot()
+        assert state[:16] == VST3HOST_STATE_MAGIC, state[:16]
+        gain, blocks, samples, flags = struct.unpack_from("<dIII", state, 28)
+        return gain, blocks, samples, flags & rolling
+
     with start_worker(executable, bundle, directory, False, window_edit=True) as worker:
-        worker.wet(0.5)
-        assert struct.unpack_from("<d", worker.snapshot()) == (1.0,)
+        worker.wet(0.5, transport=transport)
+        assert saved() == (1.0, 1, BLOCK, rolling), saved()
         # Stop parks the stream. No stream leaves a gap this long between two blocks.
         time.sleep(0.4)
         worker.exchange(command=1)
         wait_for_editor("editor opening with no audio", worker, worker.exchange)
-        # The view turned the gain knob to 0.5 as it opened. The save right after it holds that.
-        gain, = struct.unpack_from("<d", worker.snapshot())
-        assert gain == 0.5, f"the state saved while stopped holds gain {gain}, the window set 0.5"
+        # The view turned the gain knob to 0.5 as it opened. This plug-in takes that only in a
+        # block with samples: it got one, in which nothing rolled, and the state has the value.
+        assert saved() == (0.5, 2, BLOCK, 0), saved()
+
+        # The next block of a stream has its own transport again.
+        played = time.monotonic()
+        worker.wet(0.5, 0.5, transport=transport)
+        # The view turns the knob to 0.75 as it closes, and the save comes at once. It waits
+        # until no stream can be playing, then the plug-in gets its block.
+        worker.notice_records.clear()
+        worker.exchange(command=2)
+
+        def closed():
+            if (2, 0) in worker.notice_records:
+                return True
+            worker.exchange()
+
+        wait_for("editor closing with no audio", closed)
+        assert saved() == (0.75, 4, BLOCK, 0), saved()
+        assert time.monotonic() - played >= 0.25
+        worker.wet(0.5, 0.75, transport=transport)
+        assert saved() == (0.75, 5, BLOCK, rolling), saved()
         assert worker.substitutions == 0
         print(f"{bundle.stem} stopped: a knob turned in the editor is in the state saved at once", flush=True)
 

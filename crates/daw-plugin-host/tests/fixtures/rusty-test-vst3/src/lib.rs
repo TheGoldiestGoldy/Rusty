@@ -466,6 +466,11 @@ struct GainProcessor {
     transport_echo: bool,
     observe: bool,
     observation: Mutex<Observation>,
+    /// Takes a parameter only in a block with samples, as plug-ins do that
+    /// read them inside their sample loop, and saves what its blocks were.
+    window_edit: bool,
+    /// Blocks run, then the samples and the transport state of the latest.
+    blocks: [AtomicU32; 3],
     #[cfg(feature = "single-component")]
     controller: GainController,
 }
@@ -504,6 +509,8 @@ impl GainProcessor {
             }),
             observe: fixture_observe_enabled(),
             observation: Mutex::new(Observation::new()),
+            window_edit: std::env::var_os("RUSTY_VST3_TEST_WINDOW_EDIT").is_some(),
+            blocks: Default::default(),
             #[cfg(feature = "single-component")]
             controller: GainController::new(),
         }
@@ -769,6 +776,16 @@ impl IComponentTrait for GainProcessor {
             let bytes = observed.encode();
             return unsafe { write_bytes(state, &bytes) };
         }
+        if self.window_edit {
+            for count in &self.blocks {
+                let bytes = count.load(Ordering::Relaxed).to_le_bytes();
+                // SAFETY: write_gain used the same live state stream above.
+                if unsafe { write_bytes(state, &bytes) } != kResultOk {
+                    return kResultFalse;
+                }
+            }
+            return kResultOk;
+        }
         if large_state_enabled() {
             // SAFETY: write_gain used the same live state stream above.
             return unsafe { write_bytes(state, &STATE_PADDING) };
@@ -852,6 +869,14 @@ impl IAudioProcessorTrait for GainProcessor {
         let process_data = &*data;
         if self.observe {
             self.observe_process(process_data);
+        }
+        if self.window_edit {
+            self.blocks[0].fetch_add(1, Ordering::Relaxed);
+            self.blocks[1].store(process_data.numSamples as u32, Ordering::Relaxed);
+            self.blocks[2].store((*process_data.processContext).state, Ordering::Relaxed);
+            if process_data.numSamples == 0 {
+                return kResultOk;
+            }
         }
 
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
@@ -1227,8 +1252,8 @@ impl GainController {
         } else {
             None
         };
-        // The view turns the gain knob as it opens. Only a block carries
-        // that to the processor, whose state the host saves.
+        // The view turns the gain knob as it opens and as it closes. Only a
+        // block carries that to the processor, whose state the host saves.
         let turned = std::env::var_os("RUSTY_VST3_TEST_WINDOW_EDIT")
             .map(|_| self.handler.borrow().clone().expect("component handler"));
         ComWrapper::new(SlowView { feedback, turned })
@@ -1520,6 +1545,21 @@ struct SlowView {
     turned: Option<ComPtr<IComponentHandler>>,
 }
 
+impl SlowView {
+    /// Turn the gain knob, when the test asked for that.
+    fn turn(&self, gain: f64) {
+        let Some(handler) = &self.turned else {
+            return;
+        };
+        // SAFETY: the handler is the host's live object, called on its thread.
+        unsafe {
+            assert_eq!(handler.beginEdit(0), kResultOk);
+            assert_eq!(handler.performEdit(0, gain), kResultOk);
+            assert_eq!(handler.endEdit(0), kResultOk);
+        }
+    }
+}
+
 impl Class for SlowView {
     type Interfaces = (IPlugView,);
 }
@@ -1552,13 +1592,7 @@ impl IPlugViewTrait for SlowView {
                 kResultOk
             );
         }
-        if let Some(handler) = &self.turned {
-            assert_eq!(handler.beginEdit(0), kResultOk);
-            for gain in [0.25, 0.5] {
-                assert_eq!(handler.performEdit(0, gain), kResultOk);
-            }
-            assert_eq!(handler.endEdit(0), kResultOk);
-        }
+        self.turn(0.5);
         kResultOk
     }
 
@@ -1567,6 +1601,7 @@ impl IPlugViewTrait for SlowView {
         if let Some((_, handler)) = &self.feedback {
             assert_eq!(handler.endEdit(0), kResultOk);
         }
+        self.turn(0.75);
         kResultOk
     }
     unsafe fn onWheel(&self, _distance: f32) -> tresult {

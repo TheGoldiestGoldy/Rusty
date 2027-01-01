@@ -523,8 +523,9 @@ impl Windowed {
         reply.state
     }
 
-    /// One block of the playing stream.
-    fn play(&mut self) {
+    /// One block of the playing stream. Returns the state, when this reply
+    /// holds it.
+    fn play(&mut self) -> Option<Vec<u8>> {
         let transport = PluginTransport {
             flags: daw_engine::live_plugin::transport_flags::PLAYING,
             ..PluginTransport::default()
@@ -538,8 +539,7 @@ impl Windowed {
             let mut reply = [0_u8; 1 + AUDIO_BYTES];
             self.worker.output.read_exact(&mut reply).unwrap();
             let reply = read_trailers(&mut self.worker, reply[0]);
-            assert!(self.told(reply).is_none());
-            return;
+            return self.told(reply);
         };
         let mut audio = LiveAudioBlock::new(self.sequence);
         self.sequence += 1;
@@ -548,16 +548,22 @@ impl Windowed {
         ring.wait_done(sequence, Instant::now() + Duration::from_secs(2))
             .unwrap();
         let flags = ring.output_flags(sequence);
-        assert_eq!(flags & FLAG_STATE_REPLY, 0);
         if flags & FLAG_PARAMS_REPORT != 0 {
             let report = decode_param_report(&read_sized(&mut self.worker.output));
             self.report.extend(report.unwrap());
         }
+        let state = (flags & FLAG_STATE_REPLY != 0).then(|| {
+            let mut marker = [0];
+            self.worker.output.read_exact(&mut marker).unwrap();
+            assert_eq!(marker, [STATE_SAVED_MARKER]);
+            read_sized(&mut self.worker.output)
+        });
         if flags & FLAG_EDITOR_NOTICES != 0 {
             let notices = read_notices(&mut self.worker.output).unwrap();
             self.notices
                 .extend(notices.iter().map(|notice| notice.kind));
         }
+        state
     }
 
     /// Stop parks the stream: from here on the worker gets control packets
@@ -590,7 +596,18 @@ impl Windowed {
             std::thread::sleep(Duration::from_millis(5));
             state = self.control(0);
         }
-        f64::from_le_bytes(state.unwrap()[..8].try_into().unwrap())
+        level_of(state.unwrap())
+    }
+
+    /// The same while the stream plays: a block after every packet.
+    fn saved_level_playing(&mut self) -> f64 {
+        let mut state = self.control(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.is_none() {
+            assert!(Instant::now() < deadline, "the plug-in never answered");
+            state = self.play().or_else(|| self.control(0));
+        }
+        level_of(state.unwrap())
     }
 
     /// Leave `name` for the window and wait until it has taken it.
@@ -617,6 +634,39 @@ impl Windowed {
         let text = std::fs::read_to_string(self.folder.join("blocks")).unwrap();
         let mut counts = text.split(' ').map(|count| count.parse().unwrap());
         (counts.next().unwrap(), counts.next().unwrap())
+    }
+}
+
+/// Level in a state of the fixture.
+fn level_of(state: Vec<u8>) -> f64 {
+    f64::from_le_bytes(state[..8].try_into().unwrap())
+}
+
+/// He stops, turns a knob in the plug-in's window and saves, all at once.
+#[test]
+fn a_save_right_after_stop_waits_for_the_block_the_plugin_is_owed() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "at-once");
+        let before = Instant::now();
+        stream.play();
+        stream.turn("0.2 0.8 end");
+        assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
+        // The worker cannot know that the stream has stopped before no block
+        // of it came for 250 ms, and a silent one before that could be heard.
+        assert!(before.elapsed() >= Duration::from_millis(250));
+        assert_eq!(stream.blocks(), (2, 1), "shared memory: {shared}");
+    }
+}
+
+#[test]
+fn a_save_while_playing_takes_the_value_from_the_next_block_of_the_stream() {
+    for shared in [false, true] {
+        let mut stream = Windowed::start(shared, "playing");
+        stream.play();
+        stream.turn("0.2 0.8 end");
+        assert_eq!(stream.saved_level_playing(), 0.8, "shared memory: {shared}");
+        let (blocks, playing) = stream.blocks();
+        assert_eq!(blocks, playing, "a silent block between playing ones");
     }
 }
 
@@ -667,7 +717,7 @@ fn a_plugin_that_asks_for_ever_gets_a_block_per_save_and_ten_a_second() {
         // a block of silence between two of them would be heard.
         for _ in 0..20 {
             stream.play();
-            assert_eq!(stream.saved_level(), 0.0);
+            assert_eq!(stream.saved_level_playing(), 0.0);
         }
         let (played, playing) = stream.blocks();
         assert_eq!(played, playing, "a silent block between playing ones");

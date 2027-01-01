@@ -688,6 +688,34 @@ struct AudioLoopConfig {
     diagnostics: Arc<DiagnosticQueue>,
 }
 
+/// What the next block is told about the song.
+fn set_transport(
+    processor: &mut LiveProcessor<'_>,
+    transport: &PluginTransport,
+) -> Result<(), String> {
+    processor
+        .set_transport(
+            TransportPosition {
+                samples: transport.project_frame.min(i64::MAX as u64) as i64,
+                quarter_notes: transport.song_pos_beats,
+            },
+            transport.tempo,
+            i32::from(transport.time_signature_numerator),
+            i32::from(transport.time_signature_denominator),
+            transport.playing(),
+        )
+        .map_err(|e| format!("Set VST3 transport: {e}"))?;
+    processor
+        .set_transport_context(LiveTransportContext {
+            bar_start_quarters: transport.bar_start_beats,
+            cycle_quarters: transport
+                .loop_active()
+                .then_some((transport.loop_start_beats, transport.loop_end_beats)),
+            recording: transport.recording(),
+        })
+        .map_err(|e| format!("Set VST3 transport context: {e}"))
+}
+
 fn audio_loop(
     mut input: impl Read + AsFd,
     mut output: impl Write,
@@ -712,9 +740,8 @@ fn audio_loop(
         2
     };
     let mut buffers = AudioBuffers::new(inputs, 2, BLOCK, f64::from(rate));
-    // A block without samples carries only what the plug-in's window moved.
-    let mut no_samples = AudioBuffers::new(inputs, 2, 0, f64::from(rate));
     let mut idle = crate::idle_block::IdleBlocks::default();
+    let mut last_transport = PluginTransport::default();
     let mut audio = [0u8; BYTES];
     let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
@@ -817,7 +844,10 @@ fn audio_loop(
         } else {
             None
         };
-        let want_state = opcode & 1 != 0;
+        if opcode & 1 != 0 {
+            idle.save_asked();
+        }
+        let mut owed = false;
         params.refresh_pending |= opcode & OPCODE_REFRESH != 0;
         let mut status = if control { STATUS_CONTROL } else { 0 };
         let audio_block = transport.is_some();
@@ -826,27 +856,8 @@ fn audio_loop(
             idle.played();
             timing = restart.service()?;
             let processor = restart.processor.as_mut().expect("active VST3 processor");
-            processor
-                .set_transport(
-                    TransportPosition {
-                        samples: transport.project_frame.min(i64::MAX as u64) as i64,
-                        quarter_notes: transport.song_pos_beats,
-                    },
-                    transport.tempo,
-                    i32::from(transport.time_signature_numerator),
-                    i32::from(transport.time_signature_denominator),
-                    transport.playing(),
-                )
-                .map_err(|e| format!("Set VST3 transport: {e}"))?;
-            processor
-                .set_transport_context(LiveTransportContext {
-                    bar_start_quarters: transport.bar_start_beats,
-                    cycle_quarters: transport
-                        .loop_active()
-                        .then_some((transport.loop_start_beats, transport.loop_end_beats)),
-                    recording: transport.recording(),
-                })
-                .map_err(|e| format!("Set VST3 transport context: {e}"))?;
+            set_transport(processor, &transport)?;
+            last_transport = transport;
             params.apply(processor)?;
             buffers.clear();
             if instrument {
@@ -944,16 +955,27 @@ fn audio_loop(
             }
         } else if let Some(processor) = restart.processor.as_mut()
             && processor.has_editor_edits()
-            && idle.due(want_state)
         {
             // The stream is parked, and the processor learns of a knob turned
-            // in the plug-in's window only in a block. See `idle_block`.
-            processor
-                .process(&mut no_samples)
-                .map_err(|e| format!("Live VST3 block without a stream: {e}"))?;
+            // in the plug-in's window only in a block. See `idle_block`. Some
+            // plug-ins ignore a block without samples, which would lose the
+            // value, so it is a whole one: silence in, no events, the
+            // transport stopped where it was, and the output thrown away.
+            owed = !idle.due();
+            if !owed {
+                let stopped = PluginTransport {
+                    flags: 0,
+                    ..last_transport
+                };
+                set_transport(processor, &stopped)?;
+                buffers.clear();
+                processor
+                    .process(&mut buffers)
+                    .map_err(|e| format!("Live VST3 block without a stream: {e}"))?;
+            }
         }
 
-        if want_state {
+        if idle.save_now(owed) {
             link.send([MainJob::SaveState]);
         }
         let collected = link.collect();

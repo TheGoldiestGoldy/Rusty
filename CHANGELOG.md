@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## Unreleased · A plug-in's own window
+
+- A knob you turn in a plug-in's own window while the song is stopped is saved with the song, heard after Play, and still there when you delete the plug-in and press Ctrl+Z. Before, Rusty heard of it only when the song played again, and a save kept the old value.
+- Ctrl+S right after you let go of the knob, or right after Stop, holds the last value. It can take a quarter of a second longer then.
+- Play starts with the value where you let go of a knob. Before, after a drag while the song played, Stop and Play could bring back a value from the middle of the drag.
+- A knob you turn on Rusty's own card stays there when the plug-in's window reports an earlier position of it late.
+- This is for CLAP and VST3 plug-ins. A preset chosen in the plug-in's window is not covered yet when you press Play right after it: save first.
+
 ## Unreleased · Delete for drum pads and the parts of a rack
 
 - Delete and Backspace empty the highlighted drum pad, as its CLEAR key does: the sound, its layers and its trim go, what its knobs are set to stays. A click on a pad, on one of its knobs or keys, or on its sample, output or layers makes that pad the target. Ctrl+Z brings the sound back.

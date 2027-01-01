@@ -65,6 +65,32 @@ fn a_value_that_arrives_after_the_end_of_its_drag_is_set_by_hand() {
 }
 
 #[test]
+fn a_late_report_from_the_window_does_not_undo_rustys_own_knob() {
+    let (_bridge, control) = plugin();
+    control.mark_param_touched(KNOB, &[]);
+    control.report_params(&[value(0.4)]);
+    assert_eq!(set_by_hand(&control), Some(0.4));
+    // He lets go of the knob in the window and turns the same one on
+    // Rusty's card. The window's last value is still on its way.
+    assert!(control.set_param(KNOB, 0.7));
+    control.report_params(&[value(0.5)]);
+    assert_eq!(set_by_hand(&control), Some(0.7));
+    // The next touch in the window counts again.
+    control.mark_param_touched(KNOB, &[]);
+    control.report_params(&[value(0.6)]);
+    assert_eq!(set_by_hand(&control), Some(0.6));
+}
+
+#[test]
+fn another_knob_of_rustys_leaves_the_touch_in_the_window_alone() {
+    let (_bridge, control) = plugin();
+    control.mark_param_touched(KNOB, &[]);
+    assert!(control.set_param(KNOB + 1, 0.7));
+    control.report_params(&[value(0.5)]);
+    assert_eq!(set_by_hand(&control), Some(0.5));
+}
+
+#[test]
 fn a_drag_on_an_automated_knob_sets_nothing_by_hand() {
     let (mut bridge, control) = plugin();
     bridge.automate(KNOB, 1.0, 0);

@@ -669,6 +669,13 @@ struct UnsentParams {
     last_serial: u64,
 }
 
+/// ID + 1 of the parameter in `editor_baseline_pending`, 0 for none. The low
+/// 33 bits hold it, including u32::MAX. The high 31 bits detect any
+/// intervening automation ownership change.
+fn touched_param(pending: u64) -> u64 {
+    pending & ((1 << 33) - 1)
+}
+
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
@@ -835,7 +842,15 @@ impl LivePluginControl {
         }
         drop((ring, unsent));
         self.update_params(|table| table.set_local(id, value));
-        self.update_manual_params(|values| values.insert(id, value) != Some(value));
+        self.update_manual_params(|values| {
+            // What the plug-in's window still reports of a touch is older.
+            let _ = self.editor_baseline_pending.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |pending| (touched_param(pending) == u64::from(id) + 1).then_some(0),
+            );
+            values.insert(id, value) != Some(value)
+        });
         true
     }
 
@@ -986,10 +1001,8 @@ impl LivePluginControl {
         self.update_params(|table| {
             table.apply_report(report);
         });
-        // The low 33 bits hold param ID + 1, including u32::MAX. The high
-        // 31 bits detect any intervening automation ownership change.
         let pending = self.editor_baseline_pending.load(Ordering::Acquire);
-        let param = pending & ((1_u64 << 33) - 1);
+        let param = touched_param(pending);
         let generation = (pending >> 33) as u32;
         if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param) {
             if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
@@ -1005,7 +1018,15 @@ impl LivePluginControl {
             // after the reply that tells of its end. Each is set by hand.
             if value.value.is_finite() {
                 let manual = value.value.clamp(0.0, 1.0);
-                self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
+                let mut ended = false;
+                self.update_manual_params(|values| {
+                    // Rusty's own knob may have ended the touch just now.
+                    ended = self.editor_baseline_pending.load(Ordering::Acquire) != pending;
+                    !ended && values.insert(value.id, manual) != Some(manual)
+                });
+                if ended {
+                    return;
+                }
             }
             self.observe_editor_param(
                 value.id,

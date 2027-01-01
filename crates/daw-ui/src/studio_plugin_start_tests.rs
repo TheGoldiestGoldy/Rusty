@@ -1568,19 +1568,7 @@ fn with_window(test: impl Fn(&mut Studio, &Folder)) {
     let ran = super::super::plugin_param_tests::with_fixture(|clap| {
         use_fake_worker();
         let folder = Folder::new();
-        let window = folder.0.join("window");
-        fs::create_dir(&window).unwrap();
-        fs::write(folder.hold(), "").unwrap();
-        let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
-        let bundle = folder.bundle(
-            "window",
-            &format!(
-                "shift 2; while [ -e '{}' ]; do sleep 0.02; done; RUSTY_TEST_CLAP_WINDOW='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
-                folder.hold().display(),
-                window.display(),
-                clap.display()
-            ),
-        );
+        let bundle = windowed(&folder, &clap);
         let mut studio = stopped_with(&folder, insert(bundle), Place::Channel);
         // Nobody reaches a plug-in's window sooner after Stop, and a worker
         // takes that long to know that no block of its stream follows.
@@ -1591,15 +1579,39 @@ fn with_window(test: impl Fn(&mut Studio, &Folder)) {
     assert!(ran);
 }
 
-/// The folder that stands for the window of the plug-in started last.
+/// The test plug-in with a window, held until the folder lets it start.
+fn windowed(folder: &Folder, clap: &Path) -> PathBuf {
+    let window = folder.0.join("window");
+    fs::create_dir(&window).unwrap();
+    fs::write(folder.hold(), "").unwrap();
+    let worker = std::env::var("RUSTY_PLUGIN_WORKER").expect("fixture worker");
+    folder.bundle(
+        "window",
+        &format!(
+            "shift 2; while [ -e '{}' ]; do sleep 0.02; done; RUSTY_TEST_CLAP_WINDOW='{}' exec '{worker}' \"$mode\" '{}' \"$@\"",
+            folder.hold().display(),
+            window.display(),
+            clap.display()
+        ),
+    )
+}
+
+/// The folder that stands for the window of one worker's plug-in.
+fn window_in(folder: &Folder, worker: u32) -> PathBuf {
+    folder.0.join("window").join(worker.to_string())
+}
+
+/// The window of the plug-in started last.
 fn window_of(folder: &Folder) -> PathBuf {
-    let worker = folder.pids().last().expect("a worker").to_string();
-    folder.0.join("window").join(worker)
+    window_in(folder, *folder.pids().last().expect("a worker"))
 }
 
 /// Leave `name` for the plug-in's window and wait until it has taken it.
 fn window_order(folder: &Folder, name: &str, text: &str) {
-    let window = window_of(folder);
+    window_order_in(&window_of(folder), name, text);
+}
+
+fn window_order_in(window: &Path, name: &str, text: &str) {
     let part = window.join(format!("{name}.part"));
     fs::write(&part, text).unwrap();
     fs::rename(part, window.join(name)).unwrap();
@@ -1631,6 +1643,41 @@ fn a_knob_turned_in_the_plugins_window_while_stopped_is_in_the_file_saved_at_onc
         assert_level(project_level(&file), 0.9, "the file");
         assert!(studio.error.is_none(), "{:?}", studio.error);
     });
+}
+
+/// He stops, turns a knob in two plug-ins' windows and saves, all within the
+/// quarter second in which a worker cannot know yet that the stream has
+/// stopped. Both are slow on top of that.
+#[test]
+fn a_save_right_after_stop_holds_what_every_plugins_window_set_last() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let bundle = windowed(&folder, &clap);
+        folder.release();
+        let mut inserts = vec![insert(bundle.clone()), insert(bundle)];
+        inserts[0].uid = 42;
+        inserts[1].uid = 43;
+        let mut studio = studio_with(inserts);
+        studio.backend = Backend::Alsa;
+        press_play(&mut studio);
+        wait_for_plugin_starts(&mut studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        move_level(&studio, 1, 0, 0.2);
+        move_level(&studio, 1, 1, 0.3);
+        studio.stop_playback();
+        for worker in folder.pids() {
+            let window = window_in(&folder, worker);
+            fs::write(window.join("slow"), "").unwrap();
+            window_order_in(&window, "turn", "0.5 0.8 end");
+        }
+        let file = saved_file(&mut studio, &folder);
+        for insert in &file.tracks[0].live_inserts {
+            assert_level(saved_level(insert), 0.9, "the file");
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+    });
+    assert!(ran);
 }
 
 #[test]

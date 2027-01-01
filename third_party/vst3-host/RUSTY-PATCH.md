@@ -14,5 +14,5 @@ shared with `probe_plugin_info` through `class_detail`.
 
 `LiveProcessor::has_editor_edits` says whether the plug-in's editor reported
 edits (`performEdit`) that no block has carried to the processor yet. Rusty's
-worker then runs a block without samples for a stream that is stopped, so that
-the processor and the state it saves have the value. The call never waits.
+worker then runs one silent block for a stream that is stopped, so that the
+processor and the state it saves have the value. The call never waits.
