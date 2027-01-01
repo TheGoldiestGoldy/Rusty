@@ -38,6 +38,27 @@ fn search_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     }
 }
 
+#[test]
+fn the_driver_keys_say_that_a_saved_card_silences_other_programs() {
+    let says = |output: Option<&str>| {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::PulseAudio;
+        studio.settings.alsa_output = output.map(|id| cpal::DeviceId::new(cpal::HostId::Alsa, id));
+        studio.settings.open = true;
+        studio.settings.section = SettingsSection::Audio;
+        search_frame(&ctx, &mut studio, vec![]);
+        let shown = search_frame(&ctx, &mut studio, vec![]);
+        shown.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                if text.galley.text() == "alsa: other programs go silent while it is on.")
+        })
+    };
+    assert!(says(Some("sysdefault:CARD=A6,DEV=0")));
+    // ALSA's own default goes through the sound server and takes no card.
+    assert!(!says(None));
+}
+
 #[cfg(feature = "native-pipewire")]
 #[test]
 fn opening_audio_settings_leaves_server_managed_pipewire_unchanged() {

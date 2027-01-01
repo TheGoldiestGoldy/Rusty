@@ -1414,6 +1414,7 @@ impl Studio {
             }
             let previous = self.backend;
             let native_pipewire = self.offer_native_pipewire();
+            let alsa_takes_a_card = self.alsa_takes_a_card();
             ui.add_enabled_ui(!recording, |ui| {
                 egui::ComboBox::from_id_salt("slate_output_backend")
                     .selected_text(match self.backend {
@@ -1426,6 +1427,9 @@ impl Studio {
                     .show_ui(ui, |ui| {
                         eg_menu_body(ui);
                         ui.selectable_value(&mut self.backend, Backend::Alsa, "alsa · low latency");
+                        if alsa_takes_a_card {
+                            eg_menu_note(ui, ALSA_SILENCES_OTHERS);
+                        }
                         ui.selectable_value(
                             &mut self.backend,
                             Backend::PulseAudio,

@@ -868,6 +868,13 @@ impl Studio {
             }
         });
         self.settings_anchor(ui, "driver", driver.response.rect);
+        if self.alsa_takes_a_card() {
+            ui.label(
+                egui::RichText::new(ALSA_SILENCES_OTHERS)
+                    .font(eg_mono(9.5))
+                    .color(EG_ASH),
+            );
+        }
         if recording {
             ui.label(
                 egui::RichText::new("finish the take to change audio settings.")

@@ -8,6 +8,8 @@
 // startup so the first Play is fast too.
 
 use super::*;
+use daw_engine::OutputLoss;
+use daw_engine::driver::{JackGraph, JackRoute};
 
 /// Whether an open output stream is kept running silently between plays.
 pub(super) struct ParkedDriver {
@@ -33,6 +35,47 @@ pub(super) fn parked_route_matches(
     fallback_reason: Option<&str>,
 ) -> bool {
     fallback_reason.is_none() && actual_backend == format!("{requested:?}")
+}
+
+/// What a look at the server says about the links of a stream.
+pub(super) enum JackLinks {
+    Hold,
+    /// Somebody led them elsewhere by hand. The stream's route follows. Says
+    /// where the sound goes now.
+    Moved(String),
+    /// Nothing plays, and links to these programs are gone although their ports
+    /// are there. Play makes them again.
+    Loose(String),
+    Broken(OutputLoss, String),
+}
+
+/// While nothing plays, a missing link is no loss: a cord is taken out before
+/// it goes in elsewhere. And a port can be replaced by one of the same name.
+///
+/// A link that was made while the route was already broken, unseen, can be a
+/// moved cord or an addition. It counts as moved, and the words say so.
+pub(super) fn jack_links(route: &JackRoute, server: &JackGraph, stopped: bool) -> JackLinks {
+    let Some((loss, clients)) = route.broken(server) else {
+        return JackLinks::Hold;
+    };
+    if stopped && route.take_over(server) {
+        let now = route.peer_clients();
+        let left: Vec<_> = clients
+            .into_iter()
+            .filter(|old| !now.contains(old))
+            .collect();
+        let mut line = format!("playing to \"{}\"", now.join(", "));
+        if !left.is_empty() {
+            line.push_str(&format!(", no longer to \"{}\"", left.join(", ")));
+        }
+        return JackLinks::Moved(line + ".");
+    }
+    let clients = clients.join(", ");
+    if stopped && loss == OutputLoss::LinkCut {
+        JackLinks::Loose(clients)
+    } else {
+        JackLinks::Broken(loss, clients)
+    }
 }
 
 impl Studio {
@@ -126,19 +169,20 @@ impl Studio {
 
     /// Reuse the parked stream when it is alive and matches; otherwise open a
     /// new one. The returned driver plays `graph`, stopped, ready for Seek/Play.
+    /// `jack` is the server's graph when the caller has just read it.
     pub(super) fn acquire_driver(
         &mut self,
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
+        jack: Option<JackGraph>,
     ) -> Result<AudioDriver, String> {
         if let Some(lost) = &self.audio_health.lost_device {
             // A missing output is not the new buffer's fault.
             self.audio_health.buffer_trial = None;
-            return Err(format!(
-                "waiting for playback output {}. reconnect it or choose another audio route.",
-                lost.label
-            ));
+            return Err(lost.refusal());
         }
+        self.audio_health.jack_line = None;
+        let mut line = None;
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
         if let Some(parked) = self.parked_driver.take() {
@@ -146,11 +190,37 @@ impl Studio {
             let alive = callbacks > parked.callbacks_at_park
                 || parked.parked_at.elapsed() < Duration::from_millis(250);
             let healthy = !parked.driver.telemetry().health.stopped();
-            if !alive || !healthy {
+            let route = parked
+                .driver
+                .info()
+                .jack_route
+                .as_ref()
+                .filter(|_| alive && healthy && config.backend_preference == Backend::Jack);
+            let links = route.and_then(|route| {
+                let server = jack.or_else(JackGraph::open)?;
+                Some((route, jack_links(route, &server, true)))
+            });
+            let (moved, outdated) = match links {
+                Some((_, JackLinks::Moved(words))) => {
+                    line = Some(words);
+                    (true, false)
+                }
+                // Only a new stream links itself to a port that has come since.
+                Some((route, JackLinks::Hold)) => (false, route.peer_clients().is_empty()),
+                Some((route, JackLinks::Loose(clients))) => {
+                    line = Some(format!("linked to \"{clients}\" again."));
+                    self.audio_health.jack_output_to_restore = Some(route.clone());
+                    (false, true)
+                }
+                // A port is still away. The stream reports it as it plays.
+                Some((_, JackLinks::Broken(..))) | None => (false, false),
+            };
+            if !alive || !healthy || moved || outdated {
                 self.settings.confirmed_input_calibrations.clear();
             }
             if alive
                 && healthy
+                && !outdated
                 && !self.audio_health.stream_stalled
                 && parked.buffer_frames == config.buffer_frames
                 // The parked stream must be the requested backend itself, not
@@ -173,6 +243,7 @@ impl Studio {
                     Ok(()) => {
                         self.seed_master_monitor_for_driver(&mut driver)?;
                         self.spatial_ui.activate(spatial, true);
+                        self.tell_jack_links(line);
                         return Ok(driver);
                     }
                     Err(returned) => graph = *returned,
@@ -182,7 +253,17 @@ impl Studio {
         let mut driver = self.open_playback_route(graph, config)?;
         self.seed_master_monitor_for_driver(&mut driver)?;
         self.spatial_ui.activate(spatial, false);
+        self.tell_jack_links(line);
         Ok(driver)
+    }
+
+    /// Say what became of the links that were not as Rusty left them.
+    fn tell_jack_links(&mut self, line: Option<String>) {
+        self.audio_health.jack_loose = None;
+        if let Some(line) = &line {
+            self.status.clone_from(line);
+        }
+        self.audio_health.jack_line = line;
     }
 
     pub(super) fn open_playback_route(
@@ -273,3 +354,7 @@ impl Studio {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "studio_output_tests.rs"]
+mod output_tests;

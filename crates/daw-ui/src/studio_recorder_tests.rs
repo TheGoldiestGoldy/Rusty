@@ -16329,7 +16329,7 @@ fn queued_recording_cancels_on_auto_server_rate_update_before_application() {
         returned_output: None,
         returned_capture: None,
         pending_output: None,
-        output_loss: None,
+        output_links: None,
     });
     assert!(studio.pending_queued_resume.is_none());
     assert!(

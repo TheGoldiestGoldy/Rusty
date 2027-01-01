@@ -829,6 +829,18 @@ fn h03_the_grouped_output_menu_opens_and_selects_the_air_route() {
             .iter()
             .any(|(text, _)| text.starts_with("all outputs · "))
     );
+    // A card is taken away from every other program. That stands before the
+    // first card, and after the system default, which takes none.
+    let height = |label: &str| {
+        let row = shown.iter().find(|(text, _)| text == label);
+        row.unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+            .1
+            .y
+    };
+    let note = height("with a card below, other programs go silent while it is on.");
+    assert!(note < height("AIR 192|6 · USB Audio"));
+    let auto = shown.iter().rfind(|(text, _)| text.starts_with("auto · "));
+    assert!(auto.unwrap().1.y < note);
     // Exact ids disambiguate the repeated display names under all outputs.
     assert!(
         shown
