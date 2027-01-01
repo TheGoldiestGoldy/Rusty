@@ -33,6 +33,7 @@ daw-stretch ─────┘    └──────► daw-plugin-host
 | Templates and their dialog state | `daw-ui/src/studio_templates.rs` |
 | Changing the project and marking it unsaved | `daw-ui/src/studio_document.rs` |
 | What is one undo step: when it stays open and when it closes | `daw-ui/src/studio_undo_steps.rs` |
+| What counts as a double-click | `daw-ui/src/studio_clicks.rs` |
 | Imported and recorded media | `daw-ui/src/project_media.rs`, `daw-engine/src/media/` |
 | Audio graph and nodes | `daw-engine/src/graph.rs`, `graph/` |
 | Turning a project into a graph | `daw-ui/src/studio_graph_build.rs`; `compiled_export_routing` in `studio.rs` prepares and runs it |

@@ -998,7 +998,7 @@ impl Studio {
                                             .fill(EG_CARBON)).help("CHANNEL", format!(
                                                 "{label}. double-click opens its channel. right-click for channel actions."));
                                     if name.clicked() { select = Some(id); }
-                                    if name.double_clicked() { open_channel = Some(id); }
+                                    if double_clicked(&name) { open_channel = Some(id); }
                                     if name.secondary_clicked() { menu_open = Some(id); }
                                     let target = ChannelMenuTarget {
                                         track: id, name: &label, kind, group: group_id,

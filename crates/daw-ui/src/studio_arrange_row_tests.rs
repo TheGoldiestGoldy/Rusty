@@ -698,3 +698,186 @@ fn a_menu_on_several_things_says_so() {
     let menu = shown_texts(&rows.frame(vec![]));
     assert!(menu.contains(&"channel".to_owned()) && menu.contains(&"rename channel…".to_owned()));
 }
+
+impl Rows {
+    /// Press and let go at `pos`, `seconds` after the last frame.
+    fn quick_click(&mut self, pos: Pos2, seconds: f64) {
+        self.time += seconds - 0.01;
+        self.frame_now(vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+        self.time += 0.02;
+        self.frame_now(vec![button(pos, false)]);
+    }
+
+    /// A double-click that begins 0.1 s after a click at `before`.
+    fn click_then_double_click(&mut self, before: Pos2, pos: Pos2) {
+        self.frame(vec![]);
+        for (pos, seconds) in [(before, 1.0), (pos, 0.1), (pos, 0.1)] {
+            self.quick_click(pos, seconds);
+        }
+        self.frame(vec![]);
+    }
+
+    /// Both clicks of a double-click arrive after one slow frame.
+    fn double_click_in_one_frame(&mut self, pos: Pos2) {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false, true, false] {
+            events.push(button(pos, pressed));
+        }
+        self.frame(events);
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn a_double_click_counts_whatever_was_clicked_just_before() {
+    for one_frame in [false, true] {
+        let double_click = |rows: &mut Rows, before: Pos2, pos: Pos2| {
+            if one_frame {
+                rows.double_click_in_one_frame(pos);
+            } else {
+                rows.click_then_double_click(before, pos);
+            }
+        };
+        // A header opens its channel.
+        let mut rows = Rows::new();
+        rows.studio.open_channel(1);
+        let other = rows.on_head(1, 14.0, 25.0);
+        let header = rows.on_head(3, 14.0, 25.0);
+        double_click(&mut rows, other, header);
+        assert_eq!(rows.studio.displayed_channel(), Some(3), "{one_frame}");
+        // An empty MIDI lane gets a clip, one undo step and no seek.
+        let other = rows.on_head(3, 14.0, 25.0);
+        let lane = rows.on_head(1, 700.0, 45.0);
+        double_click(&mut rows, other, lane);
+        assert_eq!(rows.track(1).clips.len(), 2, "{one_frame}");
+        assert_eq!(rows.studio.playhead_frame, 0);
+        assert!(rows.studio.pending_empty_lane_seek.is_none());
+    }
+}
+
+/// A click on an audio lane moves the playhead, also right after another one.
+#[test]
+fn an_audio_lane_click_seeks_right_after_a_click_elsewhere() {
+    let mut rows = Rows::new();
+    let header = rows.on_head(1, 14.0, 25.0);
+    let lane = rows.on_head(3, 930.0, 45.0);
+    rows.quick_click(header, 1.0);
+    rows.quick_click(lane, 0.1);
+    assert!(rows.studio.playhead_frame > 0);
+}
+
+/// The same on a channel's name in the mixer and in Session.
+#[test]
+fn a_double_click_opens_the_channel_in_the_mixer_and_in_session() {
+    for session in [false, true] {
+        let mut rows = Rows::new();
+        rows.studio.open_channel(1);
+        if session {
+            rows.studio.change_view(View::Session);
+        }
+        rows.studio.detail = Detail::Mixer;
+        let draw = |rows: &mut Rows, seconds: f64, events: Vec<egui::Event>| {
+            rows.time += seconds;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 600.0))),
+                time: Some(rows.time),
+                events,
+                ..Default::default()
+            };
+            let studio = &mut rows.studio;
+            rows.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if session {
+                        studio.studio_session(ui);
+                    } else {
+                        studio.mixer_editor(ui);
+                    }
+                });
+            })
+        };
+        draw(&mut rows, 1.0, vec![]);
+        let output = draw(&mut rows, 1.0, vec![]);
+        let [other, name] = ["Keys", "Vocal"].map(|name| {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            text.expect("the name of the channel")
+        });
+        for pos in [other, name, name] {
+            assert_eq!(rows.studio.detail, Detail::Mixer, "one click only selects");
+            draw(
+                &mut rows,
+                0.07,
+                vec![egui::Event::PointerMoved(pos), button(pos, true)],
+            );
+            draw(&mut rows, 0.03, vec![button(pos, false)]);
+        }
+        assert_eq!(rows.studio.displayed_channel(), Some(3), "{session}");
+        assert_eq!(rows.studio.detail, Detail::Channel, "{session}");
+    }
+}
+
+impl Rows {
+    /// A frame as the app starts it, with something that moves.
+    fn live_frame(&mut self, seconds: f64, events: Vec<egui::Event>) {
+        self.time += seconds;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        let _ = self.ctx.run(input, |ctx| {
+            repaint::begin_frame(ctx, true, false, false);
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+        });
+    }
+}
+
+/// The program stands still between the two clicks on an empty lane.
+#[test]
+fn a_frame_that_takes_long_between_two_clicks_does_not_cost_the_clip() {
+    let mut rows = Rows::new();
+    let lane = rows.on_head(1, 700.0, 45.0);
+    rows.live_frame(0.03, vec![egui::Event::PointerMoved(lane)]);
+    rows.live_frame(0.02, vec![button(lane, true)]);
+    rows.live_frame(0.03, vec![button(lane, false)]);
+    rows.live_frame(0.45, vec![button(lane, true)]);
+    rows.live_frame(0.03, vec![button(lane, false)]);
+    rows.live_frame(0.02, vec![]);
+    assert_eq!(rows.track(1).clips.len(), 2);
+    assert_eq!(rows.studio.playhead_frame, 0, "and the playhead stays");
+}
+
+/// Every frame comes late. Two clicks two seconds apart make no clip, and the
+/// first one moves the playhead without waiting for the second.
+#[test]
+fn slow_clicks_make_no_clip_however_slow_the_frames_are() {
+    for frame in [0.11, 0.15, 0.3, 0.5] {
+        let mut rows = Rows::new();
+        let lane = rows.on_head(1, 700.0, 45.0);
+        for _ in 0..4 {
+            rows.live_frame(frame, vec![egui::Event::PointerMoved(lane)]);
+        }
+        rows.live_frame(frame, vec![button(lane, true)]);
+        rows.live_frame(frame, vec![button(lane, false)]);
+        let clicked = rows.time;
+        while rows.studio.playhead_frame == 0 {
+            rows.live_frame(frame, vec![]);
+            let waited = rows.time - clicked;
+            assert!(waited < 0.6 + frame, "{frame} s a frame: waits {waited} s");
+        }
+        while rows.time < clicked + 2.0 {
+            rows.live_frame(frame, vec![]);
+        }
+        rows.live_frame(frame, vec![button(lane, true)]);
+        rows.live_frame(frame, vec![button(lane, false)]);
+        rows.live_frame(frame, vec![]);
+        assert_eq!(rows.track(1).clips.len(), 1, "{frame} s a frame");
+    }
+}
