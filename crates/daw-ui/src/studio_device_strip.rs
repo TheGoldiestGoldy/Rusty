@@ -251,14 +251,32 @@ pub(super) fn device_close(
     frame: Rect,
     lock: Option<&str>,
 ) -> bool {
-    let place = close_place(frame);
-    let sense = if lock.is_some() {
+    let help = "remove this device. undo restores it. or select it and press delete.";
+    close_at(
+        ui,
+        id,
+        close_place(frame),
+        lock.unwrap_or(help),
+        lock.is_some(),
+    )
+}
+
+/// An X that removes what it belongs to: a box, or a row inside a rack.
+/// `locked` shows it dim and without effect, and `help` then says why.
+pub(super) fn close_at(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    place: Rect,
+    help: &str,
+    locked: bool,
+) -> bool {
+    let sense = if locked {
         Sense::hover()
     } else {
         Sense::click()
     };
     let response = ui.interact(place, ui.id().with(("remove", id)), sense);
-    let ink = if lock.is_some() {
+    let ink = if locked {
         EG_SMOKE
     } else if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(place.shrink(1.0), 3.0, EG_LINE2);
@@ -268,14 +286,121 @@ pub(super) fn device_close(
     };
     eg_glyph_icon(ui.painter(), place.shrink(7.0), EgGlyph::Close, ink);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, lock.is_none(), "remove device")
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, !locked, "remove device")
     });
-    response
-        .help(
-            "REMOVE",
-            lock.unwrap_or("remove this device. undo restores it. or select it and press delete."),
-        )
-        .clicked()
+    response.help("REMOVE", help).clicked()
+}
+
+/// What the right-click menu of a device's box asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoxMenu {
+    /// Turn the device off, or on again.
+    Power,
+    Group,
+    Remove,
+}
+
+/// What the menu of a box shows.
+pub(super) struct BoxMenuRows<'a> {
+    /// What the device is, such as "effect", and its name.
+    pub(super) kind: &'a str,
+    pub(super) name: &'a str,
+    /// How many highlighted devices the rows act on, this one among them.
+    pub(super) several: usize,
+    /// Whether the device is on, when it can be turned off.
+    pub(super) on: Option<bool>,
+    pub(super) can_group: bool,
+    /// Why the device has to stay for now.
+    pub(super) lock: Option<&'a str>,
+}
+
+/// The right-click menu of a device's box: the actions of its header keys,
+/// each with the key that does the same. Returns the row that was clicked.
+/// `opens` says whether this frame's right-click was on a place of the box
+/// that opens it.
+pub(super) fn box_menu(
+    frame: &egui::Response,
+    name: Option<&egui::Response>,
+    opens: bool,
+    rows: BoxMenuRows<'_>,
+) -> Option<BoxMenu> {
+    let mut picked = None;
+    let (kind, head) = if rows.several > 1 {
+        menu_subject("device", rows.name, rows.several)
+    } else {
+        (rows.kind, rows.name.into())
+    };
+    let on_box = match name {
+        Some(name) => frame.union(name.clone()),
+        None => frame.clone(),
+    };
+    // As `Response::context_menu`, with the caller's word on where it opens.
+    let open = if opens {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if on_box.clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    let popup = egui::Popup::menu(&on_box)
+        .open_memory(open)
+        .at_pointer_fixed();
+    eg_context_popup(popup, kind, &head, |ui| {
+        // A rule parts rows that differ, not the head from a single row.
+        let mut above = false;
+        let mut row = |ui: &mut egui::Ui, item: EgMenuItem<'_>, help: &str, action| {
+            if ui.add(item).help("DEVICE", help).clicked() {
+                picked = Some(action);
+                ui.close();
+            }
+        };
+        if let Some(on) = rows.on.filter(|_| rows.several == 1) {
+            let label = if on { "turn off" } else { "turn on" };
+            let help = "let the sound pass this device unchanged, or use it again.";
+            row(ui, EgMenuItem::new(label), help, BoxMenu::Power);
+            above = true;
+        }
+        if rows.can_group {
+            let help = "put the highlighted effects into one rack.";
+            let item = EgMenuItem::new("group").keys("ctrl+g");
+            row(ui, item, help, BoxMenu::Group);
+            above = true;
+        }
+        if above {
+            eg_menu_rule(ui);
+        }
+        let help = rows
+            .lock
+            .unwrap_or("remove what is highlighted. undo restores it.");
+        ui.add_enabled_ui(rows.lock.is_none(), |ui| {
+            let item = EgMenuItem::new("remove").keys("del");
+            row(ui, item, help, BoxMenu::Remove);
+        });
+    });
+    picked
+}
+
+/// JUNE-6, LDR-3 and Rusty Tines 73 keep their faces as they are: nothing of
+/// the workstation opens from inside them.
+pub(super) fn keeps_its_face(track: &Track) -> bool {
+    let kept = [
+        daw_core::JUNE6_BANK,
+        daw_core::LDR3_BANK,
+        daw_core::TINES73_BANK,
+    ];
+    let instrument = track.instrument.as_ref();
+    instrument.is_some_and(|instrument| kept.contains(&instrument.bank.as_str()))
+}
+
+/// Whether the pointer of a click on the box `frame` is on its header band or
+/// its edge, not on the face inside.
+pub(super) fn on_header_or_edge(frame: &egui::Response) -> bool {
+    let face = frame
+        .rect
+        .shrink(BOX_PAD)
+        .with_min_y(frame.rect.top() + HEADER_HEIGHT);
+    let at = frame.interact_pointer_pos();
+    at.is_some_and(|at| !face.contains(at))
 }
 
 /// The first row of a box. What follows starts under the header band. `grip`
@@ -350,4 +475,4 @@ fn note_overflow(ui: &egui::Ui, past: Vec2) {
 
 #[cfg(test)]
 #[path = "studio_device_strip_tests.rs"]
-mod device_strip_tests;
+pub(super) mod device_strip_tests;
