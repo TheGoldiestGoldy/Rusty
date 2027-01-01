@@ -9,6 +9,10 @@ pub(super) const PIANO_NAMES: [&str; 12] = [
 pub(super) const PIANO_ROW_H: f32 = 18.0;
 /// Height of the selected-note controls above the grid.
 const PIANO_NOTE_STRIP_H: f32 = 28.0;
+/// The most the chord name takes at the right end of the note strip.
+const PIANO_CHORD_W: f32 = 240.0;
+/// GROOVE with its box, its knob and COMMIT GROOVE.
+const PIANO_GROOVE_W: f32 = 340.0;
 pub(super) const PIANO_RULER_H: f32 = 22.0;
 pub(super) const PIANO_KEY_W: f32 = 58.0;
 
@@ -877,6 +881,24 @@ impl Studio {
         PianoEdit::Insert(clip.id, notes)
     }
 
+    /// Put a note or the chord stamp at each place, each as an undo step of its
+    /// own: the button may be down again, and would hold the step open.
+    fn draw_notes(&mut self, clip: u64, scale: ScaleDefinition, places: Vec<(u8, i64)>) -> bool {
+        let mut drawn = false;
+        for (pitch, tick) in places {
+            // The note before this one is in the clip now.
+            let Some(clip) = self.piano_clip(clip).cloned() else {
+                break;
+            };
+            let roll = self.piano_roll(&clip);
+            let edit = self.draw_or_stamp_note(&clip, scale, pitch, tick);
+            self.close_undo_step();
+            drawn |= self.apply_piano_edit(&roll, edit);
+            self.close_undo_step();
+        }
+        drawn
+    }
+
     pub(super) fn piano_editor(&mut self, ui: &mut egui::Ui, clip: &Clip) {
         let roll = self.piano_roll(clip);
         self.sync_piano_selection(&roll);
@@ -886,6 +908,8 @@ impl Studio {
         let mut changed_scale = false;
         let original_row_height = self.piano_view.row_height();
         let mut action: Option<PianoEdit> = None;
+        // The notes that double-clicks made. A slow frame can hold several.
+        let mut drawn: Vec<(u8, i64)> = Vec::new();
         let mut finish_gesture = false;
         let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
         let playhead = self.piano_playhead(&roll, clip);
@@ -920,13 +944,11 @@ impl Studio {
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
             eg_heading(ui, "PIANO ROLL", eg_display(13.0), EG_PHOSPHOR);
-            ui.label(egui::RichText::new(format!("{:02} NOTES", roll.notes.len()))
+            // As wide with 2 notes as with 9999, so that no new note wraps the keys.
+            let count = format!("{:02} NOTES", roll.notes.len());
+            ui.label(egui::RichText::new(format!("{count:<10}"))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of editable notes in the open clips.");
-            let chord = self.piano_chord(&roll, playhead, &groove);
-            ui.label(egui::RichText::new(format!("CHORD {}", chord.as_deref().unwrap_or("—")))
-                .font(eg_mono(9.5)).color(if chord.is_some() { EG_EMBER } else { EG_ASH }))
-                .help("CHORD", "names the note selection, or the notes sounding under the playhead.");
             if roll.clips.len() > 1 && let Some(active) = roll.clips.last() {
                 egui::ComboBox::from_id_salt("piano_active_clip")
                     .selected_text(egui::RichText::new(&active.label).color(active.color))
@@ -1045,7 +1067,13 @@ impl Studio {
                     .help("CHORD STAMP", "double-click empty grid to stamp this chord. click here or press esc to exit.").clicked() {
                 self.piano_stamp = None;
             }
-            ui.add_space(EG_GRID);
+            // All of it on one line: a box at the edge does not wrap by itself,
+            // and the key behind it would lie outside the window.
+            if ui.available_size_before_wrap().x < PIANO_GROOVE_W {
+                ui.end_row();
+            } else {
+                ui.add_space(EG_GRID);
+            }
             self.clip_groove_section(ui, clip);
         });
 
@@ -1076,12 +1104,12 @@ impl Studio {
         let mut timing_slot = None;
         // Exactly this tall with or without a note, so selecting never moves
         // the grid under the pointer.
-        let (strip, _) = ui.allocate_exact_size(
+        let (note_strip, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), PIANO_NOTE_STRIP_H),
             Sense::hover(),
         );
         let strip = egui::UiBuilder::new()
-            .max_rect(strip)
+            .max_rect(note_strip)
             .layout(egui::Layout::left_to_right(egui::Align::Center));
         ui.scope_builder(strip, |ui| {
             // Without this an empty strip gives its height back.
@@ -1773,44 +1801,42 @@ impl Studio {
                         self.piano_rubber = None;
                     }
                 }
-                // A click on the pinned ruler sets the paste line. It never
-                // draws a note, and the line stays until the clip changes.
-                if canvas_response.clicked()
-                    && let Some(pos) = canvas_response.interact_pointer_pos()
-                    && pos.x >= rect.left() + PIANO_KEY_W
-                    && pos.y >= pinned_top
-                    && pos.y < pinned_top + PIANO_RULER_H
-                {
-                    let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
-                    if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
-                        let tick = roll.active_offset().saturating_add(local);
-                        self.piano_insertion = Some(tick);
-                        self.status = format!(
-                            "paste line at tick {tick}. ctrl+v pastes the copied notes here."
-                        );
-                    } else {
-                        self.piano_insertion = None;
-                        self.status = "click at or after the active clip's start.".into();
+                for pos in clicks_on(&canvas_response) {
+                    // A click on the pinned ruler sets the paste line. It never
+                    // draws a note, and the line stays until the clip changes.
+                    if pos.x >= rect.left() + PIANO_KEY_W
+                        && pos.y >= pinned_top
+                        && pos.y < pinned_top + PIANO_RULER_H
+                    {
+                        let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
+                        if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
+                            let tick = roll.active_offset().saturating_add(local);
+                            self.piano_insertion = Some(tick);
+                            self.status = format!(
+                                "paste line at tick {tick}. ctrl+v pastes the copied notes here."
+                            );
+                        } else {
+                            self.piano_insertion = None;
+                            self.status = "click at or after the active clip's start.".into();
+                        }
                     }
-                }
-                // Empty grid: one click moves the paste line, two make a note.
-                if canvas_response.clicked()
-                    && let Some(pos) = canvas_response.interact_pointer_pos()
-                    && grid_visible.contains(pos)
-                    && pos.y >= rect.top() + PIANO_RULER_H
-                    // In stamp mode the notes take no clicks of their own.
-                    && !note_rects.iter().any(|(_, body)| body.contains(pos))
-                {
+                    // Empty grid: one click moves the paste line, two make a note.
+                    if !grid_visible.contains(pos)
+                        || pos.y < rect.top() + PIANO_RULER_H
+                        // In stamp mode the notes take no clicks of their own.
+                        || note_rects.iter().any(|(_, body)| body.contains(pos))
+                    {
+                        continue;
+                    }
                     let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
                     let tick = roll.placement_tick(raw, quantum, self.piano_snap);
-                    let double = canvas_response.double_clicked();
-                    if self.piano_view.empty_grid_click(ui.ctx(), pos, double) {
+                    if second_click(ui.ctx(), canvas_response.id, pos) {
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / row_height).floor() as usize;
                         if let Some(&pitch) = rows.get(row)
                             && let Some(tick) = tick
                             && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
                         {
-                            action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
+                            drawn.push((pitch, tick));
                         }
                     } else if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                         self.piano_selection.clear();
@@ -1824,15 +1850,24 @@ impl Studio {
             scroll_output.state.offset.y,
             scroll_output.inner_rect.height(),
         );
+        let mut taken = note_strip.left();
         if let Some((id, tick, pos)) = timing_slot {
-            ui.painter().text(
+            let timing = ui.painter().text(
                 pos,
                 egui::Align2::LEFT_CENTER,
                 self.note_timing_label(&roll, id, tick),
                 eg_mono(10.0),
                 EG_ASH,
             );
+            taken = timing.right().max(pos.x);
         }
+        // A toolbar that does not fit makes the strip wider than the window.
+        let end = note_strip.right().min(ui.clip_rect().right() - EG_GRID);
+        let room = Rect::from_x_y_ranges(
+            (taken + 12.0).max(end - PIANO_CHORD_W)..=end,
+            note_strip.y_range(),
+        );
+        paint_chord_name(ui, room, self.piano_chord(&roll, playhead, &groove));
         // A zoom that arrives during a note drag waits until the drag ends.
         let zoom_result = if self.piano_note_drag.is_some() {
             if zoom_result.is_some() {
@@ -1887,14 +1922,55 @@ impl Studio {
             self.piano_note_owned = true;
             self.edit_focus = EditFocus::Clips;
         }
-        if let Some(action) = action
-            && self.apply_piano_edit(&roll, action)
-        {
+        let edited = action.is_some_and(|action| self.apply_piano_edit(&roll, action));
+        if self.draw_notes(clip.id, scale, drawn) || edited {
             self.piano_keyboard_focus = true;
             self.piano_note_owned = true;
             self.edit_focus = EditFocus::Clips;
         }
     }
+}
+
+/// The chord's name, at the right end of `room`. A name that is too long ends
+/// with "…" and stands whole in its help.
+fn paint_chord_name(ui: &mut egui::Ui, room: Rect, chord: Option<String>) {
+    if !room.is_positive() {
+        return;
+    }
+    let help = "names the note selection, or the notes sounding under the playhead.";
+    let (name, color, help) = match chord {
+        Some(name) => {
+            let help = format!("{name}. {help}");
+            (name, EG_EMBER, help)
+        }
+        None => ("—".into(), EG_ASH, help.to_owned()),
+    };
+    let text =
+        |text: &str, size| egui::WidgetText::from(egui::RichText::new(text).font(eg_mono(size)));
+    let name = text(&name, 12.0).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        room.width(),
+        eg_mono(12.0),
+    );
+    let at = egui::Align2::RIGHT_CENTER.anchor_size(room.right_center(), name.size());
+    let legend = text("CHORD", 9.0).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        eg_mono(9.0),
+    );
+    let before = egui::Align2::RIGHT_CENTER
+        .anchor_size(at.left_center() - Vec2::new(8.0, 0.0), legend.size());
+    // The word only where the whole name leaves room for it.
+    let mut shown = at;
+    if before.left() >= room.left() {
+        shown = shown.union(before);
+        ui.painter().galley(before.min, legend, EG_ASH);
+    }
+    ui.painter().galley(at.min, name, color);
+    ui.interact(shown, ui.id().with("piano_chord"), Sense::hover())
+        .help("CHORD", help);
 }
 
 #[cfg(test)]

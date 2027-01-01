@@ -1231,7 +1231,7 @@ impl Studio {
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
                         .help("TRACK", "click selects, double-click opens its channel. drag library items here; right-click for channel actions.");
                     if header_response.clicked() { header_click = Some(track.id); }
-                    if header_response.double_clicked() { open_channel = Some(track.id); }
+                    if double_clicked(&header_response) { open_channel = Some(track.id); }
                     if header_response.secondary_clicked() { menu_open = Some((track.id, None)); }
                     let id = track.id;
                     let kind = track.kind;

@@ -167,6 +167,9 @@ use studio_device_remove::*;
 #[path = "studio_device_parts.rs"]
 mod studio_device_parts;
 use studio_device_parts::*;
+#[path = "studio_clicks.rs"]
+mod studio_clicks;
+use studio_clicks::*;
 #[path = "studio_keys.rs"]
 mod studio_keys;
 use studio_keys::*;
