@@ -327,6 +327,9 @@ mod studio_input_open;
 #[path = "studio_recording.rs"]
 mod studio_recording;
 pub(crate) use studio_recording::*;
+#[path = "studio_take_placement.rs"]
+mod studio_take_placement;
+use studio_take_placement::*;
 
 #[path = "studio_input_calibration.rs"]
 mod studio_input_calibration;
