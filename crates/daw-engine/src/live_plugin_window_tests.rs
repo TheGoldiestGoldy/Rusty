@@ -82,6 +82,17 @@ fn a_late_report_from_the_window_does_not_undo_rustys_own_knob() {
 }
 
 #[test]
+fn automation_of_another_knob_leaves_the_rest_of_a_drag_alone() {
+    let (mut bridge, control) = plugin();
+    control.mark_param_touched(KNOB, &[]);
+    control.report_params(&[value(0.4)]);
+    bridge.automate(KNOB + 1, 1.0, 0);
+    bridge.retain_automation(|_| false);
+    control.report_params(&[value(0.8)]);
+    assert_eq!(set_by_hand(&control), Some(0.8));
+}
+
+#[test]
 fn another_knob_of_rustys_leaves_the_touch_in_the_window_alone() {
     let (_bridge, control) = plugin();
     control.mark_param_touched(KNOB, &[]);

@@ -25,7 +25,8 @@ pub struct IdleBlocks {
 }
 
 impl IdleBlocks {
-    /// The stream sent a block.
+    /// The stream sent a block. Call it before and after the plug-in runs it:
+    /// the first one may take longer than `STREAM_GAP`.
     pub fn played(&mut self) {
         self.played = Some(Instant::now());
     }

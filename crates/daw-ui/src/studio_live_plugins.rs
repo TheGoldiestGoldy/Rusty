@@ -251,16 +251,16 @@ fn state_reply_follows(
     true
 }
 
-/// Read one part of a state. False when the frame is broken: later messages
-/// cannot be told from the rest of it, so the stream ends.
+/// Read one part of a state. Returns the answer once it is complete. False
+/// when the frame is broken: later messages cannot be told from the rest of
+/// it, so the stream ends.
 fn read_state_part<R: Read + AsRawFd>(
     output: &mut R,
-    control: &LivePluginControl,
     pending: &mut Option<PendingState>,
     timeout: Duration,
-) -> bool {
+) -> (bool, Option<Result<Vec<u8>, String>>) {
     let Some(save) = pending.as_mut() else {
-        return false;
+        return (false, None);
     };
     let mut left = [0_u8; 4];
     let part = if !read_live_block(output, &mut left, timeout) {
@@ -274,11 +274,7 @@ fn read_state_part<R: Read + AsRawFd>(
             Err(error) => Err(error),
         }
     };
-    let whole_frame = part.is_ok();
-    if let Some(answer) = part.transpose() {
-        answer_state(control, pending, answer);
-    }
-    whole_frame
+    (part.is_ok(), part.transpose())
 }
 
 fn read_param_replacement<R: Read + AsRawFd>(
@@ -310,17 +306,29 @@ fn read_reply_trailers<R: Read + AsRawFd>(
     {
         return false;
     }
-    if status & 0x01 != 0 {
-        if !read_state_part(output, control, pending_state, Duration::from_millis(1_000)) {
-            return false;
-        }
+    let (whole_frame, answer) = if status & 0x01 != 0 {
+        read_state_part(output, pending_state, Duration::from_millis(1_000))
     } else if status & 0x02 != 0 {
-        answer_state(
-            control,
-            pending_state,
-            Err("plugin worker could not save native state".into()),
-        );
+        let error = "plugin worker could not save native state";
+        (true, Some(Err(error.into())))
+    } else {
+        (true, None)
+    };
+    // The report first: its values are not newer than the state, and whoever
+    // waits for the state must know them.
+    let whole_frame = whole_frame && read_report_and_notices(output, status, control, timeout);
+    if let Some(answer) = answer {
+        answer_state(control, pending_state, answer);
     }
+    whole_frame
+}
+
+fn read_report_and_notices<R: Read + AsRawFd>(
+    output: &mut R,
+    status: u8,
+    control: &LivePluginControl,
+    timeout: Duration,
+) -> bool {
     let report = if status & STATUS_PARAMS != 0 {
         let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
             .and_then(|bytes| decode_param_report(&bytes).ok())
@@ -744,7 +752,11 @@ fn deliver_shm_state<R: Read + AsRawFd>(
     } else {
         match marker[0] {
             STATE_SAVED_MARKER => {
-                return read_state_part(output, control, pending_state, timeout);
+                let (whole_frame, answer) = read_state_part(output, pending_state, timeout);
+                if let Some(answer) = answer {
+                    answer_state(control, pending_state, answer);
+                }
+                return whole_frame;
             }
             STATE_FAILED_MARKER => ("plugin worker could not save native state", true),
             _ => ("plugin worker sent an invalid state marker", false),

@@ -11,6 +11,7 @@ use vst3_host::{
     midi::{MidiChannel, MidiEvent},
 };
 
+mod clap_feedback;
 mod clap_host;
 mod clap_render;
 mod clap_stream;

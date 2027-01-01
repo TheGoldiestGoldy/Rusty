@@ -669,13 +669,6 @@ struct UnsentParams {
     last_serial: u64,
 }
 
-/// ID + 1 of the parameter in `editor_baseline_pending`, 0 for none. The low
-/// 33 bits hold it, including u32::MAX. The high 31 bits detect any
-/// intervening automation ownership change.
-fn touched_param(pending: u64) -> u64 {
-    pending & ((1 << 33) - 1)
-}
-
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
@@ -695,8 +688,9 @@ pub struct LivePluginControl {
     unsent_params: Arc<Mutex<UnsentParams>>,
     /// Serial of the newest value the worker has processed.
     delivered_serial: Arc<AtomicU64>,
+    /// ID + 1 of the parameter touched last in the plug-in's window, 0 for none
+    /// and from the moment automation or Rusty's own knob takes it over.
     editor_baseline_pending: Arc<AtomicU64>,
-    automation_generation: Arc<AtomicU32>,
     session_automation_used: Arc<AtomicBool>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
@@ -844,11 +838,7 @@ impl LivePluginControl {
         self.update_params(|table| table.set_local(id, value));
         self.update_manual_params(|values| {
             // What the plug-in's window still reports of a touch is older.
-            let _ = self.editor_baseline_pending.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |pending| (touched_param(pending) == u64::from(id) + 1).then_some(0),
-            );
+            self.end_touch(id);
             values.insert(id, value) != Some(value)
         });
         true
@@ -1002,18 +992,10 @@ impl LivePluginControl {
             table.apply_report(report);
         });
         let pending = self.editor_baseline_pending.load(Ordering::Acquire);
-        let param = touched_param(pending);
-        let generation = (pending >> 33) as u32;
-        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param) {
-            if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
-                let _ = self.editor_baseline_pending.compare_exchange(
-                    pending,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                return;
-            }
+        if let Some(value) = report
+            .iter()
+            .find(|value| u64::from(value.id) + 1 == pending)
+        {
             // A drag reports its values over many replies, the last one often
             // after the reply that tells of its end. Each is set by hand.
             if value.value.is_finite() {
@@ -1041,14 +1023,12 @@ impl LivePluginControl {
         // for the parameter as set by hand. Not during automation: a touch
         // cannot establish whether a later report is a manual edit or a
         // delayed automation echo.
-        let generation = self.editor_baseline_generation();
-        let pending = if self.is_automated(id) {
-            0
-        } else {
-            (u64::from(generation) << 33) | (u64::from(id) + 1)
-        };
         self.editor_baseline_pending
-            .store(pending, Ordering::Release);
+            .store(u64::from(id) + 1, Ordering::SeqCst);
+        // After the store: automation that begins now ends the touch itself.
+        if self.is_automated(id) {
+            self.end_touch(id);
+        }
         if let Some(value) = report.iter().find(|value| value.id == id) {
             if value.value.is_finite() {
                 let value = value.value.clamp(0.0, 1.0);
@@ -1065,8 +1045,15 @@ impl LivePluginControl {
         }
     }
 
-    fn editor_baseline_generation(&self) -> u32 {
-        self.automation_generation.load(Ordering::SeqCst) & 0x7fff_ffff
+    /// What the window still reports for this parameter is no longer set by
+    /// hand. Any thread, never waits.
+    fn end_touch(&self, id: u32) {
+        let _ = self.editor_baseline_pending.compare_exchange(
+            u64::from(id) + 1,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
@@ -1630,9 +1617,7 @@ impl LivePluginEffect {
         {
             slot.store(u64::from(id) + 1, Ordering::SeqCst);
             // A value still awaited from an idle touch can now be an echo.
-            self.control
-                .automation_generation
-                .fetch_add(1, Ordering::SeqCst);
+            self.control.end_touch(id);
         }
     }
 
@@ -1656,9 +1641,7 @@ impl LivePluginEffect {
                 {
                     self.param(id, value);
                 }
-                self.control
-                    .automation_generation
-                    .fetch_add(1, Ordering::SeqCst);
+                self.control.end_touch(id);
                 self.control.automation_ids[index].store(0, Ordering::SeqCst);
             }
         }
@@ -2099,7 +2082,6 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         unsent_params: Arc::default(),
         delivered_serial: Arc::default(),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
-        automation_generation: Arc::new(AtomicU32::new(0)),
         session_automation_used: Arc::default(),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),

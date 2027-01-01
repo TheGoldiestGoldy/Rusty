@@ -660,7 +660,12 @@ fn a_parked_plugin_that_moves_one_knob_without_a_gesture_was_touched() {
         stream.park();
         stream.turn("0.8 click");
         assert_eq!(stream.saved_level(), 0.8, "shared memory: {shared}");
-        assert!(stream.notices.contains(&notice::PARAM_TOUCHED));
+        // The touch comes with the value.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stream.notices.contains(&notice::PARAM_TOUCHED) {
+            assert!(Instant::now() < deadline, "no touch, shared: {shared}");
+            stream.control(0);
+        }
     }
 }
 

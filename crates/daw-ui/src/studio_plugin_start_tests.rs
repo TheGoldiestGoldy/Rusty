@@ -1629,10 +1629,21 @@ fn turn_in_window(folder: &Folder, steps: &str) {
 
 /// Level as Rusty's card shows it.
 fn card_shows(control: &LivePluginControl, level: f64) -> bool {
-    let shown = control.with_params(|table| table.get(7).map(|param| param.value));
+    card_shows_param(control, 7, level)
+}
+
+fn card_shows_param(control: &LivePluginControl, id: u32, level: f64) -> bool {
+    let shown = control.with_params(|table| table.get(id).map(|param| param.value));
     shown
         .flatten()
         .is_some_and(|shown| (shown - level).abs() < 0.01)
+}
+
+/// Follower in the state of the first plug-in on the first channel.
+fn saved_follower(project: &Project) -> Option<f64> {
+    let insert = &project.tracks[0].live_inserts[0];
+    let state = insert.state.as_ref()?.decode(FORMAT_CLAP).unwrap();
+    Some((f64::from_le_bytes(state[8..16].try_into().unwrap()) + 1.0) / 2.0)
 }
 
 #[test]
@@ -1710,6 +1721,85 @@ fn a_knob_flicked_in_the_plugins_window_while_stopped_is_heard_after_play() {
             card_shows(&control, 0.9)
         });
         plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+/// He drags one knob, lets go, then clicks another control. LSP's plug-ins
+/// tell of the end of the drag only with the block that holds the click.
+#[test]
+fn a_click_after_a_drag_in_the_plugins_window_while_stopped_is_heard_after_play() {
+    with_window(|studio, folder| {
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        control.set_editor_state(EditorState::Open);
+        turn_in_window(folder, "0.8");
+        wait_until("the card never showed the drag", || {
+            card_shows(&control, 0.9)
+        });
+        turn_in_window(folder, "end f0.4");
+        wait_until("the card never showed the click", || {
+            card_shows_param(&control, 8, 0.7)
+        });
+        plays_and_saves(studio, folder, 0.9);
+        assert_level(saved_follower(&studio.project), 0.7, "the clicked control");
+    });
+}
+
+/// A control that follows the knob in his hand does not take it from him.
+#[test]
+fn a_control_that_follows_a_drag_in_the_plugins_window_leaves_it_alone() {
+    with_window(|studio, folder| {
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        control.set_editor_state(EditorState::Open);
+        turn_in_window(folder, "0.8");
+        wait_until("the card never showed the drag", || {
+            card_shows(&control, 0.9)
+        });
+        turn_in_window(folder, "f0.4");
+        wait_until("the card never showed the follower", || {
+            card_shows_param(&control, 8, 0.7)
+        });
+        turn_in_window(folder, "0.6");
+        wait_until("the card never showed the end of the drag", || {
+            card_shows(&control, 0.8)
+        });
+        plays_and_saves(studio, folder, 0.8);
+    });
+}
+
+/// Two knobs turned, then a preset, all in the plug-in's window. The song
+/// opened again plays the preset, not a knob from before it.
+#[test]
+fn a_preset_chosen_in_the_plugins_window_while_stopped_is_whole_in_the_opened_song() {
+    with_window(|studio, folder| {
+        let control = studio.plugin_control(1, 0).expect("a parked plug-in");
+        control.set_editor_state(EditorState::Open);
+        turn_in_window(folder, "0.8 end");
+        wait_until("the card never showed the first knob", || {
+            card_shows(&control, 0.9)
+        });
+        turn_in_window(folder, "f0.4");
+        wait_until("the card never showed the second knob", || {
+            card_shows_param(&control, 8, 0.7)
+        });
+        studio.poll_native_plugin_edits();
+        turn_in_window(folder, "-0.2 preset");
+        saved_file(studio, folder);
+        let song = folder.0.join("saved.rusty");
+        studio.dirty = false;
+        assert!(studio.load_project_path(song), "{:?}", studio.error);
+        press_play(studio);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        // Long enough for a value handed over at the start to arrive.
+        std::thread::sleep(Duration::from_millis(300));
+        let control = studio.plugin_control(1, 0).expect("a playing plug-in");
+        let state = control.capture_state(Duration::from_secs(2)).unwrap();
+        let plain = |at: usize| f64::from_le_bytes(state[at..at + 8].try_into().unwrap());
+        for (at, what) in [(0, "Level"), (8, "Follower")] {
+            let found = plain(at);
+            assert!((found + 0.2).abs() < 0.01, "{what} of the preset: {found}");
+        }
     });
 }
 

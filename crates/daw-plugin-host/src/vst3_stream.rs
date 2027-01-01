@@ -936,6 +936,7 @@ fn audio_loop(
             processor
                 .process(&mut buffers)
                 .map_err(|e| format!("Process live VST3 audio: {e}"))?;
+            idle.played();
             for i in 0..BLOCK {
                 for channel in 0..2 {
                     let sample = buffers

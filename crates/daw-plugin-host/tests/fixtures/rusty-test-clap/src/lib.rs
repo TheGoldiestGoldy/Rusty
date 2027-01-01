@@ -291,6 +291,16 @@ impl Gui {
     }
 }
 
+/// What the mouse did in `Window` since the last block.
+#[derive(Default)]
+struct Moved {
+    level: Option<f64>,
+    end: bool,
+    click: bool,
+    preset: bool,
+    follower: Option<f64>,
+}
+
 /// The plug-in's own window without a display: a test turns Level through
 /// files in `folder`. Like many real editors it keeps a turned knob to itself
 /// until the next `process`, and asks the host for one.
@@ -299,7 +309,9 @@ impl Gui {
 ///   takes the last, and `end` where the mouse button is let go. The first
 ///   value begins the gesture. With `click` the button was down and up again
 ///   before the next block, which then holds the value of Level alone, without
-///   a gesture, as LSP's plug-ins do it. The file goes once the window has
+///   a gesture, as LSP's plug-ins do it. `f` and a value turns Follower in
+///   the same way, after any end of the gesture on Level. `preset` sets both to
+///   the last Level value without a gesture. The file goes once the window has
 ///   asked for a block.
 /// - `asks`: while it exists, the window asks for a block at every tick.
 /// - `slow`: while it exists, a block takes 300 ms.
@@ -309,10 +321,9 @@ struct Window {
     folder: std::path::PathBuf,
     /// The host's timer for `tick`. Zero until `init`.
     timer: AtomicU32,
-    /// What the next block takes: a value, and whether the gesture ends.
-    moved: std::sync::Mutex<(Option<f64>, bool)>,
+    /// What the next block takes.
+    moved: std::sync::Mutex<Moved>,
     dragging: AtomicBool,
-    clicked: AtomicBool,
     blocks: AtomicU64,
     playing: AtomicU64,
 }
@@ -325,13 +336,17 @@ impl Window {
         let mut waiting = false;
         if let Ok(mut moved) = self.moved.lock() {
             for step in steps.iter().flat_map(|text| text.split_whitespace()) {
-                match step.parse::<f64>() {
-                    Ok(level) => moved.0 = Some(level),
-                    Err(_) if step == "click" => self.clicked.store(true, Ordering::Release),
-                    Err(_) => moved.1 = true,
+                match step {
+                    "end" => moved.end = true,
+                    "click" => moved.click = true,
+                    "preset" => moved.preset = true,
+                    _ => match step.strip_prefix('f') {
+                        Some(follower) => moved.follower = follower.parse().ok(),
+                        None => moved.level = step.parse().ok(),
+                    },
                 }
             }
-            waiting = moved.0.is_some() || moved.1;
+            waiting = moved.level.is_some() || moved.end || moved.follower.is_some();
         }
         if waiting || self.folder.join("asks").exists() {
             // SAFETY: the host is alive, and any thread may ask for a block.
@@ -366,29 +381,34 @@ impl Window {
         if self.folder.join("slow").exists() {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        let Ok((level, end)) = self
+        let Ok(moved) = self
             .moved
             .try_lock()
             .map(|mut moved| std::mem::take(&mut *moved))
         else {
             return;
         };
-        if let Some(level) = level {
-            let clicked = self.clicked.swap(false, Ordering::AcqRel);
-            if !clicked && !self.dragging.swap(true, Ordering::AcqRel) {
+        if let Some(level) = moved.level {
+            let quiet = moved.click || moved.preset;
+            if !quiet && !self.dragging.swap(true, Ordering::AcqRel) {
                 push_gesture(process.out_events, CLAP_EVENT_PARAM_GESTURE_BEGIN);
             }
             state.level = level.clamp(-1.0, 1.0);
-            state.follower = -state.level;
+            state.follower = if moved.preset { level } else { -level };
             // SAFETY: the host's output list is valid for the call.
             unsafe { push_value(process.out_events, 0, LEVEL, state.level) };
-            if !clicked {
+            if !moved.click {
                 // SAFETY: as above.
                 unsafe { push_value(process.out_events, 0, FOLLOWER, state.follower) };
             }
         }
-        if end && self.dragging.swap(false, Ordering::AcqRel) {
+        if moved.end && self.dragging.swap(false, Ordering::AcqRel) {
             push_gesture(process.out_events, CLAP_EVENT_PARAM_GESTURE_END);
+        }
+        if let Some(follower) = moved.follower {
+            state.follower = follower;
+            // SAFETY: as above.
+            unsafe { push_value(process.out_events, 0, FOLLOWER, follower) };
         }
     }
 }
@@ -1549,7 +1569,6 @@ unsafe extern "C" fn factory_create(
             timer: AtomicU32::new(0),
             moved: Default::default(),
             dragging: AtomicBool::new(false),
-            clicked: AtomicBool::new(false),
             blocks: AtomicU64::new(0),
             playing: AtomicU64::new(0),
         }),

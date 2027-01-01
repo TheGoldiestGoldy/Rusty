@@ -174,8 +174,10 @@ pub(super) fn capture_insert(
     }
     let taken = !unsaved.is_empty() && runtime.has_taken_values(callback);
     // A preset loaded in the plug-in's window is newer than what it had taken.
-    let untaken =
-        (starts.announced.get(&at) == Some(&true)).then(|| runtime.control.untaken_params());
+    // A parked plug-in tells what its window moved, and its state has all that.
+    let parked = callback.is_none();
+    let untaken = (parked || starts.announced.get(&at) == Some(&true))
+        .then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime, replay)?;
     runtime.state_stored();
@@ -190,6 +192,10 @@ pub(super) fn capture_insert(
         return Ok(());
     }
     if let Some(untaken) = untaken {
+        if parked {
+            // Reported while it was asked, from a block before the state.
+            runtime.note_unsaved_values();
+        }
         runtime.values_saved_except(&untaken);
     }
     if callback.is_some() && !unsaved.is_empty() {
