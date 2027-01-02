@@ -380,10 +380,12 @@ impl PluginStarts {
     }
 
     /// Whether the plug-in that runs may say what `insert` sounds like in the
-    /// song. Play and every render go by this, so that both have the same sound.
-    /// No while it only has what undo or a preset of Rusty's own has replaced, and
-    /// no while it is being replaced: it speaks for an older state. Without a
-    /// stream (`streams`) it never plays what those restored.
+    /// song, for Play and for every render. No while it only has what undo or a
+    /// preset of Rusty's own has replaced, and no while it is being replaced: it
+    /// speaks for an older state. `streams`: a stream runs now, so it is heard.
+    /// Then what he set in it since is his sound. Without one it never plays what
+    /// undo restored, and one that continues from another state is not asked. Play
+    /// parks the stream before it asks.
     pub(super) fn speaks_for(
         &self,
         insert: &ClapLiveInsert,

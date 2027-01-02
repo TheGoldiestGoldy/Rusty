@@ -114,6 +114,7 @@ impl Studio {
         // Play may be asking the same plug-ins.
         self.plugin_starts.asking.pause();
         let runs = self.current_audio_driver().is_some();
+        let streams = self.running_callback().is_some();
         let mut silent = Vec::new();
         let mut pending = Vec::new();
         for track in &mut render.tracks {
@@ -126,10 +127,9 @@ impl Studio {
                     return;
                 }
                 let mut values = self.unsaved_plugin_values(id, insert);
-                // As at Play, which parks the engine before it asks.
                 if let Some(runtime) = self.running_insert(id, insert)
                     && runs
-                    && self.plugin_starts.speaks_for(insert, runtime, false)
+                    && self.plugin_starts.speaks_for(insert, runtime, streams)
                 {
                     let untaken = runtime.control.untaken_params();
                     let held = insert.state.is_some();
@@ -198,7 +198,7 @@ impl Studio {
             &self.live_plugin_controls,
             |insert, runtime| {
                 let starts = &mut self.plugin_starts;
-                if !starts.speaks_for(insert, runtime, false) {
+                if !starts.speaks_for(insert, runtime, callback.is_some()) {
                     return Ok(());
                 }
                 let manager = Some(&self.plugin_manager);
