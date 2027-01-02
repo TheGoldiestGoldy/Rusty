@@ -17,11 +17,9 @@ use zbus::{Connection, block_on, connection::Builder};
 const INTERFACE: &str = "org.freedesktop.ReserveDevice1";
 /// Sound servers register at zero or below and only yield to a higher number.
 const PRIORITY: i32 = 10;
-/// `RequestName` flags. Replacing is only for a holder that agreed to release:
-/// sound servers allow replacement, so asking with it would take the card
-/// without asking them.
+/// The only `RequestName` flag used. Rusty takes a claim that is free and
+/// nothing else: it never asks a holder to let go, queues or replaces.
 const DO_NOT_QUEUE: u32 = 0x4;
-const REPLACE_EXISTING: u32 = 0x2;
 const PRIMARY_OWNER: u32 = 1;
 const ALREADY_OWNER: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -242,31 +240,8 @@ fn take_name(bus: &Connection, index: u32) -> Result<bool, Refusal> {
     };
     block_on(bus.object_server().at(path.as_str(), Held))
         .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))?;
-    // Queue for the name, so that releasing it hands it straight to us.
-    // WirePlumber asks for it again at once, and never reclaims the card if it
-    // wins and is then replaced.
-    if matches!(request(0)?, PRIMARY_OWNER | ALREADY_OWNER) {
+    if matches!(request(DO_NOT_QUEUE)?, PRIMARY_OWNER | ALREADY_OWNER) {
         return Ok(false);
-    }
-    let released: bool = block_on(bus.call_method(
-        Some(name.as_str()),
-        path.as_str(),
-        Some(INTERFACE),
-        "RequestRelease",
-        &(PRIORITY),
-    ))
-    .and_then(|reply| reply.body().deserialize())
-    .map_err(|error| unanswered(format!("ask for sound card {index}: {error}")))?;
-    // Already ours through the queue, or replace a holder that waits for that.
-    if released
-        && matches!(
-            request(REPLACE_EXISTING | DO_NOT_QUEUE)?,
-            PRIMARY_OWNER | ALREADY_OWNER
-        )
-    {
-        // The holder can answer before its handle has finished closing.
-        wait_until_closed(index);
-        return Ok(true);
     }
     Err(Refusal {
         text: format!("another program is keeping sound card {index}"),
@@ -277,6 +252,7 @@ fn take_name(bus: &Connection, index: u32) -> Result<bool, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn alsa(id: &str) -> DeviceId {
         DeviceId::new(HostId::Alsa, id)
@@ -389,55 +365,64 @@ mod tests {
         }
     }
 
-    /// Run against a private bus holding `tools/reserve-holder.py`.
-    #[test]
-    #[ignore = "requires a private session bus with a reservation holder"]
-    fn a_holder_hands_over_and_a_refusal_is_reported() {
-        let bus = session_bus().unwrap();
-        take_name(&bus, 90).expect("the yielding holder releases card 90");
-        assert!(
-            take_name(&bus, 91)
-                .unwrap_err()
-                .to_string()
-                .contains("keeping sound card 91")
-        );
-        take_name(&bus, 92).expect("an unheld card needs no request");
-        assert!(
-            take_name(&bus, 93)
-                .expect_err("a replaceable holder is still asked first")
-                .to_string()
-                .contains("keeping sound card 93")
-        );
+    /// A sound server that holds a card and would give it up when asked.
+    struct Server {
+        bus: Connection,
+        requests: Arc<AtomicUsize>,
     }
 
-    /// A holder that asks for the name again the moment it lets go must still
-    /// get the card back afterwards.
+    struct Yields(Arc<AtomicUsize>);
+
+    #[zbus::interface(name = "org.freedesktop.ReserveDevice1")]
+    impl Yields {
+        fn request_release(&self, _priority: i32) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn server_holding(card: u32) -> Server {
+        let bus = session_bus().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let path = format!("/org/freedesktop/ReserveDevice1/Audio{card}");
+        block_on(bus.object_server().at(path, Yields(Arc::clone(&requests)))).unwrap();
+        // As sound servers do: the name may be replaced.
+        const ALLOW_REPLACEMENT: u32 = 0x1;
+        block_on(bus.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "RequestName",
+            &(format!("{INTERFACE}.Audio{card}"), ALLOW_REPLACEMENT | DO_NOT_QUEUE),
+        ))
+        .unwrap();
+        Server { bus, requests }
+    }
+
+    fn owner(card: u32) -> Option<String> {
+        block_on(session_bus().unwrap().call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(format!("{INTERFACE}.Audio{card}")),
+        ))
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()
+    }
+
     #[test]
-    #[ignore = "requires a private session bus with a reservation holder"]
-    fn an_eager_holder_gets_the_card_back() {
-        let connect = || session_bus().unwrap();
-        let bus = connect();
-        take_name(&bus, 94).expect("the eager holder releases card 94");
-        // It asks for the card back while we still hold it.
-        std::thread::sleep(Duration::from_millis(300));
-        let ours = bus.unique_name().unwrap().to_string();
-        drop(bus);
-        let watcher = connect();
-        let owner = || -> String {
-            block_on(watcher.call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "GetNameOwner",
-                &(format!("{INTERFACE}.Audio94").as_str()),
-            ))
-            .unwrap()
-            .body()
-            .deserialize()
-            .unwrap()
-        };
-        // Both the disconnect and the reclaim happen on the bus's own time.
-        std::thread::sleep(Duration::from_millis(500));
-        assert_ne!(owner(), ours, "the card was never released");
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn a_card_a_sound_server_holds_is_never_asked_for() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        let server = server_holding(90);
+        assert!(reserve(&alsa("hw:CARD=90,DEV=0")).is_err());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            owner(90),
+            server.bus.unique_name().map(|name| name.to_string())
+        );
     }
 }
