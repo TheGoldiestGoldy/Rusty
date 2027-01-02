@@ -68,6 +68,8 @@ The fixes after the merge call, on the release build of `9e745a4` (`Rusty v0.1.0
 | Space behind a menu, the remove question and Settings | The song plays, the window opens, Space twice | The first Space stops the song, the second does not start it. Behind Settings Rusty says why |
 | "export complete" | A real export to a WAV, then Space four times and M | Starts, stops, starts, stops. A marker comes |
 
+A name typed while a take runs, on the release build of `0235a4d` (sha256 `cb6a8cb0…`), script `rig2/b28e.py`, output in `e1/`: "rename channel…" from the right-click menu, "my lead" typed at once, then Enter. The take went on, the channel is called "my lead", and the take was kept at the next Space. The same with Escape: the take went on and the old name stayed.
+
 Two notes on the scripts, as in the first round. The second of two drops onto empty space landed on the editor; two drops above a return are covered by the test. The last step of the "behind" case runs behind Settings, which Escape does not close, as on main.
 
 Tests only, not seen in the app: Escape that calls off a take before it begins, Ctrl+X on a lit marker, the progress window of an export, Space that stops a take behind Settings, the two menus of the channel editor and the list of kits.
