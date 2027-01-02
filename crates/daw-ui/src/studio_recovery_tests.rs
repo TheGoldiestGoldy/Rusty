@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::studio::backup_tests::finish_autosave;
+use std::process::Stdio;
 
 fn root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rusty-recovery-{name}-{}", std::process::id()));

@@ -453,3 +453,51 @@ fn a_kill_at_every_step_around_stop_keeps_each_take_once() {
         }
     }
 }
+
+/// RECOVER gives him the copy. What is not in it is offered again.
+#[test]
+fn recover_keeps_the_note_of_a_take_that_was_not_put_back() {
+    let cut = cut_off("rescue-recover-left");
+    cut.unfinish();
+    cut.change_note(|note| note.loop_pass = Some((0, 48_000)));
+    let session = cut.start().remove(0);
+    let mut next = Studio::with_sample_rate(RATE);
+    next.recovery.set_state_root(cut.rig.take.dir.join("state"));
+
+    assert!(next.recover_session(&session), "{:?}", next.error);
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while next.recovery.autosave_job().is_some() {
+        assert!(Instant::now() < deadline, "no autosave: {:?}", next.error);
+        std::thread::sleep(Duration::from_millis(2));
+        next.poll_autosave(&ctx);
+    }
+    next.recovery.takes.finish(Duration::from_secs(10));
+    assert!(read_session_lock(&session.dir).is_none(), "settled");
+    assert_eq!(cut.note_files().len(), 1);
+
+    let again = cut.start();
+    assert!(
+        again
+            .iter()
+            .flat_map(|session| &session.takes)
+            .any(|take| matches!(take.found, TakeFound::Left { .. })),
+        "{again:?}"
+    );
+}
+
+/// A window that closed cleanly can leave a note behind whose take is in the
+/// song. The lock that was restored to offer it goes again.
+#[test]
+fn a_note_with_nothing_to_offer_leaves_no_row() {
+    let cut = cut_off("rescue-stale-note");
+    let song = ProjectSnapshot::new(&cut.rig.studio.project)
+        .to_json(false)
+        .unwrap();
+    write_autosave(&cut.folder, &song, unix_now() + 5, 5).unwrap();
+    fs::remove_file(cut.folder.join("session.lock")).unwrap();
+    let sessions = cut.start();
+    assert!(sessions.is_empty(), "{sessions:?}");
+    assert!(cut.note_files().is_empty());
+    assert!(!cut.folder.join("session.lock").exists());
+}
