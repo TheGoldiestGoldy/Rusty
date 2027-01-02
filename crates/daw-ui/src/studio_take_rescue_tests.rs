@@ -333,3 +333,86 @@ fn a_track_that_is_gone_leaves_the_take_unplaced() {
     assert!(matches!(sessions[0].takes[0].found, TakeFound::Left { .. }));
     assert!(cut.rig.paths.iter().all(|p| partial_path(p).exists()));
 }
+
+#[test]
+fn the_row_says_how_much_came_back() {
+    let cut = cut_off("rescue-words");
+    cut.unfinish();
+    let session = cut.start().remove(0);
+    assert_eq!(
+        session.recovery_detail(unix_now()),
+        (
+            "your song with the recording that was cut off: 1 s on 2 tracks.".to_owned(),
+            "recover opens it as an unsaved copy. the song's own file stays as it is."
+        )
+    );
+    assert_eq!(length_words(252 * 48_000, 48_000), "4 min 12 s");
+    assert_eq!(length_words(60 * 48_000, 48_000), "1 min 0 s");
+    assert_eq!(length_words(1, 48_000), "1 s");
+}
+
+#[test]
+fn a_take_that_was_left_out_is_named_with_its_reason_and_path() {
+    let cut = cut_off("rescue-named");
+    cut.unfinish();
+    fs::remove_file(partial_path(&cut.rig.paths[0])).unwrap();
+    let session = cut.start().remove(0);
+    let (summary, hint) = session.recovery_detail(unix_now());
+    assert!(
+        summary.starts_with("a recording was cut off and could not be put in the song."),
+        "{summary}"
+    );
+    assert!(summary.contains("its sound file is gone."), "{summary}");
+    assert!(
+        summary.contains(&cut.rig.paths[0].display().to_string()),
+        "{summary}"
+    );
+    assert!(hint.contains("without it"), "{hint}");
+}
+
+#[test]
+fn an_older_copy_than_the_saved_song_says_so() {
+    let mut rig = rig("rescue-newer-song");
+    let copy = rig.autosave();
+    let song = rig.take.dir.join("Song.rusty");
+    fs::write(&song, fs::read(&copy).unwrap()).unwrap();
+    let earlier = std::time::SystemTime::now() - Duration::from_secs(600);
+    fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(earlier)
+        .unwrap();
+    let mut lock = SessionLock::of_this_window("Song", Some(&song)).unwrap();
+    lock.pid = u32::MAX;
+    let folder = copy.parent().unwrap();
+    fs::write(folder.join("session.lock"), lock.to_json().to_string()).unwrap();
+    let sessions = scan_sessions(&rig.studio.recovery.autosaves_root());
+    let (summary, _) = sessions[0].recovery_detail(unix_now());
+    assert!(
+        summary.ends_with("the song's file is newer than this copy."),
+        "{summary}"
+    );
+}
+
+#[test]
+fn the_start_looks_beside_the_window_and_discard_ends_the_offer() {
+    let cut = cut_off("rescue-thread");
+    cut.unfinish();
+    let mut next = Studio::with_sample_rate(RATE);
+    next.recovery.set_state_root(cut.rig.take.dir.join("state"));
+    next.recovery.refresh_sessions();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while next.recovery.still_looking() {
+        assert!(Instant::now() < deadline, "the rows never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let session = next.recovery.sessions()[0].clone();
+    assert!(matches!(session.takes[0].found, TakeFound::Back { .. }));
+
+    next.release_stale_lock(&session);
+    next.recovery.takes.finish(Duration::from_secs(10));
+    assert!(cut.note_files().is_empty());
+    assert!(cut.rig.paths.iter().all(|path| path.is_file()));
+    assert!(session.newest.unwrap().path.is_file());
+}
