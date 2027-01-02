@@ -1470,7 +1470,7 @@ impl Studio {
                              let stopped = response.drag_stopped_by(primary);
                              let pointer = response.interact_pointer_pos()
                                  .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-                             if response.drag_started_by(primary) && !self.piano_lanes.preview_refused && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
+                             if response.drag_started_by(primary) && !second_press_elsewhere(&response) && !self.piano_lanes.preview_refused && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
                                  if !self.piano_selection.contains(&id) { self.select_note(id, false); }
                                  self.piano_selected = Some(id);
                                  let press = pos - response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1531,7 +1531,9 @@ impl Studio {
                                      }
                                  }
                              }
-                             if response.clicked() {
+                             // A click of the mouse belongs to the note it went down on.
+                             let keyed = response.clicked() && !response.clicked_by(primary);
+                             if keyed || !clicks_on(&response).is_empty() {
                                  self.select_note(id, ui.input(|input| input.modifiers.command || input.modifiers.shift));
                              }
                              if response.secondary_clicked() {
@@ -1733,7 +1735,7 @@ impl Studio {
                  // A band across successive onsets keeps its phrase rests.
                  // An additive band preserves an existing span when it selects
                  // no new notes, and unions it with the new area when it does.
-                 if canvas_response.drag_started()
+                 if drag_begins(&canvas_response)
                      && let Some(pos) = canvas_response.interact_pointer_pos() {
                      let from = pos - canvas_response.total_drag_delta().unwrap_or(Vec2::ZERO);
                      if grid_visible.contains(from) { self.piano_rubber = Some(from); }
@@ -1801,7 +1803,7 @@ impl Studio {
                         self.piano_rubber = None;
                     }
                 }
-                for pos in clicks_on(&canvas_response) {
+                for Click { at: pos, second } in clicks_on(&canvas_response) {
                     // A click on the pinned ruler sets the paste line. It never
                     // draws a note, and the line stays until the clip changes.
                     if pos.x >= rect.left() + PIANO_KEY_W
@@ -1830,7 +1832,7 @@ impl Studio {
                     }
                     let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
                     let tick = roll.placement_tick(raw, quantum, self.piano_snap);
-                    if second_click(ui.ctx(), canvas_response.id, pos) {
+                    if second {
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / row_height).floor() as usize;
                         if let Some(&pitch) = rows.get(row)
                             && let Some(tick) = tick

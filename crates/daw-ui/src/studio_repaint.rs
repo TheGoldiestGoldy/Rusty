@@ -34,10 +34,11 @@ struct Pace {
     due: bool,
     /// How long before this frame its input can have been made.
     late: f64,
-    /// Seconds in which the program was held up since the last click that a
-    /// second one can follow.
+    /// Seconds in which the program was held up since the button last went
+    /// down.
     held_up: f64,
-    /// The frame of that click, and the earliest time at which it was made.
+    /// The frame of that click, and the earliest time at which its button
+    /// went down.
     clicked: f64,
     earliest: Option<f64>,
 }
@@ -103,17 +104,34 @@ pub(super) fn begin_frame(ctx: &egui::Context, live: bool, audio: bool, other_wi
     }
 }
 
-/// A click that a second one can follow. The window keeps drawing until it is
-/// too late for that, so that a hold-up shows.
-pub(super) fn await_second_click(ctx: &egui::Context) {
+/// How long before this frame its input can have been made.
+pub(super) fn late(ctx: &egui::Context) -> f64 {
+    pace(ctx).late
+}
+
+/// The button went down: the time in which a second press can follow starts
+/// here. One frame is asked for, so that a hold-up before the release shows.
+pub(super) fn note_press(ctx: &egui::Context) {
     let now = ctx.input(|input| input.time);
     let before = pace(ctx);
     let pace = Pace {
         due: true,
         held_up: 0.0,
-        clicked: now,
         earliest: Some(now - before.late),
         ..before
+    };
+    ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
+    motion(ctx);
+}
+
+/// A click that a second one can follow. The window keeps drawing until it is
+/// too late for that, so that a hold-up shows.
+pub(super) fn await_second_click(ctx: &egui::Context) {
+    let now = ctx.input(|input| input.time);
+    let pace = Pace {
+        due: true,
+        clicked: now,
+        ..pace(ctx)
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
     motion(ctx);
@@ -223,6 +241,7 @@ impl Studio {
         let live = self.playing || self.meters.needs_repaint() || !self.meters.master_idle();
         let plugin_window = !self.plugin_editors.is_empty();
         begin_frame(ctx, live, self.driver.is_some(), plugin_window);
+        read_clicks(ctx);
     }
 
     /// The next frame while the transport runs. Takes, a waiting scene and a

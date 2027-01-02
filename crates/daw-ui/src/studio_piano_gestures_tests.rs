@@ -1207,3 +1207,65 @@ fn slow_clicks_make_no_note_however_slow_the_frames_are() {
     roll.frame(0.03, vec![]);
     assert_eq!(roll.made(), []);
 }
+
+// ------------------------------------------- a hand that does not hold still
+
+/// The box that a drag on empty grid draws.
+fn shows_box(output: &egui::FullOutput) -> bool {
+    output.shapes.iter().any(|entry| {
+        matches!(&entry.shape, egui::Shape::Rect(shape)
+            if shape.fill == EG_COBALT.gamma_multiply(0.10))
+    })
+}
+
+impl FastRoll {
+    /// A double-click whose hand leaves for `away` with the button of the
+    /// second click still down, which comes up `held` after it went down.
+    /// `at_once` puts all of it in one picture. Whether a box showed.
+    fn leaving(&mut self, pos: Pos2, away: Vec2, held: f64, at_once: bool) -> bool {
+        self.click(pos);
+        self.frame(0.067, vec![]);
+        let way = [0.25, 0.5, 1.0].map(|part| Event::PointerMoved(pos + away * part));
+        let mut boxed = false;
+        if at_once {
+            let mut events = vec![button(pos, true)];
+            events.extend(way);
+            events.push(button(pos + away, false));
+            boxed |= shows_box(&self.frame(0.016, events));
+        } else {
+            boxed |= shows_box(&self.frame(0.016, vec![button(pos, true)]));
+            let mut left = held;
+            for step in way {
+                boxed |= shows_box(&self.frame(0.016, vec![step]));
+                left -= 0.016;
+            }
+            while left > 0.017 {
+                boxed |= shows_box(&self.frame(0.016, vec![]));
+                left -= 0.016;
+            }
+            boxed |= shows_box(&self.frame(left, vec![button(pos + away, false)]));
+        }
+        for _ in 0..3 {
+            boxed |= shows_box(&self.frame(0.016, vec![]));
+        }
+        self.frame(1.0, vec![]);
+        boxed
+    }
+}
+
+/// His recording, 1 January 2027: the hand goes on to the next place while the
+/// button is still down. Every such note was lost.
+#[test]
+fn a_double_click_counts_when_the_hand_leaves_before_it_lets_go() {
+    // 8 and 21 points as his second loss, 98 as the box in his first.
+    for away in [Vec2::new(8.0, 0.0), Vec2::new(20.0, 8.0), Vec2::new(86.0, 48.0)] {
+        for at_once in [false, true] {
+            let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+            let pos = roll.cell(62, 3);
+            let boxed = roll.leaving(pos, away, 0.066, at_once);
+            assert!(!boxed, "{away:?}, at once: {at_once}");
+            assert_eq!(roll.made(), [(62, 3 * PPQ)], "{away:?}, at once: {at_once}");
+            assert_eq!(roll.studio.history.undo_len(), 1);
+        }
+    }
+}

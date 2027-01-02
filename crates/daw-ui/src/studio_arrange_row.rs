@@ -270,7 +270,7 @@ fn draw_row_ground(
         "TRACK",
         "click selects, shift adds, drag reorders. double-click opens the channel. right-click for actions.",
     );
-    if head_response.drag_started_by(egui::PointerButton::Primary) {
+    if drag_begins(&head_response) && head_response.dragged_by(egui::PointerButton::Primary) {
         *state.pending_seek = None;
         actions.header_drag = Some(track.id);
     }
@@ -333,7 +333,7 @@ fn draw_row_lane(
     );
     let id = track.id;
     let kind = track.kind;
-    if lane_response.drag_started_by(egui::PointerButton::Primary) {
+    if drag_begins(&lane_response) && lane_response.dragged_by(egui::PointerButton::Primary) {
         *state.pending_seek = None;
         let press = ui.input(|input| input.pointer.press_origin());
         let plain_drag = state.arrange_drag.plain_press()
@@ -451,75 +451,74 @@ fn draw_row_lane(
     });
     if lane_response.clicked() {
         actions.selected_track = Some(id);
-        // shortcut: one new clip per frame. Keep a list when two double-clicks
-        // in one slow frame ever matter here.
-        for pos in clicks_on(&lane_response) {
-            // The clip owns selection and seeking inside its body.
-            // Keep the lane fallback out of clip and trim hit targets.
-            let over_clip = lane_pointer_over_clip(
-                track,
-                pos,
-                canvas.left(),
-                row_y,
-                row_h,
-                zoom,
-                frame.selected_clip,
-                frame.arrangement_selection,
-                move_preview,
-                state.arrange_drag.resize_preview(),
-                state.arrange_drag.resize_edge(),
-            );
-            if !over_clip {
-                actions.clicked_empty_lane = true;
-                let now = ui.ctx().input(|input| input.time);
-                // The seek that waits is the first click: on this
-                // lane, a moment ago and near this one.
-                let create_clip = kind == TrackKind::Midi
-                    && state.pending_seek.is_some_and(|pending| {
-                        pending.track == id
-                            && repaint::second_click_in_time(ui.ctx(), pending.deadline)
-                            && pending.position.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
+    }
+    // shortcut: one new clip per frame. Keep a list when two double-clicks
+    // in one slow frame ever matter here.
+    for Click { at: pos, second } in clicks_on(&lane_response) {
+        actions.selected_track = Some(id);
+        // The clip owns selection and seeking inside its body.
+        // Keep the lane fallback out of clip and trim hit targets.
+        let over_clip = lane_pointer_over_clip(
+            track,
+            pos,
+            canvas.left(),
+            row_y,
+            row_h,
+            zoom,
+            frame.selected_clip,
+            frame.arrangement_selection,
+            move_preview,
+            state.arrange_drag.resize_preview(),
+            state.arrange_drag.resize_edge(),
+        );
+        if !over_clip {
+            actions.clicked_empty_lane = true;
+            let now = ui.ctx().input(|input| input.time);
+            // The seek that waits is the first click: on this
+            // lane, a moment ago and near this one.
+            let create_clip = kind == TrackKind::Midi
+                && second
+                && state.pending_seek.is_some_and(|pending| {
+                    pending.track == id
+                        && pending.position.distance(pos) <= ROW_DOUBLE_CLICK_DISTANCE
+                });
+            if !plain_click {
+                *state.pending_seek = None;
+            } else if create_clip {
+                *state.pending_seek = None;
+                if recording {
+                    *state.error = Some("stop the current take before adding a midi clip.".into());
+                } else {
+                    actions.midi_clip_request =
+                        Some((id, pos.x - (canvas.left() + TRACK_HEADER_W)));
+                }
+            } else if kind == TrackKind::Midi || !second {
+                let frame = timeline_seek_frame(
+                    pos.x,
+                    canvas.left(),
+                    zoom,
+                    &project.tempo_map,
+                    frame.sample_rate,
+                );
+                if kind == TrackKind::Midi {
+                    // A pending click is already a new transport
+                    // intent: cancel any queued auto-take now so
+                    // it cannot start before the double-click
+                    // deadline resolves or a finalizer finishes.
+                    actions.pending_seek_transport_change = true;
+                    *state.pending_seek = Some(PendingEmptyLaneSeek {
+                        frame,
+                        deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
+                        track: id,
+                        position: pos,
                     });
-                if !plain_click {
-                    *state.pending_seek = None;
-                } else if create_clip {
-                    *state.pending_seek = None;
-                    if recording {
-                        *state.error =
-                            Some("stop the current take before adding a midi clip.".into());
-                    } else {
-                        actions.midi_clip_request =
-                            Some((id, pos.x - (canvas.left() + TRACK_HEADER_W)));
-                    }
-                } else if kind == TrackKind::Midi || !second_click(ui.ctx(), lane_response.id, pos)
-                {
-                    let frame = timeline_seek_frame(
-                        pos.x,
-                        canvas.left(),
-                        zoom,
-                        &project.tempo_map,
-                        frame.sample_rate,
+                    repaint::after(
+                        ui.ctx(),
+                        Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
                     );
-                    if kind == TrackKind::Midi {
-                        // A pending click is already a new transport
-                        // intent: cancel any queued auto-take now so
-                        // it cannot start before the double-click
-                        // deadline resolves or a finalizer finishes.
-                        actions.pending_seek_transport_change = true;
-                        *state.pending_seek = Some(PendingEmptyLaneSeek {
-                            frame,
-                            deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
-                            track: id,
-                            position: pos,
-                        });
-                        repaint::after(
-                            ui.ctx(),
-                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
-                        );
-                        repaint::await_second_click(ui.ctx());
-                    } else {
-                        actions.seek_to = Some(frame);
-                    }
+                    repaint::await_second_click(ui.ctx());
+                } else {
+                    actions.seek_to = Some(frame);
                 }
             }
         }
@@ -631,6 +630,8 @@ fn draw_row_header(
         "TRACK NAME",
         "click selects, double-click opens its channel. right-click to copy, rename or group.",
     );
+    // The name and the body around it are two widgets of one header.
+    let opened = double_clicked(&head) | double_clicked(&title_response);
     // One menu for the whole header. The controls above the body keep their own hits.
     let header = head.union(title_response);
     if header.clicked() {
@@ -639,7 +640,7 @@ fn draw_row_header(
             ui.input(|input| input.modifiers.shift || input.modifiers.command),
         ));
     }
-    if double_clicked(&header) {
+    if opened {
         actions.open_channel = Some(track.id);
     }
     if header.secondary_clicked() {
@@ -1278,7 +1279,9 @@ fn draw_row_clips(
                 ));
             }
         }
-        if response.drag_started_by(egui::PointerButton::Primary) {
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !second_press_elsewhere(&response)
+        {
             // `interact_pointer_pos` is the current drag position.
             // Reconstruct the press position, not an intermediate position.
             if let Some(pos) = pointer {
