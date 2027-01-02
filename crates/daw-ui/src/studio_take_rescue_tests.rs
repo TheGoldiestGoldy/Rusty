@@ -416,3 +416,40 @@ fn the_start_looks_beside_the_window_and_discard_ends_the_offer() {
     assert!(cut.rig.paths.iter().all(|path| path.is_file()));
     assert!(session.newest.unwrap().path.is_file());
 }
+
+/// The second around Stop. Whatever was written when Rusty died, each take is
+/// there exactly once, also after one more start.
+#[test]
+fn a_kill_at_every_step_around_stop_keeps_each_take_once() {
+    for step in [
+        "ending",
+        "named",
+        "autosave half written",
+        "autosave written",
+    ] {
+        let cut = cut_off(&format!("rescue-stop-{}", step.replace(' ', "-")));
+        let stamp = unix_now() + 5;
+        let lock = fs::read(cut.folder.join("session.lock")).unwrap();
+        let song = ProjectSnapshot::new(&cut.rig.studio.project)
+            .to_json(false)
+            .unwrap();
+        match step {
+            "ending" => cut.unfinish(),
+            "autosave half written" => {
+                let torn = cut.folder.join(format!("autosave-{stamp}.rusty"));
+                fs::write(torn, &song[..song.len() / 2]).unwrap();
+            }
+            "autosave written" => {
+                write_autosave(&cut.folder, &song, stamp, 5).unwrap();
+            }
+            _ => {}
+        }
+        fs::write(cut.folder.join("session.lock"), lock).unwrap();
+        for start in 1..=2 {
+            let session = cut.start().remove(0);
+            let newest = session.newest.as_ref().unwrap();
+            assert_as_stopped(&clips_in(&newest.path), &cut.stopped);
+            assert!(!session.newer_damaged, "{step}, start {start}");
+        }
+    }
+}
