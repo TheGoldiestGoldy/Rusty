@@ -31,11 +31,13 @@ struct Press {
     /// Where it went down in the window.
     origin: Pos2,
     when: f64,
+    /// When the button came up again.
+    released: f64,
     /// Too far for egui, and for a first click of ours, to be a click.
     moved: bool,
-    /// Soon after a click on this place.
+    /// Soon after a click on this place. After the release: a further click of
+    /// that run.
     follows: bool,
-    second: bool,
     /// A second press that can still end as a click however far it went.
     waiting: bool,
 }
@@ -100,6 +102,7 @@ pub(super) fn read_clicks(ctx: &egui::Context) {
             )
         });
         let late = repaint::late(ctx);
+        let window = delay + f64::EPSILON;
         for event in events {
             match event {
                 Event::PointerMoved(pos) => {
@@ -114,39 +117,45 @@ pub(super) fn read_clicks(ctx: &egui::Context) {
                         let last = state.last.filter(|last| {
                             last.on == on
                                 && last.at.distance(at) <= travel
-                                && repaint::second_click_in_time(
-                                    ctx,
-                                    last.when + delay + f64::EPSILON,
-                                )
+                                && repaint::second_click_in_time(ctx, last.released + window)
                         });
-                        let second = last.is_some_and(|last| !last.follows);
                         Press {
                             on,
                             at,
                             origin: pos,
                             when: now,
+                            released: now,
                             moved: false,
                             follows: last.is_some(),
-                            second,
-                            waiting: second,
+                            waiting: last.is_some_and(|last| !last.follows),
                         }
                     });
-                    repaint::note_press(ctx);
                 }
                 Event::PointerButton { pressed: false, .. } => {
-                    let Some(press) = state.held.take() else {
+                    let Some(mut press) = state.held.take() else {
                         continue;
                     };
+                    // A hand that has left has said all: the press was in time.
+                    // One that holds still can take too long after all.
+                    let last = state.last.filter(|last| {
+                        press.follows
+                            && (press.moved
+                                || repaint::second_click_in_time(ctx, last.released + window))
+                    });
+                    let second = last.is_some_and(|last| !last.follows);
                     let down = now - press.when;
-                    let quick = press.second && down <= LET_GO + late;
+                    let quick = second && down <= LET_GO + late;
                     let still = !press.moved && down <= longest;
+                    press.follows = last.is_some();
+                    press.released = now;
                     state.last = (quick || still).then_some(press);
-                    if let Some(press) = state.last {
+                    if state.last.is_some() {
                         let click = Click {
                             at: press.at,
-                            second: press.second,
+                            second,
                         };
                         state.clicks.push((press.on, click));
+                        repaint::note_click(ctx);
                     }
                 }
                 _ => {}

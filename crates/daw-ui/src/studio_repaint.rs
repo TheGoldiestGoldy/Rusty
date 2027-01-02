@@ -34,11 +34,10 @@ struct Pace {
     due: bool,
     /// How long before this frame its input can have been made.
     late: f64,
-    /// Seconds in which the program was held up since the button last went
-    /// down.
+    /// Seconds in which the program was held up since the last click that a
+    /// second one can follow.
     held_up: f64,
-    /// The frame of that click, and the earliest time at which its button
-    /// went down.
+    /// The frame of that click, and the earliest time at which it was made.
     clicked: f64,
     earliest: Option<f64>,
 }
@@ -109,23 +108,20 @@ pub(super) fn late(ctx: &egui::Context) -> f64 {
     pace(ctx).late
 }
 
-/// The button went down: the time in which a second press can follow starts
-/// here. One frame is asked for, so that a hold-up before the release shows.
-pub(super) fn note_press(ctx: &egui::Context) {
+/// A click that a second one can follow: the time for that one starts here.
+pub(super) fn note_click(ctx: &egui::Context) {
     let now = ctx.input(|input| input.time);
     let before = pace(ctx);
     let pace = Pace {
-        due: true,
         held_up: 0.0,
         earliest: Some(now - before.late),
         ..before
     };
     ctx.data_mut(|data| data.insert_temp(pace_id(), pace));
-    motion(ctx);
 }
 
-/// A click that a second one can follow. The window keeps drawing until it is
-/// too late for that, so that a hold-up shows.
+/// Keep the window drawing until it is too late for a second click, so that a
+/// hold-up shows.
 pub(super) fn await_second_click(ctx: &egui::Context) {
     let now = ctx.input(|input| input.time);
     let pace = Pace {
