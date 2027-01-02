@@ -1066,7 +1066,7 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.weak("writes a .rustypreset file into your user preset folder. factory presets are never changed.");
                 ui.add_space(4.0);
-                let field = ui.scope(|ui| name_field(ui, &mut dialog.name, "preset name", 260.0));
+                let field = ui.scope(|ui| name_field(ui, "preset name", &mut dialog.name, "preset name", 260.0));
                 save = field.inner;
                 let about = "a short name shown in the card display and the library.";
                 field.response.on_hover_text(about);
@@ -1083,7 +1083,7 @@ impl Studio {
             self.save_preset_as(dialog.target, &dialog.name);
             if let Some(refused) = &mut self.presets.dialog {
                 refused.name = dialog.name;
-                ask_for_the_name_again(ctx);
+                ask_for_the_name_again(ctx, "preset name");
             }
             return;
         }

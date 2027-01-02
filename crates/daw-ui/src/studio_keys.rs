@@ -227,6 +227,9 @@ struct KeyState {
     opener: Option<egui::Id>,
     /// The row of a menu that an arrow reached, and in which frame.
     walked_to: Option<(egui::Id, u64)>,
+    /// Tab was pressed and the keyboard has not come to a control yet: whether
+    /// with Shift, and what it went on from last.
+    tabbing: Option<(bool, Option<egui::Id>)>,
     /// A text field had the keyboard when the last frame ended.
     typing: bool,
     /// The frame that began like that. Its Escape leaves the field.
@@ -311,18 +314,65 @@ fn is_ground(widget: &egui::WidgetRect) -> bool {
     widget.id == widget.layer_id.id.with("move")
 }
 
+/// The widest that a scroll bar is. egui gives it the keyboard like a button,
+/// and nothing shows it there.
+fn scroll_bar_width(ctx: &egui::Context) -> f32 {
+    ctx.style().spacing.scroll.bar_width + 2.0
+}
+
+fn is_scroll_bar(widget: &egui::WidgetRect, thin: f32) -> bool {
+    widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) <= thin
+}
+
+/// Whether egui gives it the keyboard although nothing shows it there: the
+/// ground, an edge of a window, a scroll area or a scroll bar.
+fn is_no_control(ctx: &egui::Context, widget: &egui::WidgetRect) -> bool {
+    is_ground(widget)
+        || !widget.sense.senses_click()
+        || is_scroll_bar(widget, scroll_bar_width(ctx))
+}
+
+/// In a window or a menu Tab stops only where something is lit: from anything
+/// else it goes on, in the frame after egui has put the keyboard there.
+fn walk_on(ctx: &egui::Context, state: &mut KeyState) {
+    let pressed = ctx.input(|input| input.key_pressed(Key::Tab).then_some(input.modifiers.shift));
+    if pressed.is_some() {
+        // egui moves the keyboard while this frame is drawn.
+        state.tabbing = pressed.map(|back| (back, None));
+        return;
+    }
+    let Some((back, left)) = state.tabbing else {
+        return;
+    };
+    let place = ctx
+        .memory(|memory| memory.focused())
+        .and_then(|widget| place_of(ctx, widget));
+    // Once for each widget: where egui finds no further one, it stays.
+    if let Some(place) = place.filter(|place| {
+        left != Some(place.id)
+            && place.layer_id.order != egui::Order::Background
+            && is_no_control(ctx, place)
+    }) {
+        state.tabbing = Some((back, Some(place.id)));
+        let direction = if back {
+            egui::FocusDirection::Previous
+        } else {
+            egui::FocusDirection::Next
+        };
+        ctx.memory_mut(|memory| memory.move_focus(direction));
+        ctx.request_repaint();
+    } else {
+        state.tabbing = None;
+    }
+}
+
 /// The row of an open menu that an arrow leads to from `from`, a row or the
 /// button that opened the menu. egui would take the nearest widget on the
 /// screen, which can lie behind the menu or be a row that is scrolled away.
 fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::WidgetRect> {
     let start = place_of(ctx, from)?;
     let preview = egui::Id::new("factory_preview_overlay");
-    // A scroll bar is as thin as this at most. egui gives it the keyboard like
-    // a button, and nothing shows it there.
-    let thin = ctx.style().spacing.scroll.bar_width + 2.0;
-    let scroll_bar = |widget: &egui::WidgetRect| {
-        widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) <= thin
-    };
+    let thin = scroll_bar_width(ctx);
     let rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
         let menus = view
             .prev_pass
@@ -337,7 +387,7 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
                     && rect.enabled
                     && rect.sense.is_focusable()
                     && rect.sense.senses_click()
-                    && !scroll_bar(rect)
+                    && !is_scroll_bar(rect, thin)
             })
             .copied()
             .collect()
@@ -443,7 +493,7 @@ impl Studio {
         };
         let widget = widget.widget;
         let control = !lies_behind(ctx, widget)
-            && !place_of(ctx, widget).is_some_and(|place| is_ground(&place));
+            && !place_of(ctx, widget).is_some_and(|place| is_no_control(ctx, &place));
         control || KeyState::load(ctx).opener == Some(widget)
     }
 
@@ -538,12 +588,14 @@ impl Studio {
         }
         if !menu_open {
             state.opener = None;
+            state.walked_to = None;
         } else if !state.menu_open {
             let by_key = state.focused.filter(|focused| focused.clicked.is_none());
             state.opener = by_key.map(|focused| focused.widget);
         }
         state.menu_open = menu_open;
         state.front = self.opens_in_front(ctx).then_some(frame);
+        walk_on(ctx, &mut state);
         if state != before {
             state.save(ctx);
         }
@@ -598,13 +650,27 @@ impl Studio {
             KeyOwner::Front if ARROWS.contains(&key) && egui::Popup::is_any_open(ctx) => {
                 self.walk_in_the_menu(ctx, key);
             }
+            // A number box in a menu is a text field while it has the keyboard.
+            // Up and Down lead on from it all the same.
+            KeyOwner::Text if matches!(key, Key::ArrowUp | Key::ArrowDown) => {
+                let field = ctx.memory(|memory| memory.focused());
+                if field.is_some_and(|field| lies_in_a_menu(ctx, field)) {
+                    self.walk_in_the_menu(ctx, key);
+                }
+            }
             _ => {}
         }
     }
 
     fn walk_in_the_menu(&self, ctx: &egui::Context, key: Key) {
         let mut state = KeyState::load(ctx);
-        let Some(from) = ctx.memory(|memory| memory.focused()) else {
+        // Enter leaves a number box and the keyboard with it. The walk goes on
+        // from there.
+        let from = ctx.memory(|memory| memory.focused()).or_else(|| {
+            let (row, _) = state.walked_to?;
+            lies_in_a_menu(ctx, row).then_some(row)
+        });
+        let Some(from) = from else {
             return;
         };
         let row = lies_in_a_menu(ctx, from);
@@ -615,6 +681,13 @@ impl Studio {
             return;
         }
         ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        // The arrow is spent on the walk: a number box would count with it,
+        // also one that it has only just reached.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(event, egui::Event::Key { key: pressed, pressed: true, .. } if *pressed == key)
+            });
+        });
         if let Some(next) = next_row(ctx, from, key) {
             ctx.memory_mut(|memory| memory.request_focus(next.id));
             let frame = ctx.cumulative_frame_nr();
@@ -659,8 +732,16 @@ impl Studio {
 /// frame in which the window opens, with the old name selected, or the first
 /// letters and Space would go to the song. Tab can leave it. Returns whether
 /// Enter confirms the name.
-pub(super) fn name_field(ui: &mut egui::Ui, name: &mut String, hint: &str, width: f32) -> bool {
-    let id = name_field_id();
+/// `window` is a name for the window that asks: each has its own field, or two
+/// that are open at once would both take what he types.
+pub(super) fn name_field(
+    ui: &mut egui::Ui,
+    window: &str,
+    name: &mut String,
+    hint: &str,
+    width: f32,
+) -> bool {
+    let id = name_field_id(window);
     let frame = ui.ctx().cumulative_frame_nr();
     let mut field = egui::TextEdit::singleline(name)
         .id(id)
@@ -683,18 +764,20 @@ pub(super) fn name_field(ui: &mut egui::Ui, name: &mut String, hint: &str, width
             egui::text::CCursor::new(name.chars().count()),
         );
         field.state.cursor.set_char_range(Some(all));
+        // Ctrl+Z must not bring back what was typed the last time.
+        field.state.clear_undoer();
         field.state.store(ui.ctx(), id);
     }
     enter && !empty
 }
 
-fn name_field_id() -> egui::Id {
-    egui::Id::new("the name a window asks for")
+fn name_field_id(window: &str) -> egui::Id {
+    egui::Id::new(("the name a window asks for", window))
 }
 
 /// The name was refused and the window stays: back to the field.
-pub(super) fn ask_for_the_name_again(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<u64>(name_field_id()));
+pub(super) fn ask_for_the_name_again(ctx: &egui::Context, window: &str) {
+    ctx.data_mut(|data| data.remove::<u64>(name_field_id(window)));
 }
 
 /// Whether the widget with the keyboard was reached with Tab.

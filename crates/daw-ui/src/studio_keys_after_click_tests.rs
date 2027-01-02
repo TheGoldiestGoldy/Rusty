@@ -1105,8 +1105,8 @@ fn a_control_in_front_reached_with_tab_keeps_space() {
     }
 }
 
-/// Tab also comes to the ground of a menu or a window, where nothing is lit.
-/// That is no control, so Space still stops the song.
+/// The ground of a menu or a window can have the keyboard, and nothing is lit
+/// there. That is no control, so Space still stops the song.
 #[test]
 fn space_stops_the_song_from_the_ground_of_what_is_in_front() {
     let mut seen = Vec::new();
@@ -1416,6 +1416,374 @@ fn a_key_after_tab_presses_nothing_behind_a_window() {
                 app.wait(0.1);
                 let what = front.0;
                 assert!(state(&app) == before, "{what}, {key:?}, {one_frame}");
+            }
+        }
+    }
+}
+
+// ---- number boxes in a menu
+
+/// A clip of one note on a track with no drums, or with them, shown below.
+fn menu_editor(kind: Option<BuiltinInstrument>) -> App {
+    let mut app = App::new(TrackKind::Midi, |track| {
+        track.instrument = kind;
+        track.clips.push(Clip {
+            id: 20,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 36,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(240),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        });
+    });
+    app.studio.select_arrangement_clip(TRACK, 20, false, false);
+    app.studio.detail = Detail::Clip;
+    app.wait(0.5);
+    app
+}
+
+fn right_click(app: &mut App, pos: Pos2) {
+    app.events(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        app.events(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    app.wait(0.2);
+}
+
+/// A name, and how to open it.
+type Menu = (&'static str, fn() -> App);
+
+/// Each menu that holds a number box, open.
+fn menus_with_numbers() -> [Menu; 5] {
+    [
+        ("lane tools", || {
+            let mut app = menu_editor(None);
+            app.width = 1100.0;
+            app.wait(0.5);
+            let tools = app.text("LANE TOOLS").center();
+            app.click(tools);
+            app.wait(0.2);
+            app
+        }),
+        ("velocity", || {
+            let mut app = menu_editor(None);
+            let lane = app.text("DRAW").center();
+            right_click(&mut app, lane + Vec2::new(200.0, 40.0));
+            app
+        }),
+        ("step", || {
+            let mut app = menu_editor(Some(BuiltinInstrument::drum_rack(default_drum_rack())));
+            let cell = app.studio.step_ui.geometry.cell_center(0, 0);
+            right_click(&mut app, cell);
+            app
+        }),
+        ("tempo point", || {
+            let mut app = menu_editor(None);
+            let show = egui::Id::new("show_arrangement_tempo");
+            app.ctx.data_mut(|data| data.insert_temp(show, true));
+            app.wait(0.5);
+            let point = egui::Id::new(("arrangement_tempo_point", 0_i64));
+            let point = app.ctx.read_response(point).expect("a tempo point").rect;
+            app.click(point.center());
+            app.click(point.center());
+            app.wait(0.2);
+            app
+        }),
+        ("tempo", || {
+            let mut app = menu_editor(None);
+            let show = egui::Id::new("show_arrangement_tempo");
+            app.ctx.data_mut(|data| data.insert_temp(show, true));
+            app.wait(0.5);
+            let lane = egui::Id::new("arrangement_tempo_lane");
+            let lane = app.ctx.read_response(lane).expect("the tempo lane").rect;
+            let zoom = app.studio.zoom;
+            right_click(
+                &mut app,
+                Pos2::new(lane.left() + 4.5 * zoom, lane.bottom() - 10.0),
+            );
+            app
+        }),
+    ]
+}
+
+/// The rows of the open menu, and which of them are number boxes.
+fn lines_of_the_menu(app: &App) -> Vec<(egui::WidgetRect, bool)> {
+    let thin = app.ctx.style().spacing.scroll.bar_width + 2.0;
+    let mut rows: Vec<_> = app.ctx.viewport(|view| {
+        let menus = view.prev_pass.widgets.layers();
+        menus
+            .filter(|(layer, _)| layer.order == egui::Order::Foreground)
+            .flat_map(|(layer, rects)| {
+                let ground = layer.id.with("move");
+                rects.iter().filter(move |rect| rect.id != ground)
+            })
+            .filter(|rect| rect.enabled && rect.sense.senses_click() && rect.sense.is_focusable())
+            .filter(|rect| rect.rect.width().min(rect.rect.height()) > thin)
+            .map(|rect| (*rect, rect.sense.senses_drag()))
+            .collect()
+    });
+    rows.sort_by(|a, b| a.0.rect.center().y.total_cmp(&b.0.rect.center().y));
+    rows
+}
+
+/// What the number boxes of the menu show.
+fn numbers(app: &App) -> Vec<String> {
+    let boxes = lines_of_the_menu(app);
+    let boxes = boxes.iter().filter(|(_, number)| *number);
+    let texts = app.texts();
+    boxes
+        .map(|(widget, _)| {
+            let shown = texts
+                .iter()
+                .filter(|(_, at)| widget.rect.contains(at.center()));
+            let digits = shown.flat_map(|(text, _)| text.chars());
+            digits.filter(char::is_ascii_digit).collect()
+        })
+        .collect()
+}
+
+/// Tap `key` until the keyboard stays where it is, and say where it went.
+fn walk(app: &mut App, key: Key, what: &str) -> Vec<egui::Id> {
+    let mut way = vec![focused_widget(app).expect("a row")];
+    for _ in 0..40 {
+        app.tap(key, Modifiers::NONE);
+        app.wait(0.3);
+        let now = focused_widget(app).unwrap_or_else(|| panic!("{what}: a row"));
+        if way.last() == Some(&now) {
+            return way;
+        }
+        way.push(now);
+    }
+    panic!("{what}: no end");
+}
+
+#[test]
+fn the_arrows_walk_past_number_boxes() {
+    for (what, open) in menus_with_numbers() {
+        let mut app = open();
+        assert!(egui::Popup::is_any_open(&app.ctx), "{what} is open");
+        let lines = lines_of_the_menu(&app);
+        assert!(lines.iter().any(|line| line.1), "{what}: a number box");
+        let height = |id: &egui::Id| {
+            let line = lines.iter().find(|line| line.0.id == *id);
+            line.unwrap_or_else(|| panic!("{what}: left the menu"))
+                .0
+                .rect
+                .center()
+                .y
+        };
+        walk_to(&mut app, lines[0].0.id);
+        let down = walk(&mut app, Key::ArrowDown, what);
+        let last = lines.last().unwrap().0.rect.center().y;
+        assert_eq!(
+            height(down.last().unwrap()),
+            last,
+            "{what}: to the last line"
+        );
+        let up = walk(&mut app, Key::ArrowUp, what);
+        let first = lines[0].0.rect.center().y;
+        assert_eq!(
+            height(up.last().unwrap()),
+            first,
+            "{what}: to the first line"
+        );
+    }
+}
+
+#[test]
+fn an_arrow_never_changes_a_number_in_a_menu() {
+    for (what, open) in menus_with_numbers() {
+        let mut app = open();
+        let (shown, before) = (numbers(&app), app.studio.project.clone());
+        let lines = lines_of_the_menu(&app);
+        for &(widget, _) in lines.iter().filter(|line| line.1) {
+            for key in [Key::ArrowUp, Key::ArrowDown] {
+                walk_to(&mut app, widget.id);
+                app.wait(0.3);
+                app.tap(key, Modifiers::NONE);
+                app.wait(0.3);
+                assert_eq!(numbers(&app), shown, "{what}: {key:?}");
+                assert!(app.studio.project == before, "{what}: {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_number_typed_in_a_menu_counts_when_the_arrow_leads_on() {
+    for with_enter in [false, true] {
+        let mut app = menus_with_numbers()[1].1();
+        let lines = lines_of_the_menu(&app);
+        let at = lines.iter().position(|line| line.1).unwrap();
+        let set = lines[at].0.id;
+        // He comes to the box from the key beside it, as with the arrows.
+        let beside = lines.iter().find(|line| {
+            !line.1 && (line.0.rect.center().y - lines[at].0.rect.center().y).abs() < 1.0
+        });
+        walk_to(&mut app, beside.expect("SET").0.id);
+        app.tap(Key::ArrowLeft, Modifiers::NONE);
+        app.wait(0.3);
+        assert_eq!(focused_widget(&app), Some(set), "{with_enter}");
+        app.type_text("73");
+        if with_enter {
+            app.tap(Key::Enter, Modifiers::NONE);
+            app.wait(0.3);
+        }
+        app.tap(Key::ArrowDown, Modifiers::NONE);
+        app.wait(0.3);
+        assert_eq!(numbers(&app)[0], "73", "{with_enter}");
+        assert!(egui::Popup::is_any_open(&app.ctx), "{with_enter}");
+        let now = focused_widget(&app).expect("the walk goes on");
+        assert_ne!(now, set, "{with_enter}");
+        assert!(lines.iter().any(|line| line.0.id == now), "{with_enter}");
+    }
+}
+
+// ---- name windows
+
+#[test]
+fn a_master_chain_of_a_used_name_is_not_overwritten() {
+    let root = std::env::temp_dir().join(format!("rusty-chains-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut app = song();
+    app.studio.presets.store = Some(daw_core::PresetStore::new(root.clone()));
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Eq3)];
+    let save = |app: &mut App| {
+        app.studio.mastering.variation_name = Some("my chain".into());
+        app.wait(0.2);
+        app.tap(Key::Enter, Modifiers::NONE);
+        app.wait(0.2);
+    };
+    save(&mut app);
+    let files = || {
+        let mut found = Vec::new();
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    found.push((path.clone(), fs::read(path).unwrap()));
+                }
+            }
+        }
+        found
+    };
+    let first = files();
+    assert_eq!(first.len(), 1);
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Compressor)];
+    save(&mut app);
+    assert_eq!(files(), first, "the older chain is as it was");
+    let asked = app.studio.mastering.variation_name.as_deref();
+    assert_eq!(asked, Some("my chain"), "the window stays");
+    let error = app.studio.error.as_deref().unwrap_or_default();
+    assert!(error.contains("already exists"), "{error}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_chain_suggests_a_name_that_no_chain_has() {
+    let root = std::env::temp_dir().join(format!("rusty-chain-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut app = song();
+    app.studio.presets.store = Some(daw_core::PresetStore::new(root.clone()));
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Eq3)];
+    for wanted in ["master chain", "master chain 2", "master chain 3"] {
+        let suggested = app.studio.suggested_chain_name();
+        assert_eq!(suggested, wanted);
+        app.studio.mastering.variation_name = Some(suggested);
+        app.wait(0.2);
+        app.tap(Key::Enter, Modifiers::NONE);
+        app.wait(0.2);
+        let open = app.studio.mastering.variation_name.as_deref();
+        assert_eq!(open, None, "{wanted} is saved");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_name_windows_never_share_a_field() {
+    let mut app = song();
+    app.studio.track_rename = Some((TRACK, "old".into()));
+    app.wait(0.2);
+    app.type_text("Bass");
+    app.tap(Key::Enter, Modifiers::NONE);
+    app.wait(0.2);
+    assert_eq!(app.studio.project.tracks[0].name, "Bass");
+
+    app.studio.track_rename = Some((TRACK, "Bass".into()));
+    app.wait(0.2);
+    app.studio.open_template_save();
+    app.wait(0.2);
+    let template = |app: &App| app.studio.templates.dialog().map(|ask| ask.name);
+    let channel = |app: &App| app.studio.track_rename.clone().map(|(_, name)| name);
+    app.type_text("Drums");
+    assert_eq!(template(&app).as_deref(), Some("Drums"));
+    assert_eq!(
+        channel(&app).as_deref(),
+        Some("Bass"),
+        "only one field types"
+    );
+    // The field of the template window knows nothing of the channel's.
+    for _ in 0..8 {
+        app.undo();
+    }
+    let back = template(&app).unwrap();
+    assert!(!back.contains("Bass") && back != "old", "{back:?}");
+    app.studio.templates.close_dialog();
+    app.wait(0.2);
+    assert_eq!(channel(&app).as_deref(), Some("Bass"));
+}
+
+/// Window edges, scroll areas and the ground show no light, so Tab does not
+/// stay on them, whichever way it walks.
+#[test]
+fn tab_stops_only_on_controls_in_what_is_in_front() {
+    for front in fronts_with_an_answer().into_iter().chain(fronts()) {
+        let what = front.0;
+        for with in [Modifiers::NONE, Modifiers::SHIFT] {
+            let mut app = song();
+            open(&mut app, front);
+            let thin = app.ctx.style().spacing.scroll.bar_width + 2.0;
+            for press in 0..30 {
+                app.tap(Key::Tab, with);
+                // egui goes one widget a frame; the app asks for these itself.
+                for _ in 0..8 {
+                    app.wait(0.1);
+                }
+                let Some(widget) = focused_widget(&app) else {
+                    continue;
+                };
+                let place = app
+                    .ctx
+                    .viewport(|view| view.prev_pass.widgets.get(widget).copied());
+                let Some(place) = place else { continue };
+                if place.layer_id.order == egui::Order::Background {
+                    continue;
+                }
+                let lit = place.sense.senses_click()
+                    && widget != place.layer_id.id.with("move")
+                    && !(place.sense.senses_drag()
+                        && place.rect.width().min(place.rect.height()) <= thin);
+                assert!(lit, "{what}, {with:?}, press {press}: {place:?}");
             }
         }
     }
