@@ -878,6 +878,41 @@ fn what_was_undone_in_the_window_is_not_in_a_freeze() {
     with_undone(|studio, folder| print(studio, folder, TrackPrint::Freeze));
 }
 
+/// With the engine running, a saved preset is undone and another one chosen in the
+/// window. He hears that one, so every render has it, and the song too once a
+/// freeze has ended the plug-in.
+#[test]
+fn a_preset_chosen_after_an_undone_one_is_in_every_render() {
+    let wrong = std::cell::RefCell::new(Vec::new());
+    for engine in [Engine::Beside, Engine::Plays] {
+        for job in [None, Some(TrackPrint::Bounce), Some(TrackPrint::Freeze)] {
+            with_open_window(|studio, folder| {
+                bracket(studio);
+                with_clip(studio, folder, 1);
+                with_engine(studio, folder, engine);
+                set_and_undo(studio, folder, Undone::SavedPreset);
+                choose(studio, folder, "0 preset says", 0.5);
+                let file = match job {
+                    None => export(studio, folder, mix()).remove(0),
+                    Some(purpose) => print(studio, folder, purpose),
+                };
+                assert!(file.len() > 10_000, "{} samples", file.len());
+                let other = file
+                    .iter()
+                    .find(|sample| (*sample - heard(0.5)).abs() > 0.001);
+                let song = project_level(&studio.project).unwrap();
+                let lost = job == Some(TrackPrint::Freeze) && (song - 0.5).abs() > 0.001;
+                if other.is_some() || lost {
+                    let case = format!("{job:?}, {engine:?}: file {other:?}, song {song:.2}");
+                    wrong.borrow_mut().push(case);
+                }
+            });
+        }
+    }
+    let wrong = wrong.into_inner();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What Play and Ctrl+S put into the song while it renders is the sound that the
 /// render has. He has edited nothing.
 #[test]
