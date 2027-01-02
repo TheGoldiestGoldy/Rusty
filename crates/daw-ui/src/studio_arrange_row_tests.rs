@@ -881,3 +881,79 @@ fn slow_clicks_make_no_clip_however_slow_the_frames_are() {
         assert_eq!(rows.track(1).clips.len(), 1, "{frame} s a frame");
     }
 }
+
+impl Rows {
+    /// A double-click whose hand leaves for `away` with the button of the
+    /// second click still down. `at_once` puts all of it in one frame.
+    fn leaving(&mut self, pos: Pos2, away: Vec2, at_once: bool) {
+        self.live_frame(0.5, vec![egui::Event::PointerMoved(pos)]);
+        self.live_frame(0.02, vec![button(pos, true)]);
+        self.live_frame(0.03, vec![button(pos, false)]);
+        self.live_frame(0.06, vec![]);
+        let way = [0.25, 0.5, 1.0].map(|part| egui::Event::PointerMoved(pos + away * part));
+        if at_once {
+            let mut events = vec![button(pos, true)];
+            events.extend(way);
+            events.push(button(pos + away, false));
+            self.live_frame(0.016, events);
+        } else {
+            self.live_frame(0.016, vec![button(pos, true)]);
+            for step in way {
+                self.live_frame(0.016, vec![step]);
+            }
+            self.live_frame(0.018, vec![button(pos + away, false)]);
+        }
+        for _ in 0..3 {
+            self.live_frame(0.1, vec![]);
+        }
+    }
+}
+
+#[test]
+fn a_fast_hand_on_an_empty_midi_lane_makes_its_clip() {
+    for away in [Vec2::new(8.0, 0.0), Vec2::new(20.0, 8.0), Vec2::new(86.0, 48.0)] {
+        for at_once in [false, true] {
+            let mut rows = Rows::new();
+            let lane = rows.on_head(1, 700.0, 45.0);
+            rows.leaving(lane, away, at_once);
+            assert_eq!(rows.track(1).clips.len(), 2, "{away:?}, {at_once}");
+            assert_eq!(rows.studio.playhead_frame, 0, "{away:?}, {at_once}");
+        }
+    }
+}
+
+/// A clip that he draws, begun on the spot that he has just clicked: it starts
+/// when the button has been down too long for a click.
+#[test]
+fn a_slow_drag_right_after_a_click_on_a_lane_still_draws_a_clip() {
+    let mut rows = Rows::new();
+    let lane = rows.on_head(1, 500.0, 45.0);
+    rows.live_frame(0.5, vec![egui::Event::PointerMoved(lane)]);
+    rows.live_frame(0.02, vec![button(lane, true)]);
+    rows.live_frame(0.03, vec![button(lane, false)]);
+    rows.live_frame(0.06, vec![button(lane, true)]);
+    for step in 1..=20 {
+        let at = lane + Vec2::new(16.0 * step as f32, 0.0);
+        rows.live_frame(0.025, vec![egui::Event::PointerMoved(at)]);
+    }
+    rows.live_frame(0.02, vec![button(lane + Vec2::new(320.0, 0.0), false)]);
+    rows.live_frame(0.02, vec![]);
+    let clips = &rows.track(1).clips;
+    assert_eq!(clips.len(), 2);
+    // 320 points at 40 points a beat.
+    assert_eq!(clips[1].duration.ticks(), 8 * PPQ);
+}
+
+#[test]
+fn a_fast_hand_on_a_channel_name_opens_the_channel() {
+    for at_once in [false, true] {
+        let mut rows = Rows::new();
+        rows.studio.detail = Detail::Clip;
+        let name = rows.on_head(3, 60.0, 19.0);
+        rows.leaving(name, Vec2::new(30.0, -90.0), at_once);
+        assert_eq!(rows.studio.displayed_channel(), Some(3), "{at_once}");
+        assert_eq!(rows.studio.detail, Detail::Channel, "{at_once}");
+        let order: Vec<_> = rows.studio.project.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(order, [1, 3], "{at_once}: the channel was not dragged");
+    }
+}
