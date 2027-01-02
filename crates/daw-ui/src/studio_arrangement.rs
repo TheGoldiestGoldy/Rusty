@@ -416,14 +416,15 @@ impl Studio {
             }
             ui.ctx().request_repaint();
         }
-        if let Some((id, add)) = header_click {
+        // A double-click opens the channel also when the hand has left the
+        // header, where egui sees no click.
+        if let Some(id) = open_channel {
             self.pending_empty_lane_seek = None;
-            if open_channel == Some(id) {
-                self.open_channel(id);
-                keep_channel = None;
-            } else {
-                self.click_track_header(id, add);
-            }
+            self.open_channel(id);
+            keep_channel = None;
+        } else if let Some((id, add)) = header_click {
+            self.pending_empty_lane_seek = None;
+            self.click_track_header(id, add);
         }
         match gesture_done {
             Some(GestureDone::Move(ids, index)) => {

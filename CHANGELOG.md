@@ -39,10 +39,13 @@
 - Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
 - A key never changes the song behind an open question, menu, dialog or Settings. Space used to start the song behind Settings. Now Rusty says to close the window first. Space still stops a song that plays or records, unless you type, a file window is open, or you walked to a button or a menu row with the keys.
 - A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
+- "Save master chain" no longer overwrites an older chain of the same name: Rusty says that the name is used and the window stays, and the window now suggests a name that is still free. Before, one Enter replaced your chain, and Ctrl+Z does not bring a file back.
+- With two name windows open, each has its own field: what you type goes only where you clicked, and Ctrl+Z in a name field never brings back a name from another window.
+- In a window or a menu, Tab stops only on things that light up. Before, it also stopped on the edge of a window or on a list that scrolls, where nothing showed and Space did nothing.
 - The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
 - Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
 - Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.
-- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. At a number box, press Tab to go on. Before, they could leave the menu for a button behind it.
+- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. They walk past a number box too: a number changes only when you type one or use the mouse. Before, they could leave the menu for a button behind it.
 - The library's list keeps the keyboard however often you press an arrow. Before, an arrow could take the keyboard to a button beside the list, and the next arrow moved the selected clip.
 - Ctrl+X takes a marker that is lit, as Delete does. Before, it cut the selected clip.
 - What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.
@@ -61,10 +64,10 @@
 
 ## Unreleased · Notes as fast as you click
 
-- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A fast double-click also counts when your hand is already leaving for the next note, or has reached another one, before the button is up; no selection box flashes and the note stands where you pressed. A short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
 - The name of the chord has a fixed place above the grid, at the right end of the strip with the selected note. A name that does not fit ends with "…" and stands whole in the help when you point at it. The grid no longer jumps while chords are named, or when the hundredth note is added.
 - COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
-- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
+- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else and also when your hand has already moved on. In the mixer and in Session, one click right after another no longer opens a channel.
 
 ## Unreleased · A plug-in's own window
 

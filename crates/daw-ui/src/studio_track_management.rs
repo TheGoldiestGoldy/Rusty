@@ -784,7 +784,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("channel name");
-                confirm = name_field(ui, text, "", 270.0);
+                confirm = name_field(ui, "channel name", text, "", 270.0);
                 ui.horizontal(|ui| {
                     if ui.button("save name").clicked() {
                         confirm = true;
