@@ -85,6 +85,10 @@ pub(super) struct RecoveryState {
     recovered_from: Option<StaleSession>,
     values_compared: Instant,
     closing: Closing,
+    /// The next start is still putting cut-off takes in their place.
+    looking: Option<autosave_mpsc::Receiver<Vec<StaleSession>>>,
+    /// Its rows came after the window was there to work in.
+    looked_late: bool,
     /// The notes of takes that no file of the song holds yet.
     pub(super) takes: TakeNotes,
     /// When the open song was opened.
@@ -121,6 +125,8 @@ impl Default for RecoveryState {
             recovered_from: None,
             values_compared: Instant::now(),
             closing: Closing::No,
+            looking: None,
+            looked_late: false,
             takes: TakeNotes::default(),
             opened: unix_now(),
             take_autosave: None,
@@ -556,8 +562,52 @@ impl RecoveryState {
             return;
         }
         let root = self.autosaves_root();
-        self.pending_sessions = scan_sessions(&root);
-        self.show_sessions = !self.pending_sessions.is_empty();
+        let noted = self.takes_folder().filter(|takes| {
+            fs::read_dir(takes).is_ok_and(|mut notes| {
+                notes.any(|note| {
+                    note.is_ok_and(|note| note.path().extension().is_some_and(|e| e == "json"))
+                })
+            })
+        });
+        let Some(takes) = noted else {
+            self.show_rows(scan_sessions(&root));
+            return;
+        };
+        // Before this window takes a lock of its own.
+        restore_session_locks(&root, &takes);
+        let (tx, rx) = autosave_mpsc::channel();
+        self.looking = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(look_for_sessions(&root, &takes));
+        });
+    }
+
+    fn show_rows(&mut self, sessions: Vec<StaleSession>) {
+        self.show_sessions = !sessions.is_empty();
+        self.pending_sessions = sessions;
+    }
+
+    /// Show the rows once the takes are in their place. True until then.
+    pub(super) fn still_looking(&mut self) -> bool {
+        let Some(rows) = &self.looking else {
+            return false;
+        };
+        match rows.try_recv() {
+            Err(autosave_mpsc::TryRecvError::Empty) => return true,
+            Ok(sessions) => {
+                self.looked_late = true;
+                self.show_rows(sessions);
+            }
+            Err(autosave_mpsc::TryRecvError::Disconnected) => {
+                self.show_rows(scan_sessions(&self.autosaves_root()));
+            }
+        }
+        self.looking = None;
+        false
+    }
+
+    pub(super) fn looked_late(&self) -> bool {
+        self.looked_late
     }
 
     pub(super) fn sessions(&self) -> &[StaleSession] {

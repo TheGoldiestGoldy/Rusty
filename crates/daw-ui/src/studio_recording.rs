@@ -1495,7 +1495,7 @@ fn spawn_wav_writer_from(
 
 /// Hound writes 32-bit float as WAVE_FORMAT_EXTENSIBLE: 68 bytes, the last four
 /// holding the size of the audio that follows.
-const WAV_HEADER_BYTES: u64 = 68;
+pub(super) const WAV_HEADER_BYTES: u64 = 68;
 /// WAV sizes are 32-bit. Stop short of the limit, on a whole frame.
 const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - 4096;
 
@@ -1506,7 +1506,7 @@ fn wav_frame_limit(channels: u16) -> u64 {
 
 /// Make an interrupted take readable: drop a torn last frame and write the
 /// sizes that match what reached the disk. Best effort; the audio is untouched.
-fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()> {
+pub(super) fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let frame = u64::from(channels) * 4;
     let on_disk = file.metadata()?.len().saturating_sub(WAV_HEADER_BYTES);
@@ -3680,7 +3680,7 @@ pub(super) fn partial_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
+pub(super) fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
     let partial = std::ffi::CString::new(partial.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(final_path.as_os_str().as_bytes())?;
     // SAFETY: both paths are live, nul-terminated C strings. The kernel
@@ -3700,7 +3700,7 @@ fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<(
     Ok(())
 }
 
-fn publish_take(
+pub(super) fn publish_take(
     partial: &Path,
     final_path: &Path,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,

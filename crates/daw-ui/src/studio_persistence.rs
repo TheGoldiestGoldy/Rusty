@@ -551,6 +551,10 @@ pub(super) struct StaleSession {
     pub(super) newer_damaged: bool,
     /// True when the writing process is still running.
     pub(super) live: bool,
+    /// The takes that were cut off in this session.
+    pub(super) takes: Vec<TakeReport>,
+    /// The song's own file was written after the copy that is offered.
+    pub(super) song_newer: bool,
 }
 
 impl StaleSession {
@@ -825,6 +829,16 @@ pub(super) fn lock_is_foreign(dir: &Path) -> bool {
 /// was used last stands first. One that has ended and left no autosave has
 /// nothing to offer: it gets no row, and its lock goes.
 pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
+    scan_sessions_with(root, Vec::new())
+}
+
+/// The same, with what the next start made of the cut-off takes: each report
+/// with the folder of its session. Such a session has a row also without an
+/// autosave.
+pub(super) fn scan_sessions_with(
+    root: &Path,
+    mut reports: Vec<(PathBuf, TakeReport)>,
+) -> Vec<StaleSession> {
     let mut sessions = Vec::new();
     let Ok(items) = std::fs::read_dir(root) else {
         return sessions;
@@ -843,12 +857,27 @@ pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
             continue;
         }
         let entries = list_autosaves(&dir);
-        if entries.is_empty() && !live {
+        let takes: Vec<_> = reports
+            .extract_if(.., |(folder, _)| *folder == dir)
+            .map(|(_, report)| report)
+            .collect();
+        if entries.is_empty() && takes.is_empty() && !live {
             remove_ended_lock(&dir, &lock);
             continue;
         }
         let newest = newest_valid_autosave(&entries).cloned();
+        let modified = |file: &Path| fs::metadata(file).and_then(|file| file.modified()).ok();
+        let song_newer = !live
+            && takes.is_empty()
+            && lock
+                .path
+                .as_deref()
+                .and_then(modified)
+                .zip(newest.as_ref().and_then(|copy| modified(&copy.path)))
+                .is_some_and(|(song, copy)| song > copy);
         sessions.push(StaleSession {
+            takes,
+            song_newer,
             newer_damaged: newest.is_some() && entries.first().is_some_and(|e| e.preview.is_none()),
             dir,
             lock,
@@ -883,6 +912,9 @@ impl Studio {
     /// owner, is removed; a live owner's lock or a newer one is never touched.
     pub(super) fn release_stale_lock(&mut self, session: &StaleSession) {
         remove_ended_lock(&session.dir, &session.lock);
+        for take in &session.takes {
+            self.recovery.takes.remove(take.note.clone());
+        }
         self.write_own_lock();
     }
 
@@ -1968,6 +2000,10 @@ impl Studio {
 
     /// Startup recovery offers for sessions that did not close cleanly.
     pub(super) fn sessions_window(&mut self, ctx: &egui::Context) {
+        if self.recovery.still_looking() {
+            repaint::after(ctx, Duration::from_millis(100));
+            return;
+        }
         if !self.recovery.sessions_open() || self.recovery.sessions().is_empty() {
             return;
         }

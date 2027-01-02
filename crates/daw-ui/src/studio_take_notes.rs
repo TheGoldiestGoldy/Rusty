@@ -161,6 +161,11 @@ impl TakeNotes {
         let _ = worker.jobs.send(job);
     }
 
+    /// The offer of this take is settled. Its sound files stay.
+    pub(super) fn remove(&mut self, note: PathBuf) {
+        self.send(NoteJob::Remove(note));
+    }
+
     /// The notes a file will settle that is written from the song of now.
     pub(super) fn in_song(&self) -> Vec<PathBuf> {
         self.in_song.clone()
