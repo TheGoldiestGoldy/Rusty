@@ -105,6 +105,8 @@ Tests of this round: 8 of the 31 failed on the sources of `824a841` (23 passed),
 
 Found beside it and not changed, both older than this item: after one drag in the window, undone, **Ctrl+S takes the undone value back into the song** (0.9, parked and beside the engine; `capture_insert` has only the narrower rule), and a copy of the channel beside the running engine gets it too (B34's part). And with two knobs dragged in the window and the second undone, the first is lost as well, at Play and now in the file alike (old sources: file 0.90, Play 0.20; now both 0.20).
 
+**After the second review:** with the engine running beside the stopped song, as with a MIDI input, a preset chosen after an undone one was missing from export, bounce and freeze, and the freeze lost it from the song. A render now says whether a stream runs, as Delete and Ctrl+S do, and asks a plug-in that has told of something new since the undo (`a_preset_chosen_after_an_undone_one_is_in_every_render`, failed on `284f826` for all three, passes now; 31 tests). This was checked in tests, not in the app. Two things follow. The plug-in that runs still has what was undone, so if only a knob is turned in it after an undone drag, the file has both: measured, heard 0.9, file 0.9, Ctrl+S 0.9. By reading, Rusty with a MIDI input or an open plug-in window starts new plug-ins at Ctrl+Z, and the case does not arise then. With no stream running, a preset chosen after an undone one is still missing from Play and from every render, as on the base. It belongs to the board item for Play.
+
 What a person sees differently from before: nothing, as long as every plug-in answers. The export window, the bounce and the freeze look and behave as they did.
 
 ## 3. Verification
@@ -132,6 +134,7 @@ The tests were written before the repair. 19 of them ran against `9a7effa337ec` 
 
 ## 4. Known issues and limitations
 
+- A change that moves no value and that the plug-in does not report, such as a sample loaded in its open window, made while a bounce or a freeze runs and then stored by Play (or, by reading, Ctrl+S): the render is added with the sound from before the change, without a warning. The song keeps the change. The base refused the render here.
 - With a plug-in that does not answer, the window stands still for up to 1.2 s for each such plug-in before Rusty says so, as at Ctrl+S. Accepted for this item; B01 takes the wait away.
 - A plug-in that never answers stops every export, bounce and freeze it is heard in until it is turned off or replaced. The question "export with its earlier settings?" belongs to B01.
 - A plug-in with a card knob that is in no state is started twice for each exported file. With stems that is once more per stem, on the window's thread, where all plug-ins of an export already start.
