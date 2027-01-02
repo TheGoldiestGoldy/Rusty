@@ -1467,8 +1467,11 @@ fn right_click(app: &mut App, pos: Pos2) {
     app.wait(0.2);
 }
 
+/// A name, and how to open it.
+type Menu = (&'static str, fn() -> App);
+
 /// Each menu that holds a number box, open.
-fn menus_with_numbers() -> [(&'static str, fn() -> App); 5] {
+fn menus_with_numbers() -> [Menu; 5] {
     [
         ("lane tools", || {
             let mut app = menu_editor(None);

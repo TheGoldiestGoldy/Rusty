@@ -236,15 +236,20 @@ fn time_signature_popup_keeps_tab_and_a_reached_choice_keeps_space() {
     );
     assert_eq!(studio.opening_time_signature(), TimeSignature::default());
 
-    // Tab comes to the ground of the menu too. That is no choice.
+    // Tab passes over the ground of the menu: nothing is lit there.
     let ground = popup_id.with("move");
-    let on_the_ground = (1..=210).any(|_| {
+    for press in 1..=210 {
         time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
         time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, false)]);
         time_signature_editor_frame(&ctx, &mut studio, vec![]);
-        ctx.memory(|memory| memory.focused()) == Some(ground)
-    });
-    assert!(on_the_ground, "Tab reaches the ground");
+        let focused = ctx.memory(|memory| memory.focused());
+        assert_ne!(focused, Some(ground), "Tab press {press}");
+    }
+    // The ground can have the keyboard all the same. That is no choice.
+    ctx.memory_mut(|memory| memory.request_focus(ground));
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(ground));
     studio.playing = true;
     time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, true)]);
     assert!(!studio.playing, "Space stops the song from the ground");
