@@ -33,6 +33,8 @@ fn session(dir: PathBuf, name: &str) -> StaleSession {
         newest: None,
         newer_damaged: false,
         live: false,
+        takes: Vec::new(),
+        song_newer: false,
     }
 }
 

@@ -1066,6 +1066,8 @@ fn opening_a_live_session_read_only_leaves_its_lock_alone() {
         newest: None,
         newer_damaged: false,
         live: true,
+        takes: Vec::new(),
+        song_newer: false,
     };
     studio.open_session_read_only(&session);
     assert!(
