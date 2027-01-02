@@ -226,7 +226,7 @@ fn the_output_menu_says_before_the_click_that_alsa_silences_other_programs() {
         let names = open.into_iter().map(|(text, _)| text);
         names
             .skip_while(|text| text != "alsa · low latency")
-            .filter(|text| text.contains(" · ") || text.contains("silent"))
+            .filter(|text| text.contains(" · ") || text.starts_with("alsa: "))
             .take(2)
             .collect::<Vec<_>>()
     };
@@ -234,7 +234,7 @@ fn the_output_menu_says_before_the_click_that_alsa_silences_other_programs() {
         menu(Some("sysdefault:CARD=A6,DEV=0")),
         [
             "alsa · low latency",
-            "alsa: other programs go silent while it is on."
+            "alsa: only for a sound card that no other program uses."
         ]
     );
     // ALSA's own default goes through the sound server and takes no card.
@@ -242,7 +242,7 @@ fn the_output_menu_says_before_the_click_that_alsa_silences_other_programs() {
 }
 
 #[test]
-fn the_status_line_says_that_other_programs_are_silent_on_a_card() {
+fn the_status_line_says_that_the_card_is_rustys() {
     let line = |id: &str| {
         let ctx = eg_test_context();
         let (mut studio, _) = parked_on_jack(&bridge());
@@ -261,7 +261,9 @@ fn the_status_line_says_that_other_programs_are_silent_on_a_card() {
         let _ = ctx.run(input(), |ctx| studio.status_bar(ctx));
         let shown = ctx.run(input(), |ctx| studio.status_bar(ctx));
         shown.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "other programs are silent" => {
+            egui::Shape::Text(text)
+                if text.galley.text() == "AIR 192 6 belongs to rusty while alsa is on." =>
+            {
                 Some(text.pos.x + text.galley.rect.right())
             }
             _ => None,

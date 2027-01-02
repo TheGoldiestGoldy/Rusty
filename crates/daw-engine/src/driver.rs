@@ -885,7 +885,10 @@ pub fn jack_rate_and_graph() -> Option<(u32, Option<JackGraph>)> {
 /// The message for an ALSA output that was busy when it was opened.
 fn report_alsa_busy(id: Option<&cpal::DeviceId>, name: &str) -> String {
     let message = crate::alsa_reserve::busy(id, name).to_string();
-    eprintln!("ALSA output busy: {}: {message}", id.map_or(name, cpal::DeviceId::id));
+    eprintln!(
+        "ALSA output busy: {}: {message}",
+        id.map_or(name, cpal::DeviceId::id)
+    );
     message
 }
 

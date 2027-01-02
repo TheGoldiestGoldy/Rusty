@@ -440,8 +440,8 @@ fn take_name(bus: &Connection, index: u32, ours: Option<&str>) -> Result<bool, H
             return Ok(false);
         }
         // Only a claim of Rusty's own that is about to go is worth a wait.
-        let closing = ours == Some(connection.as_str())
-            || process == std::os::unix::process::parent_id();
+        let closing =
+            ours == Some(connection.as_str()) || process == std::os::unix::process::parent_id();
         if !closing || Instant::now() >= deadline {
             return Err(Holder::program(program_name(process), true));
         }
@@ -465,7 +465,10 @@ fn reserve_at(
     };
     // Playback and capture on one card share a single claim.
     let mut held = claims();
-    if let Some(existing) = held.get(&index).and_then(|claim| claim.reservation.upgrade()) {
+    if let Some(existing) = held
+        .get(&index)
+        .and_then(|claim| claim.reservation.upgrade())
+    {
         return Ok(Some(existing));
     }
     let ours = held.get(&index).map(|claim| claim.connection.clone());
@@ -679,7 +682,10 @@ mod tests {
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "RequestName",
-            &(format!("{INTERFACE}.Audio{card}"), ALLOW_REPLACEMENT | DO_NOT_QUEUE),
+            &(
+                format!("{INTERFACE}.Audio{card}"),
+                ALLOW_REPLACEMENT | DO_NOT_QUEUE,
+            ),
         ))
         .unwrap();
         Server { bus, requests }

@@ -800,23 +800,27 @@ fn pointer(pos: Pos2, pressed: bool) -> egui::Event {
     }
 }
 
+fn open_output_menu(ctx: &egui::Context, studio: &mut Studio) -> egui::FullOutput {
+    let first = route_frame(ctx, studio, vec![]);
+    let combo = painted_text(&first)
+        .into_iter()
+        .find(|(text, _)| text.starts_with("auto · "))
+        .expect("the closed combo shows auto with its resolved pcm")
+        .1;
+    route_frame(ctx, studio, vec![egui::Event::PointerMoved(combo)]);
+    route_frame(ctx, studio, vec![pointer(combo, true)]);
+    route_frame(ctx, studio, vec![pointer(combo, false)]);
+    // The popup's contents are painted from the next frame on.
+    route_frame(ctx, studio, vec![])
+}
+
 #[test]
 fn h03_the_grouped_output_menu_opens_and_selects_the_air_route() {
     let ctx = eg_test_context();
     let mut studio = Studio::with_sample_rate(48_000);
     studio.backend = Backend::Alsa;
     studio.audio_health.outputs = fixture_outputs();
-    let first = route_frame(&ctx, &mut studio, vec![]);
-    let combo = painted_text(&first)
-        .into_iter()
-        .find(|(text, _)| text.starts_with("auto · "))
-        .expect("the closed combo shows auto with its resolved pcm")
-        .1;
-    route_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(combo)]);
-    route_frame(&ctx, &mut studio, vec![pointer(combo, true)]);
-    route_frame(&ctx, &mut studio, vec![pointer(combo, false)]);
-    // The popup's contents are painted from the next frame on.
-    let opened = route_frame(&ctx, &mut studio, vec![]);
+    let opened = open_output_menu(&ctx, &mut studio);
     let shown = painted_text(&opened);
     for expected in ["AIR 192|6 · USB Audio", "built-in audio · ALC887-VD Analog"] {
         assert!(
@@ -829,15 +833,15 @@ fn h03_the_grouped_output_menu_opens_and_selects_the_air_route() {
             .iter()
             .any(|(text, _)| text.starts_with("all outputs · "))
     );
-    // A card is taken away from every other program. That stands before the
-    // first card, and after the system default, which takes none.
+    // Only a free card can be opened. That stands before the first card, and
+    // after the system default, which needs none.
     let height = |label: &str| {
         let row = shown.iter().find(|(text, _)| text == label);
         row.unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
             .1
             .y
     };
-    let note = height("with a card below, other programs go silent while it is on.");
+    let note = height("alsa: only for a sound card that no other program uses.");
     assert!(note < height("AIR 192|6 · USB Audio"));
     let auto = shown.iter().rfind(|(text, _)| text.starts_with("auto · "));
     assert!(auto.unwrap().1.y < note);
@@ -873,4 +877,25 @@ fn h03_jack_identities_are_not_read_as_alsa_cards() {
         alsa_card(&cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=A6,DEV=0")),
         Some("A6")
     );
+}
+
+#[test]
+fn a_used_card_is_greyed_and_says_who_uses_it() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.backend = Backend::Alsa;
+    studio.audio_health.outputs = fixture_outputs();
+    studio.audio_health.used_cards =
+        [("A6".to_owned(), "AIR 192 6 · used by pulseaudio".to_owned())].into();
+    let opened = open_output_menu(&ctx, &mut studio);
+    let shown = painted_text(&opened);
+    let row = shown
+        .iter()
+        .find(|(text, _)| text == "AIR 192 6 · used by pulseaudio")
+        .unwrap_or_else(|| panic!("no such row in {shown:?}"))
+        .1;
+    route_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(row)]);
+    route_frame(&ctx, &mut studio, vec![pointer(row, true)]);
+    route_frame(&ctx, &mut studio, vec![pointer(row, false)]);
+    assert_eq!(studio.settings.alsa_output, None);
 }

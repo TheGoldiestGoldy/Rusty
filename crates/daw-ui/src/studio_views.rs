@@ -1428,7 +1428,7 @@ impl Studio {
                         eg_menu_body(ui);
                         ui.selectable_value(&mut self.backend, Backend::Alsa, "alsa · low latency");
                         if alsa_takes_a_card {
-                            eg_menu_note(ui, ALSA_SILENCES_OTHERS);
+                            eg_menu_note(ui, ALSA_ONLY_FREE);
                         }
                         ui.selectable_value(
                             &mut self.backend,
