@@ -410,7 +410,7 @@ fn the_start_looks_beside_the_window_and_discard_ends_the_offer() {
     let session = next.recovery.sessions()[0].clone();
     assert!(matches!(session.takes[0].found, TakeFound::Back { .. }));
 
-    next.release_stale_lock(&session);
+    next.discard_session(&session);
     next.recovery.takes.finish(Duration::from_secs(10));
     assert!(cut.note_files().is_empty());
     assert!(cut.rig.paths.iter().all(|path| path.is_file()));

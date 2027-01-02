@@ -549,6 +549,23 @@ fn a_lock_of_another_boot_or_another_program_is_not_still_open() {
     assert!(!lock_is_live(&lock(other.id(), &None)), "another program");
     assert!(!lock_is_live(&lock(other.id(), &now)), "another program");
 
+    // The installed program and a build from source are both Rusty, whichever
+    // of them asks. Taking a recording one for dead would rewrite its take.
+    for name in ["rusty", "daw-ui"] {
+        let mut named = Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf {name} > /proc/$$/comm; echo; read line"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut named_itself = [0];
+        std::io::Read::read_exact(named.stdout.as_mut().unwrap(), &mut named_itself).unwrap();
+        assert!(lock_is_live(&lock(named.id(), &now)), "{name}");
+        named.kill().unwrap();
+        named.wait().unwrap();
+    }
+
     // So its work is offered instead of a window that nobody can find.
     ended_session(&studio, "a", lock(other.id(), &None), &[100]);
     ended_session(&studio, "b", lock(window, &before), &[100]);
