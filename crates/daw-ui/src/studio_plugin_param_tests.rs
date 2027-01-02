@@ -331,7 +331,7 @@ fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
 /// plug-in: the test CLAP's constant level is unchanged at every sample.
 #[test]
 fn twenty_edits_leave_a_running_plugin_whole() {
-    with_fixture(|clap| {
+    with_required_fixture(|clap| {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
         studio.project = Project::new("edits cut nothing", Tempo::default());
