@@ -1697,6 +1697,26 @@ fn a_master_chain_of_a_used_name_is_not_overwritten() {
 }
 
 #[test]
+fn save_chain_suggests_a_name_that_no_chain_has() {
+    let root = std::env::temp_dir().join(format!("rusty-chain-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut app = song();
+    app.studio.presets.store = Some(daw_core::PresetStore::new(root.clone()));
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Eq3)];
+    for wanted in ["master chain", "master chain 2", "master chain 3"] {
+        let suggested = app.studio.suggested_chain_name();
+        assert_eq!(suggested, wanted);
+        app.studio.mastering.variation_name = Some(suggested);
+        app.wait(0.2);
+        app.tap(Key::Enter, Modifiers::NONE);
+        app.wait(0.2);
+        let open = app.studio.mastering.variation_name.as_deref();
+        assert_eq!(open, None, "{wanted} is saved");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn two_name_windows_never_share_a_field() {
     let mut app = song();
     app.studio.track_rename = Some((TRACK, "old".into()));

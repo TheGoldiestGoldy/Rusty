@@ -33,7 +33,7 @@ In a menu Up and Down now lead on out of a number box, and the arrow is spent on
 
 ## B48
 
-- "Save master chain" refuses a name that is taken and stays open.
+- "Save master chain" suggests the first free name ("master chain", "master chain 2", ...), refuses a name that is taken and stays open.
 - Each window that asks for a name has its own field and a fresh undo history.
 - In a window or menu Tab passes over window edges, scroll areas, scroll bars and the ground, one a frame.
 

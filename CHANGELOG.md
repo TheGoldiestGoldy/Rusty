@@ -28,7 +28,7 @@
 - Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
 - A key never changes the song behind an open question, menu, dialog or Settings. Space used to start the song behind Settings. Now Rusty says to close the window first. Space still stops a song that plays or records, unless you type, a file window is open, or you walked to a button or a menu row with the keys.
 - A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
-- "Save master chain" no longer overwrites an older chain of the same name: Rusty says that the name is used and the window stays. Before, one Enter replaced your chain, and Ctrl+Z does not bring a file back.
+- "Save master chain" no longer overwrites an older chain of the same name: Rusty says that the name is used and the window stays, and the window now suggests a name that is still free. Before, one Enter replaced your chain, and Ctrl+Z does not bring a file back.
 - With two name windows open, each has its own field: what you type goes only where you clicked, and Ctrl+Z in a name field never brings back a name from another window.
 - In a window or a menu, Tab stops only on things that light up. Before, it also stopped on the edge of a window or on a list that scrolls, where nothing showed and Space did nothing.
 - The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.

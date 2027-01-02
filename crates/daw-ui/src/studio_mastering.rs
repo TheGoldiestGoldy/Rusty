@@ -738,6 +738,26 @@ impl Studio {
         }
     }
 
+    /// "master chain", or the first of "master chain 2", "3" and so on that no
+    /// preset has.
+    pub(super) fn suggested_chain_name(&mut self) -> String {
+        const NAME: &str = "master chain";
+        self.ensure_presets_loaded();
+        let effects = &self.project.master.effects;
+        let (Some(store), Ok(mut preset)) = (
+            &self.presets.store,
+            daw_core::master_chain_preset(effects, NAME),
+        ) else {
+            return NAME.into();
+        };
+        let mut number = 1;
+        while store.path_for(&preset).exists() {
+            number += 1;
+            preset.name = format!("{NAME} {number}");
+        }
+        preset.name
+    }
+
     /// False if nothing was saved, so that the window stays.
     fn save_master_variation(&mut self, name: &str) -> bool {
         self.ensure_presets_loaded();
@@ -1166,7 +1186,7 @@ impl Studio {
                 if self.project.master.effects.is_empty() {
                     self.status = "add master devices before saving a variation".into();
                 } else {
-                    self.mastering.variation_name = Some("master chain".into());
+                    self.mastering.variation_name = Some(self.suggested_chain_name());
                 }
             }
             if ui.small_button("undo")

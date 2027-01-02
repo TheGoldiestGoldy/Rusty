@@ -1533,7 +1533,8 @@ impl Studio {
                              }
                              // A click of the mouse belongs to the note it went down on.
                              let keyed = response.clicked() && !response.clicked_by(primary);
-                             if keyed || !clicks_on(&response).is_empty() {
+                             // A quick drag can be a click too: the note moves, and that is all.
+                             if keyed || !clicks_on(&response).is_empty() && !stopped {
                                  self.select_note(id, ui.input(|input| input.modifiers.command || input.modifiers.shift));
                              }
                              if response.secondary_clicked() {
