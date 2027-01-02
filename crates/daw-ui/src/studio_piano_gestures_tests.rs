@@ -1274,7 +1274,11 @@ impl FastRoll {
 #[test]
 fn a_double_click_counts_when_the_hand_leaves_before_it_lets_go() {
     // 8 and 21 points as his second loss, 98 as the box in his first.
-    for away in [Vec2::new(8.0, 0.0), Vec2::new(20.0, 8.0), Vec2::new(86.0, 48.0)] {
+    for away in [
+        Vec2::new(8.0, 0.0),
+        Vec2::new(20.0, 8.0),
+        Vec2::new(86.0, 48.0),
+    ] {
         for at_once in [false, true] {
             let mut roll = FastRoll::new(1400.0, &[GUIDE]);
             let pos = roll.cell(62, 3);
@@ -1365,7 +1369,10 @@ fn a_fast_hand_at_any_frame_rate_makes_every_note() {
                 let mut sent = 0;
                 let mut time = frame * phase;
                 while sent < hand.len() {
-                    let due = hand[sent..].iter().take_while(|(at, _)| *at <= time).count();
+                    let due = hand[sent..]
+                        .iter()
+                        .take_while(|(at, _)| *at <= time)
+                        .count();
                     let events = hand[sent..sent + due].iter().map(|(_, e)| e.clone());
                     roll.frame(frame, events.collect());
                     sent += due;
@@ -1428,8 +1435,12 @@ fn escape_still_drops_a_box() {
     assert!(shows_box(&roll.frame(0.03, vec![])));
     let escape = key_event(Key::Escape, true, Modifiers::NONE);
     roll.frame(0.03, vec![escape]);
-    assert!(!shows_box(&roll.frame(0.03, vec![Event::PointerMoved(pos)])));
-    assert!(!shows_box(&roll.frame(0.03, vec![Event::PointerMoved(end)])));
+    assert!(!shows_box(
+        &roll.frame(0.03, vec![Event::PointerMoved(pos)])
+    ));
+    assert!(!shows_box(
+        &roll.frame(0.03, vec![Event::PointerMoved(end)])
+    ));
     roll.frame(0.03, vec![button(end, false)]);
     assert_eq!(roll.made(), [(62, 5 * PPQ)]);
 }

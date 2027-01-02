@@ -746,16 +746,15 @@ impl Studio {
             return false;
         };
         let name = name.trim();
-        let saved = daw_core::master_chain_preset(&self.project.master.effects, name).and_then(
-            |preset| {
+        let saved =
+            daw_core::master_chain_preset(&self.project.master.effects, name).and_then(|preset| {
                 if store.path_for(&preset).exists() {
                     return Err(format!(
                         "a preset named “{name}” already exists. choose another name."
                     ));
                 }
                 store.save(&preset)
-            },
-        );
+            });
         match saved {
             Ok(path) => {
                 self.refresh_presets();

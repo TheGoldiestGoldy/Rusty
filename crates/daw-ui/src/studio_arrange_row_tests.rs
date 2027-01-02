@@ -911,7 +911,11 @@ impl Rows {
 
 #[test]
 fn a_fast_hand_on_an_empty_midi_lane_makes_its_clip() {
-    for away in [Vec2::new(8.0, 0.0), Vec2::new(20.0, 8.0), Vec2::new(86.0, 48.0)] {
+    for away in [
+        Vec2::new(8.0, 0.0),
+        Vec2::new(20.0, 8.0),
+        Vec2::new(86.0, 48.0),
+    ] {
         for at_once in [false, true] {
             let mut rows = Rows::new();
             let lane = rows.on_head(1, 700.0, 45.0);

@@ -64,7 +64,10 @@ impl App {
     fn step(&mut self, modifiers: Modifiers, events: Vec<Event>) {
         self.time += 0.02;
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(self.width, 1100.0))),
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(self.width, 1100.0),
+            )),
             time: Some(self.time),
             focused: true,
             modifiers,
