@@ -11,7 +11,7 @@ Decision D044: Rusty never asks a sound server for a card and never takes one th
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | The rule | `crates/daw-engine/src/alsa_reserve.rs` | Left alone: a side open in another program, the server lists the card (`alsa.card`), the server does not answer within 1 s, or another program has the claim. Otherwise claim with "do not queue", look again, open. No `RequestRelease` | Working |
-| Names that do not say their card | `alsa_reserve.rs` | Every card in `/proc/asound` has to pass and is claimed. `pulse`, `pipewire`, `jack`, `null` are free; `default` is free only while a sound server answers, because it can fall back to a card. The sample audition follows the same rule | Working |
+| Names that do not say their card | `alsa_reserve.rs` | Every card in `/proc/asound` has to pass and is claimed. `pulse`, `pipewire`, `jack`, `null` are free; `default` is free while a sound server answers, and with none listening as long as no sound server holds or claims a card, because it can fall back to a card. The sample audition follows the same rule | Working |
 | Outputs nobody chose | `driver.rs` | Each ALSA card passes the rule before it is queried or opened | Working |
 | Input list and recording | `studio_recording.rs` | A card left alone is not opened to count its inputs | Working |
 | Words | `studio_audio_health.rs`, `studio.rs`, `studio_settings.rs`, `studio_views.rs` | The sentences of the advisor's table; used cards greyed in the ALSA list | Working |
@@ -40,7 +40,8 @@ The gate results on the delivered head are in `~/.local/state/rusty-launch-run/n
 
 - If the sound server is completely gone, socket included, when Rusty looks, Rusty takes the card and the returning server waits until Rusty lets go. Seen on the rig (`free`, step 4). Cure: answer the server's `RequestRelease` (second step of the decision).
 - A name without `CARD=` is refused while any card is in use, also when it would have opened a free one. With a sound server running that is `lavrate`, `samplerate`, `speexrate`, `speex`, `upmix`, `vdownmix`, `oss`, a bare `sysdefault`, `hw:0` and names of your own. With no sound server and every card free they all open.
-- With PipeWire but no `pipewire-pulse`, `default` counts as such a name, because no PulseAudio socket answers; `pipewire` still opens.
+- With PipeWire but no `pipewire-pulse`, `default` counts as such a name, because no PulseAudio socket answers and PipeWire claims the cards; `pipewire` still opens.
+- `scripts/test-local.py` now hides the card list as it hides the devices: with the real cards visible and no server in the sandbox, Rusty rightly leaves `default` alone.
 - Where `default` is not routed to the sound server although one answers (a hand-made ALSA configuration), it can still take an idle card.
 - The same result as a server that is gone also comes from: a server on a socket Rusty does not look for (system-wide, `client.conf`, or an earlier candidate path that does not exist), and a card just plugged in that the server has not listed yet, which the 2 s retry of an armed ALSA input can claim first. The first does not apply to a socket-activated PulseAudio.
 - With a hung PulseAudio chosen as driver, startup ends in "AUDIO ENGINE did not finish within 12 s". Not compared with main.

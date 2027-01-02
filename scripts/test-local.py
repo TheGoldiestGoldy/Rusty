@@ -42,6 +42,9 @@ ENV = {
 }
 QUIET = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/snd", "--tmpfs", f"/run/user/{os.getuid()}",
          "--ro-bind", str(Path.home()), str(Path.home())]
+# Nor the list of the computer's sound cards and who has them open.
+if Path("/proc/asound").is_dir():
+    QUIET += ["--tmpfs", "/proc/asound"]
 # Some tests keep scratch folders here, inside the home folder.
 WRITABLE = (ROOT, Path(os.environ.get("CARGO_TARGET_DIR", SHARED / "target" if SHARED.is_dir() else ROOT / "target")))
 QUIET += [part for place in WRITABLE if place.is_dir() for part in ("--bind", str(place), str(place))]

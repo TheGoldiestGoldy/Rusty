@@ -35,6 +35,9 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a stream or a claim of Rusty's own gets to finish closing.
 const OWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The programs that hold cards for all others.
+const SOUND_SERVERS: [&str; 3] = ["pulseaudio", "pipewire", "wireplumber"];
+
 /// Answers other programs while a card is ours.
 struct Held;
 
@@ -92,9 +95,7 @@ enum Holder {
 impl Holder {
     fn program(name: Option<String>, server: bool) -> Self {
         match name {
-            Some(name) if ["pulseaudio", "pipewire", "wireplumber"].contains(&name.as_str()) => {
-                Self::Server(name)
-            }
+            Some(name) if SOUND_SERVERS.contains(&name.as_str()) => Self::Server(name),
             name => Self::Program { name, server },
         }
     }
@@ -476,9 +477,28 @@ fn listed_cards() -> impl Iterator<Item = u32> {
         })
 }
 
-/// Whether a sound server answers. No card has this number.
-fn server_answers(socket: Option<&Path>) -> bool {
-    matches!(ask_server(socket, u32::MAX), Server::Answers(_))
+/// Whether `default` can take a card from a sound server. It goes to the
+/// server while that answers. Without one it opens a card, where it mixes with
+/// other programs; a server that cannot be reached still shows by the card it
+/// holds or claims.
+fn default_takes_no_card(socket: Option<&Path>) -> bool {
+    match ask_server(socket, u32::MAX) {
+        Server::Answers(_) => true,
+        Server::Silent => false,
+        Server::Absent => {
+            let bus = session_bus().ok();
+            !listed_cards().any(|index| {
+                open_by(index)
+                    .flatten()
+                    .filter_map(program_name)
+                    .any(|name| SOUND_SERVERS.contains(&name.as_str()))
+                    || bus.as_ref().is_some_and(|bus| {
+                        !matches!(claimant(bus, index), Ok(claim)
+                            if claim.as_ref().is_none_or(|(_, process)| is_rusty(*process)))
+                    })
+            })
+        }
+    }
 }
 
 /// Claim one card under the rule.
@@ -583,8 +603,7 @@ impl Cards {
             };
         }
         let name = id.id();
-        // `default` may fall back to a card when its server does not answer.
-        if SERVER_ROUTES.contains(&name) || (name == "default" && server_answers(socket)) {
+        if SERVER_ROUTES.contains(&name) || (name == "default" && default_takes_no_card(socket)) {
             return Ok(None);
         }
         let mut cards = Vec::new();

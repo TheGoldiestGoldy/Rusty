@@ -45,6 +45,7 @@ END
   }
   private_names private_name_without_a_card_is_left PULSE_SERVER="unix:$scratch/pulse.sock"
   private_names private_name_without_a_card_plays XDG_RUNTIME_DIR="$scratch/empty"
+  private_names private_name_default_shares XDG_RUNTIME_DIR="$scratch/empty" RUSTY_PRIVATE_PULSE_PID="$pulse"
   DBUS_SYSTEM_BUS_ADDRESS="unix:path=$scratch/absent-bus" timeout 15s \
     cargo test --locked -p daw-engine --lib -- --ignored private_rtkit_offline
 '

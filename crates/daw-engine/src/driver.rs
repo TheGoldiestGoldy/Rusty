@@ -1464,6 +1464,27 @@ mod tests {
         }
     }
 
+    /// Without a sound server `default` mixes with whoever else plays. It
+    /// still takes no card from a server that cannot be reached.
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private card list"]
+    fn private_name_default_shares_with_programs_and_not_with_a_server() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_NAMES").as_deref(), Ok("1"));
+        let server = std::env::var("RUSTY_PRIVATE_PULSE_PID").unwrap();
+        let card = "/proc/asound/card95/pcm0p/sub0/status";
+        let default = cpal::DeviceId::new(cpal::HostId::Alsa, "default");
+        let held_by = |owner: &str| {
+            let status = format!("state: RUNNING\nowner_pid   : {owner}\n");
+            std::fs::write(card, status).unwrap();
+            crate::alsa_reserve::reserve(&default).map(|_| ())
+        };
+        let program = held_by("1");
+        let sound_server = held_by(&server);
+        std::fs::write(card, "closed\n").unwrap();
+        assert!(program.is_ok(), "{program:?}");
+        assert!(sound_server.is_err(), "default takes the server's card");
+    }
+
     #[test]
     fn an_output_nobody_chose_takes_no_used_card() {
         let alsa = |id: &str| cpal::DeviceId::new(cpal::HostId::Alsa, id);
