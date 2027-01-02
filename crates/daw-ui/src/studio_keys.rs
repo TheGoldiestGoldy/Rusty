@@ -681,8 +681,16 @@ impl Studio {
 /// frame in which the window opens, with the old name selected, or the first
 /// letters and Space would go to the song. Tab can leave it. Returns whether
 /// Enter confirms the name.
-pub(super) fn name_field(ui: &mut egui::Ui, name: &mut String, hint: &str, width: f32) -> bool {
-    let id = name_field_id();
+/// `window` is a name for the window that asks: each has its own field, or two
+/// that are open at once would both take what he types.
+pub(super) fn name_field(
+    ui: &mut egui::Ui,
+    window: &str,
+    name: &mut String,
+    hint: &str,
+    width: f32,
+) -> bool {
+    let id = name_field_id(window);
     let frame = ui.ctx().cumulative_frame_nr();
     let mut field = egui::TextEdit::singleline(name)
         .id(id)
@@ -705,18 +713,20 @@ pub(super) fn name_field(ui: &mut egui::Ui, name: &mut String, hint: &str, width
             egui::text::CCursor::new(name.chars().count()),
         );
         field.state.cursor.set_char_range(Some(all));
+        // Ctrl+Z must not bring back what was typed the last time.
+        field.state.clear_undoer();
         field.state.store(ui.ctx(), id);
     }
     enter && !empty
 }
 
-fn name_field_id() -> egui::Id {
-    egui::Id::new("the name a window asks for")
+fn name_field_id(window: &str) -> egui::Id {
+    egui::Id::new(("the name a window asks for", window))
 }
 
 /// The name was refused and the window stays: back to the field.
-pub(super) fn ask_for_the_name_again(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<u64>(name_field_id()));
+pub(super) fn ask_for_the_name_again(ctx: &egui::Context, window: &str) {
+    ctx.data_mut(|data| data.remove::<u64>(name_field_id(window)));
 }
 
 /// Whether the widget with the keyboard was reached with Tab.

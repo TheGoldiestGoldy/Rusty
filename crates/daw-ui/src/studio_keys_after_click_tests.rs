@@ -1637,3 +1637,76 @@ fn a_number_typed_in_a_menu_counts_when_the_arrow_leads_on() {
         assert!(lines.iter().any(|line| line.0.id == now), "{with_enter}");
     }
 }
+
+// ---- name windows
+
+#[test]
+fn a_master_chain_of_a_used_name_is_not_overwritten() {
+    let root = std::env::temp_dir().join(format!("rusty-chains-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut app = song();
+    app.studio.presets.store = Some(daw_core::PresetStore::new(root.clone()));
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Eq3)];
+    let save = |app: &mut App| {
+        app.studio.mastering.variation_name = Some("my chain".into());
+        app.wait(0.2);
+        app.tap(Key::Enter, Modifiers::NONE);
+        app.wait(0.2);
+    };
+    save(&mut app);
+    let files = || {
+        let mut found = Vec::new();
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    found.push((path.clone(), fs::read(path).unwrap()));
+                }
+            }
+        }
+        found
+    };
+    let first = files();
+    assert_eq!(first.len(), 1);
+    app.studio.project.master.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Compressor)];
+    save(&mut app);
+    assert_eq!(files(), first, "the older chain is as it was");
+    let asked = app.studio.mastering.variation_name.as_deref();
+    assert_eq!(asked, Some("my chain"), "the window stays");
+    let error = app.studio.error.as_deref().unwrap_or_default();
+    assert!(error.contains("already exists"), "{error}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_name_windows_never_share_a_field() {
+    let mut app = song();
+    app.studio.track_rename = Some((TRACK, "old".into()));
+    app.wait(0.2);
+    app.type_text("Bass");
+    app.tap(Key::Enter, Modifiers::NONE);
+    app.wait(0.2);
+    assert_eq!(app.studio.project.tracks[0].name, "Bass");
+
+    app.studio.track_rename = Some((TRACK, "Bass".into()));
+    app.wait(0.2);
+    app.studio.open_template_save();
+    app.wait(0.2);
+    let template = |app: &App| app.studio.templates.dialog().map(|ask| ask.name);
+    let channel = |app: &App| app.studio.track_rename.clone().map(|(_, name)| name);
+    app.type_text("Drums");
+    assert_eq!(template(&app).as_deref(), Some("Drums"));
+    assert_eq!(channel(&app).as_deref(), Some("Bass"), "only one field types");
+    // The field of the template window knows nothing of the channel's.
+    for _ in 0..8 {
+        app.undo();
+    }
+    let back = template(&app).unwrap();
+    assert!(!back.contains("Bass") && back != "old", "{back:?}");
+    app.studio.templates.close_dialog();
+    app.wait(0.2);
+    assert_eq!(channel(&app).as_deref(), Some("Bass"));
+}

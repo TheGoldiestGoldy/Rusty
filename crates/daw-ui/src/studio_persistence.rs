@@ -2184,7 +2184,7 @@ impl Studio {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("name");
-                        close = name_field(ui, &mut ui_state.name, "template name", 260.0);
+                        close = name_field(ui, "template name", &mut ui_state.name, "template name", 260.0);
                         if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("save")).clicked() {
                             close = true;
                         }
@@ -2224,7 +2224,7 @@ impl Studio {
                     Err(error) => {
                         ui_state.error = Some(error);
                         self.templates.keep_dialog(ui_state);
-                        ask_for_the_name_again(ctx);
+                        ask_for_the_name_again(ctx, "template name");
                     }
                 },
                 TemplateMode::New => {

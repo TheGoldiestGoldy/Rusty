@@ -738,24 +738,37 @@ impl Studio {
         }
     }
 
-    fn save_master_variation(&mut self, name: String) {
+    /// False if nothing was saved, so that the window stays.
+    fn save_master_variation(&mut self, name: &str) -> bool {
         self.ensure_presets_loaded();
         let Some(store) = self.presets.store.clone() else {
             self.error = Some("no user preset folder is available for master variations".into());
-            return;
+            return false;
         };
-        match daw_core::master_chain_preset(&self.project.master.effects, name.trim()) {
-            Ok(preset) => match store.save(&preset) {
-                Ok(path) => {
-                    self.refresh_presets();
-                    self.status = format!(
-                        "master chain saved as a preset variation: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+        let name = name.trim();
+        let saved = daw_core::master_chain_preset(&self.project.master.effects, name).and_then(
+            |preset| {
+                if store.path_for(&preset).exists() {
+                    return Err(format!(
+                        "a preset named “{name}” already exists. choose another name."
+                    ));
                 }
-                Err(error) => self.error = Some(error),
+                store.save(&preset)
             },
-            Err(error) => self.error = Some(error),
+        );
+        match saved {
+            Ok(path) => {
+                self.refresh_presets();
+                self.status = format!(
+                    "master chain saved as a preset variation: {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
         }
     }
 
@@ -773,7 +786,7 @@ impl Studio {
         let mut cancel = false;
         eg_window("save master chain").open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.label("save these master inserts as a reusable variation in the existing preset format.");
-            let field = ui.scope(|ui| name_field(ui, &mut name, "variation name", 240.0));
+            let field = ui.scope(|ui| name_field(ui, "variation name", &mut name, "variation name", 240.0));
             save = field.inner;
             field.response.help("VARIATION NAME", "the preset appears under user presets as a rack/audio variation.");
             ui.horizontal(|ui| {
@@ -786,7 +799,10 @@ impl Studio {
         });
         cancel |= ctx.input(|input| input.key_pressed(egui::Key::Escape));
         if save {
-            self.save_master_variation(name);
+            if !self.save_master_variation(&name) {
+                self.mastering.variation_name = Some(name);
+                ask_for_the_name_again(ctx, "variation name");
+            }
         } else if open && !cancel {
             self.mastering.variation_name = Some(name);
         }
