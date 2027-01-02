@@ -20,6 +20,8 @@ use std::time::Duration;
 #[path = "plugin_moves.rs"]
 mod plugin_moves;
 use plugin_moves::Moves;
+#[path = "live_plugin_stand_in.rs"]
+mod stand_in;
 
 /// Set on a worker that serves playback. Its audio thread then asks for
 /// real-time priority. An export's worker does not get it: pipes carry both.

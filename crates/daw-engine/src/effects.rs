@@ -898,6 +898,7 @@ impl EffectRack {
                 continue;
             };
             std::mem::swap(effect, source);
+            source.stand_in_for(effect);
             effect.set_sidechain_slot(sidechain_slot);
             matched += 1;
         }
