@@ -8828,7 +8828,7 @@ impl Studio {
 
 #[cfg(test)]
 #[path = "studio_recorder_tests.rs"]
-mod recorder_tests;
+pub(in crate::studio) mod recorder_tests;
 
 /// Best-effort output latency prediction for probe reporting only. Starts a
 /// short silent stream so CPAL can report callback-to-playback delay; this is
