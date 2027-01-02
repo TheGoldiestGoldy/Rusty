@@ -963,16 +963,19 @@ fn a_bounce_and_a_freeze_survive_a_card_knob_that_play_hands_over() {
 }
 
 /// What he does to the plug-in while it renders still counts, also when only its
-/// state tells of it: the same knob again, or a preset that Play took over, undone.
+/// state tells of it: the same knob again, a preset that Play took over, undone, or
+/// a preset of Rusty's own and a save after it.
 #[test]
 fn a_bounce_is_refused_when_he_sets_the_plugin_meanwhile() {
-    for what in ["window", "card", "undo"] {
+    for what in ["window", "card", "undo", "preset"] {
         for engine in [Engine::Parked, Engine::Beside] {
             with_open_window(|studio, folder| {
                 with_clip(studio, folder, 1);
                 with_engine(studio, folder, engine);
                 let window = window_of(folder);
                 note_history(studio);
+                let plugin = &studio.project.tracks[0].live_inserts[0];
+                let preset = daw_core::plugin_preset(plugin, &[(7, 0.2)], "before");
                 let first = if what == "undo" {
                     "0.8 preset says"
                 } else {
@@ -986,11 +989,17 @@ fn a_bounce_is_refused_when_he_sets_the_plugin_meanwhile() {
                         _ => {}
                     }
                     play_and_store(studio, folder);
-                    if what == "undo" {
-                        note_history(studio);
-                        studio.history_step(false);
+                    note_history(studio);
+                    let mut level = 0.2;
+                    match what {
+                        "undo" => studio.history_step(false),
+                        "preset" => {
+                            let target = PresetTarget::Plugin { track: 1, index: 0 };
+                            studio.apply_device_preset(target, &preset).unwrap();
+                            saved_file(studio, folder);
+                        }
+                        _ => level = 0.7,
                     }
-                    let level = if what == "undo" { 0.2 } else { 0.7 };
                     assert_level(project_level(&studio.project), level, what);
                 });
                 assert_eq!(
