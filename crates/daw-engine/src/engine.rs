@@ -3110,7 +3110,7 @@ impl RenderEngine {
 
     /// Frames that can render as one block from here: up to `limit`, cut at
     /// the next queued command, loop end, or end of the fade. Keep worker
-    /// transport and a stopped graph's MIDI-only fade on the frame path.
+    /// transport, a stopped MIDI fade and plug-in fades (new graph first) sample by sample.
     fn block_len(&self, limit: usize) -> usize {
         let mut len = limit.min(crate::graph::MAX_BLOCK) as u64;
         if let Some(old) = &self.fading {
