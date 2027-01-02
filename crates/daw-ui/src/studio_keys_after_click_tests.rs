@@ -1128,6 +1128,11 @@ fn space_stops_the_song_from_the_ground_of_what_is_in_front() {
         });
         for ground in grounds {
             walk_to(&mut app, ground);
+            if what == "insert plug-in" {
+                // Its search field takes the keyboard back in every frame.
+                assert!(text_field_has_keyboard(&app.ctx), "{what}");
+                continue;
+            }
             assert_eq!(focused_widget(&app), Some(ground), "{what}");
             let before = app.studio.project.clone();
             app.studio.playing = true;
