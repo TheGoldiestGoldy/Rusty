@@ -1425,6 +1425,45 @@ mod tests {
         assert!(reason.contains("PulseAudio"), "{reason}");
     }
 
+    /// What Rusty does with an ALSA name, chosen or not.
+    fn open_by_name(name: Option<&str>) -> Result<String, String> {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_NAMES").as_deref(), Ok("1"));
+        let desired = DriverConfig {
+            backend_preference: Backend::Alsa,
+            device_id: name.map(|name| cpal::DeviceId::new(cpal::HostId::Alsa, name)),
+            ..DriverConfig::default()
+        };
+        select_device(Backend::Alsa, &desired, 1, None)
+            .map(|(_, _, info, _)| info.device_id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `lavrate` and `upmix` open card 95 past the sound server that lists it.
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private server, ALSA configuration and card list"]
+    fn private_name_without_a_card_is_left_to_the_server() {
+        for name in ["lavrate", "upmix", "sysdefault"] {
+            let refusal = open_by_name(Some(name)).expect_err(name);
+            assert!(
+                refusal.contains(&format!(
+                    "rusty cannot tell whether {name} reaches a card in use, so it left it alone. \
+                     choose pulseaudio in OUTPUT."
+                )),
+                "{refusal}"
+            );
+        }
+        let opened = open_by_name(None);
+        assert!(opened.is_err(), "nobody chose {opened:?}");
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private ALSA configuration and card list"]
+    fn private_name_without_a_card_plays_while_every_card_is_free() {
+        for name in ["lavrate", "upmix", "sysdefault"] {
+            assert_eq!(open_by_name(Some(name)), Ok(format!("alsa:{name}")));
+        }
+    }
+
     #[test]
     fn an_output_nobody_chose_takes_no_used_card() {
         let alsa = |id: &str| cpal::DeviceId::new(cpal::HostId::Alsa, id);

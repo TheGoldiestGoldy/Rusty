@@ -3973,8 +3973,11 @@ impl Studio {
                 .iter_mut()
                 .find(|source| source.saved_id() == ALSA_DEFAULT_INPUT)
             {
-                default.channels =
-                    daw_engine::driver::alsa_input_channels(&default.id, rate).unwrap_or(2);
+                default.channels = cards
+                    .reserve(&default.id)
+                    .ok()
+                    .and_then(|_card| daw_engine::driver::alsa_input_channels(&default.id, rate))
+                    .unwrap_or(2);
             }
         }
         Ok(sources)

@@ -26,6 +26,25 @@ exec dbus-run-session -- bash -euc '
   # The tests themselves find no sound server but the one they name.
   DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" timeout 60s env XDG_RUNTIME_DIR="$scratch" \
     cargo test --locked -p daw-engine --lib -- --include-ignored alsa_reserve private_rtkit_grant_and_refusal
+  # A card list and an ALSA configuration of our own: names that do not say
+  # which card they open.
+  mkdir -p "$scratch/asound/card95/pcm0p/sub0" "$scratch/empty"
+  echo closed >"$scratch/asound/card95/pcm0p/sub0/status"
+  echo " 95 [Private        ]: Null - Private card" >"$scratch/asound/cards"
+  cat >"$scratch/alsa.conf" <<END
+pcm.hw { type null }
+pcm.lavrate { type plug slave.pcm "hw" }
+pcm.upmix { type plug slave.pcm "hw" }
+pcm.sysdefault { type plug slave.pcm "hw" }
+namehint.pcm [ "lavrate|Rate" "upmix|Upmix" "sysdefault|Direct" ]
+END
+  private_names() {
+    timeout 30s bwrap --dev-bind / / --tmpfs /dev/snd --bind "$scratch/asound" /proc/asound \
+      env RUSTY_PRIVATE_NAMES=1 ALSA_CONFIG_PATH="$scratch/alsa.conf" "${@:2}" \
+      cargo test --locked -p daw-engine --lib -- --ignored "$1"
+  }
+  private_names private_name_without_a_card_is_left PULSE_SERVER="unix:$scratch/pulse.sock"
+  private_names private_name_without_a_card_plays XDG_RUNTIME_DIR="$scratch/empty"
   DBUS_SYSTEM_BUS_ADDRESS="unix:path=$scratch/absent-bus" timeout 15s \
     cargo test --locked -p daw-engine --lib -- --ignored private_rtkit_offline
 '
