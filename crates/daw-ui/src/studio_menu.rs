@@ -476,7 +476,8 @@ pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
 }
 
 /// Whether the window only stands beside the edit, so the keys go on working.
-/// The export shows how far it is: he can play meanwhile.
+/// The export shows how far it is and then what it measured: he can play
+/// meanwhile.
 pub(super) fn stands_beside_the_edit(window: egui::Id) -> bool {
     [
         egui::Id::new("studio_song_markers_window"),
@@ -484,6 +485,7 @@ pub(super) fn stands_beside_the_edit(window: egui::Id) -> bool {
         eg_window_id("midi mappings"),
         eg_window_id("june-6"),
         eg_window_id("exporting"),
+        eg_window_id("export complete"),
     ]
     .contains(&window)
         || is_device_window(window)

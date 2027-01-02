@@ -500,8 +500,8 @@ impl Studio {
         }
     }
 
-    /// Space does nothing while a window is open. Silence would look like a
-    /// broken transport. Questions and menus are seen without it.
+    /// Space does not start the song while a window is open. Silence would look
+    /// like a broken transport. Questions and menus are seen without it.
     pub(super) fn say_space_is_ignored(&mut self, ctx: &egui::Context) {
         let space = self.key_owner(ctx, egui::Key::Space, egui::Modifiers::NONE);
         if space == KeyOwner::Front

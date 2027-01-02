@@ -4894,6 +4894,11 @@ impl Studio {
     fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
             self.undo_or_redo_key(ctx);
+            if ctx.input(|input| input.key_pressed(egui::Key::Space))
+                && self.song_gets(ctx, egui::Key::Space)
+            {
+                self.play_or_stop_key(ctx);
+            }
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -4922,7 +4927,7 @@ impl Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
-        if shortcuts.0 {
+        if ctx.input(|input| pressed_anew(input, egui::Key::Space)) {
             self.say_space_is_ignored(ctx);
         }
         let space = shortcuts.0 && self.song_gets(ctx, egui::Key::Space);
@@ -5153,24 +5158,7 @@ impl Studio {
             }
         }
         if space && !library_preview && !self.piano_holds_space(ctx) {
-            // Not also for the widget that was clicked last.
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Space,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                });
-            });
-            if self.playing {
-                self.stop_playback();
-            } else {
-                self.start_playback();
-            }
+            self.play_or_stop_key(ctx);
         }
     }
 }

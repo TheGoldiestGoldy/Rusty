@@ -397,7 +397,12 @@ impl Studio {
             // A number box is no text field before it is drawn.
             KeyOwner::Text
         } else if self.something_in_front(ctx) {
-            KeyOwner::Front
+            // One key always stops the sound, whatever is open.
+            if key == Key::Space && self.playing && !self.tab_is_in_front(ctx) {
+                KeyOwner::Song
+            } else {
+                KeyOwner::Front
+            }
         } else if focused.is_some_and(|focused| self.widget_uses(ctx, focused, key, with)) {
             KeyOwner::Widget
         } else {
@@ -425,6 +430,35 @@ impl Studio {
     /// from the key that opens them, before egui draws them.
     pub(super) fn something_in_front(&self, ctx: &egui::Context) -> bool {
         KeyState::load(ctx).front == Some(ctx.cumulative_frame_nr()) || self.opens_in_front(ctx)
+    }
+
+    /// Whether he walked with Tab to a control of what is in front, or to the
+    /// button that opened the menu.
+    fn tab_is_in_front(&self, ctx: &egui::Context) -> bool {
+        reached_with_tab(ctx)
+            && (keyboard_is_in_front(ctx)
+                || KeyState::load(ctx).opener == ctx.memory(|memory| memory.focused()))
+    }
+
+    /// Space for the song. The widget that was clicked last does not get it too.
+    pub(super) fn play_or_stop_key(&mut self, ctx: &egui::Context) {
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Space,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+        });
+        if self.playing {
+            self.stop_playback();
+        } else {
+            self.start_playback();
+        }
     }
 
     fn opens_in_front(&self, ctx: &egui::Context) -> bool {
@@ -462,7 +496,9 @@ impl Studio {
         match uses {
             KeyUse::Library => match key {
                 Key::Enter => !with.command,
-                Key::Space => focused.arrows_used || self.space_means_library(ctx),
+                Key::Space => {
+                    !self.playing && (focused.arrows_used || self.space_means_library(ctx))
+                }
                 // He looks at the lit row. The selected clip may be out of view.
                 Key::Delete | Key::Backspace => true,
                 _ => arrow,
@@ -575,7 +611,16 @@ impl Studio {
         ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         if let Some(next) = next_row(ctx, from, key) {
             ctx.memory_mut(|memory| memory.request_focus(next.id));
-            state.walked_to = Some((next.id, ctx.cumulative_frame_nr()));
+            let frame = ctx.cumulative_frame_nr();
+            // Known, not new: the next arrow can come in this frame or the
+            // next one, and a new widget counts as a text field.
+            state.focused = Some(Focused {
+                widget: next.id,
+                since: frame.saturating_sub(1),
+                clicked: None,
+                arrows_used: true,
+            });
+            state.walked_to = Some((next.id, frame));
             state.save(ctx);
         }
     }

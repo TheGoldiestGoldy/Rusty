@@ -174,7 +174,8 @@ fn arrow_keys_stay_with_a_widget_that_uses_them() {
     }
 }
 
-/// He walks through the list with the arrows: now Space plays what is lit.
+/// He walks through the list with the arrows: now Space plays what is lit. It
+/// still stops a song that plays (D045).
 #[test]
 fn space_stays_with_the_library_once_he_uses_its_arrows() {
     let mut app = song();
@@ -184,9 +185,12 @@ fn space_stays_with_the_library_once_he_uses_its_arrows() {
     for _ in 0..3 {
         app.tap(Key::ArrowDown, Modifiers::NONE);
     }
+    let owner = |app: &App| app.studio.key_owner(&app.ctx, Key::Space, Modifiers::NONE);
+    assert_eq!(owner(&app), KeyOwner::Widget, "the lit sound");
     app.studio.playing = true;
     app.tap(Key::Space, Modifiers::NONE);
-    assert!(app.studio.playing, "the cue does not stop the song");
+    assert!(!app.studio.playing, "Space stops the song");
+    assert_eq!(owner(&app), KeyOwner::Widget, "and then it is the list's");
 }
 
 #[test]
@@ -802,6 +806,108 @@ fn the_arrows_reach_every_row_of_a_menu() {
     }
 }
 
+/// Two quick presses that come in one slow frame.
+fn twice(key: Key) -> Vec<Event> {
+    let event = |pressed| key_event(key, pressed, false, Modifiers::NONE);
+    vec![event(true), event(false), event(true), event(false)]
+}
+
+/// Arrows that come in neighbouring frames, as a held key sends them, and two in
+/// one slow frame. The keyboard stays in the menu and every row is reached.
+#[test]
+fn a_held_arrow_stays_in_the_menu() {
+    for name in ["FILE", "PLUGINS", "Boom Kit"] {
+        let mut app = song();
+        let opener = button(&mut app, name);
+        walk_to(&mut app, opener);
+        let before = state(&app);
+        app.tap(Key::Space, Modifiers::NONE);
+        app.wait(0.1);
+        let hold = |app: &mut App, key, frames: usize| {
+            let mut reached = Vec::new();
+            for frame in 0..frames {
+                app.press(key, Modifiers::NONE, frame > 0);
+                let widget = focused_widget(app).unwrap_or_else(|| panic!("{name}: a row"));
+                let rows = rows_of_the_menus(app);
+                let there = rows.iter().any(|row| row.id == widget);
+                assert!(there, "{name}: {key:?}, frame {frame}, left the menu");
+                if reached.last() != Some(&widget) {
+                    reached.push(widget);
+                }
+            }
+            app.release(key);
+            reached
+        };
+        let rows = rows_of_the_menus(&app).len();
+        let down = hold(&mut app, Key::ArrowDown, rows + 20);
+        assert_eq!(down.len(), rows, "{name}: every row");
+        app.wait(0.5);
+        let last = down.last().copied();
+        assert_eq!(focused_widget(&app), last, "{name}: the last row");
+        let place = app
+            .ctx
+            .viewport(|view| view.prev_pass.widgets.get(last.unwrap()).copied())
+            .unwrap();
+        assert_eq!(place.interact_rect, place.rect, "{name}: in view");
+        let mut up = hold(&mut app, Key::ArrowUp, rows + 20);
+        // The last row was lit before the first press.
+        up.insert(0, last.unwrap());
+        up.reverse();
+        assert_eq!(up, down, "{name}: back to the first row");
+        app.events(twice(Key::ArrowDown));
+        assert_eq!(focused_widget(&app), Some(down[2]), "{name}: two at once");
+        app.events(twice(Key::ArrowUp));
+        assert_eq!(focused_widget(&app), Some(down[0]), "{name}: two at once");
+        assert!(state(&app) == before, "{name}");
+    }
+}
+
+/// The same in the list of the library.
+#[test]
+fn a_held_arrow_stays_in_the_library_list() {
+    let mut app = song();
+    let sounds = (0..15).map(|index| PathBuf::from(format!("/nowhere/kick{index:02}.wav")));
+    app.studio.sample_paths = std::iter::once(PathBuf::from(SOUND))
+        .chain(sounds)
+        .collect();
+    app.wait(0.5);
+    click_sound(&mut app);
+    let before = clip_start(&app);
+    let ids: Vec<_> = app
+        .studio
+        .library
+        .visible
+        .iter()
+        .map(|row| row.0.clone())
+        .collect();
+    assert_eq!(ids.len(), 16);
+    let lit = |app: &App| {
+        let lit = app.studio.library_selected.clone();
+        ids.iter()
+            .position(|id| Some(id) == lit.as_ref())
+            .expect("a lit row")
+    };
+    let list = Some(library_keyboard_id());
+    let first = lit(&app);
+    for (key, end) in [
+        (Key::ArrowDown, 15),
+        (Key::ArrowUp, 0),
+        (Key::ArrowRight, 15),
+    ] {
+        let (start, way) = (lit(&app) as i64, if end == 0 { -1 } else { 1 });
+        for frame in 0..25 {
+            app.press(key, Modifiers::NONE, frame > 0);
+            assert_eq!(focused_widget(&app), list, "{key:?}, frame {frame}");
+            let wanted = (start + way * (frame + 1)).clamp(0, 15) as usize;
+            assert_eq!(lit(&app), wanted, "{key:?}, frame {frame}, from {first}");
+        }
+        app.release(key);
+    }
+    app.events(twice(Key::ArrowUp));
+    assert_eq!(lit(&app), 13, "two at once");
+    assert_eq!(clip_start(&app), before);
+}
+
 /// The Devices window on one of its pages.
 fn devices(page: &str) -> App {
     let mut app = App::new(TrackKind::Midi, |_| {});
@@ -907,15 +1013,108 @@ fn settings_keep_the_keys_from_the_devices_window() {
     }
 }
 
-/// He can play while a song is exported. The window only shows how far it is.
+/// He can play while a song is exported. One window only shows how far it is,
+/// and the other one opens by itself when it is done.
 #[test]
-fn space_plays_beside_the_window_of_an_export() {
+fn the_keys_work_beside_the_windows_of_an_export() {
+    let windows: [Front; 2] = [
+        ("exporting", |app| app.another_window = Some("exporting")),
+        ("export complete", |app| {
+            app.studio.export_summary = Some(Vec::new());
+        }),
+    ];
+    for (what, show) in windows {
+        let mut app = song();
+        app.studio.backend = Backend::Alsa;
+        show(&mut app);
+        app.wait(0.1);
+        app.text(&what.to_uppercase());
+        assert!(!app.studio.something_in_front(&app.ctx), "{what}");
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(app.studio.playing, "{what}: {}", app.studio.status);
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(!app.studio.playing, "{what}");
+        app.tap(Key::M, Modifiers::NONE);
+        assert_eq!(app.studio.project.markers.len(), 1, "{what}");
+    }
+}
+
+const IGNORED: &str = "play ignored: close the open menu or window first";
+
+/// Space stops the song whatever is in front, and starts it behind nothing.
+/// Only a text field keeps it.
+#[test]
+fn space_stops_the_song_behind_anything_open_and_never_starts_it() {
+    let without_a_field = ["remove channel", "delete clip", "settings", "file menu"];
+    for front in fronts_with_an_answer().into_iter().chain(fronts()) {
+        let what = front.0;
+        let mut app = song();
+        let mute = mute(&mut app);
+        open(&mut app, front);
+        let typing = text_field_has_keyboard(&app.ctx);
+        assert!(!typing || !without_a_field.contains(&what), "{what}");
+        if !typing {
+            // Behind the window, so it is not what keeps Space.
+            walk_to(&mut app, mute);
+        }
+        let before = app.studio.project.clone();
+        app.studio.playing = true;
+        app.studio.status.clear();
+        app.press(Key::Space, Modifiers::NONE, false);
+        assert_eq!(app.studio.playing, typing, "{what}: Space stops");
+        if typing {
+            continue;
+        }
+        // Held a little too long: he did not ask for a start.
+        app.press(Key::Space, Modifiers::NONE, true);
+        app.release(Key::Space);
+        assert_ne!(app.studio.status, IGNORED, "{what}");
+        assert!(app.studio.something_in_front(&app.ctx), "{what}: open");
+        app.studio.backend = Backend::Alsa;
+        app.tap(Key::Space, Modifiers::NONE);
+        assert!(!app.studio.playing, "{what}: Space does not start");
+        if what == "settings" {
+            assert_eq!(app.studio.status, IGNORED);
+        }
+        assert!(app.studio.project == before, "{what}: nothing is pressed");
+    }
+}
+
+/// A control that he reached with Tab keeps Space, also while the song plays.
+#[test]
+fn a_control_in_front_reached_with_tab_keeps_space() {
     let mut app = song();
-    app.another_window = Some("exporting");
+    app.studio.settings.open = true;
     app.wait(0.1);
+    let tab = button(&mut app, "GENERAL");
+    walk_to(&mut app, tab);
     app.studio.playing = true;
     app.tap(Key::Space, Modifiers::NONE);
+    assert!(app.studio.playing, "a tab of Settings");
+    assert!(app.studio.settings.section == SettingsSection::General);
+
+    let mut app = song();
+    let file = button(&mut app, "FILE");
+    walk_to(&mut app, file);
+    app.studio.playing = true;
+    for open in [true, false] {
+        app.tap(Key::Space, Modifiers::NONE);
+        app.wait(0.1);
+        assert!(app.studio.playing, "FILE");
+        assert_eq!(egui::Popup::is_any_open(&app.ctx), open);
+    }
+}
+
+/// The take is finished and kept, as with the button.
+#[test]
+fn space_stops_a_take_behind_settings() {
+    let mut app = recording_into_a_slot(true);
+    app.studio.playing = true;
+    app.studio.settings.open = true;
+    app.wait(0.1);
+    app.tap(Key::Space, Modifiers::NONE);
     assert!(!app.studio.playing);
+    assert!(app.studio.midi_take.is_none());
 }
 
 fn recording_into_a_slot(begun: bool) -> App {

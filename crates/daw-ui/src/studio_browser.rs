@@ -869,7 +869,7 @@ impl Studio {
         // Use the rows and filters drawn in this frame, before Session handles
         // keys, so a same-frame search or category change cannot activate a
         // stale selection.
-        self.library_keyboard(ctx);
+        each_key_press(ctx, |ctx| self.library_keyboard(ctx));
         self.library_mastering_keyboard(ctx);
     }
 }
