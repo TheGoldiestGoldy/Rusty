@@ -9,6 +9,7 @@
 - Some ALSA entries do not say which sound card they open, for example lavrate, samplerate, speexrate, upmix, vdownmix, sysdefault without a card and names you defined yourself. Rusty now opens one of them only while no sound card in the computer is in use. While your sound program uses a card, such an entry stays in the list, and choosing it says "rusty cannot tell whether lavrate reaches a card in use, so it left it alone. choose pulseaudio in OUTPUT." pulse, pipewire and jack are not affected. The system default works as before while your sound program answers, and with no sound program running. While one runs and does not answer Rusty, the default is left alone like the entries above.
 - With no sound server running, and with a card that no program uses, ALSA works as before.
 - When audio cannot start as Rusty opens, the small loading window grows so that you can read the whole reason. Before, only its first words showed.
+- Known issue: if your computer's sound program is completely gone, Rusty can still take the card, and that program then waits until Rusty lets go.
 
 ## Unreleased · An export has the sound you set
 
