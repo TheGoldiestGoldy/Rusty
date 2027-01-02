@@ -74,19 +74,6 @@ pub(super) fn ns_to_frames(ns: u64, rate: u32) -> u64 {
     ((u128::from(ns) * u128::from(rate)) / 1_000_000_000) as u64
 }
 
-/// Place frame zero of the take at the project frame the performer actually
-/// heard when it was captured:
-///   * `arm_frame` is the transport frame when capture was armed.
-///   * the first accepted hardware buffer was captured `first_buffer_frames`
-///     later, so that is where the WAV's first sample belongs.
-///   * output already rendered but not yet audible is not part of the heard
-///     timeline, so the predicted output delay is removed again.
-fn aligned_start_frame(arm_frame: u64, first_buffer_frames: u64, output_delay_frames: u64) -> u64 {
-    arm_frame
-        .saturating_add(first_buffer_frames)
-        .saturating_sub(output_delay_frames)
-}
-
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         self.clock.request_stop();
@@ -1508,7 +1495,7 @@ fn spawn_wav_writer_from(
 
 /// Hound writes 32-bit float as WAVE_FORMAT_EXTENSIBLE: 68 bytes, the last four
 /// holding the size of the audio that follows.
-const WAV_HEADER_BYTES: u64 = 68;
+pub(super) const WAV_HEADER_BYTES: u64 = 68;
 /// WAV sizes are 32-bit. Stop short of the limit, on a whole frame.
 const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - 4096;
 
@@ -1519,7 +1506,7 @@ fn wav_frame_limit(channels: u16) -> u64 {
 
 /// Make an interrupted take readable: drop a torn last frame and write the
 /// sizes that match what reached the disk. Best effort; the audio is untouched.
-fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()> {
+pub(super) fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let frame = u64::from(channels) * 4;
     let on_disk = file.metadata()?.len().saturating_sub(WAV_HEADER_BYTES);
@@ -3693,7 +3680,7 @@ pub(super) fn partial_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
+pub(super) fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
     let partial = std::ffi::CString::new(partial.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(final_path.as_os_str().as_bytes())?;
     // SAFETY: both paths are live, nul-terminated C strings. The kernel
@@ -3713,7 +3700,7 @@ fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<(
     Ok(())
 }
 
-fn publish_take(
+pub(super) fn publish_take(
     partial: &Path,
     final_path: &Path,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
@@ -6512,45 +6499,13 @@ impl Studio {
                     }
                 }
                 let timing = recording.timing;
-                let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
-                let first_buffer_frames = if first_capture == u64::MAX {
-                    0
-                } else {
-                    ns_to_frames(
-                        first_capture.saturating_sub(recording.armed_ns),
-                        capture_rate,
-                    )
-                };
-                let calibrated_start = recording
-                    .calibration
-                    .filter(|_| first_capture != u64::MAX)
-                    .map(|calibration| {
-                        calibration
-                            .start(recording.clock.live_origin_ns.saturating_add(first_capture))
-                    });
-                let start_frame = calibrated_start
-                    .map(|frame| frame.max(0) as u64)
-                    .unwrap_or_else(|| {
-                        tapped
-                            .and_then(TrackCaptureStatus::first_frame)
-                            .unwrap_or_else(|| {
-                                timing.map_or_else(
-                                    || {
-                                        aligned_start_frame(
-                                            recording.arm_frame,
-                                            first_buffer_frames,
-                                            recording.output_delay_frames,
-                                        )
-                                    },
-                                    |plan| plan.start,
-                                )
-                            })
-                    });
-                let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
-                let origin_frame = calibrated_start
-                    .unwrap_or_else(|| timing.map_or(start_frame as i64, |plan| plan.start as i64));
+                let TakeStart {
+                    frame: start_frame,
+                    trim: source_trim,
+                    origin,
+                } = recording.start();
                 let fault_position = fault_metrics
-                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin_frame));
+                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin));
                 let mut warnings = Vec::new();
                 if let Some(position) = fault_position {
                     warnings.push(position.message(
@@ -6672,39 +6627,20 @@ impl Studio {
                     self.status = format!("wav take saved at {}", path.display());
                     return PublicationOutcome::failed();
                 }
-                let (start_ticks, ticks, placement_offset_ns) = self.tap_take_placement_at_rate(
-                    start_frame,
-                    frames - source_trim,
+                let id = self.take_next_id();
+                let clip = take_clip(
+                    self.playback_tempo_map(),
+                    id,
+                    path.clone(),
+                    (start_frame, source_trim),
+                    frames,
                     capture_rate,
                 );
-                let id = self.take_next_id();
                 self.begin_recording_history_pass();
-                for route in recording.preview.routes() {
-                    if let Some(track) = self.project.track_mut(route.track_id) {
-                        track.record_input = route.input;
-                        track.record_input_id = route.input_id;
-                        if let Some(channels) = route.channels {
-                            track.record_input_channels = channels;
-                        }
-                    }
-                }
+                self.keep_take_routes(recording);
                 self.commit_prepared_media(&path, prepared);
                 if let Some(track) = self.project.track_mut(recording.track_id) {
-                    let mut audio = AudioClip::new(path.clone());
-                    audio.placement_offset_ns = placement_offset_ns;
-                    audio.source_offset_frames = source_trim;
-                    track.clips.push(Clip {
-                        id,
-                        start: MusicalTime::from_ticks(start_ticks),
-                        duration: MusicalTime::from_ticks(ticks),
-                        kind: ClipKind::Audio(audio),
-                        scale_override: None,
-                        envelopes: Vec::new(),
-                        session_capture: None,
-                        take_id: None,
-                        groove: None,
-                        color: None,
-                    });
+                    track.clips.push(clip);
                     self.finish_recording_history_pass();
                     self.selected_track = Some(recording.track_id);
                     self.selected_clip = Some(id);
@@ -6853,16 +6789,6 @@ impl Studio {
         }
         let capture_rate = recording.clock.sample_rate.max(1);
         let total = 1 + secondary.len();
-        let timing = recording.timing;
-        let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
-        let first_buffer_frames = if first_capture == u64::MAX {
-            0
-        } else {
-            ns_to_frames(
-                first_capture.saturating_sub(recording.armed_ns),
-                capture_rate,
-            )
-        };
         let fault_metrics = recording.clock.fault_metrics();
         let fault_track = recording.clock.fault_track.load(Ordering::Acquire);
         let fault_label = self
@@ -6920,38 +6846,16 @@ impl Studio {
                     frames,
                     prepared,
                 } => {
-                    let calibrated_start =
-                        calibration
-                            .filter(|_| first_capture != u64::MAX)
-                            .map(|calibration| {
-                                calibration.start(
-                                    recording.clock.live_origin_ns.saturating_add(first_capture),
-                                )
-                            });
-                    let start_frame = calibrated_start
-                        .map(|frame| frame.max(0) as u64)
-                        .unwrap_or_else(|| {
-                            timing.map_or_else(
-                                || {
-                                    aligned_start_frame(
-                                        arm_frame,
-                                        first_buffer_frames,
-                                        output_delay_frames,
-                                    )
-                                },
-                                |plan| plan.start,
-                            )
-                        });
-                    let source_trim =
-                        calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
-                    let origin_frame = calibrated_start.unwrap_or_else(|| {
-                        timing.map_or(start_frame as i64, |plan| plan.start as i64)
-                    });
+                    let TakeStart {
+                        frame: start_frame,
+                        trim: source_trim,
+                        origin,
+                    } = recording.start_of(calibration, arm_frame, output_delay_frames);
                     bounds.push((label.clone(), Some(frames)));
                     lane_positions.push((
                         label.clone(),
                         fault_metrics.map(|metrics| {
-                            CaptureFaultPosition::from_lane(metrics, frames, origin_frame)
+                            CaptureFaultPosition::from_lane(metrics, frames, origin)
                         }),
                     ));
                     let expected_frames = recording.clock.expected_wav_frames();
@@ -7117,45 +7021,26 @@ impl Studio {
         }
         let added = candidates.len();
         self.begin_recording_history_pass();
-        for route in recording.preview.routes() {
-            if let Some(track) = self.project.track_mut(route.track_id) {
-                track.record_input = route.input;
-                track.record_input_id = route.input_id;
-                if let Some(channels) = route.channels {
-                    track.record_input_channels = channels;
-                }
-            }
-        }
+        self.keep_take_routes(recording);
         let mut first_clip = None;
         for lane in &mut candidates {
-            let (start_ticks, ticks, placement_offset_ns) = self.tap_take_placement_at_rate(
-                lane.start_frame,
-                lane.frames - lane.source_trim,
+            let id = self.take_next_id();
+            let clip = take_clip(
+                self.playback_tempo_map(),
+                id,
+                lane.path.clone(),
+                (lane.start_frame, lane.source_trim),
+                lane.frames,
                 capture_rate,
             );
-            let id = self.take_next_id();
             if first_clip.is_none() {
                 first_clip = Some((lane.track_id, id));
             }
             if let Some(prepared) = lane.prepared.take() {
                 self.commit_prepared_media(&lane.path, prepared);
             }
-            let mut audio = AudioClip::new(lane.path.clone());
-            audio.placement_offset_ns = placement_offset_ns;
-            audio.source_offset_frames = lane.source_trim;
             if let Some(track) = self.project.track_mut(lane.track_id) {
-                track.clips.push(Clip {
-                    id,
-                    start: MusicalTime::from_ticks(start_ticks),
-                    duration: MusicalTime::from_ticks(ticks),
-                    kind: ClipKind::Audio(audio),
-                    scale_override: None,
-                    envelopes: Vec::new(),
-                    session_capture: None,
-                    take_id: None,
-                    groove: None,
-                    color: None,
-                });
+                track.clips.push(clip);
             }
             eprintln!(
                 "Rusty multi-track take finished: track={}; frames={}; dropped={}; rate={}Hz; start_frame={}; generation={}",
@@ -7240,60 +7125,23 @@ impl Studio {
             Ok(take) if take.frames() > 0 => {
                 let frames = take.frames();
                 let path = recording.path.clone();
-                let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
-                let first_buffer_frames = if first_capture == u64::MAX {
-                    0
-                } else {
-                    ns_to_frames(
-                        first_capture.saturating_sub(recording.armed_ns),
-                        capture_rate,
-                    )
-                };
-                let calibrated_start = recording
-                    .calibration
-                    .filter(|_| first_capture != u64::MAX)
-                    .map(|calibration| {
-                        calibration
-                            .start(recording.clock.live_origin_ns.saturating_add(first_capture))
-                    });
-                let start_frame = calibrated_start
-                    .map(|frame| frame.max(0) as u64)
-                    .unwrap_or_else(|| {
-                        tapped
-                            .and_then(TrackCaptureStatus::first_frame)
-                            .unwrap_or_else(|| {
-                                recording.timing.map_or_else(
-                                    || {
-                                        aligned_start_frame(
-                                            recording.arm_frame,
-                                            first_buffer_frames,
-                                            recording.output_delay_frames,
-                                        )
-                                    },
-                                    |plan| plan.start,
-                                )
-                            })
-                    });
-                let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
-                let origin_frame = calibrated_start.unwrap_or_else(|| {
-                    recording
-                        .timing
-                        .map_or(start_frame as i64, |plan| plan.start as i64)
-                });
+                let TakeStart {
+                    frame: start_frame,
+                    trim: source_trim,
+                    origin,
+                } = recording.start();
                 let fault_position = fault_metrics
-                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin_frame));
+                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin));
                 #[cfg(feature = "native-pipewire")]
                 let native_start = recording
                     .native
                     .as_ref()
                     .and_then(|take| take.first_frame());
-                #[cfg(feature = "native-pipewire")]
-                let start_frame = native_start.unwrap_or(start_frame);
                 #[cfg(not(feature = "native-pipewire"))]
                 let native_start: Option<u64> = None;
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
-                alignment.first_buffer_frames = first_buffer_frames;
+                alignment.first_buffer_frames = recording.first_buffer_frames();
                 // A finalized WAV only becomes a project take after a clean
                 // rename. A failed rename/finalize leaves the .partial file in
                 // place and never exposes a plausible complete clip.
@@ -7407,38 +7255,19 @@ impl Studio {
                     self.status = format!("wav take saved at {}", path.display());
                     return;
                 }
-                let (start_ticks, ticks, placement_offset_ns) = self.tap_take_placement_at_rate(
-                    start_frame,
-                    frames - source_trim,
+                let id = self.take_next_id();
+                let clip = take_clip(
+                    self.playback_tempo_map(),
+                    id,
+                    path.clone(),
+                    (start_frame, source_trim),
+                    frames,
                     capture_rate,
                 );
-                let id = self.take_next_id();
                 self.begin_recording_history_pass();
-                for route in recording.preview.routes() {
-                    if let Some(track) = self.project.track_mut(route.track_id) {
-                        track.record_input = route.input;
-                        track.record_input_id = route.input_id;
-                        if let Some(channels) = route.channels {
-                            track.record_input_channels = channels;
-                        }
-                    }
-                }
+                self.keep_take_routes(recording);
                 if let Some(track) = self.project.track_mut(recording.track_id) {
-                    let mut audio = AudioClip::new(path.clone());
-                    audio.placement_offset_ns = placement_offset_ns;
-                    audio.source_offset_frames = source_trim;
-                    track.clips.push(Clip {
-                        id,
-                        start: MusicalTime::from_ticks(start_ticks),
-                        duration: MusicalTime::from_ticks(ticks),
-                        kind: ClipKind::Audio(audio),
-                        scale_override: None,
-                        envelopes: Vec::new(),
-                        session_capture: None,
-                        take_id: None,
-                        groove: None,
-                        color: None,
-                    });
+                    track.clips.push(clip);
                     self.finish_recording_history_pass();
                     self.selected_track = Some(recording.track_id);
                     self.selected_clip = Some(id);
@@ -7685,16 +7514,6 @@ impl Studio {
         }
         let total = lanes.len();
         let capture_rate = recording.clock.sample_rate.max(1);
-        let timing = recording.timing;
-        let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
-        let first_buffer_frames = if first_capture == u64::MAX {
-            0
-        } else {
-            ns_to_frames(
-                first_capture.saturating_sub(recording.armed_ns),
-                capture_rate,
-            )
-        };
         let mut problems = Vec::new();
         let mut recovery: Vec<(String, PathBuf, Result<FinalizedRecording, String>)> = Vec::new();
         let mut candidates: Vec<GroupCandidate> = Vec::new();
@@ -7723,36 +7542,19 @@ impl Studio {
             match lane.result {
                 Ok(take) if take.frames() > 0 => {
                     let frames = take.frames();
-                    let calibrated_start = lane
-                        .calibration
-                        .filter(|_| first_capture != u64::MAX)
-                        .map(|calibration| {
-                            calibration
-                                .start(recording.clock.live_origin_ns.saturating_add(first_capture))
-                        });
-                    let start_frame = calibrated_start
-                        .map(|frame| frame.max(0) as u64)
-                        .unwrap_or_else(|| {
-                            timing.map_or_else(
-                                || {
-                                    aligned_start_frame(
-                                        lane.arm_frame,
-                                        first_buffer_frames,
-                                        lane.output_delay_frames,
-                                    )
-                                },
-                                |plan| plan.start,
-                            )
-                        });
-                    let source_trim =
-                        calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
-                    let origin_frame = calibrated_start.unwrap_or_else(|| {
-                        timing.map_or(start_frame as i64, |plan| plan.start as i64)
-                    });
+                    let TakeStart {
+                        frame: start_frame,
+                        trim: source_trim,
+                        origin,
+                    } = recording.start_of(
+                        lane.calibration,
+                        lane.arm_frame,
+                        lane.output_delay_frames,
+                    );
                     lane_positions.push((
                         label.clone(),
                         group_fault_metrics.map(|metrics| {
-                            CaptureFaultPosition::from_lane(metrics, frames, origin_frame)
+                            CaptureFaultPosition::from_lane(metrics, frames, origin)
                         }),
                     ));
                     let validate_endpoint = recording.tap.is_none()
@@ -8032,42 +7834,23 @@ impl Studio {
 
         let added = prepared.len();
         self.begin_recording_history_pass();
-        for route in recording.preview.routes() {
-            if let Some(track) = self.project.track_mut(route.track_id) {
-                track.record_input = route.input;
-                track.record_input_id = route.input_id;
-                if let Some(channels) = route.channels {
-                    track.record_input_channels = channels;
-                }
-            }
-        }
+        self.keep_take_routes(recording);
         let mut first_clip = None;
         for lane in &prepared {
-            let (start_ticks, ticks, placement_offset_ns) = self.tap_take_placement_at_rate(
-                lane.start_frame,
-                lane.frames - lane.source_trim,
+            let id = self.take_next_id();
+            let clip = take_clip(
+                self.playback_tempo_map(),
+                id,
+                lane.path.clone(),
+                (lane.start_frame, lane.source_trim),
+                lane.frames,
                 capture_rate,
             );
-            let id = self.take_next_id();
             if first_clip.is_none() {
                 first_clip = Some((lane.track_id, id));
             }
-            let mut audio = AudioClip::new(lane.path.clone());
-            audio.placement_offset_ns = placement_offset_ns;
-            audio.source_offset_frames = lane.source_trim;
             if let Some(track) = self.project.track_mut(lane.track_id) {
-                track.clips.push(Clip {
-                    id,
-                    start: MusicalTime::from_ticks(start_ticks),
-                    duration: MusicalTime::from_ticks(ticks),
-                    kind: ClipKind::Audio(audio),
-                    scale_override: None,
-                    envelopes: Vec::new(),
-                    session_capture: None,
-                    take_id: None,
-                    groove: None,
-                    color: None,
-                });
+                track.clips.push(clip);
             }
             eprintln!(
                 "Rusty multi-track take finished: track={}; frames={}; dropped={}; rate={}Hz; start_frame={}; generation={}",
@@ -8118,21 +7901,7 @@ impl Studio {
         frames: u64,
         rate: u32,
     ) -> (i64, i64, i64) {
-        let rate = rate.max(1);
-        let map = self.playback_tempo_map();
-        let frame_at = |tick| {
-            map.sample_frame_at(MusicalTime::from_ticks(tick), rate)
-                .unwrap_or(0)
-        };
-        let start = tick_at_project_frame(map, rate, start_frame);
-        let delta = i128::from(start_frame) - i128::from(frame_at(start));
-        let offset_ns = (delta * 1_000_000_000 / i128::from(rate)) as i64;
-        let end_frame = start_frame.saturating_add(frames);
-        let mut end = tick_at_project_frame(map, rate, end_frame);
-        if frame_at(end) < end_frame {
-            end = end.saturating_add(1);
-        }
-        (start, end.saturating_sub(start).max(1), offset_ns)
+        take_ticks(self.playback_tempo_map(), start_frame, frames, rate)
     }
 
     #[cfg(test)]
@@ -8145,6 +7914,7 @@ impl Studio {
     /// the user gets an explicit "partial take saved" error instead of a
     /// recording that silently looks alive.
     pub(super) fn poll_recording_input(&mut self) {
+        self.note_running_take();
         self.poll_publication_live_rebuild();
         if self.recorder_is_finalizing() {
             // Never fold an asynchronous take into an unrelated open History
@@ -9059,7 +8829,7 @@ impl Studio {
 
 #[cfg(test)]
 #[path = "studio_recorder_tests.rs"]
-mod recorder_tests;
+pub(in crate::studio) mod recorder_tests;
 
 /// Best-effort output latency prediction for probe reporting only. Starts a
 /// short silent stream so CPAL can report callback-to-playback delay; this is

@@ -484,21 +484,37 @@ pub(super) struct TemplateUi {
 
 /// What a running Rusty writes beside its autosaves. A lock whose process is
 /// gone marks a session that did not close cleanly.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SessionLock {
     pub(super) pid: u32,
     /// `/proc/<pid>/stat` start time: PIDs are reused, start times are not.
     pub(super) start_time: u64,
+    /// The boot these two belong to. Locks of older versions have none.
+    pub(super) boot: Option<String>,
     pub(super) project: String,
     pub(super) path: Option<PathBuf>,
     pub(super) written: u64,
 }
 
 impl SessionLock {
+    /// What says that this window holds the song now. None without /proc:
+    /// such a lock could never be told from a dead one.
+    pub(super) fn of_this_window(project: &str, path: Option<&Path>) -> Option<Self> {
+        Some(Self {
+            pid: std::process::id(),
+            start_time: process_start_time(std::process::id())?,
+            boot: THIS_BOOT.clone(),
+            project: project.to_string(),
+            path: lock_path(path),
+            written: unix_now(),
+        })
+    }
+
     pub(super) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "pid": self.pid,
             "start_time": self.start_time,
+            "boot": self.boot,
             "project": self.project,
             "path": self.path,
             "written": self.written,
@@ -510,6 +526,10 @@ impl SessionLock {
         Some(Self {
             pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
             start_time: value.get("start_time")?.as_u64()?,
+            boot: value
+                .get("boot")
+                .and_then(|boot| boot.as_str())
+                .map(str::to_owned),
             project: value.get("project")?.as_str()?.to_string(),
             path: value
                 .get("path")
@@ -531,6 +551,10 @@ pub(super) struct StaleSession {
     pub(super) newer_damaged: bool,
     /// True when the writing process is still running.
     pub(super) live: bool,
+    /// The takes that were cut off in this session.
+    pub(super) takes: Vec<TakeReport>,
+    /// The song's own file was written after the copy that is offered.
+    pub(super) song_newer: bool,
 }
 
 impl StaleSession {
@@ -565,6 +589,11 @@ impl StaleSession {
     }
 
     pub(super) fn recovery_detail(&self, now: u64) -> (String, &'static str) {
+        let (summary, hint) = self.copy_detail(now);
+        self.with_takes(summary, hint)
+    }
+
+    fn copy_detail(&self, now: u64) -> (String, &'static str) {
         if self.live {
             return (
                 "open in another window".into(),
@@ -583,7 +612,7 @@ impl StaleSession {
             return (
                 "every autosave of this session is missing or damaged".into(),
                 if self.can_open_saved() {
-                    "open the last saved project read-only, or discard this entry. no file is deleted."
+                    "open the last saved project read-only to look at it; this offer stays. discard ends it. no file is deleted."
                 } else {
                     "it was never saved, so there is nothing to open. discard removes this entry. no file is deleted."
                 },
@@ -728,6 +757,26 @@ pub(super) fn process_start_time(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
+/// Changes with every start of the computer. After one, the same PID and start
+/// time can name another process.
+static THIS_BOOT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+});
+
+/// Whether `pid` runs Rusty: the installed program, a build from source or
+/// this very one. A window of either must see that the other still records.
+fn is_rusty(pid: u32) -> bool {
+    // In tests the process that started them stands for another window.
+    if cfg!(test) && pid == std::os::unix::process::parent_id() {
+        return true;
+    }
+    let name = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+    name(&pid.to_string()).is_some_and(|found| {
+        matches!(found.as_str(), "rusty\n" | "daw-ui\n") || Some(found) == name("self")
+    })
+}
+
 /// The song's file as a lock names it. Another window compares it from its own
 /// working directory.
 pub(super) fn lock_path(path: Option<&Path>) -> Option<PathBuf> {
@@ -741,17 +790,9 @@ pub(super) fn write_session_lock(
     path: Option<&Path>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
-    // Without /proc a lock could never be told from a dead one, so none is
-    // written rather than risk offering a live window's work for recovery.
-    let start_time =
-        process_start_time(std::process::id()).ok_or("process start time is unavailable")?;
-    let lock = SessionLock {
-        pid: std::process::id(),
-        start_time,
-        project: project.to_string(),
-        path: lock_path(path),
-        written: unix_now(),
-    };
+    // Rather no lock than risk offering a live window's work for recovery.
+    let lock =
+        SessionLock::of_this_window(project, path).ok_or("process start time is unavailable")?;
     let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
     atomic_save_project(&dir.join("session.lock"), &bytes)
 }
@@ -762,17 +803,28 @@ pub(super) fn read_session_lock(dir: &Path) -> Option<SessionLock> {
 }
 
 /// A lock is live only when its exact process (PID and start time) still
-/// runs, so a recycled PID is correctly treated as a dead owner.
+/// runs, so a recycled PID is correctly treated as a dead owner. After a
+/// restart of the computer the two can name a stranger, and a lock from a
+/// sandbox or an older version does not say which boot they belong to. So the
+/// process must also be a Rusty.
 pub(super) fn lock_is_live(lock: &SessionLock) -> bool {
     process_start_time(lock.pid) == Some(lock.start_time)
+        && (lock.boot.is_none() || THIS_BOOT.is_none() || lock.boot == *THIS_BOOT)
+        && is_rusty(lock.pid)
 }
 
 /// True when `dir` holds a lock written by this very process.
 pub(super) fn lock_is_ours(dir: &Path) -> bool {
-    read_session_lock(dir).is_some_and(|lock| {
-        lock.pid == std::process::id()
-            && process_start_time(lock.pid).is_some_and(|start| start == lock.start_time)
-    })
+    read_session_lock(dir).is_some_and(|lock| lock.pid == std::process::id() && lock_is_live(&lock))
+}
+
+/// Remove the lock of a session that has ended. Only exactly `lock`: that of a
+/// running window or a newer one stays.
+fn remove_ended_lock(dir: &Path, lock: &SessionLock) {
+    if !lock_is_live(lock) && read_session_lock(dir).as_ref() == Some(lock) {
+        let _ = std::fs::remove_file(dir.join("session.lock"));
+        remove_empty_session_folder(dir);
+    }
 }
 
 /// True when `dir` holds a lock that some other process (or an earlier run
@@ -781,8 +833,20 @@ pub(super) fn lock_is_foreign(dir: &Path) -> bool {
     read_session_lock(dir).is_some() && !lock_is_ours(dir)
 }
 
-/// Sessions in the autosave root that this window does not own, newest first.
+/// Sessions in the autosave root that this window does not own. The one that
+/// was used last stands first. One that has ended and left no autosave has
+/// nothing to offer: it gets no row, and its lock goes.
 pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
+    scan_sessions_with(root, Vec::new())
+}
+
+/// The same, with what the next start made of the cut-off takes: each report
+/// with the folder of its session. Such a session has a row also without an
+/// autosave.
+pub(super) fn scan_sessions_with(
+    root: &Path,
+    mut reports: Vec<(PathBuf, TakeReport)>,
+) -> Vec<StaleSession> {
     let mut sessions = Vec::new();
     let Ok(items) = std::fs::read_dir(root) else {
         return sessions;
@@ -801,8 +865,27 @@ pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
             continue;
         }
         let entries = list_autosaves(&dir);
+        let takes: Vec<_> = reports
+            .extract_if(.., |(folder, _)| *folder == dir)
+            .map(|(_, report)| report)
+            .collect();
+        if entries.is_empty() && takes.is_empty() && !live {
+            remove_ended_lock(&dir, &lock);
+            continue;
+        }
         let newest = newest_valid_autosave(&entries).cloned();
+        let modified = |file: &Path| fs::metadata(file).and_then(|file| file.modified()).ok();
+        let song_newer = !live
+            && takes.is_empty()
+            && lock
+                .path
+                .as_deref()
+                .and_then(modified)
+                .zip(newest.as_ref().and_then(|copy| modified(&copy.path)))
+                .is_some_and(|(song, copy)| song > copy);
         sessions.push(StaleSession {
+            takes,
+            song_newer,
             newer_damaged: newest.is_some() && entries.first().is_some_and(|e| e.preview.is_none()),
             dir,
             lock,
@@ -810,7 +893,11 @@ pub(super) fn scan_sessions(root: &Path) -> Vec<StaleSession> {
             live,
         });
     }
-    sessions.sort_by_key(|session| std::cmp::Reverse(session.lock.written));
+    // The lock says when a session began, its autosaves how long it went on.
+    sessions.sort_by_key(|session: &StaleSession| {
+        let saved = session.newest.as_ref().map_or(0, |entry| entry.written);
+        std::cmp::Reverse(session.lock.written.max(saved))
+    });
     sessions
 }
 
@@ -828,17 +915,27 @@ impl Studio {
         }
     }
 
-    /// Remove the stale lock of a session the user just recovered or opened,
-    /// then claim the folder. Only the exact lock that was offered, with a dead
+    /// End the offer of a session the user just recovered or discarded, then
+    /// claim the folder. Only the exact lock that was offered, with a dead
     /// owner, is removed; a live owner's lock or a newer one is never touched.
     pub(super) fn release_stale_lock(&mut self, session: &StaleSession) {
-        if !lock_is_live(&session.lock)
-            && read_session_lock(&session.dir).as_ref() == Some(&session.lock)
-        {
-            let _ = std::fs::remove_file(session.dir.join("session.lock"));
-            remove_empty_session_folder(&session.dir);
+        remove_ended_lock(&session.dir, &session.lock);
+        // A take that is not in the copy is offered again at the next start.
+        for take in &session.takes {
+            if matches!(take.found, TakeFound::Back { .. }) {
+                self.recovery.takes.remove(take.note.clone());
+            }
         }
         self.write_own_lock();
+    }
+
+    /// End the offer for good, also of the takes that could not be put back.
+    /// Their sound files stay.
+    pub(super) fn discard_session(&mut self, session: &StaleSession) {
+        for take in &session.takes {
+            self.recovery.takes.remove(take.note.clone());
+        }
+        self.release_stale_lock(session);
     }
 
     /// The recovered song is on disk again, so its crashed session is settled.
@@ -1275,6 +1372,7 @@ impl Studio {
             values,
             revision,
             uncaptured,
+            takes,
         } = song;
         // Save As may move to a folder without a manifest. Carry the current
         // project's identity so a still-missing file keeps its checksum.
@@ -1425,6 +1523,7 @@ impl Studio {
             let _ = tx.send(result);
         });
         self.recovery.saves.started(&mut self.status, collect_media);
+        self.recovery.takes.save_begins(takes);
         self.save_job = Some(SaveJob {
             path,
             revision,
@@ -1516,6 +1615,12 @@ impl Studio {
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
+                self.recovery.takes.save_ended(true);
+                // Save As during a take may have moved the session to a folder
+                // without an autosave.
+                if self.audio_take_active() {
+                    self.want_autosave_for_take();
+                }
                 if job.uncaptured.is_empty() {
                     self.settle_recovered_session();
                 }
@@ -1536,6 +1641,7 @@ impl Studio {
                 self.close_after_save();
             }
             Err(error) => {
+                self.recovery.takes.save_ended(false);
                 self.pending_after_save = None;
                 self.save_failed(job.path, error);
                 self.start_next_save();
@@ -1581,6 +1687,12 @@ impl Studio {
             matches!(target, Some(NewProjectTarget::Autosave(_)))
         };
         if choosing(&self.new_project_prompt) || choosing(&self.pending_after_save) {
+            return;
+        }
+        // Also of a clean song: a running take needs one to be put into.
+        if self.recovery.take_autosave_due() {
+            self.start_autosave();
+            repaint::poll(ctx, Duration::from_millis(50));
             return;
         }
         if self.recovery.take_ended() {
@@ -1655,11 +1767,13 @@ impl Studio {
     /// take (`recording`) ended just now. The session lock then stays, and the
     /// next start offers the autosave whatever song is open.
     pub(super) fn close_session(&mut self, recording: bool) {
+        self.settle_take_note();
         // A take that ended just now is newer than any answer.
         let discarded = !recording && self.edits_discarded();
         let recoverable = !discarded && self.autosave_before_exit();
         if discarded {
             self.recovery.forget_autosaves(Duration::from_secs(10));
+            self.recovery.takes.forget_song();
         }
         // A clean exit releases this window's lock and its template media
         // copies; a crash leaves both for the next start to sweep.
@@ -1670,9 +1784,11 @@ impl Studio {
         } else {
             self.recovery.release_own_lock();
         }
+        self.recovery.takes.finish(Duration::from_secs(5));
     }
 
     pub(super) fn start_autosave(&mut self) {
+        self.settle_take_note();
         let values = self.pending_plugin_values();
         let snapshot = self
             .history
@@ -1857,7 +1973,9 @@ impl Studio {
                 .into(),
         );
         self.status = READ_ONLY_HINT.into();
-        self.release_stale_lock(session);
+        // He only looks. The newer autosave is offered again at the next start,
+        // and the lock that stays keeps rotation away from it.
+        self.write_own_lock();
         true
     }
 
@@ -1902,6 +2020,15 @@ impl Studio {
 
     /// Startup recovery offers for sessions that did not close cleanly.
     pub(super) fn sessions_window(&mut self, ctx: &egui::Context) {
+        if self.recovery.still_looking() {
+            repaint::after(ctx, Duration::from_millis(100));
+            return;
+        }
+        // Rows that came late do not cover a take he has started since.
+        let late = self.recovery.looked_late();
+        if late && self.audio_take_active() {
+            return;
+        }
         if !self.recovery.sessions_open() || self.recovery.sessions().is_empty() {
             return;
         }
@@ -2119,6 +2246,16 @@ impl Studio {
             });
         close |= modal.is_top_modal
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // Nor does a copy replace what he has changed while it was made.
+        if late
+            && self.dirty
+            && self.history.can_undo()
+            && matches!(action, Some("recover" | "save_as" | "read_only"))
+        {
+            self.error =
+                Some("save your changes first. this offer is back at the next start.".into());
+            action = None;
+        }
         if !close && let Some(what) = action {
             let session = self.recovery.sessions()[index].clone();
             // Return to the editor after opening a project. A second action
@@ -2136,7 +2273,7 @@ impl Studio {
             };
             if opened || matches!(what, "discard" | "dismiss") {
                 if what == "discard" {
-                    self.release_stale_lock(&session);
+                    self.discard_session(&session);
                 }
                 self.recovery.remove_session(index);
                 close = opened || self.recovery.sessions().is_empty();

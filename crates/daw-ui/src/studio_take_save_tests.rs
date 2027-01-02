@@ -556,11 +556,14 @@ fn a_finished_take_is_autosaved_at_once() {
         take.studio.recovery.restart_autosave_clock();
         take.hear(BEAT);
         take.stop(kind);
+        // The one of the song as it was while the take ran lacks it. The one
+        // with the take is long there before the minute is over.
         take.until(kind, |studio| {
-            studio.recovery.last_autosave_file().is_some()
+            studio
+                .recovery
+                .last_autosave_file()
+                .is_some_and(|written| song_in(&written).1 > 0)
         });
-        let written = take.studio.recovery.last_autosave_file().unwrap();
-        assert!(song_in(&written).1 > 0, "{kind}: it lacks the take");
 
         // Edits after it wait for their minute again.
         set_volume(&mut take.studio, 0.5);

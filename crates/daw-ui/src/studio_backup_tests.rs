@@ -174,6 +174,7 @@ fn lock(pid: u32, start_time: u64, project: &str, path: Option<PathBuf>) -> Sess
     SessionLock {
         pid,
         start_time,
+        boot: None,
         project: project.into(),
         path,
         written: unix_now(),
@@ -272,7 +273,8 @@ fn recovery_dialog_tells_a_damaged_copy_a_lost_session_and_a_preview_apart() {
     fs::write(older.join("autosave-200.rusty"), b"partial").unwrap();
     let damaged = session("lost", None);
     fs::write(damaged.join("autosave-200.rusty"), b"partial").unwrap();
-    session("saved", Some(saved));
+    let only_saved = session("saved", Some(saved));
+    fs::write(only_saved.join("autosave-200.rusty"), b"partial").unwrap();
     studio.recovery.refresh_sessions();
     let all = std::mem::take(studio.recovery.sessions_mut());
     assert_eq!(all.len(), 3);
@@ -1064,6 +1066,8 @@ fn opening_a_live_session_read_only_leaves_its_lock_alone() {
         newest: None,
         newer_damaged: false,
         live: true,
+        takes: Vec::new(),
+        song_newer: false,
     };
     studio.open_session_read_only(&session);
     assert!(

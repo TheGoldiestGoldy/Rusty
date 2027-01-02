@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::studio::backup_tests::finish_autosave;
+use std::process::Stdio;
 
 fn root(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rusty-recovery-{name}-{}", std::process::id()));
@@ -25,6 +26,7 @@ fn session(dir: PathBuf, name: &str) -> StaleSession {
         lock: SessionLock {
             pid: u32::MAX,
             start_time: 1,
+            boot: None,
             project: name.into(),
             path: None,
             written: 1,
@@ -32,6 +34,8 @@ fn session(dir: PathBuf, name: &str) -> StaleSession {
         newest: None,
         newer_damaged: false,
         live: false,
+        takes: Vec::new(),
+        song_newer: false,
     }
 }
 
@@ -419,6 +423,170 @@ fn a_second_crash_right_after_a_recovery_still_offers_the_song() {
         finish_autosave(&mut second);
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// A session folder whose Rusty has ended, with autosaves from these seconds.
+fn ended_session(studio: &Studio, folder: &str, lock: SessionLock, autosaves: &[u64]) -> PathBuf {
+    let dir = studio.recovery.autosaves_root().join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    for written in autosaves {
+        let bytes = song_bytes(studio);
+        atomic_save_project(&dir.join(format!("autosave-{written}.rusty")), &bytes).unwrap();
+    }
+    fs::write(dir.join("session.lock"), lock.to_json().to_string()).unwrap();
+    dir
+}
+
+#[test]
+fn opening_read_only_keeps_the_offer() {
+    let dir = root("read-only-offer");
+    let mut studio = studio_in(&dir);
+    let song = dir.join("Song.rusty");
+    fs::write(&song, song_bytes(&studio)).unwrap();
+    let mut lock = session(PathBuf::new(), "Song").lock;
+    lock.path = Some(song);
+    let folder = ended_session(&studio, "song", lock.clone(), &[100]);
+
+    studio.recovery.refresh_sessions();
+    let offered = studio.recovery.sessions()[0].clone();
+    assert!(
+        studio.open_session_read_only(&offered),
+        "{:?}",
+        studio.error
+    );
+    assert!(studio.read_only.is_some());
+    assert!(
+        lock_is_ours(&studio.autosave_dir()),
+        "it has its own folder"
+    );
+    // Its own autosaves push none of the other session's out.
+    write_autosave(&folder, &song_bytes(&studio), 200, 1).unwrap();
+    assert_eq!(list_autosaves(&folder).len(), 2);
+    fs::remove_file(folder.join("autosave-200.rusty")).unwrap();
+
+    let mut next = studio_in(&dir);
+    next.recovery.refresh_sessions();
+    let again = next.recovery.sessions().iter().find(|s| s.dir == folder);
+    let again = again.expect("the newer copy is offered no more");
+    assert_eq!(again.newest, offered.newest);
+    assert_eq!(again.lock, lock);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_session_without_an_autosave_shows_nothing() {
+    let dir = root("nothing-to-offer");
+    let mut studio = studio_in(&dir);
+    let dead = session(PathBuf::new(), "Song").lock;
+    let unsaved = ended_session(&studio, "session-00000000000000ab", dead.clone(), &[]);
+    let saved = ended_session(&studio, "song", dead.clone(), &[]);
+    let keep = saved.join("notes.txt");
+    fs::write(&keep, b"not ours").unwrap();
+    let mut open = dead.clone();
+    open.pid = std::os::unix::process::parent_id();
+    open.start_time = process_start_time(open.pid).unwrap();
+    let running = ended_session(&studio, "running", open.clone(), &[]);
+
+    studio.recovery.refresh_sessions();
+    let rows: Vec<_> = studio.recovery.sessions().iter().map(|s| &s.dir).collect();
+    assert_eq!(rows, [&running], "only the other window has a row");
+    assert!(!unsaved.exists(), "the next start looks at it again");
+    assert_eq!(read_session_lock(&saved), None);
+    assert!(keep.is_file());
+    assert_eq!(read_session_lock(&running), Some(open));
+
+    fs::remove_dir_all(&running).unwrap();
+    studio.recovery.refresh_sessions();
+    assert!(!studio.recovery.sessions_open(), "a window without a row");
+
+    // A damaged copy is something to tell.
+    let damaged = ended_session(&studio, "damaged", dead, &[]);
+    fs::write(damaged.join("autosave-300.rusty"), b"partial").unwrap();
+    studio.recovery.refresh_sessions();
+    assert_eq!(studio.recovery.sessions().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_session_used_last_stands_first() {
+    let dir = root("used-last");
+    let mut studio = studio_in(&dir);
+    let begun = |written| SessionLock {
+        written,
+        ..session(PathBuf::new(), "Song").lock
+    };
+    // The lock says when a session began. This one began first and went on.
+    let used_last = ended_session(&studio, "a", begun(100), &[400, 900]);
+    let begun_last = ended_session(&studio, "b", begun(500), &[600]);
+    let oldest = ended_session(&studio, "c", begun(50), &[60]);
+    studio.recovery.refresh_sessions();
+    let rows: Vec<_> = studio.recovery.sessions().iter().map(|s| &s.dir).collect();
+    assert_eq!(rows, [&used_last, &begun_last, &oldest]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A lock in Johnny's folder names process 7 with start time 21. On his
+/// computer that is always a part of the kernel, so the session looked open
+/// at every start.
+#[test]
+fn a_lock_of_another_boot_or_another_program_is_not_still_open() {
+    let dir = root("other-boot");
+    let studio = studio_in(&dir);
+    let now = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let now = Some(now.trim().to_owned());
+    let before = Some("00000000-0000-0000-0000-000000000000".to_owned());
+    let lock = |pid, boot: &Option<String>| SessionLock {
+        pid,
+        start_time: process_start_time(pid).unwrap(),
+        boot: boot.clone(),
+        ..session(PathBuf::new(), "Song").lock
+    };
+    // The process that started this test stands for another window.
+    let window = std::os::unix::process::parent_id();
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    assert!(lock_is_live(&lock(window, &None)), "a lock from before");
+    assert!(lock_is_live(&lock(window, &now)));
+    assert!(!lock_is_live(&lock(window, &before)), "another boot");
+    assert!(!lock_is_live(&lock(other.id(), &None)), "another program");
+    assert!(!lock_is_live(&lock(other.id(), &now)), "another program");
+
+    // The installed program and a build from source are both Rusty, whichever
+    // of them asks. Taking a recording one for dead would rewrite its take.
+    for name in ["rusty", "daw-ui"] {
+        let mut named = Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf {name} > /proc/$$/comm; echo; read line"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut named_itself = [0];
+        std::io::Read::read_exact(named.stdout.as_mut().unwrap(), &mut named_itself).unwrap();
+        assert!(lock_is_live(&lock(named.id(), &now)), "{name}");
+        named.kill().unwrap();
+        named.wait().unwrap();
+    }
+
+    // So its work is offered instead of a window that nobody can find.
+    ended_session(&studio, "a", lock(other.id(), &None), &[100]);
+    ended_session(&studio, "b", lock(window, &before), &[100]);
+    let sessions = scan_sessions(&studio.recovery.autosaves_root());
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(StaleSession::can_recover));
+
+    // Nor is a lock with this very process number and start time ours.
+    let own = ended_session(&studio, "c", lock(std::process::id(), &before), &[]);
+    assert!(!lock_is_ours(&own));
+    other.kill().unwrap();
+    other.wait().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+
+    // What a window writes says which boot it belongs to.
+    let dir = root("own-boot");
+    write_session_lock(&dir, "Song", None).unwrap();
+    assert_eq!(read_session_lock(&dir).unwrap().boot, now);
+    assert!(lock_is_ours(&dir));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

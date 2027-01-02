@@ -22,6 +22,8 @@ pub(super) struct SongToSave {
     pub(super) revision: u64,
     /// Plug-ins whose latest state it lacks, and why.
     pub(super) uncaptured: Vec<String>,
+    /// The notes of the takes it holds, which go once it is written.
+    pub(super) takes: Vec<PathBuf>,
 }
 
 /// A save that was asked for and has not started.
@@ -360,7 +362,9 @@ impl Studio {
 
     pub(super) fn song_without_asking_plugins(&mut self) -> SongToSave {
         let values = self.pending_plugin_values();
+        self.settle_take_note();
         SongToSave {
+            takes: self.recovery.takes.in_song(),
             snapshot: self
                 .history
                 .snapshot(&mut self.project)
