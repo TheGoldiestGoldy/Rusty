@@ -16324,6 +16324,7 @@ fn queued_recording_cancels_on_auto_server_rate_update_before_application() {
         outputs: None,
         server_rate: Some(96_000),
         server_default: None,
+        used_cards: Default::default(),
         #[cfg(feature = "native-pipewire")]
         pipewire_reachable: None,
         returned_output: None,

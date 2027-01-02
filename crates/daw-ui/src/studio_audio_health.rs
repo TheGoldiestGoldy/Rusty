@@ -6,6 +6,7 @@
 // atomics (daw_engine::health); everything that logs or allocates is here.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Buffer sizes offered in Audio / MIDI devices.
 const AUDIO_BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
@@ -133,8 +134,8 @@ fn pulseaudio_holds_the_cards() -> bool {
 
 const JACK_WITHOUT_CARDS: &str = "PulseAudio is holding the sound cards, so JACK has nowhere to play. choose the PulseAudio driver, or replace PulseAudio with pipewire-pulse.";
 
-/// Shown wherever ALSA can be chosen while a saved output takes a card.
-pub(super) const ALSA_SILENCES_OTHERS: &str = "alsa: other programs go silent while it is on.";
+/// Shown wherever ALSA can be chosen while the saved output is a card.
+pub(super) const ALSA_ONLY_FREE: &str = "alsa: only for a sound card that no other program uses.";
 
 /// The named ALSA card an exact PCM identity belongs to, from `CARD=<name>`.
 /// Virtual PCMs such as `default` have no card.
@@ -376,17 +377,47 @@ fn output_menu_entries<'a>(
     picked: &mut Option<Option<cpal::DeviceId>>,
     entries: impl IntoIterator<Item = &'a OutputEntry>,
     selected: Option<&cpal::DeviceId>,
+    used: &BTreeMap<String, String>,
     exact: bool,
 ) {
     for entry in entries {
+        // A card in use is greyed. Its short row says who uses it.
+        let taken = alsa_card(&entry.id).and_then(|card| used.get(card));
+        let text = match taken {
+            Some(line) if !exact => line.clone(),
+            _ => entry.shown(exact),
+        };
+        let row = egui::Button::selectable(selected == Some(&entry.id), text);
+        let hover = format!("{} · {}", entry.label, entry.id);
         let response = ui
-            .selectable_label(selected == Some(&entry.id), entry.shown(exact))
-            .on_hover_text(format!("{} · {}", entry.label, entry.id));
+            .add_enabled(taken.is_none(), row)
+            .on_hover_text(hover)
+            .on_disabled_hover_text(taken.map_or("", String::as_str));
         if response.clicked() {
             *picked = Some(Some(entry.id.clone()));
             ui.close();
         }
     }
+}
+
+/// Who uses each card of the list. Looks only, so run it off the interface
+/// thread.
+fn used_cards(choices: &[daw_engine::driver::DeviceChoice]) -> BTreeMap<String, String> {
+    let mut cards = BTreeMap::new();
+    for choice in choices {
+        if let Some(card) = alsa_card(&choice.id) {
+            cards.entry(card).or_insert(&choice.id);
+        }
+    }
+    cards
+        .into_iter()
+        .filter_map(|(card, id)| {
+            let user = daw_engine::alsa_reserve::user(id)?;
+            let label = daw_engine::alsa_reserve::card_label(id);
+            let label = label.as_deref().unwrap_or(card);
+            Some((card.to_owned(), format!("{label} · used by {user}")))
+        })
+        .collect()
 }
 
 /// True when a saved ALSA output exists and the opened stream is not it
@@ -510,6 +541,8 @@ pub(super) struct DeviceProbe {
     pub(super) jack_without_cards: bool,
     pub(super) jack_capture_channels: Option<usize>,
     pub(super) outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
+    /// With `outputs`: the ALSA cards that are in use, and the row for each.
+    pub(super) used_cards: BTreeMap<String, String>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     pub(super) server_rate: Option<u32>,
     /// The sound server's default sink description, when it could be read.
@@ -592,6 +625,7 @@ pub(super) struct AudioHealthState {
     pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
+    pub(super) used_cards: BTreeMap<String, String>,
     pub(super) input_opening: Option<studio_input_open::OpeningInput>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
     pub(super) probed_at: Option<Instant>,
@@ -611,12 +645,16 @@ impl Studio {
         output.is_some_and(|id| alsa_card(id).is_some())
     }
 
-    /// The open output is a card that no other program can play on now.
-    pub(super) fn others_are_silent(&self) -> bool {
-        self.current_audio_driver().is_some_and(|driver| {
-            let id: Option<cpal::DeviceId> = driver.info().device_id.parse().ok();
-            !driver.telemetry().health.stopped() && id.as_ref().and_then(alsa_card).is_some()
-        })
+    /// The name of the card the open output has for itself, if it has one.
+    pub(super) fn card_of_its_own(&self) -> Option<&str> {
+        let driver = self.current_audio_driver()?;
+        let id: cpal::DeviceId = driver.info().device_id.parse().ok()?;
+        if alsa_card(&id).is_none() || driver.telemetry().health.stopped() {
+            return None;
+        }
+        // An ALSA device is listed as "card, device".
+        let listed = driver.info().device.split(',').next().map(str::trim);
+        listed.filter(|name| !name.is_empty())
     }
 
     pub(super) fn audio_take_active(&self) -> bool {
@@ -1025,6 +1063,7 @@ impl Studio {
                 },
             );
             let mut picked = None;
+            let used = &self.audio_health.used_cards;
             let editable = !self.audio_take_active() && self.settings.calibration_job.is_none();
             let combo = ui.add_enabled_ui(editable, |ui| {
                 egui::ComboBox::from_id_salt("alsa_output_route")
@@ -1040,13 +1079,13 @@ impl Studio {
                             ui.close();
                         }
                         if menu.pinned.is_some() || !menu.primary.is_empty() || !menu.all.is_empty() {
-                            eg_menu_note(ui, "with a card below, other programs go silent while it is on.");
+                            eg_menu_note(ui, ALSA_ONLY_FREE);
                         }
-                        output_menu_entries(ui, &mut picked, menu.pinned.iter(), selected.as_ref(), true);
+                        output_menu_entries(ui, &mut picked, menu.pinned.iter(), selected.as_ref(), used, true);
                         if !menu.primary.is_empty() {
                             ui.separator();
                         }
-                        output_menu_entries(ui, &mut picked, menu.primary.iter(), selected.as_ref(), false);
+                        output_menu_entries(ui, &mut picked, menu.primary.iter(), selected.as_ref(), used, false);
                         if !menu.all.is_empty() {
                             // A labelled section, not a collapsing header: a click
                             // inside a combo popup closes it, so a header could not
@@ -1054,7 +1093,7 @@ impl Studio {
                             ui.separator();
                             ui.label(eg_menu_title(&format!("all outputs · {}", menu.all.len())))
                                 .on_hover_text("every enumerated pcm identity, including aliases and virtual devices, with its exact id.");
-                            output_menu_entries(ui, &mut picked, menu.all.iter(), selected.as_ref(), true);
+                            output_menu_entries(ui, &mut picked, menu.all.iter(), selected.as_ref(), used, true);
                         }
                     }).response
                     .help("ALSA OUTPUT", "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases and virtual devices.")
@@ -1663,6 +1702,10 @@ impl Studio {
                         daw_engine::driver::output_devices(Backend::Alsa),
                     )
                 });
+                let used_cards = outputs
+                    .as_ref()
+                    .map(|(_, choices)| used_cards(choices))
+                    .unwrap_or_default();
                 let returned_output = lost.and_then(|lost| {
                     let id = lost.id?;
                     let available = match lost.backend {
@@ -1698,6 +1741,7 @@ impl Studio {
                         .as_ref()
                         .map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                     outputs,
+                    used_cards,
                     server_rate: read_rate.then(Studio::negotiate_sample_rate),
                     server_default: list_outputs.then(sound_server_default).flatten(),
                     #[cfg(feature = "native-pipewire")]
@@ -1760,6 +1804,7 @@ impl Studio {
             && backend == self.backend
         {
             self.audio_health.outputs = outputs;
+            self.audio_health.used_cards = probe.used_cards;
         }
         // The stream may have been parked or replaced while the helper ran.
         let mut jack_route_restored = false;

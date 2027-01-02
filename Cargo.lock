@@ -722,6 +722,7 @@ dependencies = [
  "jack",
  "libc",
  "pipewire",
+ "pulseaudio",
  "realfft",
  "rtrb 0.4.1",
  "rubato",

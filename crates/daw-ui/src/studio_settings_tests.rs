@@ -39,7 +39,7 @@ fn search_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 }
 
 #[test]
-fn the_driver_keys_say_that_a_saved_card_silences_other_programs() {
+fn the_driver_keys_say_that_alsa_needs_a_free_card() {
     let says = |output: Option<&str>| {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
@@ -51,7 +51,7 @@ fn the_driver_keys_say_that_a_saved_card_silences_other_programs() {
         let shown = search_frame(&ctx, &mut studio, vec![]);
         shown.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::epaint::Shape::Text(text)
-                if text.galley.text() == "alsa: other programs go silent while it is on.")
+                if text.galley.text() == "alsa: only for a sound card that no other program uses.")
         })
     };
     assert!(says(Some("sysdefault:CARD=A6,DEV=0")));
