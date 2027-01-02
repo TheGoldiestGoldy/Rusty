@@ -518,7 +518,7 @@ pub(crate) fn busy(id: Option<&DeviceId>, name: &str) -> Refusal {
         .and_then(|index| look(index, socket.as_deref(), None, None).err())
         .unwrap_or(Holder::Program {
             name: None,
-            server: socket.is_some(),
+            server: index.is_some() && socket.is_some(),
         });
     holder.refusal(&index.map_or_else(|| name.to_owned(), card_title))
 }
