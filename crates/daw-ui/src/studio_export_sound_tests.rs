@@ -443,26 +443,26 @@ fn an_exported_instrument_has_the_knob_turned_on_the_card() {
     let ran = super::super::super::plugin_param_tests::with_fixture(|clap| {
         use_fake_worker();
         let folder = Folder::new();
-        for (uid, turned) in [(42, 0.9), (43, 0.7)] {
+        for (turned_one, turned) in [(42, 0.9), (43, 0.7)] {
             let bundle = held(&folder, &clap, "midi");
             folder.release();
             let mut inserts = vec![insert(bundle.clone()), insert(bundle.clone())];
             inserts[0].uid = 42;
             inserts[1].uid = 43;
-            inserts[1].enabled = uid == 43;
+            inserts[1].enabled = turned_one == 43;
             let class_id = inserts[0].class_id.clone();
             let mut studio = studio_with(inserts);
             studio.project.tracks[0].kind = TrackKind::Midi;
             bracket(&mut studio);
             studio.plugin_starts.kept.restore(vec![PendingPluginValues {
                 track: 1,
-                insert: uid,
+                insert: turned_one,
                 bundle,
                 class_id,
                 values: vec![(7, turned)],
             }]);
             let file = export(&mut studio, &folder, mix());
-            assert_plays(&file[0], turned, &format!("plug-in {uid}"));
+            assert_plays(&file[0], turned, &format!("plug-in {turned_one}"));
         }
     });
     assert!(ran);
@@ -665,7 +665,7 @@ fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
         ] {
             let error = studio.print_track(1, purpose).unwrap_err();
             let said = format!("can't {job}: silent on Audio did not answer.");
-            assert!(error.starts_with(&said), "{error}");
+            assert!(error.starts_with(&said), "{job}");
             assert!(studio.track_print_job.is_none());
         }
         // Neither answers.
