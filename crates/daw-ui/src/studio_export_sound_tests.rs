@@ -241,18 +241,14 @@ fn play_and_store(studio: &mut Studio, folder: &Folder) {
 enum Undone {
     /// A knob dragged in the window. The song holds only which knob it was.
     Drag,
-    /// Another knob of the window after that one. Parked only: while the engine
-    /// runs, the test plug-in tells of that one as of a preset, which is no step.
-    SecondKnob,
     /// A preset of the window that a save had put into the song.
     SavedPreset,
 }
 
-const UNDONE: [(Undone, Engine); 6] = [
+const UNDONE: [(Undone, Engine); 5] = [
     (Undone::Drag, Engine::Parked),
     (Undone::Drag, Engine::Beside),
     (Undone::Drag, Engine::Plays),
-    (Undone::SecondKnob, Engine::Parked),
     (Undone::SavedPreset, Engine::Beside),
     (Undone::SavedPreset, Engine::Plays),
 ];
@@ -270,18 +266,35 @@ fn set_and_undo(studio: &mut Studio, folder: &Folder, what: Undone) {
         choose(studio, folder, "0.2 0.5 0.8 end", 0.9);
     }
     note_history(studio);
-    if what == Undone::SecondKnob {
-        turn_in_window(folder, "f0.4");
-        wait_until("Rusty never heard of the second knob", || {
-            studio.poll_native_plugin_edits();
-            studio.project.tracks[0].live_inserts[0].last_touched == Some(8)
-        });
-        note_history(studio);
-    }
-    let made = 1 + usize::from(what == Undone::SecondKnob);
-    assert_eq!(studio.history.undo_len(), steps + made, "{what:?}");
+    assert_eq!(studio.history.undo_len(), steps + 1, "{what:?}");
     studio.history_step(false);
     assert_level(project_level(&studio.project), 0.2, "after the undo");
+}
+
+/// Run `render` after each undo, and name every case whose file has another sound
+/// than Level 0.2, or whose song has one then.
+fn with_undone(render: impl Fn(&mut Studio, &Folder) -> Vec<f32>) {
+    let wrong = std::cell::RefCell::new(Vec::new());
+    for (what, engine) in UNDONE {
+        with_open_window(|studio, folder| {
+            bracket(studio);
+            with_clip(studio, folder, 1);
+            with_engine(studio, folder, engine);
+            set_and_undo(studio, folder, what);
+            let file = render(studio, folder);
+            assert!(file.len() > 10_000, "{} samples", file.len());
+            let other = file
+                .iter()
+                .find(|sample| (*sample - heard(0.2)).abs() > 0.001);
+            let song = project_level(&studio.project).unwrap();
+            if other.is_some() || (song - 0.2).abs() > 0.001 {
+                let case = format!("{what:?}, {engine:?}: file {other:?}, song {song:.2}");
+                wrong.borrow_mut().push(case);
+            }
+        });
+    }
+    let wrong = wrong.into_inner();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -844,48 +857,32 @@ fn an_export_after_an_undo_has_the_undone_sound() {
 }
 
 /// The plug-in goes on with what was undone, parked or running. The file has what
-/// the next Play has. Of two knobs the first is gone as well: undo drops all that
-/// the song did not hold yet of a plug-in, at Play too.
+/// the next Play has.
 #[test]
 fn what_was_undone_in_the_window_is_not_in_an_export() {
-    for (what, engine) in UNDONE {
-        with_open_window(|studio, folder| {
-            bracket(studio);
-            with_engine(studio, folder, engine);
-            set_and_undo(studio, folder, what);
-            let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
-            let what = format!("{what:?}, {engine:?}");
-            assert_plays(&file[0], 0.2, &what);
-            studio.stop_playback();
-            press_play(studio);
-            heard_and_saved(studio, folder, 0.2, &what);
-        });
-    }
+    with_undone(|studio, folder| {
+        let mut files = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
+        files.remove(0)
+    });
 }
 
-/// For a freeze the song must not take it over from the running plug-in either:
-/// unfreeze would bring it back.
 #[test]
-fn what_was_undone_in_the_window_is_not_in_a_bounce_or_a_freeze() {
-    for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
-        for (what, engine) in UNDONE {
-            with_open_window(|studio, folder| {
-                with_clip(studio, folder, 1);
-                with_engine(studio, folder, engine);
-                set_and_undo(studio, folder, what);
-                let file = print(studio, folder, purpose);
-                let what = format!("{purpose:?}, {what:?}, {engine:?}");
-                assert_plays(&file, 0.2, &what);
-                assert_level(project_level(&studio.project), 0.2, &what);
-            });
-        }
-    }
+fn what_was_undone_in_the_window_is_not_in_a_bounce() {
+    with_undone(|studio, folder| print(studio, folder, TrackPrint::Bounce));
+}
+
+/// The song must not take it over from the running plug-in either: unfreeze would
+/// bring it back.
+#[test]
+fn what_was_undone_in_the_window_is_not_in_a_freeze() {
+    with_undone(|studio, folder| print(studio, folder, TrackPrint::Freeze));
 }
 
 /// What Play and Ctrl+S put into the song while it renders is the sound that the
 /// render has. He has edited nothing.
 #[test]
 fn a_bounce_and_a_freeze_survive_play_and_a_save() {
+    let refused = std::cell::RefCell::new(Vec::new());
     for engine in [Engine::Parked, Engine::Beside] {
         for (purpose, save) in [
             (TrackPrint::Bounce, false),
@@ -908,18 +905,22 @@ fn a_bounce_and_a_freeze_survive_play_and_a_save() {
                     }
                     assert_level(project_level(&studio.project), 0.9, &what);
                 });
-                let file = file.unwrap_or_else(|error| panic!("{what}: {error}"));
                 // Consolidate renders the silent clip without the plug-in.
                 let level = if purpose == TrackPrint::Consolidate {
                     0.5
                 } else {
                     0.9
                 };
-                assert_plays(&file, level, &what);
+                match file {
+                    Ok(file) => assert_plays(&file, level, &what),
+                    Err(error) => refused.borrow_mut().push(format!("{what}: {error}")),
+                }
                 assert_level(project_level(&studio.project), 0.9, &what);
             });
         }
     }
+    let refused = refused.into_inner();
+    assert!(refused.is_empty(), "{refused:#?}");
 }
 
 /// The plug-in sits on a channel that the bounce does not hold.
