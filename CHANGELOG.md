@@ -7,6 +7,7 @@
 - The OUTPUT menu and Settings say "alsa: only for a sound card that no other program uses.", and a card in use is greyed in the ALSA output list with the name of the program that uses it. While Rusty has a card, the line at the bottom says "AIR 192 6 belongs to rusty while alsa is on."
 - If your saved ALSA output is a card in use, Rusty opens without sound and shows why. It does not change the driver by itself.
 - With no sound server running, and with a card that no program uses, ALSA works as before.
+- When audio cannot start as Rusty opens, the small loading window grows so that you can read the whole reason. Before, only its first words showed.
 
 ## Unreleased · An export has the sound you set
 

@@ -1,0 +1,57 @@
+# Rustie Agent Report: 2027-01-02 / ALSA takes no used card
+
+> **Status:** Implemented. Not tried on a real sound card.
+> **Workspace:** `~/checkouts/n2-alsa-safe`
+> **Agent and date:** AlsaWriter, 2 January 2027
+
+## 1. What I implemented
+
+Decision D044: Rusty never asks a sound server for a card and never takes one that a sound server uses, also not while it is idle.
+
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| The rule | `crates/daw-engine/src/alsa_reserve.rs` | Left alone: a side open in another program, the server lists the card (`alsa.card`), the server does not answer within 1 s, or another program has the claim. Otherwise claim with "do not queue", look again, open. No `RequestRelease` | Working |
+| Outputs nobody chose | `driver.rs` | Each ALSA card passes the rule before it is queried or opened | Working |
+| Input list and recording | `studio_recording.rs` | A card left alone is not opened to count its inputs | Working |
+| Words | `studio_audio_health.rs`, `studio.rs`, `studio_settings.rs`, `studio_views.rs` | The sentences of the advisor's table; used cards greyed in the ALSA list | Working |
+| Loading window | `studio_boot.rs` | Grows to show a whole failure reason | Working |
+
+Choices: a refused connection or no socket counts as "no sound server"; any other failure to answer counts as "not known". A program that is not a sound server is named without "for all programs", and without "choose pulseaudio" when no server is there. Rusty and its engine process count each other's claim and streams as their own.
+
+## 2. Current state and real screenshots
+
+Replay rig with a real private PulseAudio and a make-believe card: `~/.local/state/rusty-launch-run/n2b-20270102/o11/` (`logs/`, `runs/*/shots/`).
+
+## 3. Verification
+
+The gate results on the delivered head are in `~/.local/state/rusty-launch-run/n2b-20270102/gates/`.
+
+| Check | Exact command or procedure | Observed result |
+| --- | --- | --- |
+| Rule on a private bus and server | `reservation.sh` (body of `scripts/test-alsa-reservation.sh`) | Passed; each new test was seen failing first except the three that came with the rule |
+| 20 times ALSA and back | `go.sh twenty o11_new.py twenty` | Rusty opened nothing of the card, server never suspended, no stop in the call, no gap over 0.11 s |
+| Card in use: second Rusty, cable, server restart, Rusty killed | `o11_new.py used` | All as required |
+| No server, and a card set to Off | `o11_new.py free`, `off` | ALSA plays; card and claim are let go |
+| PulseAudio hung or gone at start | `o11_new.py fail` | Rusty did not open the card |
+| Audio output | real device | Not tested |
+
+## 4. Known issues and limitations
+
+- If the sound server is completely gone, socket included, when Rusty looks, Rusty takes the card and the returning server waits until Rusty lets go. Seen on the rig (`free`, step 4). Cure: answer the server's `RequestRelease` (second step of the decision).
+- A PCM of your own ALSA configuration that reaches a card without `CARD=` in its name is not checked.
+- With a hung PulseAudio chosen as driver, startup ends in "AUDIO ENGINE did not finish within 12 s". Not compared with main.
+- The cable pull is imitated in the rig by a card that returns "no such device".
+
+## 5. What remains: next priorities
+
+P0: the owner's check with music in the browser. P1: give the card back when a returning server asks.
+
+## 6. Git state and deliverables
+
+- Branch `claude/n2-alsa-takes-no-used-card`, base `3ec9823`. Committed: yes. Pushed: no.
+- Removed: `tools/reserve-holder.py`, which stood in for a server that hands a card over.
+- Secret/privacy checks: no credentials or user files in the change.
+
+## 7. Next-agent handoff
+
+Read `run/handoffs/N2.md`. Before any rig run, check that the owner's Rusty is closed.
