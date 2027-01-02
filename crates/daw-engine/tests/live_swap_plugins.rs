@@ -3,6 +3,7 @@
 //! is heard leaves every sample as it was without the edit.
 use daw_engine::{
     EngineCommand, GraphBuilder, NodeSpec, Source, StereoFrame, create_engine,
+    effects::BUILTIN_KEY_SLOTS,
     live_plugin::{
         LIVE_BLOCK, LivePluginEffect, LivePluginWorker, PluginTiming, SHARED_LIVE_DELAY_BLOCKS,
         live_plugin_pair,
@@ -171,4 +172,73 @@ fn a_live_swap_with_short_callbacks_keeps_other_channels_in_time() {
 #[test]
 fn a_live_swap_keeps_other_channels_in_time_after_a_plugin_reports_a_new_delay() {
     assert_swap_is_unheard(plain_channel_beside_a_plugin, 256, 64);
+}
+
+fn insert(builder: &mut GraphBuilder, plugins: &mut Plugins) {
+    let mut node = NodeSpec::audio(1, noise_source(1));
+    plugins.insert(&mut node, 7);
+    builder.add_node(node).route(1, MASTER, 0.5);
+}
+
+fn two_inserts_in_a_row(builder: &mut GraphBuilder, plugins: &mut Plugins) {
+    let mut node = NodeSpec::audio(1, noise_source(1));
+    plugins.insert(&mut node, 7);
+    plugins.insert(&mut node, 8);
+    builder.add_node(node).route(1, MASTER, 0.5);
+}
+
+fn plugin_on_a_group(builder: &mut GraphBuilder, plugins: &mut Plugins) {
+    let mut group = NodeSpec::returns(2);
+    plugins.insert(&mut group, 7);
+    builder
+        .add_node(NodeSpec::audio(1, noise_source(1)))
+        .add_node(group)
+        .route(1, 2, 1.0)
+        .route(2, MASTER, 0.5);
+}
+
+fn keyed_insert(builder: &mut GraphBuilder, plugins: &mut Plugins) {
+    let mut effect = plugins.add(7);
+    effect.set_sidechain_slot(BUILTIN_KEY_SLOTS);
+    let mut node = NodeSpec::audio(1, noise_source(1));
+    node.latency_samples = DELAY;
+    node.effects.add_live(effect);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::audio(2, noise_source(2)))
+        .route(1, MASTER, 0.5)
+        .route(2, MASTER, 0.0)
+        .sidechain_slot(2, 1, BUILTIN_KEY_SLOTS);
+}
+
+fn instrument(builder: &mut GraphBuilder, plugins: &mut Plugins) {
+    let mut node = NodeSpec::audio(1, Source::Silence);
+    node.latency_samples = DELAY;
+    node.effects.set_input_instrument(plugins.add(7), DELAY);
+    builder.add_node(node).route(1, MASTER, 0.5);
+}
+
+#[test]
+fn a_live_swap_keeps_a_plugin_sounding() {
+    assert_swap_is_unheard(insert, 256, 0);
+}
+
+#[test]
+fn a_live_swap_keeps_two_plugins_in_a_row_sounding() {
+    assert_swap_is_unheard(two_inserts_in_a_row, 256, 0);
+}
+
+#[test]
+fn a_live_swap_keeps_a_plugin_on_a_group_sounding() {
+    assert_swap_is_unheard(plugin_on_a_group, 256, 0);
+}
+
+#[test]
+fn a_live_swap_keeps_a_keyed_plugin_sounding() {
+    assert_swap_is_unheard(keyed_insert, 256, 0);
+}
+
+#[test]
+fn a_live_swap_keeps_an_instrument_plugin_sounding() {
+    assert_swap_is_unheard(instrument, 256, 0);
 }

@@ -4213,13 +4213,8 @@ mod tests {
         let (unswapped, _) = render_bridged(682, 40, true, None, 1);
         let (swapped, missed) = render_bridged(682, 40, true, Some(20), 1);
         assert_eq!(missed, 0);
-        // A swap itself changes 256 frames at any callback length. The
-        // bridge must be unchanged on both sides of that.
-        let swap = 20 * 682;
+        // The swap is unheard too: the fading graph goes on with the sound.
         for (n, (a, b)) in unswapped.iter().zip(&swapped).enumerate() {
-            if (swap..swap + 256).contains(&n) {
-                continue;
-            }
             assert!((a - b).abs() < 1e-6, "frame {n}: {a} != {b}");
         }
     }
