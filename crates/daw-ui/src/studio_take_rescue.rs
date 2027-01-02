@@ -311,7 +311,7 @@ fn rescue(file: &Path, mut note: TakeNote, folder: &Path, owned: bool) -> Option
             "a take for a session slot is not put back yet.".into(),
         );
     }
-    let (Some(base), Some(song)) = (base, song) else {
+    let Some(song) = song else {
         return left(&note, "no autosave of that song can be opened.".into());
     };
     if song.read_only.is_some() {
@@ -334,13 +334,14 @@ fn rescue(file: &Path, mut note: TakeNote, folder: &Path, owned: bool) -> Option
         return left(&note, "the song has no room for another clip.".into());
     }
 
-    // The copy is as new as the last sound, and newer than what it was made
-    // from: the newest one that loads is offered.
+    // The copy is as new as the last sound, and newer than every autosave
+    // there: the newest one that loads is offered.
     let noted = note.rescued.as_ref().map(|done| done.copy.clone());
     let name = noted
         .filter(|name| !folder.join(name).exists())
         .unwrap_or_else(|| {
-            let mut stamp = last_sound(&missing).max(base.written.saturating_add(1));
+            let newest = entries.first().map_or(0, |entry| entry.written);
+            let mut stamp = last_sound(&missing).max(newest.saturating_add(1));
             while folder.join(format!("autosave-{stamp}.rusty")).exists() {
                 stamp += 1;
             }
