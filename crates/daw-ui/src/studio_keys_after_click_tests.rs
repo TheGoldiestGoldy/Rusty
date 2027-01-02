@@ -1105,6 +1105,94 @@ fn a_control_in_front_reached_with_tab_keeps_space() {
     }
 }
 
+/// What he types right after the window opens is the name, also its space: a
+/// take that runs goes on. Enter confirms the name and Escape leaves it.
+#[test]
+fn a_window_that_asks_for_a_name_takes_the_typing_at_once() {
+    type Name = fn(&App) -> Option<String>;
+    let windows: [(Front, Name); 5] = [
+        (
+            ("rename channel", |app| {
+                app.studio.track_rename = Some((TRACK, "old name".into()));
+            }),
+            |app| app.studio.track_rename.clone().map(|(_, name)| name),
+        ),
+        (
+            ("rename marker", |app| {
+                app.studio.project.markers = vec![daw_core::Marker {
+                    id: 900,
+                    name: "old name".into(),
+                    at: MusicalTime::ZERO,
+                    color: daw_core::TimelineColor::default(),
+                }];
+                let mut markers = MarkerUiState::load(&app.ctx);
+                app.studio.begin_marker_rename(900, &mut markers);
+                markers.save(&app.ctx);
+            }),
+            |app| app.studio.marker_rename.clone().map(|(_, name)| name),
+        ),
+        (
+            ("save preset", |app| {
+                app.studio.presets.dialog = Some(PresetSaveDialog {
+                    target: PresetTarget::Effect {
+                        track: TRACK,
+                        uid: 11,
+                    },
+                    name: "old name".into(),
+                });
+            }),
+            |app| app.studio.presets.dialog.clone().map(|ask| ask.name),
+        ),
+        (
+            ("save master chain", |app| {
+                app.studio.mastering.variation_name = Some("old name".into());
+            }),
+            |app| app.studio.mastering.variation_name.clone(),
+        ),
+        (
+            ("save as template", |app| app.studio.open_template_save()),
+            |app| app.studio.templates.dialog().map(|ask| ask.name),
+        ),
+    ];
+    let root = std::env::temp_dir().join(format!("rusty-names-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for ((what, open), name) in windows {
+        for last in [Key::Enter, Key::Escape] {
+            let mut app = recording_into_a_slot(true);
+            app.studio.playing = true;
+            let store = daw_core::PresetStore::new(root.join("presets"));
+            app.studio.presets.store = Some(store);
+            app.studio.templates.set_root(root.join("templates"));
+            let master = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+            app.studio.project.master.effects = vec![master];
+            open(&mut app);
+            app.events(vec![]);
+            for letter in "my lead".chars() {
+                let key = Key::from_name(&letter.to_string()).unwrap_or(Key::Space);
+                let typed = Event::Text(letter.into());
+                let press = key_event(key, true, false, Modifiers::NONE);
+                app.events(vec![press, typed]);
+                app.release(key);
+            }
+            assert_eq!(name(&app).as_deref(), Some("my lead"), "{what}");
+            assert!(app.studio.playing, "{what}: the song plays on");
+            assert!(app.studio.midi_take.is_some(), "{what}: the take runs");
+            app.tap(last, Modifiers::NONE);
+            app.wait(0.1);
+            assert_eq!(name(&app), None, "{what}: {last:?} closes it");
+            assert!(app.studio.midi_take.is_some(), "{what}: {last:?}");
+            let confirmed = match what {
+                "rename channel" => app.studio.project.tracks[0].name == "my lead",
+                "rename marker" => app.studio.project.markers[0].name == "my lead",
+                "save as template" => root.join("templates/my-lead").exists(),
+                _ => app.studio.status.contains("saved"),
+            };
+            assert_eq!(confirmed, last == Key::Enter, "{what}: {last:?}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
 /// The take is finished and kept, as with the button.
 #[test]
 fn space_stops_a_take_behind_settings() {

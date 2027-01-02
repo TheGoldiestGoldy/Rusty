@@ -649,6 +649,48 @@ impl Studio {
     }
 }
 
+/// The field of a window that asks for a name. It has the keyboard from the
+/// frame in which the window opens, with the old name selected, or the first
+/// letters and Space would go to the song. Tab can leave it. Returns whether
+/// Enter confirms the name.
+pub(super) fn name_field(ui: &mut egui::Ui, name: &mut String, hint: &str, width: f32) -> bool {
+    let id = name_field_id();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut field = egui::TextEdit::singleline(name)
+        .id(id)
+        .text_color(EG_BONE)
+        .hint_text(hint)
+        .desired_width(width)
+        .show(ui);
+    // The frame in which it was drawn last, when it has had the keyboard.
+    let before = ui.ctx().data(|data| data.get_temp::<u64>(id));
+    let enter =
+        field.response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let empty = name.trim().is_empty();
+    let had = before.is_some_and(|before| before + 1 >= frame) && !(enter && empty);
+    if had || field.response.has_focus() {
+        ui.ctx().data_mut(|data| data.insert_temp(id, frame));
+    } else {
+        field.response.request_focus();
+        let all = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(name.chars().count()),
+        );
+        field.state.cursor.set_char_range(Some(all));
+        field.state.store(ui.ctx(), id);
+    }
+    enter && !empty
+}
+
+fn name_field_id() -> egui::Id {
+    egui::Id::new("the name a window asks for")
+}
+
+/// The name was refused and the window stays: back to the field.
+pub(super) fn ask_for_the_name_again(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<u64>(name_field_id()));
+}
+
 /// Whether the widget with the keyboard was reached with Tab.
 pub(super) fn reached_with_tab(ctx: &egui::Context) -> bool {
     focused(ctx).is_some_and(|focused| focused.clicked.is_none())
