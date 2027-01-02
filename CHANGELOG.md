@@ -3,7 +3,7 @@
 ## Unreleased · A recording that was cut off comes back
 
 - If Rusty ends in the middle of an audio recording, by a crash or a power cut, the next start offers your song with the recording in its place: "your song with the recording that was cut off: 4 min 12 s on 2 tracks." RECOVER opens it as an unsaved copy. The song's own file stays as it is.
-- Loop recordings and takes for a Session slot are not put back into the song yet. The window names their files, so that you can import them. The same happens when something no longer fits, for example when the track is gone.
+- Loop recordings and takes for a Session slot are not put back into the song yet. The window names their files. The same happens when something no longer fits, for example when the track is gone.
 - A recording that was cut off by a power cut can be shorter than you remember: up to 10 s can be missing if the disk stood still.
 - OPEN READ-ONLY keeps the offer. A session with nothing to recover gets no row any more, the session you used last stands first, and an old lock no longer reads as "still open" for ever.
 - If the song's file is newer than the copy on offer, the window says so.

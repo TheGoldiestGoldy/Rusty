@@ -574,11 +574,11 @@ impl RecoveryState {
             return;
         };
         // Before this window takes a lock of its own.
-        restore_session_locks(&root, &takes);
+        let restored = restore_session_locks(&root, &takes);
         let (tx, rx) = autosave_mpsc::channel();
         self.looking = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(look_for_sessions(&root, &takes));
+            let _ = tx.send(look_for_sessions(&root, &takes, restored));
         });
     }
 

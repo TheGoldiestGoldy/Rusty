@@ -84,7 +84,9 @@ fn locked_folder(root: &Path, note: &TakeNote) -> Option<PathBuf> {
 
 /// A window that closed cleanly released its lock, also when a take of it was
 /// not in the song. That take is offered too, so its session gets a lock again.
-pub(super) fn restore_session_locks(root: &Path, takes: &Path) {
+/// Returns the folders that got one.
+pub(super) fn restore_session_locks(root: &Path, takes: &Path) -> Vec<PathBuf> {
+    let mut restored = Vec::new();
     for (_, note) in dead_notes(takes) {
         if locked_folder(root, &note).is_some() || read_session_lock(&note.folder).is_some() {
             continue;
@@ -95,15 +97,22 @@ pub(super) fn restore_session_locks(root: &Path, takes: &Path) {
                 let lock = note.owner.to_json().to_string();
                 atomic_save_project(&note.folder.join("session.lock"), lock.as_bytes())
             });
-        if let Err(error) = written {
-            eprintln!("Rusty could not offer a take again: {error}");
+        match written {
+            Ok(()) => restored.push(note.folder),
+            Err(error) => eprintln!("Rusty could not offer a take again: {error}"),
         }
     }
+    restored
 }
 
 /// Put every cut-off take in its autosave and list the sessions to offer. One
-/// window at a time: the file lock goes by itself if Rusty dies.
-pub(super) fn look_for_sessions(root: &Path, takes: &Path) -> Vec<StaleSession> {
+/// window at a time: the file lock goes by itself if Rusty dies. `restored`
+/// are the folders that got a lock again only to offer a take.
+pub(super) fn look_for_sessions(
+    root: &Path,
+    takes: &Path,
+    mut restored: Vec<PathBuf>,
+) -> Vec<StaleSession> {
     let turn = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -112,12 +121,20 @@ pub(super) fn look_for_sessions(root: &Path, takes: &Path) -> Vec<StaleSession> 
     // Without the turn two windows could place one take twice.
     let mut reports = Vec::new();
     if turn.is_ok() {
-        restore_session_locks(root, takes);
+        restored.extend(restore_session_locks(root, takes));
         for (file, note) in dead_notes(takes) {
             let owned = locked_folder(root, &note);
             let folder = owned.clone().unwrap_or_else(|| note.folder.clone());
             if let Some(found) = rescue(&file, note, &folder, owned.is_some()) {
                 reports.push((folder, TakeReport { note: file, found }));
+            }
+        }
+        // Such a lock has no other reason to be there.
+        for folder in restored {
+            if !reports.iter().any(|(offered, _)| *offered == folder)
+                && read_session_lock(&folder).is_some_and(|lock| !lock_is_live(&lock))
+            {
+                let _ = fs::remove_file(folder.join("session.lock"));
             }
         }
     }
@@ -448,7 +465,7 @@ impl StaleSession {
             ),
             (_, false) => (
                 left.join("\n"),
-                "its sound stays on disk, so you can import it. discard ends this entry. no file is deleted.",
+                "its sound stays on disk. discard ends this entry. no file is deleted.",
             ),
             _ if self.song_newer => (
                 format!("{summary}\nthe song's file is newer than this copy."),

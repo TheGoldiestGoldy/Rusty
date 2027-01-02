@@ -80,7 +80,11 @@ impl CutOff {
 
     /// The next start.
     fn start(&self) -> Vec<StaleSession> {
-        look_for_sessions(&self.rig.studio.recovery.autosaves_root(), &self.takes())
+        look_for_sessions(
+            &self.rig.studio.recovery.autosaves_root(),
+            &self.takes(),
+            Vec::new(),
+        )
     }
 
     fn autosaves(&self) -> Vec<AutosaveEntry> {

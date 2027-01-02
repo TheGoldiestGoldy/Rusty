@@ -764,14 +764,17 @@ static THIS_BOOT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new
     Some(id.trim().to_owned())
 });
 
-/// Whether `pid` runs Rusty: the installed program or this very one.
+/// Whether `pid` runs Rusty: the installed program, a build from source or
+/// this very one. A window of either must see that the other still records.
 fn is_rusty(pid: u32) -> bool {
     // In tests the process that started them stands for another window.
     if cfg!(test) && pid == std::os::unix::process::parent_id() {
         return true;
     }
     let name = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
-    name(&pid.to_string()).is_some_and(|found| found == "rusty\n" || Some(found) == name("self"))
+    name(&pid.to_string()).is_some_and(|found| {
+        matches!(found.as_str(), "rusty\n" | "daw-ui\n") || Some(found) == name("self")
+    })
 }
 
 /// The song's file as a lock names it. Another window compares it from its own
@@ -917,10 +920,22 @@ impl Studio {
     /// owner, is removed; a live owner's lock or a newer one is never touched.
     pub(super) fn release_stale_lock(&mut self, session: &StaleSession) {
         remove_ended_lock(&session.dir, &session.lock);
+        // A take that is not in the copy is offered again at the next start.
+        for take in &session.takes {
+            if matches!(take.found, TakeFound::Back { .. }) {
+                self.recovery.takes.remove(take.note.clone());
+            }
+        }
+        self.write_own_lock();
+    }
+
+    /// End the offer for good, also of the takes that could not be put back.
+    /// Their sound files stay.
+    pub(super) fn discard_session(&mut self, session: &StaleSession) {
         for take in &session.takes {
             self.recovery.takes.remove(take.note.clone());
         }
-        self.write_own_lock();
+        self.release_stale_lock(session);
     }
 
     /// The recovered song is on disk again, so its crashed session is settled.
@@ -2258,7 +2273,7 @@ impl Studio {
             };
             if opened || matches!(what, "discard" | "dismiss") {
                 if what == "discard" {
-                    self.release_stale_lock(&session);
+                    self.discard_session(&session);
                 }
                 self.recovery.remove_session(index);
                 close = opened || self.recovery.sessions().is_empty();
