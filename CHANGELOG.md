@@ -14,7 +14,7 @@
 - What you set last in a plug-in is in the exported file, in a bounce and in a frozen channel: a knob on Rusty's own card, and a knob or a preset in the plug-in's own window. It no longer matters whether the song played or stood still when you set it. Before, once the song had been played and stopped, the file had the plug-in's earlier sound, and the line at the bottom still said "exported 1 file(s)". Only Play and Stop before the export helped. With a MIDI keyboard connected it did not happen.
 - This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
 - The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
-- What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either.
+- What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either. One exception: after an undo in a plug-in's own window, Ctrl+S or a knob you turn there next can bring the undone value back.
 - You can press Play or Ctrl+S while a bounce or a freeze renders. Rusty storing the plug-ins' settings in the song then no longer stops the render.
 - A bounce or a freeze has the sound from the moment you started it. If you change a plug-in while it renders, render again: Rusty often asks you to, but not always.
 - If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, for example "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off.", and no file or folder is made. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
@@ -29,6 +29,7 @@
   - A change that moves no knob and that the plug-in does not report, such as a sample loaded in its window, made while a bounce or a freeze renders, can be missing from it without a warning.
   - After you undo something you set in a plug-in's own window, a preset you choose there next can be lost at the next Play. With the song stopped and no MIDI input it can be missing from the file too.
   - Ctrl+S after you undo a drag in a plug-in's own window can put the dragged value back into the song.
+  - If you undo something in a plug-in's own window and then turn another knob there, the undone value can be in the file too, as you hear it.
 
 ## Unreleased · The keys work after any click
 
