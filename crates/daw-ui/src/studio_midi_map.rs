@@ -957,6 +957,7 @@ impl Studio {
                 };
                 if let Some(control) = self.plugin_control(id, index) {
                     let _ = control.set_param(param_id, f64::from(value));
+                    self.plugin_starts.set_by_hand((id, insert_uid));
                     self.dirty = true;
                 }
             }

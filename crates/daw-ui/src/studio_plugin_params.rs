@@ -217,7 +217,8 @@ impl Studio {
                 };
                 if runtime.take_notices() {
                     self.dirty = true;
-                    self.plugin_starts.state_announced((track.id, insert.uid));
+                    self.plugin_starts
+                        .state_announced((track.id, insert.uid), runtime);
                 }
                 if let Some((sequence, id)) = runtime.control.take_touched_notice() {
                     touches.push((sequence, track.id, index, id));
@@ -225,11 +226,19 @@ impl Studio {
             }
             for rack in &track.racks {
                 rack.visit_plugins(&mut |insert, _instrument| {
-                    if !running(insert).is_some_and(LivePluginRuntime::take_notices) {
+                    let Some(runtime) = running(insert) else {
+                        return;
+                    };
+                    let at = (track.id, insert.uid);
+                    // A rack marks no knob as touched in the song.
+                    if runtime.control.take_touched_notice().is_some() {
+                        self.plugin_starts.set_by_hand(at);
+                    }
+                    if !runtime.take_notices() {
                         return;
                     }
                     self.dirty = true;
-                    self.plugin_starts.state_announced((track.id, insert.uid));
+                    self.plugin_starts.state_announced(at, runtime);
                     self.presets.current.remove(
                         &PresetTarget::Rack {
                             track: track.id,
@@ -255,6 +264,7 @@ impl Studio {
             .track_mut(track)
             .and_then(|track| track.live_inserts.get_mut(index))
         {
+            self.plugin_starts.set_by_hand((track, insert.uid));
             if !self
                 .plugin_params
                 .note_touch(track, sequence, insert.uid, id)

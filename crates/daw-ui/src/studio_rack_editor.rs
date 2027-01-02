@@ -132,6 +132,7 @@ impl Studio {
                     return Err("the plug-in could not take the parameter value");
                 }
                 self.hold_plugin_knob(&control, (!commit).then_some(param));
+                self.plugin_starts.set_by_hand((track_id, uid));
                 self.dirty = true;
                 self.presets.current.remove(
                     &PresetTarget::Rack {

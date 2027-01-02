@@ -484,7 +484,12 @@ impl Studio {
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let playback_controls = std::mem::take(&mut self.live_plugin_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
+        // The values that this copy of the song carries beside its states.
+        let playback_values = std::mem::take(&mut self.plugin_starts.kept);
+        let values = std::mem::take(&mut self.project.pending_plugin_values);
+        self.plugin_starts.kept.restore(values);
         let compiled = self.compiled_export_routing(PluginGraphMode::Offline, false, channel);
+        self.plugin_starts.kept = playback_values;
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         self.live_plugin_runtimes = playback_runtimes;
         self.live_plugin_controls = playback_controls;
@@ -543,9 +548,9 @@ fn export_lanes(track: &Track) -> impl Iterator<Item = &daw_core::AutomationLane
         .filter(|lane| lane.enabled && !lane.points.is_empty())
 }
 
-// Walk upstream from the stem. A nested group, input tap or automated send
-// can carry the synth even if the selected strip has no instrument itself.
-fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
+// A nested group, input tap or automated send can carry the synth even if the
+// selected strip has no instrument itself.
+fn channel_inputs(project: &Project) -> HashMap<u64, Vec<u64>> {
     let mut inputs = HashMap::<u64, Vec<u64>>::new();
     for track in &project.tracks {
         if let Some(group) = track.group_id {
@@ -565,7 +570,11 @@ fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
             }
         }
     }
-    let mut pending = vec![channel];
+    inputs
+}
+
+/// `pending` and every channel that feeds them.
+fn upstream(inputs: &HashMap<u64, Vec<u64>>, mut pending: Vec<u64>) -> HashSet<u64> {
     let mut sources = HashSet::new();
     while let Some(id) = pending.pop() {
         if sources.insert(id)
@@ -575,6 +584,49 @@ fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
         }
     }
     sources
+}
+
+fn stem_sources(project: &Project, channel: u64) -> HashSet<u64> {
+    upstream(&channel_inputs(project), vec![channel])
+}
+
+/// The channels that can be heard in a stem of `channel`, or in the mix. A muted
+/// one can be: through a send, an input tap, a drum pad or as a sidechain key.
+pub(super) fn sounding_channels(project: &Project, channel: Option<u64>) -> HashSet<u64> {
+    let mut inputs = channel_inputs(project);
+    for track in &project.tracks {
+        // Every key that is set, also one the graph leaves out: asking one
+        // plug-in too many costs a moment, one too few an older sound.
+        let mut key = |set: &Option<daw_core::model::SidechainConfig>| {
+            if let Some(set) = set {
+                inputs.entry(track.id).or_default().push(set.source_track);
+            }
+        };
+        track
+            .effects
+            .iter()
+            .for_each(|effect| key(&effect.sidechain));
+        track
+            .live_inserts
+            .iter()
+            .for_each(|insert| key(&insert.sidechain));
+        for rack in &track.racks {
+            rack.visit_audio_effects(&mut |effect| key(&effect.sidechain));
+            rack.visit_plugins(&mut |insert, _instrument| key(&insert.sidechain));
+        }
+        project.has_drum_pad_output(track, |bus| {
+            inputs.entry(bus).or_default().push(track.id);
+            false
+        });
+    }
+    let heard = match channel {
+        Some(channel) => vec![channel],
+        None => {
+            let audible = project.tracks.iter().filter(|t| project.track_audible(t));
+            audible.map(|track| track.id).collect()
+        }
+    };
+    upstream(&inputs, heard)
 }
 
 /// The graph already reserves the manual patch tail. Reserve the largest

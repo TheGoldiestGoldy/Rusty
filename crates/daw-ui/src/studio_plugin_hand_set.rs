@@ -397,6 +397,13 @@ impl LivePluginRuntime {
             || self.control.notice_waiting()
     }
 
+    /// Undo, or a preset of Rusty's own, has replaced its sound in the song, and
+    /// it has told of nothing new since.
+    pub(super) fn has_only_what_was_replaced(&self) -> bool {
+        let hand_set = self.hand_set.borrow();
+        hand_set.replaced && hand_set.announced.is_none() && !self.control.notice_waiting()
+    }
+
     /// Since its state was stored, or now.
     fn window_was_open(&self, hand_set: &HandSet) -> bool {
         hand_set.window || self.window_is_open()
@@ -444,7 +451,7 @@ impl LivePluginRuntime {
 }
 
 /// Every plug-in of the track, in its chain and in its racks.
-fn visit_inserts<'a>(track: &'a Track, mut visit: impl FnMut(&'a ClapLiveInsert)) {
+pub(super) fn visit_inserts<'a>(track: &'a Track, mut visit: impl FnMut(&'a ClapLiveInsert)) {
     track.live_inserts.iter().for_each(&mut visit);
     for rack in &track.racks {
         rack.visit_plugins(&mut |insert, _instrument| visit(insert));
@@ -814,6 +821,8 @@ impl Studio {
                     if stored.is_err() {
                         lost.push((id, insert.uid));
                     }
+                    self.plugin_starts
+                        .sound_stored((id, insert.uid), &before, insert);
                     self.dirty |= insert.state != before;
                     stored.map(|_newer| ())
                 },

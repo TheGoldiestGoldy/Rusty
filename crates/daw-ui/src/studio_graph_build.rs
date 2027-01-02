@@ -201,6 +201,7 @@ impl Studio {
                             node_id,
                             false,
                             self.sample_rate,
+                            self.plugin_starts.kept.values(group.id, insert),
                         )
                     } else {
                         Self::prepare_live_insert(
@@ -632,6 +633,7 @@ impl Studio {
                         id,
                         true,
                         self.sample_rate,
+                        self.plugin_starts.kept.values(track.id, insert),
                     )
                 } else {
                     Self::prepare_live_insert(
@@ -698,6 +700,7 @@ impl Studio {
                             id,
                             false,
                             self.sample_rate,
+                            self.plugin_starts.kept.values(track.id, insert),
                         )
                     } else {
                         Self::prepare_live_insert(
@@ -892,6 +895,7 @@ impl Studio {
                         node_id,
                         false,
                         self.sample_rate,
+                        self.plugin_starts.kept.values(track.id, insert),
                     )
                 } else {
                     Self::prepare_live_insert(
