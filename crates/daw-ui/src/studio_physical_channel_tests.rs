@@ -145,7 +145,8 @@ fn private_alsa_five_channels_preserve_channel_identity() {
             id: cpal::DeviceId::new(cpal::HostId::Alsa, "odd_095"),
             label: "convertible ALSA alias".into(),
         },
-        VIRTUAL_RATE,
+        daw_engine::alsa_reserve::reserve,
+        |id| daw_engine::driver::alsa_input_channels(id, VIRTUAL_RATE),
     );
     assert_eq!(ambiguous.channels, 2);
     assert!(InputChannelMap::default().supported_by(ambiguous.channels));
@@ -236,4 +237,21 @@ fn private_jack_five_channels_and_reduced_width_are_strict() {
     }
     wait_for_output(&mut driver);
     verify_mono_take(input, 0.625, "jack");
+}
+
+#[test]
+fn listing_inputs_opens_no_used_card() {
+    let mut opened = false;
+    alsa_capture_source(
+        daw_engine::driver::DeviceChoice {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=Xx9,DEV=0"),
+            label: "a used card".into(),
+        },
+        |_| Err::<(), _>("used"),
+        |_| {
+            opened = true;
+            Some(2)
+        },
+    );
+    assert!(!opened, "the used card was opened to count its inputs");
 }

@@ -13,6 +13,8 @@
 //! back unchanged in the next save, so a test can move a state of any size
 //! through a worker. Mode 3 saves one byte more than it loaded. With
 //! `RUSTY_TEST_CLAP_NO_STATE` set it has no state extension at all.
+//! With `RUSTY_TEST_CLAP_GLIDE` set the output follows a changed Level in small
+//! steps, as many plug-ins do against clicks. It starts at the Level it loaded.
 //!
 //! Editor (launch 03): an embedded X11 GUI that is one 320x200 child window.
 //! `create` deliberately takes 50 ms, like a heavy real editor, so a test
@@ -488,6 +490,8 @@ struct Plugin {
     /// True for the sidechain test class: output is main + 2 x key.
     sidechain: bool,
     window: Option<Window>,
+    /// The sample played last, with `RUSTY_TEST_CLAP_GLIDE` set.
+    glide: Option<Option<f64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -774,6 +778,7 @@ unsafe extern "C" fn process(
             &mut (*instance).state,
             &(*instance).gesture_due,
             &(*instance).window,
+            &mut (*instance).glide,
             &*process,
         )
     };
@@ -790,6 +795,7 @@ unsafe extern "C" fn process(
         state,
         gesture_due,
         window,
+        glide,
         process,
     ) = fields;
     if let Some(delay) = delay {
@@ -880,6 +886,9 @@ unsafe extern "C" fn process(
     if has_notes {
         unsafe { note_events(process.in_events, note_log) };
     }
+    if let Some(played) = glide {
+        played.get_or_insert(state.level);
+    }
     let mut next = 0;
     let frames = process.frames_count as usize;
     let outputs = if process.audio_outputs_count > 0 && !process.audio_outputs.is_null() {
@@ -901,6 +910,13 @@ unsafe extern "C" fn process(
             }
             next += 1;
         }
+        let level = match glide {
+            Some(Some(played)) => {
+                *played += (state.level - *played).clamp(-0.01, 0.01);
+                *played
+            }
+            _ => state.level,
+        };
         if let Some(buffer) = outputs
             && !buffer.data32.is_null()
         {
@@ -908,7 +924,7 @@ unsafe extern "C" fn process(
                 // SAFETY: the host provides `channel_count` buffers of `frames`.
                 let samples = unsafe { *buffer.data32.add(channel) };
                 if !samples.is_null() {
-                    unsafe { *samples.add(frame) = state.level as f32 };
+                    unsafe { *samples.add(frame) = level as f32 };
                 }
             }
         }
@@ -1632,6 +1648,7 @@ unsafe extern "C" fn factory_create(
             playing: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
         }),
+        glide: std::env::var_os("RUSTY_TEST_CLAP_GLIDE").map(|_| None),
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
     unsafe {

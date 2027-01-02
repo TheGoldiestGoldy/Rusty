@@ -1070,27 +1070,32 @@ impl Studio {
         });
     }
 
+    /// Whether the pointer rests over the Library, with the song stopped and no
+    /// take running. Space then means the Library, anywhere else the transport.
+    pub(super) fn space_means_library(&self, ctx: &egui::Context) -> bool {
+        !self.playing
+            && !self.audio_take_present()
+            && !self.midi_take_present()
+            && ctx
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|at| self.library.panel.contains(at))
+    }
+
     /// Space auditions the selected sample while the pointer is over the
     /// Library and that sample is listed. Anywhere else, and whenever the song
     /// is playing or a take is running, it stays the transport key.
     pub(super) fn library_space_preview(&mut self, ctx: &egui::Context) -> bool {
-        let over = ctx
-            .input(|input| input.pointer.hover_pos())
-            .is_some_and(|at| self.library.panel.contains(at));
+        let here = self.space_means_library(ctx);
         let Some(path) = self
             .library_selected
             .as_deref()
             .and_then(|id| id.strip_prefix("sample:"))
             .map(PathBuf::from)
             .filter(|path| {
-                over && !self.playing
-                    && !self.audio_take_present()
-                    && !self.midi_take_present()
-                    && matches!(
-                        self.browser_section,
-                        BrowserSection::All | BrowserSection::Samples
-                    )
-                    && self.sample_paths.contains(path)
+                here && matches!(
+                    self.browser_section,
+                    BrowserSection::All | BrowserSection::Samples
+                ) && self.sample_paths.contains(path)
             })
         else {
             return false;

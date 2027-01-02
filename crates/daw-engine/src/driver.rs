@@ -24,7 +24,7 @@ use cpal::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::alsa_reserve::CardReservation;
+use crate::alsa_reserve::{CardReservation, Cards};
 use crate::{
     engine::{Controller, RenderEngine, create_engine},
     graph::AudioGraph,
@@ -510,6 +510,16 @@ impl AudioDriver {
         }
     }
 
+    /// Let a test treat its silent output as another device.
+    #[cfg(feature = "test-gates")]
+    #[doc(hidden)]
+    pub fn pretend(&mut self, backend: Backend, device: &str, id: &str, route: Option<JackRoute>) {
+        self.info.backend = format!("{backend:?}");
+        self.info.device = device.into();
+        self.info.device_id = cpal::DeviceId::new(host_id(backend), id).to_string();
+        self.info.jack_route = route;
+    }
+
     pub fn fallback_reason(&self) -> Option<&str> {
         self.fallback_reason.as_deref()
     }
@@ -759,7 +769,8 @@ where
         )
         .map_err(|error| {
             if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
-                return DriverError::Cpal(failure(alsa_busy(&info.device_id)));
+                let id = info.device_id.parse().ok();
+                return DriverError::Cpal(failure(report_alsa_busy(id.as_ref(), &info.device)));
             }
             DriverError::Cpal(failure(format!(
                 "Open {} output {} at {} Hz: {error}",
@@ -848,24 +859,37 @@ where
 
 /// Read the JACK server's rate without starting a server.
 pub fn jack_sample_rate() -> Option<u32> {
-    #[cfg(feature = "test-gates")]
-    if let Some(rate) = crate::media::test_gates::next_test_jack_sample_rate() {
-        return Some(rate);
-    }
-    if devices::has_jack_control() {
-        return Some(JackGraph::open()?.sample_rate);
-    }
-    let host = cpal::host_from_id(cpal::HostId::Jack).ok()?;
-    Some(
-        host.default_output_device()?
-            .default_output_config()
-            .ok()?
-            .sample_rate(),
-    )
+    jack_rate_and_graph().map(|(rate, _)| rate)
 }
 
-fn alsa_busy(id: &str) -> String {
-    format!("ALSA output {id} is busy. Free it in the other app, then retry.")
+/// The JACK server's rate, and the graph it was read from. Without the control
+/// process there is a rate only.
+pub fn jack_rate_and_graph() -> Option<(u32, Option<JackGraph>)> {
+    #[cfg(feature = "test-gates")]
+    if let Some(rate) = crate::media::test_gates::next_test_jack_sample_rate() {
+        return Some((rate, None));
+    }
+    if devices::has_jack_control() {
+        let graph = JackGraph::open()?;
+        return Some((graph.sample_rate, Some(graph)));
+    }
+    let host = cpal::host_from_id(cpal::HostId::Jack).ok()?;
+    let rate = host
+        .default_output_device()?
+        .default_output_config()
+        .ok()?
+        .sample_rate();
+    Some((rate, None))
+}
+
+/// The message for an ALSA output that was busy when it was opened.
+fn report_alsa_busy(id: Option<&cpal::DeviceId>, name: &str) -> String {
+    let message = crate::alsa_reserve::busy(id, name).to_string();
+    eprintln!(
+        "ALSA output busy: {}: {message}",
+        id.map_or(name, cpal::DeviceId::id)
+    );
+    message
 }
 
 /// The detail of one backend attempt without repeating the backend name.
@@ -926,6 +950,8 @@ fn select_device(
     }
     let host = cpal::host_from_id(host_id)
         .map_err(|e| DriverError::NoDevice(format!("{backend:?}: {e}")))?;
+    // No ALSA card is queried or opened before it passes the rule.
+    let mut cards = Cards::default();
     let mut card = None;
     let devices = if let Some(wanted) = &desired.device_id {
         if wanted.host() != host_id {
@@ -933,9 +959,10 @@ fn select_device(
                 "The selected output {wanted} belongs to another driver"
             )));
         }
-        // Ask the sound server for the card before anything opens its PCM.
-        card = crate::alsa_reserve::reserve(wanted).map_err(|error| {
-            DriverError::NoDevice(format!("{}: {error}", alsa_busy(wanted.id())))
+        // Before anything opens its PCM.
+        card = cards.reserve(wanted).map_err(|refusal| {
+            eprintln!("ALSA card left alone: {}: {refusal}", wanted.id());
+            DriverError::NoDevice(refusal.to_string())
         })?;
         let device = match (host_id, wanted.id()) {
             (cpal::HostId::Alsa, "default") | (cpal::HostId::Jack, "output") => {
@@ -974,7 +1001,24 @@ fn select_device(
         "{backend:?}: no matching f32 output at {} Hz",
         desired.sample_rate
     );
-    for device in devices {
+    let mut refused = None;
+    let outputs = permitted(
+        devices,
+        |device| device.id().ok().and_then(|id| device_key(&id)),
+        |id| cards.reserve(id),
+    );
+    let chosen = desired.device_id.is_some();
+    for next in outputs {
+        let (device, reservation) = match next {
+            Ok(value) => value,
+            Err(refusal) => {
+                refused.get_or_insert_with(|| refusal.to_string());
+                continue;
+            }
+        };
+        if !chosen {
+            card = reservation.flatten();
+        }
         let name = device.to_string();
         if let Some(filter) = &desired.device_name_contains
             && !name.to_lowercase().contains(&filter.to_lowercase())
@@ -987,11 +1031,7 @@ fn select_device(
             Err(e) => {
                 last_error = if backend == Backend::Alsa && e.kind() == cpal::ErrorKind::DeviceBusy
                 {
-                    alsa_busy(
-                        &selected_id
-                            .as_ref()
-                            .map_or_else(|| name.clone(), ToString::to_string),
-                    )
+                    report_alsa_busy(selected_id.as_ref(), &name)
                 } else {
                     format!("{backend:?}/{name}: {e}")
                 };
@@ -1126,7 +1166,23 @@ fn select_device(
         };
         return Ok((device, config, info, card));
     }
-    Err(DriverError::UnsupportedConfig(last_error))
+    // A card left alone says more than what the other outputs could not do.
+    Err(match refused {
+        Some(refusal) => DriverError::NoDevice(refusal),
+        None => DriverError::UnsupportedConfig(last_error),
+    })
+}
+
+/// The outputs that may be queried, each with the claim on its card.
+fn permitted<D, C, E>(
+    devices: Vec<D>,
+    id: impl Fn(&D) -> Option<cpal::DeviceId>,
+    mut rule: impl FnMut(&cpal::DeviceId) -> Result<C, E>,
+) -> impl Iterator<Item = Result<(D, Option<C>), E>> {
+    devices.into_iter().map(move |device| match id(&device) {
+        Some(id) => rule(&id).map(|claim| (device, Some(claim))),
+        None => Ok((device, None)),
+    })
 }
 
 /// CPAL targets a two-period PulseAudio queue. At 44.1 kHz, a 32-frame
@@ -1367,6 +1423,81 @@ mod tests {
             .fallback_reason()
             .expect("a selected fallback keeps the requested reason");
         assert!(reason.contains("PulseAudio"), "{reason}");
+    }
+
+    /// What Rusty does with an ALSA name, chosen or not.
+    fn open_by_name(name: Option<&str>) -> Result<String, String> {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_NAMES").as_deref(), Ok("1"));
+        let desired = DriverConfig {
+            backend_preference: Backend::Alsa,
+            device_id: name.map(|name| cpal::DeviceId::new(cpal::HostId::Alsa, name)),
+            ..DriverConfig::default()
+        };
+        select_device(Backend::Alsa, &desired, 1, None)
+            .map(|(_, _, info, _)| info.device_id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `lavrate` and `upmix` open card 95 past the sound server that lists it.
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private server, ALSA configuration and card list"]
+    fn private_name_without_a_card_is_left_to_the_server() {
+        for name in ["lavrate", "upmix", "sysdefault"] {
+            let refusal = open_by_name(Some(name)).expect_err(name);
+            assert!(
+                refusal.contains(&format!(
+                    "rusty cannot tell whether {name} reaches a card in use, so it left it alone. \
+                     choose pulseaudio in OUTPUT."
+                )),
+                "{refusal}"
+            );
+        }
+        let opened = open_by_name(None);
+        assert!(opened.is_err(), "nobody chose {opened:?}");
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private ALSA configuration and card list"]
+    fn private_name_without_a_card_plays_while_every_card_is_free() {
+        for name in ["lavrate", "upmix", "sysdefault"] {
+            assert_eq!(open_by_name(Some(name)), Ok(format!("alsa:{name}")));
+        }
+    }
+
+    /// Without a sound server `default` mixes with whoever else plays. It
+    /// still takes no card from a server that cannot be reached.
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh: private card list"]
+    fn private_name_default_shares_with_programs_and_not_with_a_server() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_NAMES").as_deref(), Ok("1"));
+        let server = std::env::var("RUSTY_PRIVATE_PULSE_PID").unwrap();
+        let card = "/proc/asound/card95/pcm0p/sub0/status";
+        let default = cpal::DeviceId::new(cpal::HostId::Alsa, "default");
+        let held_by = |owner: &str| {
+            let status = format!("state: RUNNING\nowner_pid   : {owner}\n");
+            std::fs::write(card, status).unwrap();
+            crate::alsa_reserve::reserve(&default).map(|_| ())
+        };
+        let program = held_by("1");
+        let sound_server = held_by(&server);
+        std::fs::write(card, "closed\n").unwrap();
+        assert!(program.is_ok(), "{program:?}");
+        assert!(sound_server.is_err(), "default takes the server's card");
+    }
+
+    #[test]
+    fn an_output_nobody_chose_takes_no_used_card() {
+        let alsa = |id: &str| cpal::DeviceId::new(cpal::HostId::Alsa, id);
+        let devices = vec!["default", "hw:CARD=A6,DEV=0", "hw:CARD=PCH,DEV=0"];
+        let queried = permitted(
+            devices,
+            |name| Some(alsa(name)),
+            |id| (!id.id().contains("CARD=A6")).then_some(()).ok_or("used"),
+        )
+        .filter_map(Result::ok)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+        assert_eq!(queried, ["default", "hw:CARD=PCH,DEV=0"]);
     }
 
     #[test]

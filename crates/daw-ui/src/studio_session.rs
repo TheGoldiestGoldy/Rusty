@@ -544,20 +544,22 @@ impl Studio {
     /// plays while the key is held), Shift+Enter launches the scene, and 1-9
     /// launch scenes 1-9 while Session has focus.
     pub(super) fn session_keys(&mut self, ui: &egui::Ui) {
-        if ui.ctx().wants_keyboard_input() {
-            return;
+        let ctx = ui.ctx();
+        // Gate mode plays only while the launch key is held, also when a window
+        // takes the keys meanwhile.
+        if let Some(track) = self.session_gate
+            && !ctx.input(|input| input.key_down(egui::Key::Enter))
+        {
+            self.session_gate = None;
+            self.session_stop_track(track);
         }
-        let (left, right, up, down, enter, enter_down, shift) = ui.input(|input| {
-            (
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::Enter),
-                input.key_down(egui::Key::Enter),
-                pressed_with(input, egui::Key::Enter, |with| with.shift),
-            )
-        });
+        let pressed = |key| ctx.input(|input| input.key_pressed(key)) && self.song_gets(ctx, key);
+        let left = pressed(egui::Key::ArrowLeft);
+        let right = pressed(egui::Key::ArrowRight);
+        let up = pressed(egui::Key::ArrowUp);
+        let down = pressed(egui::Key::ArrowDown);
+        let enter = pressed(egui::Key::Enter);
+        let shift = ctx.input(|input| pressed_with(input, egui::Key::Enter, |with| with.shift));
         // A digit remapped to a computer-MIDI note is a performance key, not
         // a scene launch.
         let digits = [
@@ -571,9 +573,7 @@ impl Studio {
             egui::Key::Num8,
             egui::Key::Num9,
         ]
-        .map(|key| {
-            ui.input(|input| input.key_pressed(key)) && !self.computer_keyboard_owns_key(key)
-        });
+        .map(|key| pressed(key) && !self.computer_keyboard_owns_key(key));
         if left {
             self.move_session_slot(-1, 0);
         }
@@ -585,12 +585,6 @@ impl Studio {
         }
         if down {
             self.move_session_slot(0, 1);
-        }
-        // Gate mode plays only while the launch key is held.
-        if let Some(track) = self.session_gate.take()
-            && !enter_down
-        {
-            self.session_stop_track(track);
         }
         if enter {
             match (shift, self.session_slot, self.session_slot_clip()) {
@@ -753,6 +747,15 @@ impl Studio {
         } else {
             self.session_active.remove(&track);
         }
+    }
+
+    pub(super) fn drop_on_session_slot(
+        &mut self,
+        track: u64,
+        scene: Option<u64>,
+        item: LibraryItem,
+    ) {
+        self.as_own_undo_step(|studio| studio.apply_session_library_drop(track, scene, item));
     }
 
     /// Dropping an audio or MIDI file on a Session slot targets that slot.
@@ -1068,8 +1071,10 @@ impl Studio {
         let mut focus_slot: Option<(u64, u64)> = None;
 
         self.session_keys(ui);
+        // Only a take that has not begun. No key throws a recording away.
         if self.session_record_target.is_some()
-            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && self.waiting_for_record_start()
+            && self.escape_is_free(ui.ctx())
         {
             self.cancel_session_take();
         }
@@ -1691,7 +1696,7 @@ impl Studio {
             self.apply_clip_action(action);
         }
         if let Some((track, scene, item)) = library_drop {
-            self.apply_session_library_drop(track, scene, item);
+            self.drop_on_session_slot(track, scene, item);
         }
     }
 }

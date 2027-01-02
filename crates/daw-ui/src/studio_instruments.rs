@@ -254,8 +254,10 @@ impl Studio {
             self.publication_opening_aborted = Some(self.sample_rate);
             return;
         }
+        let mut jack = None;
         if publication_opening_rate.is_none() && self.follows_stream_rate() {
-            let rate = self.play_sample_rate();
+            let (rate, graph) = self.play_rate_and_jack_graph();
+            jack = graph;
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
             }
@@ -268,7 +270,7 @@ impl Studio {
             return;
         };
         let config = self.driver_config();
-        let acquired = self.acquire_driver(graph, &config);
+        let acquired = self.acquire_driver(graph, &config, jack);
         let Some(mut driver) = self.apply_error(acquired) else {
             return;
         };
@@ -689,7 +691,9 @@ impl Studio {
         // one key never starts two notes.
         let active = rack_visible
             && !self.computer_keyboard
-            && !ctx.wants_keyboard_input()
+            && !self.keys_taken(ctx)
+            // The pads have letters of their own.
+            && !self.drum_ui.grid_has_focus(ctx)
             && ctx.input(|input| input.focused && !input.modifiers.any());
         let released = self
             .keyboard_held

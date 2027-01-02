@@ -6,9 +6,26 @@
 //! reads the counters and does the logging.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::engine::RenderEngine;
+
+/// Why an output stream ended, as far as JACK tells. Other backends report
+/// the same errors for other things, so only the words for JACK may use it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutputLoss {
+    #[default]
+    Unknown,
+    /// The server closed the connection: it ended, or threw only Rusty out.
+    /// JACK reports both the same way.
+    ConnectionClosed,
+    RateChanged,
+    /// The stream runs, but a port it was linked to went away.
+    LinkLost,
+    /// The stream runs and the port is there, but the link is gone.
+    LinkCut,
+}
 
 /// Shared between the audio callback, the cpal error callback and the UI.
 #[derive(Debug, Default)]
@@ -23,6 +40,8 @@ pub struct StreamHealth {
     pub stream_errors: AtomicU64,
     /// The output device disappeared (unplugged, server gone).
     pub device_lost: AtomicBool,
+    /// The [`OutputLoss`] behind `device_lost`, stored before it.
+    loss: AtomicU8,
     /// A panic was caught inside the render callback; the stream now
     /// outputs silence until it is restarted.
     pub panicked: AtomicBool,
@@ -45,6 +64,31 @@ impl StreamHealth {
             || self.engine_lost.load(Ordering::Acquire)
     }
 
+    /// Mark the output as gone. The first reason stays: a server that stops
+    /// also takes the links with it.
+    pub fn lose_output(&self, reason: OutputLoss) {
+        let _ = self.loss.compare_exchange(
+            OutputLoss::Unknown as u8,
+            reason as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    pub fn output_loss(&self) -> OutputLoss {
+        let loss = self.loss.load(Ordering::Relaxed);
+        [
+            OutputLoss::ConnectionClosed,
+            OutputLoss::RateChanged,
+            OutputLoss::LinkLost,
+            OutputLoss::LinkCut,
+        ]
+        .into_iter()
+        .find(|known| *known as u8 == loss)
+        .unwrap_or_default()
+    }
+
     fn record_xrun(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
         self.backend_xruns.fetch_add(1, Ordering::Relaxed);
@@ -54,7 +98,11 @@ impl StreamHealth {
     pub fn record_cpal_error(&self, error: &cpal::Error) {
         self.stream_errors.fetch_add(1, Ordering::Relaxed);
         if is_device_lost(error) {
-            self.device_lost.store(true, Ordering::Release);
+            self.lose_output(match error.kind() {
+                cpal::ErrorKind::DeviceNotAvailable => OutputLoss::ConnectionClosed,
+                cpal::ErrorKind::StreamInvalidated => OutputLoss::RateChanged,
+                _ => OutputLoss::Unknown,
+            });
         } else if error.kind() == cpal::ErrorKind::Xrun {
             self.record_xrun();
         }
@@ -287,6 +335,32 @@ mod tests {
         health.reset_xruns();
         assert_eq!(health.xruns.load(Ordering::Relaxed), 0);
         assert_eq!(health.backend_xruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_reason_for_a_lost_stream_is_kept() {
+        let after = |kind: cpal::ErrorKind| {
+            let health = StreamHealth::default();
+            health.record_cpal_error(&kind.into());
+            health
+        };
+        let health = after(cpal::ErrorKind::StreamInvalidated);
+        assert_eq!(health.output_loss(), OutputLoss::RateChanged);
+        assert!(health.stopped());
+        // The links go with the rate. That is not what happened first.
+        health.lose_output(OutputLoss::LinkLost);
+        assert_eq!(health.output_loss(), OutputLoss::RateChanged);
+
+        let health = after(cpal::ErrorKind::DeviceNotAvailable);
+        assert_eq!(health.output_loss(), OutputLoss::ConnectionClosed);
+        assert!(health.stopped());
+
+        let health = after(cpal::ErrorKind::Xrun);
+        assert_eq!(health.output_loss(), OutputLoss::Unknown);
+        assert!(!health.stopped());
+        health.lose_output(OutputLoss::LinkCut);
+        assert_eq!(health.output_loss(), OutputLoss::LinkCut);
+        assert!(health.stopped());
     }
 
     /// Capture and live MIDI are stamped with `live_clock_ns`, so the clock the

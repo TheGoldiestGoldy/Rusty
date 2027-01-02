@@ -413,6 +413,8 @@ impl Studio {
                     // Storing it takes the mark away.
                     let by_itself = runtime.changed_by_itself();
                     let stored = runtime.store_state(insert, reply);
+                    self.plugin_starts
+                        .sound_stored((id, insert.uid), &before, insert);
                     let mut missing = stored.is_err();
                     let newer = stored == Ok(true) && (streams || runtime.has_announced_state());
                     if ask_again && newer {

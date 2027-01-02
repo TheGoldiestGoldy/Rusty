@@ -1,11 +1,74 @@
 # Rusty changelog
 
+## Unreleased · ALSA never takes a sound card away from other programs
+
+- Choosing ALSA no longer silences your other programs. Rusty now uses ALSA only for a sound card that no other program uses. A card that your computer's sound program uses stays with it, also while nothing plays: Rusty leaves it alone and says, for example, "AIR 192 6 is used by pulseaudio, for all programs. rusty left it alone. choose pulseaudio in OUTPUT." Before, Rusty asked the sound program to let go of the card, and on one computer all sound stayed gone for a quarter of an hour.
+- This holds for playback, for recording inputs and for the list of inputs, also when you chose no output yourself and also when PulseAudio fails. If Rusty cannot find out whether a card is in use, it leaves it alone and says so.
+- The OUTPUT menu and Settings say "alsa: only for a sound card that no other program uses.", and a card in use is greyed in the ALSA output list with the name of the program that uses it. While Rusty has a card, the line at the bottom says "AIR 192 6 belongs to rusty while alsa is on."
+- If your saved ALSA output is a card in use, Rusty opens without sound and shows why. It does not change the driver by itself.
+- Some ALSA entries do not say which sound card they open, for example lavrate, samplerate, speexrate, upmix, vdownmix, sysdefault without a card and names you defined yourself. Rusty now opens one of them only while no sound card in the computer is in use. While your sound program uses a card, such an entry stays in the list, and choosing it says "rusty cannot tell whether lavrate reaches a card in use, so it left it alone. choose pulseaudio in OUTPUT." pulse, pipewire and jack are not affected. The system default works as before while your sound program answers, and with no sound program running. While one runs and does not answer Rusty, the default is left alone like the entries above.
+- With no sound server running, and with a card that no program uses, ALSA works as before.
+- When audio cannot start as Rusty opens, the small loading window grows so that you can read the whole reason. Before, only its first words showed.
+- Known issue: if your computer's sound program is completely gone, Rusty can still take the card, and that program then waits until Rusty lets go.
+
+## Unreleased · An export has the sound you set
+
+- What you set last in a plug-in is in the exported file, in a bounce and in a frozen channel: a knob on Rusty's own card, and a knob or a preset in the plug-in's own window. It no longer matters whether the song played or stood still when you set it. Before, once the song had been played and stopped, the file had the plug-in's earlier sound, and the line at the bottom still said "exported 1 file(s)". Only Play and Stop before the export helped. With a MIDI keyboard connected it did not happen.
+- This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
+- The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
+- What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either. One exception: after an undo in a plug-in's own window, Ctrl+S or a knob you turn there next can bring the undone value back.
+- You can press Play or Ctrl+S while a bounce or a freeze renders. Rusty storing the plug-ins' settings in the song then no longer stops the render.
+- A bounce or a freeze has the sound from the moment you started it. If you change a plug-in while it renders, render again: Rusty often asks you to, but not always.
+- If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, for example "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off.", and no file or folder is made. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
+- An export or a bounce changes nothing in your song: no undo step, and the song does not count as changed because of it. Before, an export while the song played stored the plug-ins' settings in the song.
+- Consolidate asks no plug-in, because it renders the clips without the channel's devices.
+- Known issues:
+  - With a plug-in that does not answer, the window stands still for up to 1.2 s for each such plug-in before Rusty says so, as it does at Ctrl+S.
+  - A plug-in that never answers stops every export, bounce and freeze it is heard in, until you turn it off or replace it. Rusty does not yet offer to export with its earlier settings.
+  - A plug-in whose knob you turned on Rusty's card while the song stood still loads twice for each exported file, so such an export takes a little longer.
+  - As at Play, a knob you turned on Rusty's own card while stopped wins over a preset you choose after it in the plug-in's window.
+  - If you turn two knobs in a plug-in's window while the song stands still and undo the second, the first is gone as well, at the next Play and in the file. Ctrl+S before you turn the second keeps the first.
+  - A change that moves no knob and that the plug-in does not report, such as a sample loaded in its window, made while a bounce or a freeze renders, can be missing from it without a warning.
+  - After you undo something you set in a plug-in's own window, a preset you choose there next can be lost at the next Play. With the song stopped and no MIDI input it can be missing from the file too.
+  - Ctrl+S after you undo a drag in a plug-in's own window can put the dragged value back into the song.
+  - If you undo something in a plug-in's own window and then turn another knob there, the undone value can be in the file too, as you hear it.
+
+## Unreleased · The keys work after any click
+
+- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. What you clicked keeps only the keys it uses: the library list, the grip and the knob their arrows, the pads their letters and digits.
+- After a click on a library sound, Space plays and stops the song. While the song is stopped, Space plays the sound if the pointer is still over the library or after you used the arrows in the list.
+- Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
+- A key never changes the song behind an open question, menu, dialog or Settings. Space used to start the song behind Settings. Now Rusty says to close the window first. Space still stops a song that plays or records, unless you type, a file window is open, or you walked to a button or a menu row with the keys.
+- A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
+- "Save master chain" no longer overwrites an older chain of the same name: Rusty says that the name is used and the window stays, and the window now suggests a name that is still free. Before, one Enter replaced your chain, and Ctrl+Z does not bring a file back.
+- With two name windows open, each has its own field: what you type goes only where you clicked, and Ctrl+Z in a name field never brings back a name from another window.
+- In a window or a menu, Tab stops only on things that light up. Before, it also stopped on the edge of a window or on a list that scrolls, where nothing showed and Space did nothing.
+- The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
+- Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
+- Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.
+- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. They walk past a number box too: a number changes only when you type one or use the mouse. Before, they could leave the menu for a button behind it.
+- The library's list keeps the keyboard however often you press an arrow. Before, an arrow could take the keyboard to a button beside the list, and the next arrow moved the selected clip.
+- Ctrl+X takes a marker that is lit, as Delete does. Before, it cut the selected clip.
+- What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.
+- F4 opens the marker list and F6 shows or hides the markers from the piano roll too.
+- Each import is one Ctrl+Z, also when several quick ones arrive together, when the song has a return, or while the cursor is in the library's search field. Files dropped together are one.
+
+## Unreleased · JACK and ALSA say what happened
+
+- When playback on JACK stops, Rusty names what left, for example "M-Audio AIR PulseAudio Output" left JACK, and says when it is back. Before, it told you to reconnect "JACK Output", which is nothing you can find or plug in. If you press Play too early, the line that refuses it goes away once the output is back.
+- If only the link was cut, for example because you took a cord out in a patchbay, Rusty says that instead. Of several outputs it names only the one that left.
+- Cords you move by hand in a patchbay while nothing plays stay where you put them, and after Play the line at the bottom says where the sound goes now. Before, Rusty put the old ones back. A recorder you add beside your output stays linked too, also when your output was away for a moment.
+- If the same port leaves again within half a minute, Rusty says how often it has happened and what helps: choose pulseaudio in OUTPUT, or restart the program behind that port. A changed sample rate and a closed connection to JACK have words of their own.
+- After a cable pull while the song was stopped, the first Play works. Before, it stopped at once and only the second one played. A port that was missing when Rusty opened is used by the next Play, too.
+- When another program uses the sound card, Rusty names the program and what you can do. Before, it said the output was busy and to free it "in the other app".
+- Rusty still does not start the song again by itself after an output was lost.
+
 ## Unreleased · Notes as fast as you click
 
-- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A note also lands where you let go when the mouse is already on its way to the next one, and a short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
+- Every double-click on the empty grid of the piano roll makes its note, however fast they follow each other, and each is one Ctrl+Z. Before, two quick double-clicks counted as one long run of clicks, and all but the first made nothing. A fast double-click also counts when your hand is already leaving for the next note, or has reached another one, before the button is up; no selection box flashes and the note stands where you pressed. A short hold-up of the computer between the two clicks costs no note. On a computer that is so busy that Rusty draws only two or three times a second, some double-clicks still make none.
 - The name of the chord has a fixed place above the grid, at the right end of the strip with the selected note. A name that does not fit ends with "…" and stands whole in the help when you point at it. The grid no longer jumps while chords are named, or when the hundredth note is added.
 - COMMIT GROOVE is in the window again at the default width. It was cut off behind the GROOVE box.
-- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else. In the mixer and in Session, one click right after another no longer opens a channel.
+- A double-click on an empty MIDI lane makes a clip, and one on a channel's name opens the channel, also right after a click somewhere else and also when your hand has already moved on. In the mixer and in Session, one click right after another no longer opens a channel.
 
 ## Unreleased · A plug-in's own window
 

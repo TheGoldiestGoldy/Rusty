@@ -813,7 +813,7 @@ impl Studio {
                 }
             }
         }
-        if self.detail != Detail::Clip || ctx.wants_keyboard_input() {
+        if self.detail != Detail::Clip || self.keys_taken(ctx) {
             return false;
         }
         // A quick Alt+arrow can release Alt before the frame ends. Use the
@@ -859,7 +859,20 @@ impl Studio {
             Key::Num9,
         ]
         .into_iter()
-        .position(|key| held(key) && !self.computer_keyboard_owns_key(key));
+        .position(|key| {
+            held(key) && !self.computer_keyboard_owns_key(key) && self.song_gets(ctx, key)
+        });
+        let arrow = [
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ]
+        .into_iter()
+        .find(|key| held(*key));
+        if arrow.is_some_and(|key| self.key_owner(ctx, key, modifiers) != KeyOwner::Song) {
+            return false;
+        }
         let command = modifiers.command && !modifiers.alt;
         // Ctrl/Cmd with either arrow pair moves by an octave; plain Up/Down by a semitone.
         // Alt keeps the established arrow time nudge, and Shift keeps its
@@ -901,7 +914,7 @@ impl Studio {
             || plain && held(Key::Escape) && self.piano_stamp.is_some();
         // Floating windows leave an exposed, focused MIDI editor owning its
         // destructive keys so raw Cut/Delete cannot reach the parent clip.
-        if self.settings.open || self.show_devices {
+        if self.show_devices {
             return self.midi_detail_has_keys(ctx) && note_command;
         }
         if !self.midi_detail_has_keys(ctx) {
@@ -1016,9 +1029,7 @@ impl Studio {
     }
 
     pub(super) fn midi_detail_has_keys(&self, ctx: &egui::Context) -> bool {
-        self.piano_tool_dialog.is_none()
-            && !ctx.wants_keyboard_input()
-            && self.midi_detail_owns_edits()
+        !self.keys_taken(ctx) && self.midi_detail_owns_edits()
     }
 
     /// Match the visible page in detail_panel for both menu and keyboard.
@@ -1193,7 +1204,7 @@ impl Studio {
     /// Deliver each gesture to one owner. Native clipboard events and their
     /// command-key equivalents can arrive together in the same frame.
     pub(super) fn handle_editor_clipboard_shortcut(&mut self, ctx: &egui::Context) -> bool {
-        if self.piano_tool_dialog.is_some() || ctx.wants_keyboard_input() {
+        if self.keys_taken(ctx) {
             return false;
         }
         let (copy, cut, paste) = ctx.input(|input| {
@@ -1228,7 +1239,11 @@ impl Studio {
         if !(copy || cut || paste) {
             return false;
         }
-        if self.settings.open || self.show_devices {
+        if self.show_devices {
+            return true;
+        }
+        // The lit marker is what he cuts, as with Delete.
+        if cut && (self.delete_focused_marker(ctx) || self.delete_means_nothing(ctx)) {
             return true;
         }
         if !self.midi_detail_owns_edits() {

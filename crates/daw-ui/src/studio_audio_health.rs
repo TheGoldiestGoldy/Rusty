@@ -6,6 +6,7 @@
 // atomics (daw_engine::health); everything that logs or allocates is here.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Buffer sizes offered in Audio / MIDI devices.
 const AUDIO_BUFFER_SIZES: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
@@ -132,6 +133,9 @@ fn pulseaudio_holds_the_cards() -> bool {
 }
 
 const JACK_WITHOUT_CARDS: &str = "PulseAudio is holding the sound cards, so JACK has nowhere to play. choose the PulseAudio driver, or replace PulseAudio with pipewire-pulse.";
+
+/// Shown wherever ALSA can be chosen while the saved output is a card.
+pub(super) const ALSA_ONLY_FREE: &str = "alsa: only for a sound card that no other program uses.";
 
 /// The named ALSA card an exact PCM identity belongs to, from `CARD=<name>`.
 /// Virtual PCMs such as `default` have no card.
@@ -373,17 +377,47 @@ fn output_menu_entries<'a>(
     picked: &mut Option<Option<cpal::DeviceId>>,
     entries: impl IntoIterator<Item = &'a OutputEntry>,
     selected: Option<&cpal::DeviceId>,
+    used: &BTreeMap<String, String>,
     exact: bool,
 ) {
     for entry in entries {
+        // A card in use is greyed. Its short row says who uses it.
+        let taken = alsa_card(&entry.id).and_then(|card| used.get(card));
+        let text = match taken {
+            Some(line) if !exact => line.clone(),
+            _ => entry.shown(exact),
+        };
+        let row = egui::Button::selectable(selected == Some(&entry.id), text);
+        let hover = format!("{} · {}", entry.label, entry.id);
         let response = ui
-            .selectable_label(selected == Some(&entry.id), entry.shown(exact))
-            .on_hover_text(format!("{} · {}", entry.label, entry.id));
+            .add_enabled(taken.is_none(), row)
+            .on_hover_text(hover)
+            .on_disabled_hover_text(taken.map_or("", String::as_str));
         if response.clicked() {
             *picked = Some(Some(entry.id.clone()));
             ui.close();
         }
     }
+}
+
+/// Who uses each card of the list. Looks only, so run it off the interface
+/// thread.
+fn used_cards(choices: &[daw_engine::driver::DeviceChoice]) -> BTreeMap<String, String> {
+    let mut cards = BTreeMap::new();
+    for choice in choices {
+        if let Some(card) = alsa_card(&choice.id) {
+            cards.entry(card).or_insert(&choice.id);
+        }
+    }
+    cards
+        .into_iter()
+        .filter_map(|(card, id)| {
+            let user = daw_engine::alsa_reserve::user(id)?;
+            let label = daw_engine::alsa_reserve::card_label(id);
+            let label = label.as_deref().unwrap_or(card);
+            Some((card.to_owned(), format!("{label} · used by {user}")))
+        })
+        .collect()
 }
 
 /// True when a saved ALSA output exists and the opened stream is not it
@@ -507,6 +541,8 @@ pub(super) struct DeviceProbe {
     pub(super) jack_without_cards: bool,
     pub(super) jack_capture_channels: Option<usize>,
     pub(super) outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
+    /// With `outputs`: the ALSA cards that are in use, and the row for each.
+    pub(super) used_cards: BTreeMap<String, String>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     pub(super) server_rate: Option<u32>,
     /// The sound server's default sink description, when it could be read.
@@ -519,7 +555,7 @@ pub(super) struct DeviceProbe {
         Arc<daw_engine::EngineTelemetry>,
         daw_engine::driver::JackGraph,
     )>,
-    pub(super) output_loss: Option<Arc<daw_engine::EngineTelemetry>>,
+    pub(super) output_links: Option<(Arc<daw_engine::EngineTelemetry>, JackLinks)>,
 }
 
 #[derive(Clone)]
@@ -530,11 +566,32 @@ pub(super) struct LostOutput {
     pub(super) jack_route: Option<daw_engine::driver::JackRoute>,
 }
 
+impl LostOutput {
+    /// Why Play does not start while the output is away.
+    pub(super) fn refusal(&self) -> String {
+        let label = &self.label;
+        if self.backend == Backend::Jack {
+            format!("{label} is not ready yet. press play when it is, or choose another output.")
+        } else {
+            format!(
+                "waiting for playback output {label}. reconnect it or choose another audio route."
+            )
+        }
+    }
+}
+
 /// UI-side audio health state.
 #[derive(Default)]
 pub(super) struct AudioHealthState {
     /// What the user still has to read about a lost device. Display only.
     pub(super) loss: Option<LossNotice>,
+    pub(super) leaving_port: Option<LeavingPort>,
+    /// The programs at the other end of the links that were just lost.
+    jack_gone: String,
+    /// The links that are loose while nothing plays, already reported.
+    pub(super) jack_loose: Option<String>,
+    /// What Play just did about links that had changed, for its status line.
+    pub(super) jack_line: Option<String>,
     pub(super) jack_destination: Option<String>,
     /// The JACK graph has no playback ports because PulseAudio holds the cards.
     pub(super) jack_without_cards: bool,
@@ -568,6 +625,7 @@ pub(super) struct AudioHealthState {
     pub(super) test_engine_lost: bool,
     pub(super) jack_capture_to_restore: HashMap<u64, daw_engine::driver::JackRoute>,
     pub(super) outputs: Vec<daw_engine::driver::DeviceChoice>,
+    pub(super) used_cards: BTreeMap<String, String>,
     pub(super) input_opening: Option<studio_input_open::OpeningInput>,
     pub(super) probe: Option<std::sync::mpsc::Receiver<DeviceProbe>>,
     pub(super) probed_at: Option<Instant>,
@@ -580,6 +638,25 @@ pub(super) struct AudioHealthState {
 }
 
 impl Studio {
+    /// ALSA would open a card directly and take it from every other program.
+    /// Its own default goes through the sound server and takes none.
+    pub(super) fn alsa_takes_a_card(&self) -> bool {
+        let output = self.settings.alsa_output.as_ref();
+        output.is_some_and(|id| alsa_card(id).is_some())
+    }
+
+    /// The name of the card the open output has for itself, if it has one.
+    pub(super) fn card_of_its_own(&self) -> Option<&str> {
+        let driver = self.current_audio_driver()?;
+        let id: cpal::DeviceId = driver.info().device_id.parse().ok()?;
+        if alsa_card(&id).is_none() || driver.telemetry().health.stopped() {
+            return None;
+        }
+        // An ALSA device is listed as "card, device".
+        let listed = driver.info().device.split(',').next().map(str::trim);
+        listed.filter(|name| !name.is_empty())
+    }
+
     pub(super) fn audio_take_active(&self) -> bool {
         self.audio_take_present() || self.midi_take_present() || self.session_performance.is_some()
     }
@@ -630,24 +707,30 @@ impl Studio {
     /// reading; only falls back to asking the server directly when nothing
     /// has been probed yet. JACK always runs at the server's rate.
     pub(super) fn play_sample_rate(&mut self) -> u32 {
-        if self.backend == Backend::Jack
-            && let Some(rate) = daw_engine::driver::jack_sample_rate()
-        {
-            return rate;
+        self.play_rate_and_jack_graph().0
+    }
+
+    /// The rate for the next stream, and the JACK graph it was read from, so
+    /// that `acquire_driver` need not ask the server a second time.
+    pub(super) fn play_rate_and_jack_graph(
+        &mut self,
+    ) -> (u32, Option<daw_engine::driver::JackGraph>) {
+        if self.backend == Backend::Jack {
+            if let Some(read) = daw_engine::driver::jack_rate_and_graph() {
+                return read;
+            }
+        } else if let Some(rate) = self.settings.preferred_sample_rate {
+            return (rate, None);
         }
-        if self.backend != Backend::Jack
-            && let Some(rate) = self.settings.preferred_sample_rate
-        {
-            return rate;
-        }
-        match self.audio_health.server_rate {
+        let rate = match self.audio_health.server_rate {
             Some(rate) => rate,
             None => {
                 let rate = Self::negotiate_sample_rate();
                 self.audio_health.server_rate = Some(rate);
                 rate
             }
-        }
+        };
+        (rate, None)
     }
 
     /// True when each new stream picks its rate through `play_sample_rate`:
@@ -867,6 +950,7 @@ impl Studio {
 
     pub(super) fn clear_device_recovery(&mut self) {
         self.audio_health.lost_device = None;
+        self.audio_health.leaving_port = None;
         self.audio_health.pinned_output = None;
         self.audio_health.jack_output_to_restore = None;
         self.audio_health.missing_jack_capture = None;
@@ -979,6 +1063,7 @@ impl Studio {
                 },
             );
             let mut picked = None;
+            let used = &self.audio_health.used_cards;
             let editable = !self.audio_take_active() && self.settings.calibration_job.is_none();
             let combo = ui.add_enabled_ui(editable, |ui| {
                 egui::ComboBox::from_id_salt("alsa_output_route")
@@ -993,11 +1078,14 @@ impl Studio {
                             picked = Some(None);
                             ui.close();
                         }
-                        output_menu_entries(ui, &mut picked, menu.pinned.iter(), selected.as_ref(), true);
+                        if menu.pinned.is_some() || !menu.primary.is_empty() || !menu.all.is_empty() {
+                            eg_menu_note(ui, ALSA_ONLY_FREE);
+                        }
+                        output_menu_entries(ui, &mut picked, menu.pinned.iter(), selected.as_ref(), used, true);
                         if !menu.primary.is_empty() {
                             ui.separator();
                         }
-                        output_menu_entries(ui, &mut picked, menu.primary.iter(), selected.as_ref(), false);
+                        output_menu_entries(ui, &mut picked, menu.primary.iter(), selected.as_ref(), used, false);
                         if !menu.all.is_empty() {
                             // A labelled section, not a collapsing header: a click
                             // inside a combo popup closes it, so a header could not
@@ -1005,7 +1093,7 @@ impl Studio {
                             ui.separator();
                             ui.label(eg_menu_title(&format!("all outputs · {}", menu.all.len())))
                                 .on_hover_text("every enumerated pcm identity, including aliases and virtual devices, with its exact id.");
-                            output_menu_entries(ui, &mut picked, menu.all.iter(), selected.as_ref(), true);
+                            output_menu_entries(ui, &mut picked, menu.all.iter(), selected.as_ref(), used, true);
                         }
                     }).response
                     .help("ALSA OUTPUT", "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases and virtual devices.")
@@ -1364,10 +1452,6 @@ impl Studio {
             );
             self.status = "audio engine stopped".into();
         } else if health.device_lost.load(Ordering::Acquire) {
-            eprintln!(
-                "Rusty playback output disconnected: {} ({})",
-                info.device, info.device_id
-            );
             let id: Option<cpal::DeviceId> = info.device_id.parse().ok();
             let backend = match id.as_ref().map(cpal::DeviceId::host) {
                 Some(cpal::HostId::Jack) => Backend::Jack,
@@ -1375,14 +1459,32 @@ impl Studio {
                 Some(cpal::HostId::PulseAudio) => Backend::PulseAudio,
                 _ => self.backend,
             };
+            let jack = (backend == Backend::Jack).then(|| health.output_loss());
+            // JACK's output is one name for every port. What left has its own.
+            let left = Some(std::mem::take(&mut self.audio_health.jack_gone))
+                .filter(|clients| jack.is_some() && !clients.is_empty());
+            let why = jack.map_or_else(String::new, |loss| {
+                format!(", {loss:?} {}", left.as_deref().unwrap_or_default())
+            });
+            eprintln!(
+                "Rusty playback output disconnected: {} ({}){}",
+                info.device,
+                info.device_id,
+                why.trim_end()
+            );
             let lost = LostOutput {
                 id,
-                label: info.device.clone(),
+                label: left.unwrap_or_else(|| info.device.clone()),
                 backend,
                 jack_route: info.jack_route.clone(),
             };
             let had_take = self.audio_take_present() || self.session_performance.is_some();
-            self.note_output_loss(lost.label.clone(), had_take);
+            match jack {
+                Some(loss) => {
+                    self.note_jack_loss(lost.label.clone(), loss, had_take, Instant::now());
+                }
+                None => self.note_output_loss(lost.label.clone(), had_take),
+            }
             self.stop_after_stream_failure();
             let outcome = if had_take {
                 self.interrupted_take_outcome().unwrap_or_default()
@@ -1394,14 +1496,14 @@ impl Studio {
             }
             self.audio_health.lost_device = Some(lost.clone());
             self.audio_health.probed_at = None; // probe right away
-            self.error = Some(
-                format!(
-                    "playback output \"{}\" disconnected. playback stopped. {outcome}",
+            let headline = match (jack, self.loss_notice_text()) {
+                (Some(_), Some([headline, ..])) => headline,
+                _ => format!(
+                    "playback output \"{}\" disconnected. playback stopped.",
                     lost.label
-                )
-                .trim_end()
-                .to_owned(),
-            );
+                ),
+            };
+            self.error = Some(format!("{headline} {outcome}").trim_end().to_owned());
             self.name_loss_detail();
             self.status = if lost
                 .id
@@ -1571,6 +1673,7 @@ impl Studio {
         let read_rate = self.backend == Backend::PulseAudio;
         #[cfg(feature = "native-pipewire")]
         let pipewire = self.settings.open.then(|| self.pipewire.clone());
+        let stopped = !self.playing && !self.audio_take_active();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("rusty-device-probe".into())
@@ -1582,14 +1685,15 @@ impl Studio {
                         .is_some_and(|lost| lost.backend == Backend::Jack))
                 .then(daw_engine::driver::JackGraph::open)
                 .flatten();
-                let output_loss = graph.as_ref().and_then(|graph| {
+                let output_links = graph.as_ref().and_then(|graph| {
                     for (clock, route) in jack_inputs {
                         if !route.connected(graph) {
                             clock.note_device_failure();
                         }
                     }
                     jack_output.as_ref().and_then(|(telemetry, route)| {
-                        (!route.as_ref()?.connected(graph)).then(|| Arc::clone(telemetry))
+                        let links = jack_links(route.as_ref()?, graph, stopped);
+                        Some((Arc::clone(telemetry), links))
                     })
                 });
                 let outputs = list_outputs.then(|| {
@@ -1598,6 +1702,10 @@ impl Studio {
                         daw_engine::driver::output_devices(Backend::Alsa),
                     )
                 });
+                let used_cards = outputs
+                    .as_ref()
+                    .map(|(_, choices)| used_cards(choices))
+                    .unwrap_or_default();
                 let returned_output = lost.and_then(|lost| {
                     let id = lost.id?;
                     let available = match lost.backend {
@@ -1633,6 +1741,7 @@ impl Studio {
                         .as_ref()
                         .map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                     outputs,
+                    used_cards,
                     server_rate: read_rate.then(Studio::negotiate_sample_rate),
                     server_default: list_outputs.then(sound_server_default).flatten(),
                     #[cfg(feature = "native-pipewire")]
@@ -1647,7 +1756,7 @@ impl Studio {
                         None => Some((telemetry, graph?)),
                         Some(_) => None,
                     }),
-                    output_loss,
+                    output_links,
                 };
                 let _ = tx.send(probe);
             });
@@ -1695,6 +1804,7 @@ impl Studio {
             && backend == self.backend
         {
             self.audio_health.outputs = outputs;
+            self.audio_health.used_cards = probe.used_cards;
         }
         // The stream may have been parked or replaced while the helper ran.
         let mut jack_route_restored = false;
@@ -1711,8 +1821,29 @@ impl Studio {
         if jack_route_restored {
             self.note_output_clock_reconfiguration("the JACK output route was restored.");
         }
-        if let Some(telemetry) = probe.output_loss {
-            telemetry.health.device_lost.store(true, Ordering::Release);
+        let mut loose = None;
+        match probe.output_links {
+            Some((_, JackLinks::Moved(_))) => {
+                self.settings.confirmed_input_calibrations.clear();
+            }
+            Some((_, JackLinks::Loose(clients))) => loose = Some(clients),
+            Some((telemetry, JackLinks::Broken(loss, clients))) => {
+                self.audio_health.jack_gone = clients;
+                telemetry.health.lose_output(loss);
+            }
+            Some((_, JackLinks::Hold)) | None => {}
+        }
+        let loose_line =
+            |clients: &String| format!("the link to \"{clients}\" is cut. play links it again.");
+        if self.audio_health.jack_loose != loose {
+            let told = self.audio_health.jack_loose.as_ref().map(loose_line);
+            if let Some(line) = loose.as_ref().map(loose_line) {
+                self.status = line;
+            } else if told.as_ref() == Some(&self.status) {
+                // The link is back, or the cord is in elsewhere.
+                self.status = "ready".into();
+            }
+            self.audio_health.jack_loose = loose;
         }
         if let Some(returned) = probe.returned_capture
             && self
@@ -1729,10 +1860,23 @@ impl Studio {
         };
         if probe.returned_output.is_some() && probe.returned_output == lost.id {
             let label = lost.label.clone();
+            // What a Play pressed too early was told is no longer true.
+            if self.error == Some(lost.refusal()) {
+                self.error = None;
+            }
             self.audio_health.lost_device = None;
-            self.status = format!("\"{label}\" is back. press play.");
-            // Reopen the MIDI monitoring stream right away.
-            if !self.midi_connections.is_empty() {
+            let loss = self.audio_health.loss.as_ref();
+            let cut = loss.is_some_and(LossNotice::link_was_cut);
+            self.status = if loss.is_some_and(LossNotice::keeps_leaving) {
+                format!("\"{label}\" is back for now.")
+            } else if cut {
+                format!("press play to link \"{label}\" again.")
+            } else {
+                format!("\"{label}\" is back. press play.")
+            };
+            // Reopen the MIDI monitoring stream right away. A link that somebody
+            // may have taken out by hand waits for Play.
+            if !cut && !self.midi_connections.is_empty() {
                 self.start_monitor_driver();
             }
         }

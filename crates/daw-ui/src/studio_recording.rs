@@ -2949,8 +2949,7 @@ where
         .map(|graph| graph.stream_clients(std::process::id(), true));
     let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
     // Before the width queries below, which open the PCM.
-    let card = daw_engine::alsa_reserve::reserve(id)
-        .map_err(|error| format!("the input {id} is busy: {error}"))?;
+    let card = daw_engine::alsa_reserve::reserve(id).map_err(|refusal| refusal.to_string())?;
     let device = daw_engine::driver::direct_input_device(id)
         .ok_or_else(|| format!("the selected input {id} is unavailable"))?;
     let opened = device.id().map_err(|error| error.to_string())?;
@@ -3911,13 +3910,20 @@ pub(super) fn jack_capture_source(physical_channels: usize) -> CaptureSource {
     }
 }
 
-pub(super) fn alsa_capture_source(
+/// One direct input for the list. `may_open` is the rule for its card, and
+/// `width` opens the PCM to count its channels.
+pub(super) fn alsa_capture_source<C, E>(
     device: daw_engine::driver::DeviceChoice,
-    rate: u32,
+    may_open: impl FnOnce(&cpal::DeviceId) -> Result<C, E>,
+    width: impl FnOnce(&cpal::DeviceId) -> Option<usize>,
 ) -> CaptureSource {
+    // What `may_open` returns holds the card while it is counted. A card
+    // that is left alone is not opened at all.
+    let card = may_open(&device.id).ok();
     CaptureSource {
         label: format!("ALSA · {}", device.label),
-        channels: daw_engine::driver::alsa_input_channels(&device.id, rate)
+        channels: card
+            .and_then(|_card| width(&device.id))
             .or_else(|| daw_engine::alsa_reserve::declared_capture_channels(&device.id))
             .unwrap_or(2),
         id: device.id,
@@ -3937,18 +3943,28 @@ impl Studio {
         }
         let mut sources = capture_sources_for_backend(backend, Self::available_input_devices())?;
         if backend == Backend::Alsa {
+            let mut cards = daw_engine::alsa_reserve::Cards::default();
             sources.extend(
                 daw_engine::driver::direct_input_devices(cpal::HostId::Alsa)
                     .into_iter()
                     .filter(|device| device.id.id() != "default")
-                    .map(|device| alsa_capture_source(device, rate)),
+                    .map(|device| {
+                        alsa_capture_source(
+                            device,
+                            |id| cards.reserve(id),
+                            |id| daw_engine::driver::alsa_input_channels(id, rate),
+                        )
+                    }),
             );
             if let Some(default) = sources
                 .iter_mut()
                 .find(|source| source.saved_id() == ALSA_DEFAULT_INPUT)
             {
-                default.channels =
-                    daw_engine::driver::alsa_input_channels(&default.id, rate).unwrap_or(2);
+                default.channels = cards
+                    .reserve(&default.id)
+                    .ok()
+                    .and_then(|_card| daw_engine::driver::alsa_input_channels(&default.id, rate))
+                    .unwrap_or(2);
             }
         }
         Ok(sources)
@@ -4408,7 +4424,7 @@ impl Studio {
     }
 
     pub(super) fn poll_track_input(&mut self, ctx: &egui::Context) {
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.escape_is_free(ctx) {
             let mut canceled = self.pending_queued_resume.take().is_some();
             if self
                 .recorder

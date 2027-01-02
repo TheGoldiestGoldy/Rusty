@@ -1066,12 +1066,10 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.weak("writes a .rustypreset file into your user preset folder. factory presets are never changed.");
                 ui.add_space(4.0);
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.name).text_color(EG_BONE)
-                        .hint_text("preset name")
-                        .desired_width(260.0),
-                );
-                response.on_hover_text("a short name shown in the card display and the library.");
+                let field = ui.scope(|ui| name_field(ui, "preset name", &mut dialog.name, "preset name", 260.0));
+                save = field.inner;
+                let about = "a short name shown in the card display and the library.";
+                field.response.on_hover_text(about);
                 ui.horizontal(|ui| {
                     if ui.button("save").help("SAVE", "write this preset to the user preset folder.").clicked() {
                         save = true;
@@ -1083,6 +1081,10 @@ impl Studio {
             });
         if save {
             self.save_preset_as(dialog.target, &dialog.name);
+            if let Some(refused) = &mut self.presets.dialog {
+                refused.name = dialog.name;
+                ask_for_the_name_again(ctx, "preset name");
+            }
             return;
         }
         if close {

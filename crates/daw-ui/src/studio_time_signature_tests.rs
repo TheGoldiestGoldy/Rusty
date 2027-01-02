@@ -182,8 +182,10 @@ fn time_signature_keyboard_focus_scrolls_to_each_option_before_selecting() {
     assert!(!egui::Popup::is_id_open(&ctx, popup_id));
 }
 
+/// Tab and Space work inside the picker. With no choice reached, Space stops a
+/// song that plays, as behind everything else that is open (D045).
 #[test]
-fn time_signature_popup_owns_tab_and_space_until_closed() {
+fn time_signature_popup_keeps_tab_and_a_reached_choice_keeps_space() {
     let ctx = eg_test_context();
     install_midnight_ember_theme(&ctx);
     let mut studio = Studio::with_sample_rate(48_000);
@@ -200,13 +202,13 @@ fn time_signature_popup_owns_tab_and_space_until_closed() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    time_signature_editor_frame(
-        &ctx,
-        &mut studio,
-        vec![egui::Event::PointerMoved(at), button(true)],
-    );
-    time_signature_editor_frame(&ctx, &mut studio, vec![button(false)]);
-    assert!(egui::Popup::is_id_open(&ctx, popup_id));
+    let open = |studio: &mut Studio| {
+        let moved = egui::Event::PointerMoved(at);
+        time_signature_editor_frame(&ctx, studio, vec![moved, button(true)]);
+        time_signature_editor_frame(&ctx, studio, vec![button(false)]);
+        assert!(egui::Popup::is_id_open(&ctx, popup_id));
+    };
+    open(&mut studio);
 
     // Cover global shortcuts before any focus target in the popup has claimed them.
     let clear_focus = || {
@@ -226,12 +228,66 @@ fn time_signature_popup_owns_tab_and_space_until_closed() {
     clear_focus();
     studio.playing = true;
     time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, true)]);
-    assert!(
-        studio.playing,
-        "Space must not stop playback while choosing a meter"
-    );
+    assert!(!studio.playing, "Space stops the song: no choice has it");
     time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, false)]);
+    assert!(
+        egui::Popup::is_id_open(&ctx, popup_id),
+        "the picker stays open"
+    );
+    assert_eq!(studio.opening_time_signature(), TimeSignature::default());
 
+    // Tab passes over the ground of the menu: nothing is lit there.
+    let ground = popup_id.with("move");
+    for press in 1..=210 {
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, false)]);
+        time_signature_editor_frame(&ctx, &mut studio, vec![]);
+        let focused = ctx.memory(|memory| memory.focused());
+        assert_ne!(focused, Some(ground), "Tab press {press}");
+    }
+    // The ground can have the keyboard all the same. That is no choice.
+    ctx.memory_mut(|memory| memory.request_focus(ground));
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![]);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(ground));
+    studio.playing = true;
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, true)]);
+    assert!(!studio.playing, "Space stops the song from the ground");
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, false)]);
+    assert!(egui::Popup::is_id_open(&ctx, popup_id));
+    assert_eq!(studio.opening_time_signature(), TimeSignature::default());
+
+    // A choice that he reached with Tab keeps Space: it is picked.
+    studio.playing = true;
+    let reached = (1..=210).any(|_| {
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, true)]);
+        time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Tab, false)]);
+        let output = time_signature_editor_frame(&ctx, &mut studio, vec![]);
+        let choice = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|id| ctx.read_response(id))
+            // All choices lie in the ground.
+            .filter(|response| response.layer_id.id == popup_id && response.id != ground);
+        choice.is_some_and(|choice| {
+            output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "3/4"
+                        && choice.rect.contains(text.visual_bounding_rect().center()))
+            })
+        })
+    });
+    assert!(reached, "Tab reaches 3/4");
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, true)]);
+    time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Space, false)]);
+    assert_eq!(
+        studio.opening_time_signature(),
+        TimeSignature::new(3, 4).unwrap(),
+        "Space picks the choice"
+    );
+    assert!(studio.playing, "and the song goes on");
+    assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+
+    open(&mut studio);
     time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Escape, true)]);
     time_signature_editor_frame(&ctx, &mut studio, vec![key_event(egui::Key::Escape, false)]);
     assert!(!egui::Popup::is_id_open(&ctx, popup_id));

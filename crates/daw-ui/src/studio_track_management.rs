@@ -784,14 +784,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("channel name");
-                let field = ui.add(
-                    egui::TextEdit::singleline(text)
-                        .text_color(EG_BONE)
-                        .desired_width(270.0),
-                );
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirm = true;
-                }
+                confirm = name_field(ui, "channel name", text, "", 270.0);
                 ui.horizontal(|ui| {
                     if ui.button("save name").clicked() {
                         confirm = true;

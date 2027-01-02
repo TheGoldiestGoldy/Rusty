@@ -90,6 +90,11 @@ impl Studio {
 
         let widget = focused.filter(|_| typing.is_none());
         let old = hold.turn.take();
+        // An arrow that moves a clip is no turn, whatever was clicked before.
+        let pressed = ctx.input(|input| TURN_KEYS.map(|key| input.key_pressed(key)));
+        let for_widget: [bool; TURN_KEYS.len()] =
+            std::array::from_fn(|at| pressed[at] && !self.song_gets(ctx, TURN_KEYS[at]));
+        let hold = &mut self.history.keyboard_hold;
         let (mut turned, mut anew, mut other) = (false, false, false);
         let (now, held, dragging) = ctx.input(|input| {
             for event in &input.events {
@@ -99,7 +104,11 @@ impl Studio {
                         pressed: true,
                         repeat,
                         ..
-                    } if TURN_KEYS.contains(key) => {
+                    } if TURN_KEYS
+                        .iter()
+                        .zip(for_widget)
+                        .any(|(turn, for_widget)| turn == key && for_widget) =>
+                    {
                         turned = true;
                         anew |= !repeat;
                     }
@@ -170,6 +179,14 @@ impl Studio {
             let selection = self.editor_selection();
             self.history.observe(&mut self.project, selection, false);
         }
+    }
+
+    /// An import is a step of its own, even while a text field or the next
+    /// press of the button holds the step open.
+    pub(super) fn as_own_undo_step(&mut self, edit: impl FnOnce(&mut Self)) {
+        self.close_undo_step();
+        edit(self);
+        self.close_undo_step();
     }
 
     /// A live TAP burst or a LATCH write, each one step.

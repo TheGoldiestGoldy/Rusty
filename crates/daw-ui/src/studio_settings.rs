@@ -668,6 +668,8 @@ impl Studio {
         if !self.settings.open {
             // The next time the window opens it rescans the template folder once.
             self.settings.templates_loaded = false;
+            // Or the first key after it opens again would become that note's.
+            self.computer_key_remap = None;
             return;
         }
         let mut open = true;
@@ -868,6 +870,13 @@ impl Studio {
             }
         });
         self.settings_anchor(ui, "driver", driver.response.rect);
+        if self.alsa_takes_a_card() {
+            ui.label(
+                egui::RichText::new(ALSA_ONLY_FREE)
+                    .font(eg_mono(9.5))
+                    .color(EG_ASH),
+            );
+        }
         if recording {
             ui.label(
                 egui::RichText::new("finish the take to change audio settings.")

@@ -492,11 +492,7 @@ impl Studio {
         if !(undo || redo) || text_field_has_keyboard(ctx) {
             return;
         }
-        // These two count from the frame that opens them, before egui does.
-        if self.asks_about_unsaved_work()
-            || self.piano_tool_dialog.is_some()
-            || self.window_keeps_keys(ctx)
-        {
+        if self.something_in_front(ctx) {
             let step = if redo { "redo" } else { "undo" };
             self.status = format!("{step} ignored: close the open menu or window first");
         } else {
@@ -504,11 +500,48 @@ impl Studio {
         }
     }
 
-    /// Delete or Backspace was pressed outside a text field. While a menu or a
-    /// dialog is open the key is not meant for the song behind it.
+    /// Space does not start the song while a window is open. Silence would look
+    /// like a broken transport. Questions and menus are seen without it.
+    pub(super) fn say_space_is_ignored(&mut self, ctx: &egui::Context) {
+        let space = self.key_owner(ctx, egui::Key::Space, egui::Modifiers::NONE);
+        if space == KeyOwner::Front
+            && !keyboard_is_in_front(ctx)
+            && !self.delete_question_open()
+            && !self.asks_about_unsaved_work()
+            && !egui::Popup::is_any_open(ctx)
+        {
+            self.status = "play ignored: close the open menu or window first".into();
+        }
+    }
+
+    /// Whether Delete and Ctrl+X have to leave the song alone, and says so. He
+    /// looks at a row of the library or at a button that he reached with Tab.
+    /// The clip that is still selected may be out of view.
+    pub(super) fn delete_means_nothing(&mut self, ctx: &egui::Context) -> bool {
+        let owner = self.key_owner(ctx, egui::Key::Delete, egui::Modifiers::NONE);
+        let device = matches!(
+            self.edit_focus,
+            EditFocus::Device { .. } | EditFocus::Part { .. }
+        );
+        let nothing = owner == KeyOwner::Widget && !(device && reached_with_tab(ctx));
+        if nothing {
+            self.status = "delete ignored: click what you want to delete first".into();
+        }
+        nothing
+    }
+
+    /// Delete or Backspace was pressed. While something is in front, the key is
+    /// not meant for the song behind it. While the drum pads have the keyboard
+    /// it means the lit pad: whoever just played one does not mean the whole
+    /// rack.
     pub(super) fn delete_key(&mut self, ctx: &egui::Context) {
-        if self.window_keeps_keys(ctx) {
+        if self.keys_taken(ctx) || !self.marker_is_focused(ctx) && self.delete_means_nothing(ctx) {
             return;
+        }
+        if self.drum_ui.grid_has_focus(ctx)
+            && let Some(owner) = self.drum_ui.track
+        {
+            self.highlight_part(ctx, owner, DevicePart::Pad);
         }
         // One press in a frame. After a slow frame two can arrive together,
         // and nobody has seen what the first one left highlighted.
@@ -580,27 +613,6 @@ impl Studio {
         }
     }
 
-    /// The Delete key while a widget has the keyboard, such as the grip of the
-    /// selected device. A text field keeps the key for itself. While the drum
-    /// pads have the keyboard the key means the lit pad: whoever just played
-    /// one does not mean the whole rack.
-    pub(super) fn delete_device_key(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|memory| memory.focused()).is_none() || text_field_has_keyboard(ctx) {
-            return;
-        }
-        if self.drum_ui.grid_has_focus(ctx)
-            && let Some(owner) = self.drum_ui.track
-        {
-            self.highlight_part(ctx, owner, DevicePart::Pad);
-        }
-        if matches!(
-            self.edit_focus,
-            EditFocus::Device { .. } | EditFocus::Part { .. }
-        ) {
-            self.delete_key(ctx);
-        }
-    }
-
     /// The channels that Delete would remove, in track order. Never the master.
     pub(super) fn selected_channels(&self) -> Vec<u64> {
         let Some(selected) = self.selected_track.filter(|_| !self.master_selected()) else {
@@ -645,7 +657,7 @@ impl Studio {
 
     /// A highlighted marker is what Delete means, not the clip or channel that
     /// was selected before it. False when no marker is highlighted.
-    fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn delete_focused_marker(&mut self, ctx: &egui::Context) -> bool {
         if !self.marker_is_focused(ctx) {
             return false;
         }

@@ -2,6 +2,7 @@
 // Arrangement track renders use the existing offline sequencer and isolated
 // plug-in workers. The project is edited only after the WAV is complete.
 
+use super::studio_export_sound::PrintSounds;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,11 +319,6 @@ impl Studio {
             Vec::new()
         };
         self.error = None;
-        self.capture_live_plugin_states(None);
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
-
         let mut render = make_track_print_project(&self.project, id)?;
         if purpose == TrackPrint::Consolidate {
             let track = render
@@ -338,6 +334,17 @@ impl Studio {
             track.instrument = None;
             track.automation.clear();
             track.frozen = None;
+        } else {
+            let heard = sounding_channels(&render, None);
+            let job = if purpose == TrackPrint::Freeze {
+                "freeze"
+            } else {
+                "bounce"
+            };
+            self.take_plugin_sounds(&mut render, &heard, job)?;
+        }
+        if purpose == TrackPrint::Freeze {
+            self.keep_sounds_for_unfreeze(id)?;
         }
         let name = render
             .tracks
@@ -508,6 +515,9 @@ impl Studio {
                 let _ = fs::remove_file(output);
             }
         });
+        // What a plug-in has told since the last frame is older than the render.
+        self.poll_native_plugin_edits();
+        self.plugin_starts.printing = Some(PrintSounds::new(&render));
         self.track_print_job = Some(TrackPrintJob {
             result,
             original: self.project.clone(),
@@ -535,7 +545,11 @@ impl Studio {
                 Err("track render worker disconnected".into())
             }
         };
-        let pending = self.track_print_job.take().unwrap();
+        let mut pending = self.track_print_job.take().unwrap();
+        // What Play or a save stored of the plug-ins meanwhile is no edit.
+        if let Some(sounds) = self.plugin_starts.printing.take() {
+            sounds.follow(&mut pending.original);
+        }
         if let Err(error) = result.and_then(|span| self.apply_track_print(&pending, span)) {
             let _ = fs::remove_file(&pending.wav);
             self.status = "track render failed".into();
