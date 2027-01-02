@@ -1306,6 +1306,12 @@ fn recording_into_a_slot(begun: bool) -> App {
     let driver = app.studio.driver.as_ref().expect("a driver");
     let start = if begun { 1 } else { u64::MAX };
     let telemetry = driver.telemetry();
+    // A take has begun once the engine has rendered its first frame.
+    let limit = Instant::now() + Duration::from_secs(5);
+    while begun && telemetry.rendered_frames.load(Ordering::Acquire) < start {
+        assert!(Instant::now() < limit, "the engine renders nothing");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     telemetry.recording_start.store(start, Ordering::Release);
     app.events(vec![]);
     assert_eq!(app.studio.waiting_for_record_start(), !begun);
