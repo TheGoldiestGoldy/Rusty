@@ -424,8 +424,8 @@ use studio_plugin_ask::Asking;
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
-    PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity, plugin_name,
-    visit_worker_inserts,
+    PluginStarts, StartRequest, capture_for_copy, capture_insert, capture_track, plugin_identity,
+    plugin_name, visit_worker_inserts,
 };
 
 #[path = "studio_play_decode.rs"]
@@ -439,6 +439,9 @@ pub(crate) use studio_live_plugins::*;
 #[path = "studio_export.rs"]
 mod studio_export;
 use studio_export::*;
+
+#[path = "studio_export_sound.rs"]
+mod studio_export_sound;
 
 #[path = "studio_track_print.rs"]
 mod studio_track_print;
@@ -3984,9 +3987,11 @@ impl Studio {
         node_id: u32,
         instrument: bool,
         rate: u32,
+        values: &[(u32, f64)],
     ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
     {
-        let (mut effect, control, mut runtime) = prepare_offline_plugin(insert, rate, instrument)?;
+        let (mut effect, control, mut runtime) =
+            prepare_offline_plugin_with(insert, rate, instrument, values)?;
         let key = live_adoption_key(insert, track, index, node_id, instrument, rate);
         effect.set_runtime_key(key);
         runtime.adoption_key = key;

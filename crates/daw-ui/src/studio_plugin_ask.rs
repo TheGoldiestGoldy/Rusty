@@ -175,14 +175,10 @@ impl Studio {
                 |insert, runtime| {
                     let worker = runtime.control.worker_id();
                     let starts = &self.plugin_starts;
-                    // As for a Delete: a parked worker never plays what undo
-                    // restored, and one that is being replaced speaks for an
-                    // older state.
                     if runtime.changed_by_itself()
                         && which(starts, (id, insert.uid))
                         && !starts.asking.asks(worker)
-                        && !starts.replaced_state(insert, runtime)
-                        && (streams || *runtime.continues.borrow() == insert.state)
+                        && starts.speaks_for(insert, runtime, streams)
                     {
                         let moved = runtime.control.with_params(|table| table.dirty);
                         questions.push(Question {
@@ -313,6 +309,8 @@ impl Studio {
                         // What was set by hand before is in the answer, or is
                         // older than it. Started workers lack the answer.
                         self.plugin_starts.forget_changed((id, insert.uid));
+                        self.plugin_starts
+                            .sound_stored((id, insert.uid), &before, insert);
                         changed = insert.state != before;
                         his = known;
                     }

@@ -571,6 +571,66 @@ pub(super) fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+/// An offline plug-in with `values` that the insert's state does not hold. It has
+/// every one of them before its first sample, or it does not start. It starts
+/// from a state with them, as it would from a saved song: many plug-ins glide to
+/// a value that reaches them while they play, and automation must come after it.
+pub(super) fn prepare_offline_plugin_with(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    instrument: bool,
+    values: &[(u32, f64)],
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
+    let start = |insert: &ClapLiveInsert| {
+        let limits = plugin_limits_on();
+        prepare_live_plugin_with_transport(insert, rate, instrument, true, false, limits)
+    };
+    let (mut effect, control, runtime) = start(insert)?;
+    if values.is_empty() {
+        return Ok((effect, control, runtime));
+    }
+    let delay = runtime.bridge_delay_blocks;
+    let bytes =
+        capture_after_parameter_replay(&mut effect, &control, delay, values, STATE_TIMEOUT)?;
+    if bytes.is_empty() {
+        // It keeps no state. It goes on with the values it has just taken.
+        effect.reset();
+        return Ok((effect, control, runtime));
+    }
+    let mut insert = insert.clone();
+    insert.class_id.clone_from(&runtime.class_id);
+    insert.state = state_blob(&insert.bundle, &insert.class_id, rate, &bytes)?;
+    drop(effect);
+    start(&insert)
+}
+
+fn state_format(bundle: &Path) -> &'static str {
+    match bundle.extension().and_then(|ext| ext.to_str()) {
+        Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
+        Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
+        _ => daw_core::plugin_state::FORMAT_CLAP,
+    }
+}
+
+/// What a plug-in handed over, as the project keeps it. None when it keeps none.
+fn state_blob(
+    bundle: &Path,
+    class_id: &str,
+    rate: u32,
+    bytes: &[u8],
+) -> Result<Option<daw_core::plugin_state::PluginStateBlob>, String> {
+    (!bytes.is_empty())
+        .then(|| {
+            daw_core::plugin_state::PluginStateBlob::from_bytes(
+                state_format(bundle),
+                class_id.to_owned(),
+                rate,
+                bytes,
+            )
+        })
+        .transpose()
+}
+
 /// With Session automation the state needs a second worker, which can take
 /// seconds to start. Without a current policy that is an error instead.
 pub(super) fn capture_running_insert(
@@ -609,29 +669,15 @@ pub(super) fn store_plugin_snapshot(
     bytes: Vec<u8>,
     check: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
-        Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
-        Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
-        _ => daw_core::plugin_state::FORMAT_CLAP,
-    };
     // Only the Session path can start another worker. Check after the
     // opaque state arrived: permission may have changed during the wait.
     let bytes = if control.has_session_automation() {
         check(&insert.bundle)?;
-        capture_project_insert_state(insert, rate, control, format, class_id, instrument, bytes)?
+        capture_project_insert_state(insert, rate, control, class_id, instrument, bytes)?
     } else {
         bytes
     };
-    let state = if bytes.is_empty() {
-        None
-    } else {
-        Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
-            format,
-            class_id.to_owned(),
-            rate,
-            &bytes,
-        )?)
-    };
+    let state = state_blob(&insert.bundle, class_id, rate, &bytes)?;
     class_id.clone_into(&mut insert.class_id);
     // The same state again keeps sharing the text undo and saves hold.
     if insert.state != state {
@@ -650,7 +696,6 @@ fn capture_project_insert_state(
     insert: &ClapLiveInsert,
     rate: u32,
     live: &LivePluginControl,
-    format: &str,
     class_id: &str,
     instrument: bool,
     opaque: Vec<u8>,
@@ -663,16 +708,7 @@ fn capture_project_insert_state(
     }
     let mut snapshot = insert.clone();
     snapshot.class_id = class_id.to_owned();
-    snapshot.state = if opaque.is_empty() {
-        None
-    } else {
-        Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
-            format,
-            class_id.to_owned(),
-            rate,
-            &opaque,
-        )?)
-    };
+    snapshot.state = state_blob(&insert.bundle, class_id, rate, &opaque)?;
     let (mut effect, control, runtime) = prepare_offline_plugin(&snapshot, rate, instrument)?;
     capture_after_parameter_replay(
         &mut effect,

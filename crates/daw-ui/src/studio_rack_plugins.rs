@@ -169,19 +169,21 @@ impl RackPluginBuild<'_> {
         }
         let offline = self.mode == PluginGraphMode::Offline;
         let identity = plugin_identity(insert, track, None, instrument, self.rate);
-        let warm = (!offline)
-            .then(|| self.warm.take(identity, insert))
-            .flatten();
-        let started = warm.unwrap_or_else(|| {
-            prepare_live_plugin_with_transport(
-                insert,
-                self.rate,
-                instrument,
-                offline,
-                false,
-                plugin_limits_on(),
-            )
-        });
+        let started = if offline {
+            let values = self.warm.kept.values(track, insert);
+            prepare_offline_plugin_with(insert, self.rate, instrument, values)
+        } else {
+            self.warm.take(identity, insert).unwrap_or_else(|| {
+                prepare_live_plugin_with_transport(
+                    insert,
+                    self.rate,
+                    instrument,
+                    false,
+                    false,
+                    plugin_limits_on(),
+                )
+            })
+        };
         let (mut effect, _, mut runtime) = started?;
         runtime.identity = identity;
         runtime.continues.replace(insert.state.clone());

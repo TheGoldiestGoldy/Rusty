@@ -532,7 +532,6 @@ fn lv2_file_state_reopens_cold_and_export_matches_playback() {
         &first,
         48_000,
         &control,
-        daw_core::plugin_state::FORMAT_LV2,
         &runtime.class_id,
         false,
         control.capture_state(STATE_TIMEOUT).unwrap(),
