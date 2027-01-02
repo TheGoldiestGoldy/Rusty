@@ -2,7 +2,7 @@
 
 > **Status:** Implemented. Nobody listened: sound was measured in the files.
 > **Workspace:** `~/checkouts/b33-export-sound`, branch `claude/b33-export-has-the-set-sound`, base `9a7effa337ec`, main `0e4c64500ca7` merged in
-> **Agent and date:** B33Writer, 2027-01-01
+> **Agent and date:** B33Writer, 2027-01-01. After the review: ExportWriter, 2027-01-02
 
 ## 1. What I implemented
 
@@ -14,16 +14,19 @@ The fault, measured on the installed version (`9a7effa337ec`): after Play and St
 | Knobs that are in no state | `studio_export_sound.rs`, `studio_export.rs`, `studio_live_plugins.rs`, `studio_graph_build.rs`, `studio_rack_plugins.rs`, `studio.rs` | A knob turned on Rusty's card while the song stands still is in no plug-in state. The job's copy carries such values (`pending_plugin_values`), and each offline plug-in has all of them before its first sample. | Working |
 | Who is asked | `studio_export.rs` | Only channels that are heard in this render: the ones that sound, and what feeds them through a send, an input tap, a drum pad or a sidechain key. | Working |
 | A plug-in that does not answer | `studio_export_sound.rs` | The job does not start. Rusty names the plug-in and its channel. No file and no folder is made. | Working |
-| Tests | `studio_export_sound_tests.rs` (new), `rusty-test-clap/src/lib.rs`, `ci.yml` | 23 tests. The test plug-in can glide to a new value. CI runs the VST3 way with its fixture. | Working |
+| What was undone (after the review) | `studio_plugin_start.rs` (`speaks_for`), `studio_plugin_hand_set.rs`, `studio_plugin_ask.rs`, `studio_export_sound.rs` | Play and every render go by the same rule for whether a running plug-in may say what it sounds like. A knob dragged in the plug-in's own window and undone is not in the file, and a freeze no longer stores it in the song. | Working |
+| Play or Ctrl+S during a bounce or a freeze (after the review) | `studio_export_sound.rs` (`PrintSounds`), `studio_track_print.rs`, `studio_plugin_start.rs`, `studio_plugin_params.rs`, `studio_rack_editor.rs`, `studio_midi_map.rs`, `studio_plugin_removal.rs` | What the song only takes over from a plug-in while the render runs is no edit, so the bounce is added. What he sets himself meanwhile still refuses it. | Working |
+| Tests | `studio_export_sound_tests.rs` (new), `rusty-test-clap/src/lib.rs`, `ci.yml` | 31 tests. The test plug-in can glide to a new value. CI runs the VST3 way with its fixture. | Working |
 
 Decisions:
 
 - **A fresh plug-in from a state, not values sent into the first block.** The offline plug-in takes the values in silence, hands over its state, and a second one starts from that state. Sent into the first block, a plug-in that glides would glide at the start of the file, and a hand-set value could land after automation of the same knob. Both were seen in tests. The file is then what Play, Stop, Ctrl+S and an export give. A plug-in that keeps no state goes on with the values it took.
 - **Nothing is written into the open song.** Before, an export while the song played stored the plug-ins' settings in the song. Now the answers exist only in the copy, and Play still asks for what it needs.
 - **Freeze is the exception,** for its own channel: its running plug-ins end with the freeze, so their sound is also stored in the song, as before. Unfreeze brings them back as they sounded.
-- **A plug-in that went on from another state than the song's is not asked.** After an undo it still has the undone sound.
+- **One rule for Play and for a render.** A plug-in goes on with what was undone: undo cannot reach into it. `speaks_for` says whether it may be asked. It may not while it only has what undo or a preset of Rusty's own has replaced, nor while it continues from another state than the song's. Before the review the export had a narrower rule of its own, and a knob dragged in the window and undone was in the file.
+- **What counts as an edit during a bounce.** The job remembers the song and the sounds it was made from. When Play, Ctrl+S, a lost device or a Delete stores what a plug-in sounds like, the remembered song follows, unless he has set that plug-in since and the render has another sound of it. Undo and a preset of Rusty's own are not followed either. Everything else in the song is compared as before.
 - **Rather one plug-in too many than one too few.** A muted channel inside a group that sounds, a muted stem and a post-fader send of a muted channel are asked although they are not heard. Asking costs a moment; not asking would bring the earlier sound back.
-- **Words:** "can't export: TubeEqBtw on KNOB did not answer. press play, then try again." It follows the error pattern of the design skill. The plug-in's name stands as it is written on its card.
+- **Words:** "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off." Turning it off always helps, also with a plug-in that never answers. It follows the error pattern of the design skill. The plug-in's name stands as it is written on its card.
 - **Consolidate asks nobody.** It renders the clips without the channel's devices.
 
 ## 2. Current state and real screenshots
@@ -59,7 +62,7 @@ More cases on this build, without a MIDI input unless it says so:
 | Selected tracks (two stems), nothing turned, then Play, Stop, card knob | KNOB's stem: -27.09 / -31.80, then -22.44 / -27.16. 33.8 s and 38.2 s until "exported 2 file(s)". |
 | All stems, Play, Stop, card knob | 17 files after 288 s. KNOB's stem: -22.44 / -27.16. |
 | Whole song, nothing turned, then Play, Stop, card knob | Bars 117 to 121 of the file: -27.09 / -31.80, then -22.44 / -27.16. |
-| Play, Stop, card knob, then the process of KNOB's TubeEqBtw is halted, export | After 1.3 s the red line "can't export: TubeEqBtw on KNOB did not answer. press play, then try again." The export window stays open. The folder is empty, and no hidden folder is left. With a MIDI input connected the same line after 0.3 s. |
+| Play, Stop, card knob, then the process of KNOB's TubeEqBtw is halted, export | After 1.3 s the red line "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off." The export window stays open. The folder is empty, and no hidden folder is left. With a MIDI input connected the same line after 0.3 s. (Words and picture from `5a09700a707f`.) |
 | The same, but the halted process is the TubeEqBtw of PLUG-IN, a channel that is not heard | "exported 1 file(s)", -22.44 / -27.16. With a MIDI input connected as well (-22.17 / -26.93). |
 
 Bounce and freeze through the lane's menu "render channel", on a copy of the song with KNOB as first channel, its fader at 100% and a clip at bar 1:
@@ -79,6 +82,28 @@ By chance the first seven cases also ran on JACK at 48000 Hz, because the rig to
 ![The export window stays open and the line at the bottom names the plug-in](export-has-the-set-sound/refused-by-name.png)
 
 The picture is from the running release build: KNOB's TubeEqBtw does not answer, and nothing is exported.
+
+### After the review, 2 January: build `Rusty v0.1.0-dev (5a09700a707f)`
+
+Same rig. "Old" is the reviewed build `44b9056f4cfe`. One run each.
+
+| What was done | Old | This build | This build, MIDI input connected |
+| :-- | :-- | :-- | :-- |
+| Play, Stop, ring up, Ctrl+Z, export. Then Play, Stop, export again. | -27.09 / -31.80 both, the same sample by sample, with and without a MIDI input | -27.09 / -31.80 both, the same | the same |
+| Play, Stop, ring up, Ctrl+Z, bounce / freeze | bounce with a MIDI input: -22.66 / -27.37 | -22.66 / -27.37 both | -22.66 / -27.37 both |
+| Play, Stop, ring up, bounce, Play while it renders | with a MIDI input: "the project changed while the track was rendering. render it again.", no file | "bounce added to arrangement", -21.10 / -24.12 | the same |
+| Play, Stop, card knob, bounce, Play while it renders | without a MIDI input: the same refusal, no file | added, -18.00 / -22.72 | added, -17.73 / -22.49 |
+| Play, Stop, ring up, bounce, Ctrl+S while it renders | not run | not run at the time of this report | added, -21.10 / -24.12 |
+| Play, Stop, ring up, freeze, Play while it renders | frozen (review) | frozen, -21.10 / -24.12 | the same |
+| Play, Stop, ring up, export, Play while it renders | not run | -25.54 / -28.56 | the same |
+| KNOB's TubeEqBtw halted, export | the old words | "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off." after 1.4 s, folder empty | the same after 0.7 s |
+| Card knob or ring, export at once against after Play, Stop, Ctrl+S | the same | the same sample by sample, 661500 samples | the same |
+
+**The undone knob does not show in the app with TubeEqBtw, on the old build either:** there the file already had the sound from before the drag. The fault is proven by the tests with the test plug-in, whose dragged knob leaves only "which knob" in the undo step: on the sources of `824a841` the file has 0.9 instead of 0.2 for one drag undone, stopped, beside the running engine and while playing, for export, bounce and freeze, and a freeze beside the running engine also stored 0.9 in the song (`red/round2-old-head.log`). So the app rows above show no harm done, not the repair.
+
+Tests of this round: 8 of the 31 failed on the sources of `824a841` (23 passed), all 31 pass now (30 without the VST3 way). Each new guard taken out once, and its test failed: he-set-it does not count and any later state follows (`a_bounce_is_refused_when_he_sets_the_plugin_meanwhile`), freeze stores without the rule (`what_was_undone_in_the_window_is_not_in_a_freeze`).
+
+Found beside it and not changed, both older than this item: after one drag in the window, undone, **Ctrl+S takes the undone value back into the song** (0.9, parked and beside the engine; `capture_insert` has only the narrower rule), and a copy of the channel beside the running engine gets it too (B34's part). And with two knobs dragged in the window and the second undone, the first is lost as well, at Play and now in the file alike (old sources: file 0.90, Play 0.20; now both 0.20).
 
 What a person sees differently from before: nothing, as long as every plug-in answers. The export window, the bounce and the freeze look and behave as they did.
 

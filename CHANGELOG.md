@@ -15,6 +15,7 @@
   - A plug-in that never answers stops every export, bounce and freeze it is heard in, until you turn it off or replace it. Rusty does not yet offer to export with its earlier settings.
   - A plug-in whose knob you turned on Rusty's card while the song stood still loads twice for each exported file, so such an export takes a little longer.
   - As at Play, a knob you turned on Rusty's own card while stopped wins over a preset you choose after it in the plug-in's window.
+  - If you turn two knobs in a plug-in's window while the song stands still and undo the second, the first is gone as well, at the next Play and in the file. Ctrl+S before you turn the second keeps the first.
 
 ## Unreleased · JACK and ALSA say what happened
 
