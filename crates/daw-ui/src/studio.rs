@@ -4877,19 +4877,28 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        self.begin_keys(ctx);
+        let key_pressed = any_key_but_tab(ctx);
         each_key_press(ctx, |ctx| {
             if self.file_window.is_some() {
                 // A key before this one opened it, in the same slow frame.
                 ctx.input_mut(|input| self.hold_events_for_file_window(&mut input.events));
             } else {
+                self.settle_arrows(ctx);
                 self.editor_shortcut(ctx);
             }
         });
+        self.let_go_behind_a_window(ctx, key_pressed);
     }
 
     fn editor_shortcut(&mut self, ctx: &egui::Context) {
         if self.asks_about_unsaved_work() {
             self.undo_or_redo_key(ctx);
+            if ctx.input(|input| input.key_pressed(egui::Key::Space))
+                && self.song_gets(ctx, egui::Key::Space)
+            {
+                self.play_or_stop_key(ctx);
+            }
             return;
         }
         // Note IDs contain vector indices. A cut, paste or history step must
@@ -4907,11 +4916,10 @@ impl Studio {
             }
             return;
         }
-        let choosing_time_signature = time_signature_popup_open(ctx);
         let shortcuts = ctx.input(|input| {
             (
-                !choosing_time_signature && input.key_pressed(egui::Key::Space),
-                !choosing_time_signature && input.key_pressed(egui::Key::Tab),
+                input.key_pressed(egui::Key::Space),
+                input.key_pressed(egui::Key::Tab),
                 input.modifiers.shift,
                 input.modifiers.command,
                 pressed_anew(input, egui::Key::S),
@@ -4919,8 +4927,11 @@ impl Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
-        let library_preview =
-            shortcuts.0 && !ctx.wants_keyboard_input() && self.library_space_preview(ctx);
+        if ctx.input(|input| pressed_anew(input, egui::Key::Space)) {
+            self.say_space_is_ignored(ctx);
+        }
+        let space = shortcuts.0 && self.song_gets(ctx, egui::Key::Space);
+        let library_preview = space && self.library_space_preview(ctx);
         let piano_shortcut = self.handle_piano_shortcut(ctx);
         let clipboard = self.handle_editor_clipboard_shortcut(ctx);
         if let Some(text) = self.editor_clipboard_text.take() {
@@ -4929,11 +4940,10 @@ impl Studio {
             // points leaves a short description there.
             ctx.copy_text(text);
         }
-        let tool_modal = self.piano_tool_dialog.is_some();
         // Ctrl+N works in every editor mode, including the computer MIDI
         // keyboard, but never steals the key from a text field or a modal.
         let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
-        if command_n && !tool_modal && !ctx.wants_keyboard_input() {
+        if command_n && !self.keys_taken(ctx) {
             self.new_project_request(NewProjectTarget::Blank);
             return;
         }
@@ -4966,13 +4976,10 @@ impl Studio {
                 input.key_pressed(egui::Key::Z),
             )
         });
-        if !tool_modal && !ctx.wants_keyboard_input() {
+        if !self.keys_taken(ctx) {
             self.handle_midi_capture_shortcut(ctx);
         }
-        if keys.5 && !keys.0 && !tool_modal {
-            self.delete_device_key(ctx);
-        }
-        if !piano_shortcut && !clipboard && !tool_modal && !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !clipboard && !self.keys_taken(ctx) {
             let (
                 command,
                 shift,
@@ -4995,13 +5002,19 @@ impl Studio {
                 key_period,
                 key_z,
             ) = keys;
-            // The drum pad grid owns its audition letters when focused.
-            let audition_focus = self.drum_ui.keyboard_focus && !self.computer_keyboard;
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
             let steps_own_keys = midi_owns_keys && self.displayed_detail() == Detail::DrumSequencer;
-            let window_open = self.settings.open || self.show_devices;
+            let arrow = [
+                (key_left, egui::Key::ArrowLeft),
+                (key_right, egui::Key::ArrowRight),
+                (key_up, egui::Key::ArrowUp),
+                (key_down, egui::Key::ArrowDown),
+            ]
+            .into_iter()
+            .find_map(|(pressed, key)| pressed.then_some(key));
+            let arrow_free = arrow.is_some_and(|key| self.song_gets(ctx, key));
             if command {
-                if key_d && !midi_owns_keys && !window_open {
+                if key_d && !midi_owns_keys && !self.show_devices {
                     self.edit_shortcut(false, false, false, true);
                 }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
@@ -5030,13 +5043,16 @@ impl Studio {
                 if key_s
                     && !steps_own_keys
                     && self.view == View::Arrangement
-                    && !window_open
-                    && !audition_focus
+                    && !self.show_devices
+                    && self.song_gets(ctx, egui::Key::S)
                     && !self.computer_keyboard_owns_key(egui::Key::S)
                 {
                     self.split_selected_clip();
                 }
-                if key_q && !audition_focus && !self.computer_keyboard_owns_key(egui::Key::Q) {
+                if key_q
+                    && self.song_gets(ctx, egui::Key::Q)
+                    && !self.computer_keyboard_owns_key(egui::Key::Q)
+                {
                     self.snap = !self.snap;
                 }
                 // R reverses the selected audio clips (R is a note while the
@@ -5083,7 +5099,7 @@ impl Studio {
                 if key_z
                     && self.view == View::Arrangement
                     && !typing_keyboard
-                    && !audition_focus
+                    && self.song_gets(ctx, egui::Key::Z)
                     && !self.computer_keyboard_owns_key(egui::Key::Z)
                 {
                     if shift {
@@ -5093,12 +5109,12 @@ impl Studio {
                     }
                     ctx.request_repaint();
                 }
-                if key_home {
+                if key_home && self.song_gets(ctx, egui::Key::Home) {
                     self.seek_to_frame(0);
                 }
                 // Arrows move the selected clips on the grid; with no clip
                 // selected they keep seeking the playhead.
-                if !steps_own_keys {
+                if arrow_free && !steps_own_keys {
                     let moved_clip = if key_left || key_right {
                         self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
                     } else if key_up || key_down {
@@ -5117,13 +5133,13 @@ impl Studio {
         if shortcuts.3 && shortcuts.4 {
             self.save_project(false);
         }
-        if shortcuts.3 && shortcuts.5 {
+        if shortcuts.3 && shortcuts.5 && !self.something_in_front(ctx) {
             self.open_project();
         }
-        if shortcuts.3 && shortcuts.6 {
+        if shortcuts.3 && shortcuts.6 && !self.something_in_front(ctx) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("source_search")));
         }
-        if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
+        if shortcuts.1 && self.song_gets(ctx, egui::Key::Tab) {
             if shortcuts.2 {
                 let next = match self.displayed_detail() {
                     Detail::Clip => Detail::DrumSequencer,
@@ -5141,17 +5157,8 @@ impl Studio {
                 self.change_view(next);
             }
         }
-        if !tool_modal
-            && shortcuts.0
-            && !library_preview
-            && !ctx.wants_keyboard_input()
-            && !self.piano_holds_space(ctx)
-        {
-            if self.playing {
-                self.stop_playback();
-            } else {
-                self.start_playback();
-            }
+        if space && !library_preview && !self.piano_holds_space(ctx) {
+            self.play_or_stop_key(ctx);
         }
     }
 }
@@ -5519,6 +5526,7 @@ impl Studio {
         // project becomes an ordinary undo step.
         let answered = self.poll_file_window(ctx);
         let gesture_active = self.undo_step_stays_open(ctx, tap_now);
+        self.end_keys(ctx);
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();

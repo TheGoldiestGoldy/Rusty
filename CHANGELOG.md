@@ -1,5 +1,22 @@
 # Rusty changelog
 
+## Unreleased · The keys work after any click
+
+- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. What you clicked keeps only the keys it uses: the library list, the grip and the knob their arrows, the pads their letters and digits.
+- After a click on a library sound, Space plays and stops the song. While the song is stopped, Space plays the sound if the pointer is still over the library or after you used the arrows in the list.
+- Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
+- A key never changes the song behind an open question, menu, dialog or Settings. Space used to start the song behind Settings. Now Rusty says to close the window first. Space still stops a song that plays or records, unless you type, a file window is open, or you walked to a button or a menu row with the keys.
+- A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
+- The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
+- Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
+- Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.
+- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. At a number box, press Tab to go on. Before, they could leave the menu for a button behind it.
+- The library's list keeps the keyboard however often you press an arrow. Before, an arrow could take the keyboard to a button beside the list, and the next arrow moved the selected clip.
+- Ctrl+X takes a marker that is lit, as Delete does. Before, it cut the selected clip.
+- What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.
+- F4 opens the marker list and F6 shows or hides the markers from the piano roll too.
+- Each import is one Ctrl+Z, also when several quick ones arrive together, when the song has a return, or while the cursor is in the library's search field. Files dropped together are one.
+
 ## Unreleased · JACK and ALSA say what happened
 
 - When playback on JACK stops, Rusty names what left, for example "M-Audio AIR PulseAudio Output" left JACK, and says when it is back. Before, it told you to reconnect "JACK Output", which is nothing you can find or plug in. If you press Play too early, the line that refuses it goes away once the output is back.

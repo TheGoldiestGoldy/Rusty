@@ -3575,6 +3575,8 @@ fn velocity_select_all_clears_obsolete_band_span() {
     assert!(studio.piano_note_owned);
     assert_eq!(studio.edit_focus, EditFocus::Clips);
     assert_eq!(studio.piano_selection.len(), 4);
+    // The menu is gone in this frame, and the key comes after it.
+    let _ = editor_frame(&mut studio, &ctx, vec![]);
     let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
     let phrase = studio.piano_phrase.as_ref().expect("all notes copied");
     assert_eq!(phrase.notes.len(), 4);

@@ -898,7 +898,7 @@ pub(super) struct ContextPinTokens {
 pub(super) struct PadLoadManager {
     pub(super) worker: Option<PadLoadWorker>,
     pub(super) pending: Option<PadLoadPending>,
-    drop_classify: DropClassifyManager,
+    pub(super) drop_classify: DropClassifyManager,
     intent_clock: u64,
     lineage: OsDropLineage,
     active_pad_gestures: Vec<ActiveOsPadGesture>,
@@ -3747,6 +3747,7 @@ impl Studio {
             }
         }
         let had_results = !results.is_empty();
+        let free = !ctx.input(|input| input.pointer.any_down());
         if disconnected {
             if let Some(mut worker) = self.library.pad_load.drop_classify.worker.take() {
                 let contexts = worker.drain_contexts();
@@ -3768,7 +3769,12 @@ impl Studio {
                 .drop_classify
                 .outstanding
                 .saturating_sub(1);
-            self.apply_os_drop_classified(result);
+            // A held fader keeps its own step open.
+            if free {
+                self.as_own_undo_step(|studio| studio.apply_os_drop_classified(result));
+            } else {
+                self.apply_os_drop_classified(result);
+            }
         }
         if had_results {
             self.prune_idle_lineage();
@@ -4175,6 +4181,15 @@ impl Studio {
     }
 
     pub(super) fn apply_library_drop_at(
+        &mut self,
+        target: Option<u64>,
+        item: LibraryItem,
+        position: DeviceInsertPosition,
+    ) {
+        self.as_own_undo_step(|studio| studio.place_library_item(target, item, position));
+    }
+
+    fn place_library_item(
         &mut self,
         target: Option<u64>,
         item: LibraryItem,

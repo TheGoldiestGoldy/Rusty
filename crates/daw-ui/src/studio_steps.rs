@@ -250,7 +250,7 @@ fn step_pad_gain_knob(
         ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
     let mut next = *gain;
     if response.clicked() || response.drag_started() {
-        response.request_focus();
+        focus_by_click(ui.ctx(), response.id, KeyUse::Knob);
     }
     if response.double_clicked() {
         next = reset();

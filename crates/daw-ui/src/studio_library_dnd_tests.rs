@@ -13200,7 +13200,11 @@ fn history_noop_and_failed_steps_do_not_reject_pending_midi_drop() {
         "{}",
         studio.status
     );
-    assert_eq!(studio.history.position(), position_before);
+    assert_eq!(
+        studio.history.position(),
+        position_before + 1,
+        "the drop is the only step"
+    );
 }
 
 #[test]
@@ -16729,4 +16733,98 @@ fn swap_keys_on_the_cards_arm_the_selected_pad_and_an_effect() {
         Some(pad),
         "the key moves the target"
     );
+}
+
+/// He drops one file after the other, and a slow frame delivers them together.
+#[test]
+fn three_drops_that_arrive_in_one_frame_are_three_undo_steps() {
+    let dir = std::env::temp_dir().join(format!("rusty-three-drops-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let files = ["one", "two", "three", "four"].map(|name| dir.join(format!("{name}.wav")));
+    for file in &files {
+        write_test_wav(file, 2_400, 48_000);
+    }
+    let ctx = eg_test_context();
+    let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+    let track = track.unwrap();
+    studio.history = ProjectHistory::new(&studio.project);
+    let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+    // Two files in the first drop: one drop is one step.
+    let drops = [&files[..2], &files[2..3], &files[3..]];
+    for files in drops {
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            studio.handle_os_drop_at(ctx, files.to_vec(), None);
+        });
+    }
+    release_blocked_classifier_batch(&entered, &release, &files[..3]);
+    // The worker is at the last file, so the first two drops are delivered.
+    let last = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(last, files[3]);
+    studio.poll_factory(&ctx);
+    assert_eq!(track_clip_sources(&studio, track), files[..3]);
+    let end_of_frame = |studio: &mut Studio| {
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+    };
+    end_of_frame(&mut studio);
+    release.send(()).unwrap();
+    pump_os_drop(&mut studio, &ctx, os_drop_idle);
+    end_of_frame(&mut studio);
+    assert_eq!(studio.history.undo_len(), 3);
+    for left in [3, 2, 0] {
+        studio.history_step(false);
+        assert_eq!(track_clip_sources(&studio, track), files[..left]);
+    }
+}
+
+/// The button is down again in the frame that ends a drag from the library.
+#[test]
+fn two_quick_drags_from_the_library_are_two_undo_steps() {
+    let dir = std::env::temp_dir().join(format!("rusty-two-drags-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let files = ["one", "two"].map(|name| dir.join(format!("{name}.wav")));
+    let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+    studio.history = ProjectHistory::new(&studio.project);
+    for file in &files {
+        write_test_wav(file, 2_400, 48_000);
+        studio.apply_library_drop(track, LibraryItem::Sample(file.clone()));
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, true);
+    }
+    assert_eq!(studio.history.undo_len(), 2);
+    studio.history_step(false);
+    assert_eq!(track_clip_sources(&studio, track.unwrap()), files[..1]);
+}
+
+/// Two slots of the Session, the second drag begun in the frame of the drop.
+#[test]
+fn two_quick_midi_drags_onto_session_slots_are_two_undo_steps() {
+    let dir = std::env::temp_dir().join(format!("rusty-two-slots-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _scratch = ScratchDir(dir.clone());
+    let source = Studio::with_sample_rate(48_000);
+    let (bytes, _) = source.midi_export_bytes(true).unwrap();
+    let mut studio = midi_drop_studio("two slots");
+    studio.view = View::Session;
+    let track = 1;
+    studio
+        .project
+        .tracks
+        .push(Track::new(track, "KEYS", TrackKind::Midi));
+    let scenes = studio.project.session.as_ref().unwrap().scenes.clone();
+    studio.history = ProjectHistory::new(&studio.project);
+    for (name, scene) in ["one", "two"].into_iter().zip(scenes) {
+        let file = dir.join(format!("{name}.mid"));
+        fs::write(&file, &bytes).unwrap();
+        studio.drop_on_session_slot(track, Some(scene), LibraryItem::Midi(file));
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, true);
+    }
+    assert_eq!(track_session_slot_count(&studio, track), 2);
+    studio.history_step(false);
+    assert_eq!(track_session_slot_count(&studio, track), 1);
 }

@@ -368,7 +368,7 @@ impl Studio {
             return;
         }
         if self.can_group_devices(ui.ctx(), track_id)
-            && !ui.ctx().wants_keyboard_input()
+            && !self.keys_taken(ui.ctx())
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
         {
             self.group_selected_native_devices(ui.ctx(), track_id);
@@ -713,7 +713,7 @@ impl Studio {
             ui.data_mut(|data| data.insert_temp(egui::Id::new(("grip", effect)), shown));
         }
         if grip.clicked() {
-            grip.request_focus();
+            focus_by_click(ui.ctx(), grip.id, KeyUse::Grip);
         }
         let picked = grip.clicked() || grip.gained_focus();
         if can_reorder {

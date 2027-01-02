@@ -131,6 +131,22 @@ pub(super) fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> S
     }
 }
 
+const LNF1_FACE: &str = "lnf1";
+
+fn device_window_id() -> egui::Id {
+    egui::Id::new("studio_devices_window")
+}
+
+/// Whether this is the Devices window, on any of its pages: each face keeps a
+/// size of its own, and so an id.
+pub(super) fn is_device_window(id: egui::Id) -> bool {
+    let window = device_window_id();
+    let kinds = BuiltinKind::ALL.into_iter().map(Some).chain([None]);
+    id == window
+        || id == window.with(LNF1_FACE)
+        || kinds.into_iter().any(|kind| id == window.with(kind))
+}
+
 impl Studio {
     pub(super) fn can_add_effect(&self) -> bool {
         self.insert_lock_reason().is_none()
@@ -230,7 +246,7 @@ impl Studio {
 
     pub(super) fn device_window(&self, screen: Rect) -> egui::Window<'static> {
         let window = eg_window("devices & plug-ins").resizable(true);
-        let id = egui::Id::new("studio_devices_window");
+        let id = device_window_id();
         if !matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1) {
             return window.id(id).default_size(Vec2::new(720., 450.));
         }
@@ -251,7 +267,7 @@ impl Studio {
         let size = preferred.min((screen.size() - Vec2::new(36., 84.)).max(Vec2::ZERO));
         // Reopening restores this instrument's resize, never another face's.
         let face = if self.device_tab == DeviceTab::Lnf1 {
-            id.with("lnf1")
+            id.with(LNF1_FACE)
         } else {
             id.with(kind)
         };

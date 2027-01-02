@@ -69,6 +69,9 @@ pub(super) fn scaled_device<R>(
         .show(&ctx, |ui| ui.allocate_space(local.size()));
     let layer = egui::LayerId::new(ui.layer_id().order, area);
     ctx.set_sublayer(ui.layer_id(), layer);
+    // egui forgets that at the end of the frame, and the keys of the next one
+    // ask before anything is drawn.
+    ctx.data_mut(|data| data.insert_temp(area.with("lies in"), ui.layer_id()));
     ctx.set_transform_layer(layer, to_screen);
     let mut strip = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(local));
     strip.set_clip_rect(from_screen * ui.clip_rect().intersect(room));
@@ -77,6 +80,20 @@ pub(super) fn scaled_device<R>(
         sharpen_text(&ctx, layer, zoom);
     }
     result
+}
+
+/// The window or panel that a layer belongs to: a zoomed face lies in the one
+/// that draws it.
+pub(super) fn window_of(ctx: &egui::Context, layer: egui::LayerId) -> egui::LayerId {
+    ctx.memory(|memory| window_in(memory, layer))
+}
+
+/// `window_of` for a reader that has the memory open.
+pub(super) fn window_in(memory: &egui::Memory, mut layer: egui::LayerId) -> egui::LayerId {
+    while let Some(parent) = memory.data.get_temp(layer.id.with("lies in")) {
+        layer = parent;
+    }
+    layer
 }
 
 /// egui zooms a layer by stretching its text. Lay the text out again at the

@@ -73,10 +73,6 @@ pub(super) fn time_signature_view_toggle(ui: &mut egui::Ui) {
     }
 }
 
-pub(super) fn time_signature_popup_open(ctx: &egui::Context) -> bool {
-    egui::Popup::is_id_open(ctx, egui::Id::new(TIME_SIGNATURE_POPUP))
-}
-
 fn signature_option(
     ui: &mut egui::Ui,
     current: TimeSignature,

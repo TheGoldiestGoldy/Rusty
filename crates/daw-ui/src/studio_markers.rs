@@ -54,17 +54,10 @@ pub(super) fn marker_project_scope(
     }
 }
 
-/// Modal, text-entry, detail-editor or popup ownership blocks marker keyboard
-/// commands.
+/// Whether the keys that edit the lit marker belong to something else: a text
+/// field, something in front, the Devices window or the note editor.
 pub(super) fn marker_shortcuts_blocked(studio: &Studio, ctx: &egui::Context) -> bool {
-    studio.marker_rename.is_some()
-        || ctx.wants_keyboard_input()
-        || studio.settings.open
-        || studio.show_devices
-        || studio.piano_tool_dialog.is_some()
-        || studio.asks_about_unsaved_work()
-        || studio.midi_detail_has_keys(ctx)
-        || egui::Popup::is_any_open(ctx)
+    studio.keys_taken(ctx) || studio.show_devices || studio.midi_detail_has_keys(ctx)
 }
 
 /// Another text/dialog/detail editor surface owns the keyboard and should
@@ -72,7 +65,7 @@ pub(super) fn marker_shortcuts_blocked(studio: &Studio, ctx: &egui::Context) -> 
 /// surface.
 pub(super) fn marker_external_keyboard_owner(studio: &Studio, ctx: &egui::Context) -> bool {
     studio.marker_rename.is_none()
-        && (ctx.wants_keyboard_input()
+        && (text_field_has_keyboard(ctx)
             || studio.settings.open
             || studio.show_devices
             || studio.piano_tool_dialog.is_some()
@@ -1085,14 +1078,10 @@ impl Studio {
         marker_ui: &mut MarkerUiState,
     ) -> Option<Pos2> {
         marker_ui.begin_arrangement_frame(ctx);
-        let marker_wants_keyboard = ctx.wants_keyboard_input();
-        let marker_modal_open = self.settings.open
-            || self.show_devices
-            || self.piano_tool_dialog.is_some()
-            || self.asks_about_unsaved_work();
-        let marker_add_key = !marker_wants_keyboard
-            && !marker_modal_open
-            && ctx.input(|input| pressed_with(input, egui::Key::M, |with| !with.command));
+        let marker_add_key = ctx
+            .input(|input| pressed_with(input, egui::Key::M, |with| !with.command))
+            && !self.keys_taken(ctx)
+            && !self.show_devices;
         let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
         marker_ui.observe_project(&self.project.markers, marker_scope, marker_add_key);
         let marker_press = marker_pointer_press(ctx);
@@ -1175,7 +1164,7 @@ impl Studio {
         let nav_key = ui.input(|input| {
             input.key_pressed(egui::Key::Comma) || input.key_pressed(egui::Key::Period)
         });
-        if nav_key && self.marker_rename.is_none() && !ui.ctx().wants_keyboard_input() {
+        if nav_key && !self.keys_taken(ui.ctx()) {
             let tick = self.tick_at_frame(self.playhead_frame);
             let mut on_tick: Vec<&daw_core::Marker> = self
                 .project
@@ -1201,11 +1190,13 @@ impl Studio {
         }
         // Marker keyboard equivalents use keys the global Arrangement map
         // leaves free: F2 rename, Ctrl+Left/Right move, Ctrl+Delete remove,
-        // F4 list, F6 show/hide. F4/F6 are global marker controls; the three
+        // F4 list, F6 show/hide. F4/F6 work in the note editor too; the three
         // edit keys are consumed only while a visible marker holds explicit
         // marker focus, so hidden or unfocused markers never steal them.
-        if !marker_keyboard_blocked {
-            let marker_focus_id = marker_ui.focused_marker();
+        if !self.keys_taken(ui.ctx()) && !self.show_devices {
+            let marker_focus_id = marker_ui
+                .focused_marker()
+                .filter(|_| !marker_keyboard_blocked);
             let (key_f4, key_f6, key_f2, key_left, key_right, key_delete) =
                 ui.ctx().input_mut(|input| {
                     (
