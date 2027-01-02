@@ -227,6 +227,9 @@ struct KeyState {
     opener: Option<egui::Id>,
     /// The row of a menu that an arrow reached, and in which frame.
     walked_to: Option<(egui::Id, u64)>,
+    /// Tab was pressed and the keyboard has not come to a control yet: whether
+    /// with Shift, and what it went on from last.
+    tabbing: Option<(bool, Option<egui::Id>)>,
     /// A text field had the keyboard when the last frame ended.
     typing: bool,
     /// The frame that began like that. Its Escape leaves the field.
@@ -311,18 +314,65 @@ fn is_ground(widget: &egui::WidgetRect) -> bool {
     widget.id == widget.layer_id.id.with("move")
 }
 
+/// The widest that a scroll bar is. egui gives it the keyboard like a button,
+/// and nothing shows it there.
+fn scroll_bar_width(ctx: &egui::Context) -> f32 {
+    ctx.style().spacing.scroll.bar_width + 2.0
+}
+
+fn is_scroll_bar(widget: &egui::WidgetRect, thin: f32) -> bool {
+    widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) <= thin
+}
+
+/// Whether egui gives it the keyboard although nothing shows it there: the
+/// ground, an edge of a window, a scroll area or a scroll bar.
+fn is_no_control(ctx: &egui::Context, widget: &egui::WidgetRect) -> bool {
+    is_ground(widget)
+        || !widget.sense.senses_click()
+        || is_scroll_bar(widget, scroll_bar_width(ctx))
+}
+
+/// In a window or a menu Tab stops only where something is lit: from anything
+/// else it goes on, in the frame after egui has put the keyboard there.
+fn walk_on(ctx: &egui::Context, state: &mut KeyState) {
+    let pressed = ctx.input(|input| input.key_pressed(Key::Tab).then_some(input.modifiers.shift));
+    if pressed.is_some() {
+        // egui moves the keyboard while this frame is drawn.
+        state.tabbing = pressed.map(|back| (back, None));
+        return;
+    }
+    let Some((back, left)) = state.tabbing else {
+        return;
+    };
+    let place = ctx
+        .memory(|memory| memory.focused())
+        .and_then(|widget| place_of(ctx, widget));
+    // Once for each widget: where egui finds no further one, it stays.
+    if let Some(place) = place.filter(|place| {
+        left != Some(place.id)
+            && place.layer_id.order != egui::Order::Background
+            && is_no_control(ctx, place)
+    }) {
+        state.tabbing = Some((back, Some(place.id)));
+        let direction = if back {
+            egui::FocusDirection::Previous
+        } else {
+            egui::FocusDirection::Next
+        };
+        ctx.memory_mut(|memory| memory.move_focus(direction));
+        ctx.request_repaint();
+    } else {
+        state.tabbing = None;
+    }
+}
+
 /// The row of an open menu that an arrow leads to from `from`, a row or the
 /// button that opened the menu. egui would take the nearest widget on the
 /// screen, which can lie behind the menu or be a row that is scrolled away.
 fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::WidgetRect> {
     let start = place_of(ctx, from)?;
     let preview = egui::Id::new("factory_preview_overlay");
-    // A scroll bar is as thin as this at most. egui gives it the keyboard like
-    // a button, and nothing shows it there.
-    let thin = ctx.style().spacing.scroll.bar_width + 2.0;
-    let scroll_bar = |widget: &egui::WidgetRect| {
-        widget.sense.senses_drag() && widget.rect.width().min(widget.rect.height()) <= thin
-    };
+    let thin = scroll_bar_width(ctx);
     let rows: Vec<egui::WidgetRect> = ctx.viewport(|view| {
         let menus = view
             .prev_pass
@@ -337,7 +387,7 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
                     && rect.enabled
                     && rect.sense.is_focusable()
                     && rect.sense.senses_click()
-                    && !scroll_bar(rect)
+                    && !is_scroll_bar(rect, thin)
             })
             .copied()
             .collect()
@@ -443,7 +493,7 @@ impl Studio {
         };
         let widget = widget.widget;
         let control = !lies_behind(ctx, widget)
-            && !place_of(ctx, widget).is_some_and(|place| is_ground(&place));
+            && !place_of(ctx, widget).is_some_and(|place| is_no_control(ctx, &place));
         control || KeyState::load(ctx).opener == Some(widget)
     }
 
@@ -545,6 +595,7 @@ impl Studio {
         }
         state.menu_open = menu_open;
         state.front = self.opens_in_front(ctx).then_some(frame);
+        walk_on(ctx, &mut state);
         if state != before {
             state.save(ctx);
         }

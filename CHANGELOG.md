@@ -9,6 +9,7 @@
 - A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
 - "Save master chain" no longer overwrites an older chain of the same name: Rusty says that the name is used and the window stays. Before, one Enter replaced your chain, and Ctrl+Z does not bring a file back.
 - With two name windows open, each has its own field: what you type goes only where you clicked, and Ctrl+Z in a name field never brings back a name from another window.
+- In a window or a menu, Tab stops only on things that light up. Before, it also stopped on the edge of a window or on a list that scrolls, where nothing showed and Space did nothing.
 - The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
 - Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
 - Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.

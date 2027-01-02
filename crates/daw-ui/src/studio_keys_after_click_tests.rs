@@ -1105,8 +1105,8 @@ fn a_control_in_front_reached_with_tab_keeps_space() {
     }
 }
 
-/// Tab also comes to the ground of a menu or a window, where nothing is lit.
-/// That is no control, so Space still stops the song.
+/// The ground of a menu or a window can have the keyboard, and nothing is lit
+/// there. That is no control, so Space still stops the song.
 #[test]
 fn space_stops_the_song_from_the_ground_of_what_is_in_front() {
     let mut seen = Vec::new();
@@ -1511,7 +1511,10 @@ fn menus_with_numbers() -> [(&'static str, fn() -> App); 5] {
             let lane = egui::Id::new("arrangement_tempo_lane");
             let lane = app.ctx.read_response(lane).expect("the tempo lane").rect;
             let zoom = app.studio.zoom;
-            right_click(&mut app, Pos2::new(lane.left() + 4.5 * zoom, lane.bottom() - 10.0));
+            right_click(
+                &mut app,
+                Pos2::new(lane.left() + 4.5 * zoom, lane.bottom() - 10.0),
+            );
             app
         }),
     ]
@@ -1528,9 +1531,7 @@ fn lines_of_the_menu(app: &App) -> Vec<(egui::WidgetRect, bool)> {
                 let ground = layer.id.with("move");
                 rects.iter().filter(move |rect| rect.id != ground)
             })
-            .filter(|rect| {
-                rect.enabled && rect.sense.senses_click() && rect.sense.is_focusable()
-            })
+            .filter(|rect| rect.enabled && rect.sense.senses_click() && rect.sense.is_focusable())
             .filter(|rect| rect.rect.width().min(rect.rect.height()) > thin)
             .map(|rect| (*rect, rect.sense.senses_drag()))
             .collect()
@@ -1546,7 +1547,9 @@ fn numbers(app: &App) -> Vec<String> {
     let texts = app.texts();
     boxes
         .map(|(widget, _)| {
-            let shown = texts.iter().filter(|(_, at)| widget.rect.contains(at.center()));
+            let shown = texts
+                .iter()
+                .filter(|(_, at)| widget.rect.contains(at.center()));
             let digits = shown.flat_map(|(text, _)| text.chars());
             digits.filter(char::is_ascii_digit).collect()
         })
@@ -1577,15 +1580,27 @@ fn the_arrows_walk_past_number_boxes() {
         assert!(lines.iter().any(|line| line.1), "{what}: a number box");
         let height = |id: &egui::Id| {
             let line = lines.iter().find(|line| line.0.id == *id);
-            line.unwrap_or_else(|| panic!("{what}: left the menu")).0.rect.center().y
+            line.unwrap_or_else(|| panic!("{what}: left the menu"))
+                .0
+                .rect
+                .center()
+                .y
         };
         walk_to(&mut app, lines[0].0.id);
         let down = walk(&mut app, Key::ArrowDown, what);
         let last = lines.last().unwrap().0.rect.center().y;
-        assert_eq!(height(down.last().unwrap()), last, "{what}: to the last line");
+        assert_eq!(
+            height(down.last().unwrap()),
+            last,
+            "{what}: to the last line"
+        );
         let up = walk(&mut app, Key::ArrowUp, what);
         let first = lines[0].0.rect.center().y;
-        assert_eq!(height(up.last().unwrap()), first, "{what}: to the first line");
+        assert_eq!(
+            height(up.last().unwrap()),
+            first,
+            "{what}: to the first line"
+        );
     }
 }
 
@@ -1699,7 +1714,11 @@ fn two_name_windows_never_share_a_field() {
     let channel = |app: &App| app.studio.track_rename.clone().map(|(_, name)| name);
     app.type_text("Drums");
     assert_eq!(template(&app).as_deref(), Some("Drums"));
-    assert_eq!(channel(&app).as_deref(), Some("Bass"), "only one field types");
+    assert_eq!(
+        channel(&app).as_deref(),
+        Some("Bass"),
+        "only one field types"
+    );
     // The field of the template window knows nothing of the channel's.
     for _ in 0..8 {
         app.undo();
@@ -1709,4 +1728,40 @@ fn two_name_windows_never_share_a_field() {
     app.studio.templates.close_dialog();
     app.wait(0.2);
     assert_eq!(channel(&app).as_deref(), Some("Bass"));
+}
+
+/// Window edges, scroll areas and the ground show no light, so Tab does not
+/// stay on them, whichever way it walks.
+#[test]
+fn tab_stops_only_on_controls_in_what_is_in_front() {
+    for front in fronts_with_an_answer().into_iter().chain(fronts()) {
+        let what = front.0;
+        for with in [Modifiers::NONE, Modifiers::SHIFT] {
+            let mut app = song();
+            open(&mut app, front);
+            let thin = app.ctx.style().spacing.scroll.bar_width + 2.0;
+            for press in 0..30 {
+                app.tap(Key::Tab, with);
+                // egui goes one widget a frame; the app asks for these itself.
+                for _ in 0..8 {
+                    app.wait(0.1);
+                }
+                let Some(widget) = focused_widget(&app) else {
+                    continue;
+                };
+                let place = app
+                    .ctx
+                    .viewport(|view| view.prev_pass.widgets.get(widget).copied());
+                let Some(place) = place else { continue };
+                if place.layer_id.order == egui::Order::Background {
+                    continue;
+                }
+                let lit = place.sense.senses_click()
+                    && widget != place.layer_id.id.with("move")
+                    && !(place.sense.senses_drag()
+                        && place.rect.width().min(place.rect.height()) <= thin);
+                assert!(lit, "{what}, {with:?}, press {press}: {place:?}");
+            }
+        }
+    }
 }
