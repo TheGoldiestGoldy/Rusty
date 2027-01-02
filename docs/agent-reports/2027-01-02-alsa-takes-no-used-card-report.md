@@ -25,7 +25,9 @@ Replay rig with a real private PulseAudio and a make-believe card: `~/.local/sta
 
 ## 3. Verification
 
-The gate results on the delivered head are in `~/.local/state/rusty-launch-run/n2b-20270102/gates/`.
+The gate results are in `~/.local/state/rusty-launch-run/n2b-20270102/gates/final/`. They ran on `a516d21` crate by crate, because a program of the owner's held the shared build folder and a 6 GB run did not fit; commits after it change this report only.
+
+The replay with `lavrate` picked ran on `f47bb82` (20 times, all as required). No release build was made after it, for lack of room. Since then: `default` with no sound server (`alsa_reserve.rs`, `default_takes_no_card`), its test, its sentences in the changelog and `AUDIO_ENGINE.md`, and `test-local.py` hiding the card list. The path the replay takes, `lavrate` while a server answers, did not change. `private_name_default_shares_with_programs_and_not_with_a_server` covers `default` without a server for a card held by a program and by a sound server. No test covers a card that is only claimed without a server, or `default` with a server that does not answer.
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
