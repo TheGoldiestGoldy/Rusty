@@ -47,10 +47,6 @@ impl TemplateState {
         self.entries = self.root.as_deref().map(list_templates).unwrap_or_default();
     }
 
-    pub(super) fn dialog_open(&self) -> bool {
-        self.dialog.is_some()
-    }
-
     /// The dialog as the last frame left it.
     pub(super) fn dialog(&self) -> Option<TemplateUi> {
         self.dialog.clone()
@@ -89,6 +85,10 @@ impl TemplateState {
 /// What tests outside this module set up or look at.
 #[cfg(test)]
 impl TemplateState {
+    pub(super) fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
     pub(super) fn set_root(&mut self, root: PathBuf) {
         self.root = Some(root);
     }

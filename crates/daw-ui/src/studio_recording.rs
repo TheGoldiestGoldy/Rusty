@@ -4421,7 +4421,7 @@ impl Studio {
     }
 
     pub(super) fn poll_track_input(&mut self, ctx: &egui::Context) {
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.escape_is_free(ctx) {
             let mut canceled = self.pending_queued_resume.take().is_some();
             if self
                 .recorder

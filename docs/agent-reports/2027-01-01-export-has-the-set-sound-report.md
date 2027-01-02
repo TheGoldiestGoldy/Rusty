@@ -134,7 +134,7 @@ The tests were written before the repair. 19 of them ran against `9a7effa337ec` 
 
 ## 4. Known issues and limitations
 
-- A change that moves no value and that the plug-in does not report, such as a sample loaded in its open window, made while a bounce or a freeze runs and then stored by Play (or, by reading, Ctrl+S): the render is added with the sound from before the change, without a warning. The song keeps the change. The base refused the render here.
+- A change that moves no value and that the plug-in does not report, such as a sample loaded in its open window, made while a bounce or a freeze runs and then stored by Play (or, by reading, Ctrl+S): the render is added with the sound from before the change, without a warning. The song keeps the change. The base refused the render here. By reading, not run: the same holds for a knob turned again while the song stands still, as long as neither Play nor Ctrl+S has stored it, and there the base added the render too.
 - With a plug-in that does not answer, the window stands still for up to 1.2 s for each such plug-in before Rusty says so, as at Ctrl+S. Accepted for this item; B01 takes the wait away.
 - A plug-in that never answers stops every export, bounce and freeze it is heard in until it is turned off or replaced. The question "export with its earlier settings?" belongs to B01.
 - A plug-in with a card knob that is in no state is started twice for each exported file. With stems that is once more per stem, on the window's thread, where all plug-ins of an export already start.

@@ -450,32 +450,45 @@ fn submenu_is_open(ui: &egui::Ui, response: &egui::Response) -> bool {
 }
 
 /// Whether a menu, or a window that waits for an answer, is open. Delete and
-/// Backspace then belong to it, never to what lies behind it. The first
-/// windows listed here only stand beside the edit, so the keys keep working.
-/// The last ones are the delete questions: `delete_question_open` knows about
-/// them in the same frame, while egui still counts a window that just closed.
+/// Backspace then belong to it, never to what lies behind it. Not the delete
+/// questions: `delete_question_open` knows about them in the same frame, while
+/// egui still counts a window that just closed.
 pub(super) fn dialog_or_menu_open(ctx: &egui::Context) -> bool {
     if egui::Popup::is_any_open(ctx) {
         return true;
     }
-    let passed = [
-        egui::Id::new("studio_devices_window"),
-        egui::Id::new("studio_song_markers_window"),
-        eg_window_id("history"),
-        eg_window_id("midi mappings"),
-        eg_window_id("june-6"),
+    let questions = [
         egui::Id::new("slate_delete_track"),
         egui::Id::new("delete_clip_dialog"),
         eg_window_id("can't undo fully"),
     ];
+    // Asked many times in a frame: nothing here allocates.
     ctx.memory(|memory| {
         memory.top_modal_layer().is_some()
-            || memory.areas().visible_layer_ids().iter().any(|layer| {
-                layer.order == egui::Order::Middle
-                    && memory.areas().parent_layer(*layer).is_none()
-                    && !passed.contains(&layer.id)
+            || memory.layer_ids().any(|layer| {
+                let window = window_in(memory, layer);
+                window.order == egui::Order::Middle
+                    && memory.areas().is_visible(&layer)
+                    && !stands_beside_the_edit(window.id)
+                    && !questions.contains(&window.id)
             })
     })
+}
+
+/// Whether the window only stands beside the edit, so the keys go on working.
+/// The export shows how far it is and then what it measured: he can play
+/// meanwhile.
+pub(super) fn stands_beside_the_edit(window: egui::Id) -> bool {
+    [
+        egui::Id::new("studio_song_markers_window"),
+        eg_window_id("history"),
+        eg_window_id("midi mappings"),
+        eg_window_id("june-6"),
+        eg_window_id("exporting"),
+        eg_window_id("export complete"),
+    ]
+    .contains(&window)
+        || is_device_window(window)
 }
 
 #[cfg(test)]

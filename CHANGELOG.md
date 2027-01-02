@@ -6,7 +6,8 @@
 - This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
 - The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
 - What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either.
-- You can press Play or Ctrl+S while a bounce or a freeze renders. Rusty stores the plug-ins' settings in the song then, and no longer takes that for a change that stops the render. If you turn the plug-in's knobs meanwhile, Rusty still asks you to render again.
+- You can press Play or Ctrl+S while a bounce or a freeze renders. Rusty storing the plug-ins' settings in the song then no longer stops the render.
+- A bounce or a freeze has the sound from the moment you started it. If you change a plug-in while it renders, render again: Rusty often asks you to, but not always.
 - If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, for example "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off.", and no file or folder is made. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
 - An export or a bounce changes nothing in your song: no undo step, and the song does not count as changed because of it. Before, an export while the song played stored the plug-ins' settings in the song.
 - Consolidate asks no plug-in, because it renders the clips without the channel's devices.
@@ -16,6 +17,26 @@
   - A plug-in whose knob you turned on Rusty's card while the song stood still loads twice for each exported file, so such an export takes a little longer.
   - As at Play, a knob you turned on Rusty's own card while stopped wins over a preset you choose after it in the plug-in's window.
   - If you turn two knobs in a plug-in's window while the song stands still and undo the second, the first is gone as well, at the next Play and in the file. Ctrl+S before you turn the second keeps the first.
+  - A change that moves no knob and that the plug-in does not report, such as a sample loaded in its window, made while a bounce or a freeze renders, can be missing from it without a warning.
+  - After you undo something you set in a plug-in's own window, a preset you choose there next can be lost at the next Play. With the song stopped and no MIDI input it can be missing from the file too.
+  - Ctrl+S after you undo a drag in a plug-in's own window can put the dragged value back into the song.
+
+## Unreleased · The keys work after any click
+
+- After a click on a library sound, a drum pad, the grip of a device or a volume knob of the step grid, the keyboard shortcuts work at once: Space, Tab, Ctrl+D, Ctrl+C, M, L and the others. Before, they did nothing until you clicked elsewhere. What you clicked keeps only the keys it uses: the library list, the grip and the knob their arrows, the pads their letters and digits.
+- After a click on a library sound, Space plays and stops the song. While the song is stopped, Space plays the sound if the pointer is still over the library or after you used the arrows in the list.
+- Delete and Ctrl+X after a click on a library sound delete nothing, and Rusty says so: the clip that is still selected may be out of view. Click what you want to delete first.
+- A key never changes the song behind an open question, menu, dialog or Settings. Space used to start the song behind Settings. Now Rusty says to close the window first. Space still stops a song that plays or records, unless you type, a file window is open, or you walked to a button or a menu row with the keys.
+- A window that asks for a name takes what you type at once, with the old name selected. Enter confirms and Escape cancels. This holds for channels, presets, the master chain and templates.
+- The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
+- Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
+- Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.
+- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. At a number box, press Tab to go on. Before, they could leave the menu for a button behind it.
+- The library's list keeps the keyboard however often you press an arrow. Before, an arrow could take the keyboard to a button beside the list, and the next arrow moved the selected clip.
+- Ctrl+X takes a marker that is lit, as Delete does. Before, it cut the selected clip.
+- What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.
+- F4 opens the marker list and F6 shows or hides the markers from the piano roll too.
+- Each import is one Ctrl+Z, also when several quick ones arrive together, when the song has a return, or while the cursor is in the library's search field. Files dropped together are one.
 
 ## Unreleased · JACK and ALSA say what happened
 

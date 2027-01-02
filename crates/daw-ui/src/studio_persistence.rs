@@ -2184,11 +2184,7 @@ impl Studio {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("name");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ui_state.name).text_color(EG_BONE)
-                                .desired_width(260.0)
-                                .hint_text("template name"),
-                        );
+                        close = name_field(ui, &mut ui_state.name, "template name", 260.0);
                         if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("save")).clicked() {
                             close = true;
                         }
@@ -2228,6 +2224,7 @@ impl Studio {
                     Err(error) => {
                         ui_state.error = Some(error);
                         self.templates.keep_dialog(ui_state);
+                        ask_for_the_name_again(ctx);
                     }
                 },
                 TemplateMode::New => {
@@ -2241,7 +2238,7 @@ impl Studio {
                     }
                 }
             }
-        } else if !open {
+        } else if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.templates.close_dialog();
         } else {
             self.templates.keep_dialog(ui_state);

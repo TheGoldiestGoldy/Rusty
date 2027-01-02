@@ -43,7 +43,7 @@ pub(super) struct MasteringUi {
     pub(super) jump_to_devices: Option<bool>,
     pub(super) active: Option<ActiveMasteringRecipe>,
     pub(super) pending: Option<PendingMasteringApply>,
-    variation_name: Option<String>,
+    pub(super) variation_name: Option<String>,
     /// Session-only monitoring comparison; never saved in the project.
     pub(super) before: bool,
     match_level: bool,
@@ -773,16 +773,18 @@ impl Studio {
         let mut cancel = false;
         eg_window("save master chain").open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.label("save these master inserts as a reusable variation in the existing preset format.");
-            ui.add(egui::TextEdit::singleline(&mut name).desired_width(240.0).hint_text("variation name"))
-                .help("VARIATION NAME", "the preset appears under user presets as a rack/audio variation.");
+            let field = ui.scope(|ui| name_field(ui, &mut name, "variation name", 240.0));
+            save = field.inner;
+            field.response.help("VARIATION NAME", "the preset appears under user presets as a rack/audio variation.");
             ui.horizontal(|ui| {
-                save = ui.add_enabled(!name.trim().is_empty(), egui::Button::new("save")).help(
+                save |= ui.add_enabled(!name.trim().is_empty(), egui::Button::new("save")).help(
                     "SAVE VARIATION",
                     "save the current master chain as a rack/audio preset in your user preset folder.",
                 ).clicked();
                 cancel = ui.button("cancel").clicked();
             });
         });
+        cancel |= ctx.input(|input| input.key_pressed(egui::Key::Escape));
         if save {
             self.save_master_variation(name);
         } else if open && !cancel {
@@ -1568,11 +1570,6 @@ impl Studio {
         {
             return;
         }
-        if ctx.wants_keyboard_input()
-            && !ctx.memory(|memory| memory.has_focus(library_keyboard_id()))
-        {
-            return;
-        }
         let selected = self.library_selected.clone();
         let Some(id) = selected else { return };
         let over_library = self.library.panel.contains(
@@ -1584,6 +1581,12 @@ impl Studio {
         });
         if !enter {
             return;
+        }
+        let with = ctx.input(|input| input.modifiers);
+        match self.key_owner(ctx, egui::Key::Enter, with) {
+            KeyOwner::Song => {}
+            KeyOwner::Widget if ctx.memory(|memory| memory.has_focus(library_keyboard_id())) => {}
+            _ => return,
         }
         let action = if let Some(recipe) = id.strip_prefix("recipe:").and_then(|name| {
             MasteringRecipe::ALL
