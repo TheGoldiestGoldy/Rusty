@@ -379,6 +379,85 @@ fn rescue(file: &Path, mut note: TakeNote, folder: &Path, owned: bool) -> Option
     }
 }
 
+/// "12 s" or "4 min 12 s", a started second counted as one.
+pub(super) fn length_words(frames: u64, rate: u32) -> String {
+    let seconds = frames.div_ceil(u64::from(rate.max(1)));
+    match seconds / 60 {
+        0 => format!("{seconds} s"),
+        minutes => format!("{minutes} min {} s", seconds % 60),
+    }
+}
+
+impl StaleSession {
+    /// What the row says about `summary` and `hint`, which tell of the copy,
+    /// once the cut-off takes are counted in.
+    pub(super) fn with_takes(&self, summary: String, hint: &'static str) -> (String, &'static str) {
+        let readable = !self.live
+            && self
+                .newest
+                .as_ref()
+                .and_then(|copy| copy.preview.as_ref())
+                .is_some_and(|preview| !preview.read_only);
+        let mut back = Vec::new();
+        let mut left = Vec::new();
+        for take in &self.takes {
+            match &take.found {
+                TakeFound::Back {
+                    frames,
+                    rate,
+                    lanes,
+                } => back.push((length_words(*frames, *rate), *lanes)),
+                TakeFound::Left { why, files } => {
+                    let first = files.first().map(|file| file.display().to_string());
+                    let more = match files.len() {
+                        0 | 1 => String::new(),
+                        count => format!(" and {} more beside it", count - 1),
+                    };
+                    left.push(format!(
+                        "a recording was cut off and could not be put in the song. {why}\n{}{more}",
+                        first.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        let back = match back.as_slice() {
+            [] => None,
+            [(length, 1)] => Some(format!(
+                "your song with the recording that was cut off: {length} on 1 track."
+            )),
+            [(length, lanes)] => Some(format!(
+                "your song with the recording that was cut off: {length} on {lanes} tracks."
+            )),
+            more => Some(format!(
+                "your song with {} recordings that were cut off.",
+                more.len()
+            )),
+        };
+        match (back, left.is_empty()) {
+            (Some(back), none_left) if readable => (
+                std::iter::once(back)
+                    .chain((!none_left).then(|| left.join("\n")))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "recover opens it as an unsaved copy. the song's own file stays as it is.",
+            ),
+            (_, false) if readable => (
+                left.join("\n"),
+                "recover opens the song without it. the sound file stays where it is.",
+            ),
+            (_, false) => (
+                left.join("\n"),
+                "its sound stays on disk, so you can import it. discard ends this entry. no file is deleted.",
+            ),
+            _ if self.song_newer => (
+                format!("{summary}\nthe song's file is newer than this copy."),
+                hint,
+            ),
+            _ => (summary, hint),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "studio_take_rescue_tests.rs"]
 mod take_rescue_tests;

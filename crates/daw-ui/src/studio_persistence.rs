@@ -589,6 +589,11 @@ impl StaleSession {
     }
 
     pub(super) fn recovery_detail(&self, now: u64) -> (String, &'static str) {
+        let (summary, hint) = self.copy_detail(now);
+        self.with_takes(summary, hint)
+    }
+
+    fn copy_detail(&self, now: u64) -> (String, &'static str) {
         if self.live {
             return (
                 "open in another window".into(),
