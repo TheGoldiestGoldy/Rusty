@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Borrowing a sound card from the desktop sound server for direct ALSA.
+//! Whether Rusty may open a sound card itself, and the claim it holds meanwhile.
 //!
-//! PulseAudio and WirePlumber hold the cards they manage and own the session
-//! bus name `org.freedesktop.ReserveDevice1.Audio<card>`. A program that wants
-//! the hardware PCM asks the holder to release it and takes the name over. The
-//! sound server reclaims the card when the name is freed.
+//! Rusty never takes a sound card away from another program (D044). A card is
+//! left alone while a sound server uses it, also while it is idle, while
+//! another program has one of its sides open or holds its claim, and while a
+//! sound server does not say. The claim is the session bus name
+//! `org.freedesktop.ReserveDevice1.Audio<card>`: Rusty takes a free one and
+//! never asks anybody for one.
 //!
-//! Control thread only. These are blocking D-Bus calls.
+//! Control thread only. These calls block.
 
 use cpal::{DeviceId, HostId};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak, mpsc};
+use std::time::{Duration, Instant};
 use zbus::{Connection, block_on, connection::Builder};
 
 const INTERFACE: &str = "org.freedesktop.ReserveDevice1";
-/// Sound servers register at zero or below and only yield to a higher number.
+/// Told to programs that ask for a card Rusty holds.
 const PRIORITY: i32 = 10;
 /// The only `RequestName` flag used. Rusty takes a claim that is free and
 /// nothing else: it never asks a holder to let go, queues or replaces.
@@ -23,9 +29,12 @@ const DO_NOT_QUEUE: u32 = 0x4;
 const PRIMARY_OWNER: u32 = 1;
 const ALREADY_OWNER: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// A sound server that takes longer to list its cards has not answered.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a stream or a claim of Rusty's own gets to finish closing.
+const OWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Answers other programs while a card is ours. The sound server asks for it
-/// back straight away and only takes it again later if it gets an answer.
+/// Answers other programs while a card is ours.
 struct Held;
 
 #[zbus::interface(name = "org.freedesktop.ReserveDevice1")]
@@ -47,29 +56,75 @@ impl Held {
 }
 
 /// Holds one card for direct access. Dropping the last handle returns it.
+#[derive(Debug)]
 pub struct CardReservation {
     // Closing the connection releases the bus name.
     _bus: Connection,
-    /// Another program had the card and agreed to release it.
-    pub(crate) was_asked_for: bool,
 }
 
-/// Why a card could not be reserved.
-#[derive(Debug)]
-pub struct Refusal {
-    text: String,
-    /// The holder answered and keeps the card. Otherwise nobody answered.
-    pub(crate) kept: bool,
-}
+/// Why Rusty leaves a card alone, in the words for the musician.
+#[derive(Clone, Debug)]
+pub struct Refusal(String);
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
+        f.write_str(&self.0)
     }
 }
 
-fn unanswered(text: String) -> Refusal {
-    Refusal { text, kept: false }
+/// Who a card is left to.
+#[derive(Debug, PartialEq, Eq)]
+enum Holder {
+    /// A sound server, which shares the card among all programs.
+    Server(String),
+    Program {
+        name: Option<String>,
+        /// There is a sound server to go on with.
+        server: bool,
+    },
+    /// A sound server is there and did not say.
+    Unknown,
+}
+
+impl Holder {
+    fn program(name: Option<String>, server: bool) -> Self {
+        match name {
+            Some(name) if ["pulseaudio", "pipewire", "wireplumber"].contains(&name.as_str()) => {
+                Self::Server(name)
+            }
+            name => Self::Program { name, server },
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Server(name) => Some(name),
+            Self::Program { name, .. } => name.as_deref(),
+            Self::Unknown => None,
+        }
+    }
+
+    fn refusal(&self, card: &str) -> Refusal {
+        Refusal(match self {
+            Self::Server(name) => format!(
+                "{card} is used by {name}, for all programs. rusty left it alone. \
+                 choose pulseaudio in OUTPUT."
+            ),
+            Self::Program { name, server } => {
+                let name = name.as_deref().unwrap_or("another program");
+                let way = if *server {
+                    " choose pulseaudio in OUTPUT."
+                } else {
+                    ""
+                };
+                format!("{card} is used by {name}. rusty left it alone.{way}")
+            }
+            Self::Unknown => format!(
+                "rusty cannot tell whether {card} is in use, so it left it alone. \
+                 choose pulseaudio in OUTPUT."
+            ),
+        })
+    }
 }
 
 /// The kernel card name in a hardware PCM address such as `hw:CARD=A6,DEV=0`.
@@ -90,32 +145,17 @@ fn card_index(name: &str) -> Option<u32> {
     link.to_str()?.strip_prefix("card")?.parse().ok()
 }
 
-/// The `status` texts of the card's PCMs. Their folders end in `p` for
-/// playback and `c` for capture; an empty `direction` reads both.
-fn pcm_statuses(index: u32, direction: &str) -> impl Iterator<Item = String> {
+/// The `status` texts of the card's PCMs, playback and capture.
+fn pcm_statuses(index: u32) -> impl Iterator<Item = String> {
     std::fs::read_dir(format!("/proc/asound/card{index}"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter(move |pcm| {
-            let name = pcm.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("pcm") && name.ends_with(direction)
-        })
+        .filter(|pcm| pcm.file_name().to_string_lossy().starts_with("pcm"))
         .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
         .flatten()
         .flatten()
         .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
-}
-
-/// Wait briefly for every PCM on the card to close.
-fn wait_until_closed(index: u32) {
-    for _ in 0..50 {
-        if pcm_statuses(index, "").all(|status| status.trim() == "closed") {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// The thread that has a PCM open, from the PCM's `status` text.
@@ -133,24 +173,50 @@ fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
 }
 
-/// The program a thread belongs to.
-fn program_of(thread: u32) -> Option<String> {
+/// The process a thread belongs to.
+fn process_of(thread: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
-    let process: u32 = field(&status, "Tgid")?.parse().ok()?;
+    field(&status, "Tgid")?.parse().ok()
+}
+
+fn program_name(process: u32) -> Option<String> {
     let name = std::fs::read_to_string(format!("/proc/{process}/comm")).ok()?;
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// The program that plays on this card now. `None` when there is no single
-/// one to name.
-pub(crate) fn user_of(id: &DeviceId) -> Option<String> {
-    let index = card_name(id).and_then(card_index)?;
-    let mut users: BTreeSet<String> = pcm_statuses(index, "p")
-        .filter_map(|status| program_of(owner_thread(&status)?))
-        .collect();
-    let user = users.pop_first();
-    user.filter(|_| users.is_empty())
+/// The process was started by this one. The engine process is the app's child.
+fn is_child(process: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{process}/status")).is_ok_and(|status| {
+        field(&status, "PPid").and_then(|id| id.parse().ok()) == Some(std::process::id())
+    })
+}
+
+/// This process, the app that started it or the engine process it started.
+fn is_rusty(process: u32) -> bool {
+    process == std::process::id()
+        || process == std::os::unix::process::parent_id()
+        || is_child(process)
+}
+
+/// The processes that have a side of the card open. `None` stands for one that
+/// cannot be told.
+fn open_by(index: u32) -> impl Iterator<Item = Option<u32>> {
+    pcm_statuses(index)
+        .filter(|status| status.trim() != "closed")
+        .map(|status| owner_thread(&status).and_then(process_of))
+}
+
+/// A stream Rusty is closing may need a moment.
+fn wait_until_own_closed(index: u32) {
+    let deadline = Instant::now() + OWN_CLOSE_TIMEOUT;
+    while open_by(index)
+        .flatten()
+        .any(|process| !is_child(process) && is_rusty(process))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A card's name from `/proc/asound/cards`.
@@ -166,10 +232,17 @@ fn listed_name(cards: &str, index: u32) -> Option<&str> {
 }
 
 /// The name of the card behind a hardware PCM, such as `AIR 192 6`.
-pub(crate) fn card_label(id: &DeviceId) -> Option<String> {
-    let index = card_name(id).and_then(card_index)?;
+pub fn card_label(id: &DeviceId) -> Option<String> {
+    listed_label(card_name(id).and_then(card_index)?)
+}
+
+fn listed_label(index: u32) -> Option<String> {
     let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
     listed_name(&cards, index).map(str::to_owned)
+}
+
+fn card_title(index: u32) -> String {
+    listed_label(index).unwrap_or_else(|| format!("sound card {index}"))
 }
 
 /// The capture channel count a USB card declares, read without opening it, so
@@ -190,68 +263,281 @@ fn capture_channels(stream: &str) -> Option<usize> {
         .max()
 }
 
+/// What the sound server says about one card.
+enum Server {
+    Absent,
+    Silent,
+    /// It answered. The name is set when it uses the card.
+    Answers(Option<&'static str>),
+}
+
+/// `None`: the server did not answer.
+fn list_card(socket: UnixStream, index: u32) -> Option<Option<&'static str>> {
+    socket.set_read_timeout(Some(SERVER_TIMEOUT)).ok()?;
+    socket.set_write_timeout(Some(SERVER_TIMEOUT)).ok()?;
+    let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+    let client = pulseaudio::Client::new_unix(c"Rusty card check", socket, cookie).ok()?;
+    let card = format!("{index}\0");
+    let listed = |props: &pulseaudio::protocol::Props| {
+        props.get_bytes(c"alsa.card") == Some(card.as_bytes())
+    };
+    let sinks = block_on(client.list_sinks()).ok()?;
+    let sources = block_on(client.list_sources()).ok()?;
+    if !sinks.iter().any(|sink| listed(&sink.props))
+        && !sources.iter().any(|source| listed(&source.props))
+    {
+        return Some(None);
+    }
+    let name = block_on(client.server_info()).ok()?.server_name;
+    let pipewire = name.is_some_and(|name| name.to_string_lossy().contains("PipeWire"));
+    Some(Some(if pipewire { "pipewire" } else { "pulseaudio" }))
+}
+
+/// Ask the sound server behind `socket` whether it uses the card. A server
+/// that hangs is left behind on its own thread.
+fn ask_server(socket: Option<&Path>, index: u32) -> Server {
+    let Some(path) = socket.map(Path::to_owned) else {
+        return Server::Absent;
+    };
+    let (connected, connection) = mpsc::channel();
+    let (answered, answer) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rusty-card-check".into())
+        .spawn(move || {
+            let server = match UnixStream::connect(path) {
+                Ok(socket) => {
+                    if let Ok(copy) = socket.try_clone() {
+                        let _ = connected.send(copy);
+                    }
+                    list_card(socket, index).map_or(Server::Silent, Server::Answers)
+                }
+                // Nobody listens there.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    Server::Absent
+                }
+                Err(_) => Server::Silent,
+            };
+            let _ = answered.send(server);
+        });
+    if spawned.is_err() {
+        return Server::Silent;
+    }
+    let server = answer
+        .recv_timeout(SERVER_TIMEOUT)
+        .unwrap_or(Server::Silent);
+    // Ends the client's own thread too.
+    if let Ok(connection) = connection.try_recv() {
+        let _ = connection.shutdown(Shutdown::Both);
+    }
+    server
+}
+
+fn server_socket() -> Option<PathBuf> {
+    pulseaudio::socket_path_from_env()
+}
+
 fn session_bus() -> zbus::Result<Connection> {
     block_on(Builder::session().method_timeout(CALL_TIMEOUT).build())
 }
 
-/// Reserve the card behind a direct ALSA device. Software routes such as
-/// `default` need nothing, and a host without a session bus opens as before.
-/// An error means another program refused to give the card up, or that the
-/// request got no answer.
+fn bus_call<B, R>(bus: &Connection, method: &str, body: &B) -> zbus::Result<R>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+{
+    block_on(bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        method,
+        body,
+    ))?
+    .body()
+    .deserialize()
+}
+
+/// The connection that has the claim on a card, and its process.
+fn claimant(bus: &Connection, index: u32) -> zbus::Result<Option<(String, u32)>> {
+    let name = format!("{INTERFACE}.Audio{index}");
+    if !bus_call::<_, bool>(bus, "NameHasOwner", &name)? {
+        return Ok(None);
+    }
+    let owner: String = bus_call(bus, "GetNameOwner", &name)?;
+    let process = bus_call(bus, "GetConnectionUnixProcessID", &owner)?;
+    Ok(Some((owner, process)))
+}
+
+/// One card of this process, and the bus name of its last claim.
+struct Claim {
+    reservation: Weak<CardReservation>,
+    connection: String,
+}
+
+fn claims() -> MutexGuard<'static, BTreeMap<u32, Claim>> {
+    static CLAIMS: LazyLock<Mutex<BTreeMap<u32, Claim>>> = LazyLock::new(Mutex::default);
+    CLAIMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Look at a card without touching it: who uses it, if not Rusty.
+/// `ours` is the bus name of a claim this process made before.
+fn look(
+    index: u32,
+    socket: Option<&Path>,
+    bus: Option<&Connection>,
+    ours: Option<&str>,
+) -> Result<(), Holder> {
+    let server = ask_server(socket, index);
+    if let Server::Answers(Some(name)) = server {
+        return Err(Holder::Server(name.into()));
+    }
+    let there = !matches!(server, Server::Absent);
+    if let Some(process) = open_by(index).find(|process| !process.is_some_and(is_rusty)) {
+        return Err(Holder::program(process.and_then(program_name), there));
+    }
+    if matches!(server, Server::Silent) {
+        return Err(Holder::Unknown);
+    }
+    let Some(bus) = bus else { return Ok(()) };
+    match claimant(bus, index) {
+        Ok(None) => Ok(()),
+        // Another connection of this process counts only as the claim it
+        // made before.
+        Ok(Some((connection, process)))
+            if ours == Some(connection.as_str())
+                || (process != std::process::id() && is_rusty(process)) =>
+        {
+            Ok(())
+        }
+        Ok(Some((_, process))) => Err(Holder::program(program_name(process), there)),
+        Err(_) => Err(Holder::Unknown),
+    }
+}
+
+/// Take the free claim on a card. `Ok(false)`: the engine process that this
+/// one started has it already.
+fn take_name(bus: &Connection, index: u32, ours: Option<&str>) -> Result<bool, Holder> {
+    let name = format!("{INTERFACE}.Audio{index}");
+    let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
+    block_on(bus.object_server().at(path.as_str(), Held)).map_err(|_| Holder::Unknown)?;
+    let deadline = Instant::now() + OWN_CLOSE_TIMEOUT;
+    loop {
+        let result: u32 = bus_call(bus, "RequestName", &(name.as_str(), DO_NOT_QUEUE))
+            .map_err(|_| Holder::Unknown)?;
+        if matches!(result, PRIMARY_OWNER | ALREADY_OWNER) {
+            return Ok(true);
+        }
+        let Some((connection, process)) = claimant(bus, index).map_err(|_| Holder::Unknown)? else {
+            continue;
+        };
+        if process != std::process::id() && is_child(process) {
+            return Ok(false);
+        }
+        // Only a claim of Rusty's own that is about to go is worth a wait.
+        let closing = ours == Some(connection.as_str())
+            || process == std::os::unix::process::parent_id();
+        if !closing || Instant::now() >= deadline {
+            return Err(Holder::program(program_name(process), true));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the ALSA device may be opened, for output, input or a listing.
+/// Software routes such as `default` need no claim. A direct card address gets
+/// one, which the caller holds as long as it has the card open.
 pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, Refusal> {
-    static HELD: OnceLock<Mutex<BTreeMap<u32, Weak<CardReservation>>>> = OnceLock::new();
+    reserve_at(id, server_socket().as_deref())
+}
+
+fn reserve_at(
+    id: &DeviceId,
+    socket: Option<&Path>,
+) -> Result<Option<Arc<CardReservation>>, Refusal> {
     let Some(index) = card_name(id).and_then(card_index) else {
         return Ok(None);
     };
-    // Playback and capture on one card share a single reservation.
-    let mut held = HELD
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = held.get(&index).and_then(Weak::upgrade) {
+    // Playback and capture on one card share a single claim.
+    let mut held = claims();
+    if let Some(existing) = held.get(&index).and_then(|claim| claim.reservation.upgrade()) {
         return Ok(Some(existing));
     }
-    let Ok(bus) = session_bus() else {
+    let ours = held.get(&index).map(|claim| claim.connection.clone());
+    let refuse = |holder: Holder| holder.refusal(&card_title(index));
+    // A host without a session bus has no claims.
+    let bus = session_bus().ok();
+    look(index, socket, bus.as_ref(), ours.as_deref()).map_err(refuse)?;
+    let Some(bus) = bus else { return Ok(None) };
+    if !take_name(&bus, index, ours.as_deref()).map_err(refuse)? {
         return Ok(None);
-    };
-    let was_asked_for = take_name(&bus, index)?;
-    let reservation = Arc::new(CardReservation {
-        _bus: bus,
-        was_asked_for,
-    });
-    held.insert(index, Arc::downgrade(&reservation));
+    }
+    let connection = bus
+        .unique_name()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    // A server or a program may have come in between. Returning drops the claim.
+    look(index, socket, Some(&bus), Some(&connection)).map_err(refuse)?;
+    wait_until_own_closed(index);
+    let reservation = Arc::new(CardReservation { _bus: bus });
+    held.insert(
+        index,
+        Claim {
+            reservation: Arc::downgrade(&reservation),
+            connection,
+        },
+    );
     Ok(Some(reservation))
 }
 
-/// Returns whether another program had to be asked.
-fn take_name(bus: &Connection, index: u32) -> Result<bool, Refusal> {
-    let name = format!("{INTERFACE}.Audio{index}");
-    let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
-    let request = |flags: u32| -> Result<u32, Refusal> {
-        block_on(bus.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "RequestName",
-            &(name.as_str(), flags),
-        ))
-        .and_then(|reply| reply.body().deserialize())
-        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))
-    };
-    block_on(bus.object_server().at(path.as_str(), Held))
-        .map_err(|error| unanswered(format!("reserve sound card {index}: {error}")))?;
-    if matches!(request(DO_NOT_QUEUE)?, PRIMARY_OWNER | ALREADY_OWNER) {
-        return Ok(false);
+/// Who uses the card behind an ALSA device, if that is not Rusty and can be
+/// named. Claims and opens nothing.
+pub fn user(id: &DeviceId) -> Option<String> {
+    let index = card_name(id).and_then(card_index)?;
+    let ours = claims().get(&index).map(|claim| claim.connection.clone());
+    let bus = session_bus().ok();
+    let socket = server_socket();
+    let holder = look(index, socket.as_deref(), bus.as_ref(), ours.as_deref()).err()?;
+    holder.name().map(str::to_owned)
+}
+
+/// The words for a card that the rule let through and that was busy all the
+/// same when it was opened.
+pub(crate) fn busy(id: Option<&DeviceId>, name: &str) -> Refusal {
+    let index = id.and_then(card_name).and_then(card_index);
+    let socket = server_socket();
+    let holder = index
+        .and_then(|index| look(index, socket.as_deref(), None, None).err())
+        .unwrap_or(Holder::Program {
+            name: None,
+            server: socket.is_some(),
+        });
+    holder.refusal(&index.map_or_else(|| name.to_owned(), card_title))
+}
+
+/// One pass over many devices asks about each card once, and keeps its claim
+/// until the pass ends.
+#[derive(Default)]
+pub struct Cards(BTreeMap<u32, Result<Option<Arc<CardReservation>>, Refusal>>);
+
+impl Cards {
+    pub fn reserve(&mut self, id: &DeviceId) -> Result<Option<Arc<CardReservation>>, Refusal> {
+        let Some(index) = card_name(id).and_then(card_index) else {
+            return Ok(None);
+        };
+        self.0.entry(index).or_insert_with(|| reserve(id)).clone()
     }
-    Err(Refusal {
-        text: format!("another program is keeping sound card {index}"),
-        kept: true,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn alsa(id: &str) -> DeviceId {
@@ -295,16 +581,16 @@ mod tests {
             assert_eq!(owner_thread(nobody), None, "{nobody:?}");
         }
         // The status names a thread. The program is the process it runs in.
-        let program = program_of(std::process::id()).expect("this program has a name");
         let from_a_thread = std::thread::Builder::new()
             .name("data-loop.0".into())
             // SAFETY: gettid takes no arguments and cannot fail.
-            .spawn(|| program_of(unsafe { libc::gettid() } as u32))
+            .spawn(|| process_of(unsafe { libc::gettid() } as u32))
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(from_a_thread, Some(program));
-        assert_eq!(program_of(u32::MAX), None);
+        assert_eq!(from_a_thread, Some(std::process::id()));
+        assert!(program_name(std::process::id()).is_some());
+        assert_eq!(process_of(u32::MAX), None);
     }
 
     #[test]
@@ -324,16 +610,16 @@ mod tests {
     fn reservation_outlives_its_creator_and_releases_on_another_thread() {
         assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
         let reservation =
-            std::thread::spawn(|| reserve(&alsa("hw:CARD=95,DEV=0")).unwrap().unwrap())
+            std::thread::spawn(|| reserve(&alsa("hw:CARD=98,DEV=0")).unwrap().unwrap())
                 .join()
                 .unwrap();
 
         // Joining first leaves only the creator's runtime helper serving Held.
         let observer = session_bus().unwrap();
-        let name = "org.freedesktop.ReserveDevice1.Audio95";
+        let name = "org.freedesktop.ReserveDevice1.Audio98";
         let released: bool = block_on(observer.call_method(
             Some(name),
-            "/org/freedesktop/ReserveDevice1/Audio95",
+            "/org/freedesktop/ReserveDevice1/Audio98",
             Some(INTERFACE),
             "RequestRelease",
             &(PRIORITY + 1),
@@ -424,5 +710,91 @@ mod tests {
             owner(90),
             server.bus.unique_name().map(|name| name.to_string())
         );
+    }
+
+    fn private_server() -> PathBuf {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        std::env::var_os("RUSTY_PRIVATE_PULSE")
+            .expect("the private sound server of the script")
+            .into()
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn a_card_a_server_lists_is_left_alone_while_idle() {
+        let socket = private_server();
+        // Nothing holds the claim and nothing is open.
+        assert_eq!(owner(95), None);
+        let refusal = reserve_at(&alsa("hw:CARD=95,DEV=0"), Some(&socket)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "sound card 95 is used by pulseaudio, for all programs. rusty left it alone. \
+             choose pulseaudio in OUTPUT."
+        );
+        assert_eq!(owner(95), None);
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn a_server_that_does_not_answer_means_no() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        let folder = std::env::temp_dir().join(format!("rusty-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let socket = folder.join("native");
+        // It takes the connection and never says a word.
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let started = std::time::Instant::now();
+        let refusal = reserve_at(&alsa("hw:CARD=96,DEV=0"), Some(&socket)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            refusal.to_string(),
+            "rusty cannot tell whether sound card 96 is in use, so it left it alone. \
+             choose pulseaudio in OUTPUT."
+        );
+        assert_eq!(owner(96), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn looking_at_a_used_card_claims_nothing() {
+        let socket = private_server();
+        let watcher = session_bus().unwrap();
+        let bus = block_on(zbus::fdo::DBusProxy::new(&watcher)).unwrap();
+        let mut changes = block_on(bus.receive_name_owner_changed_with_args(&[(
+            0,
+            "org.freedesktop.ReserveDevice1.Audio95",
+        )]))
+        .unwrap();
+        // A sound server lists the card, and its claim is free.
+        let id = alsa("hw:CARD=95,DEV=0");
+        assert!(reserve_at(&id, Some(&socket)).is_err());
+        // Give a change the time to arrive.
+        std::thread::sleep(Duration::from_millis(200));
+        use zbus::export::futures_core::Stream;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::pin::Pin::new(&mut changes)
+                .poll_next(&mut context)
+                .is_pending()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test-alsa-reservation.sh on a private bus"]
+    fn a_free_card_is_claimed_and_given_back() {
+        assert_eq!(std::env::var("RUSTY_PRIVATE_BUS").as_deref(), Ok("1"));
+        let id = alsa("hw:CARD=92,DEV=0");
+        assert_eq!(user(&id), None);
+        let card = reserve(&id).unwrap().unwrap();
+        let shared = reserve(&alsa("plughw:CARD=92,DEV=0")).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&card, &shared));
+        assert!(owner(92).is_some());
+        drop((card, shared));
+        let deadline = std::time::Instant::now() + CALL_TIMEOUT;
+        while owner(92).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the claim stayed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

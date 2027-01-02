@@ -24,7 +24,7 @@ use cpal::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::alsa_reserve::CardReservation;
+use crate::alsa_reserve::{CardReservation, Cards};
 use crate::{
     engine::{Controller, RenderEngine, create_engine},
     graph::AudioGraph,
@@ -770,13 +770,7 @@ where
         .map_err(|error| {
             if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
                 let id = info.device_id.parse().ok();
-                let (request, detail) = asked(&card);
-                return DriverError::Cpal(failure(report_alsa_busy(
-                    id.as_ref(),
-                    &info.device,
-                    request,
-                    detail,
-                )));
+                return DriverError::Cpal(failure(report_alsa_busy(id.as_ref(), &info.device)));
             }
             DriverError::Cpal(failure(format!(
                 "Open {} output {} at {} Hz: {error}",
@@ -888,61 +882,11 @@ pub fn jack_rate_and_graph() -> Option<(u32, Option<JackGraph>)> {
     Some((rate, None))
 }
 
-/// How the request for a busy card ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CardRequest {
-    /// A program was asked and has the card all the same.
-    Kept,
-    /// No program was there to ask.
-    NotMade,
-    Unanswered,
-}
-
-/// Who has the card, and the ways out.
-fn alsa_busy(card: &str, user: Option<&str>, request: CardRequest) -> String {
-    if user.is_none() && request == CardRequest::Unanswered {
-        return format!(
-            "{card} did not open: the request for it got no answer. choose pulseaudio in OUTPUT \
-             to go on, or press play to try again."
-        );
-    }
-    let user = user.unwrap_or("another program");
-    let kept = if request == CardRequest::Kept {
-        ", which did not let go"
-    } else {
-        ""
-    };
-    format!(
-        "{card} is in use by {user}{kept}. choose pulseaudio in OUTPUT to go on, or close that \
-         program and press play."
-    )
-}
-
-/// The message for a busy ALSA output. The log gets what the message leaves
-/// out: how the request for the card ended, in `detail`.
-fn report_alsa_busy(
-    id: Option<&cpal::DeviceId>,
-    name: &str,
-    request: CardRequest,
-    detail: &str,
-) -> String {
-    let user = id.and_then(crate::alsa_reserve::user_of);
-    eprintln!(
-        "ALSA output busy: {}, {detail}, in use by {}",
-        id.map_or(name, cpal::DeviceId::id),
-        user.as_deref().unwrap_or("no program that can be named")
-    );
-    let card = id.and_then(crate::alsa_reserve::card_label);
-    alsa_busy(card.as_deref().unwrap_or(name), user.as_deref(), request)
-}
-
-/// How the request for a card went that could still not be opened.
-fn asked(card: &Option<Arc<CardReservation>>) -> (CardRequest, &'static str) {
-    match card {
-        Some(card) if card.was_asked_for => (CardRequest::Kept, "card request granted"),
-        Some(_) => (CardRequest::NotMade, "no holder to ask for the card"),
-        None => (CardRequest::NotMade, "no card request made"),
-    }
+/// The message for an ALSA output that was busy when it was opened.
+fn report_alsa_busy(id: Option<&cpal::DeviceId>, name: &str) -> String {
+    let message = crate::alsa_reserve::busy(id, name).to_string();
+    eprintln!("ALSA output busy: {}: {message}", id.map_or(name, cpal::DeviceId::id));
+    message
 }
 
 /// The detail of one backend attempt without repeating the backend name.
@@ -1003,6 +947,8 @@ fn select_device(
     }
     let host = cpal::host_from_id(host_id)
         .map_err(|e| DriverError::NoDevice(format!("{backend:?}: {e}")))?;
+    // No ALSA card is queried or opened before it passes the rule.
+    let mut cards = Cards::default();
     let mut card = None;
     let devices = if let Some(wanted) = &desired.device_id {
         if wanted.host() != host_id {
@@ -1010,20 +956,10 @@ fn select_device(
                 "The selected output {wanted} belongs to another driver"
             )));
         }
-        // Ask the sound server for the card before anything opens its PCM.
-        card = crate::alsa_reserve::reserve(wanted).map_err(|error| {
-            let request = if error.kept {
-                CardRequest::Kept
-            } else {
-                CardRequest::Unanswered
-            };
-            let detail = error.to_string();
-            DriverError::NoDevice(report_alsa_busy(
-                Some(wanted),
-                wanted.id(),
-                request,
-                &detail,
-            ))
+        // Before anything opens its PCM.
+        card = cards.reserve(wanted).map_err(|refusal| {
+            eprintln!("ALSA card left alone: {}: {refusal}", wanted.id());
+            DriverError::NoDevice(refusal.to_string())
         })?;
         let device = match (host_id, wanted.id()) {
             (cpal::HostId::Alsa, "default") | (cpal::HostId::Jack, "output") => {
@@ -1062,7 +998,24 @@ fn select_device(
         "{backend:?}: no matching f32 output at {} Hz",
         desired.sample_rate
     );
-    for device in devices {
+    let mut refused = None;
+    let outputs = permitted(
+        devices,
+        |device| device.id().ok().and_then(|id| device_key(&id)),
+        |id| cards.reserve(id),
+    );
+    let chosen = desired.device_id.is_some();
+    for next in outputs {
+        let (device, reservation) = match next {
+            Ok(value) => value,
+            Err(refusal) => {
+                refused.get_or_insert_with(|| refusal.to_string());
+                continue;
+            }
+        };
+        if !chosen {
+            card = reservation.flatten();
+        }
         let name = device.to_string();
         if let Some(filter) = &desired.device_name_contains
             && !name.to_lowercase().contains(&filter.to_lowercase())
@@ -1075,8 +1028,7 @@ fn select_device(
             Err(e) => {
                 last_error = if backend == Backend::Alsa && e.kind() == cpal::ErrorKind::DeviceBusy
                 {
-                    let (request, detail) = asked(&card);
-                    report_alsa_busy(selected_id.as_ref(), &name, request, detail)
+                    report_alsa_busy(selected_id.as_ref(), &name)
                 } else {
                     format!("{backend:?}/{name}: {e}")
                 };
@@ -1211,7 +1163,23 @@ fn select_device(
         };
         return Ok((device, config, info, card));
     }
-    Err(DriverError::UnsupportedConfig(last_error))
+    // A card left alone says more than what the other outputs could not do.
+    Err(match refused {
+        Some(refusal) => DriverError::NoDevice(refusal),
+        None => DriverError::UnsupportedConfig(last_error),
+    })
+}
+
+/// The outputs that may be queried, each with the claim on its card.
+fn permitted<D, C, E>(
+    devices: Vec<D>,
+    id: impl Fn(&D) -> Option<cpal::DeviceId>,
+    mut rule: impl FnMut(&cpal::DeviceId) -> Result<C, E>,
+) -> impl Iterator<Item = Result<(D, Option<C>), E>> {
+    devices.into_iter().map(move |device| match id(&device) {
+        Some(id) => rule(&id).map(|claim| (device, Some(claim))),
+        None => Ok((device, None)),
+    })
 }
 
 /// CPAL targets a two-period PulseAudio queue. At 44.1 kHz, a 32-frame
@@ -1455,35 +1423,18 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_card_names_the_program_and_the_way_out() {
-        let out = "choose pulseaudio in OUTPUT to go on, or close that program and press play.";
-        for (user, request, words) in [
-            (
-                Some("pulseaudio"),
-                CardRequest::Kept,
-                "pulseaudio, which did not let go",
-            ),
-            (
-                None,
-                CardRequest::Kept,
-                "another program, which did not let go",
-            ),
-            // Nobody was asked, so nobody refused.
-            (Some("aplay"), CardRequest::NotMade, "aplay"),
-            (None, CardRequest::NotMade, "another program"),
-            (Some("aplay"), CardRequest::Unanswered, "aplay"),
-        ] {
-            assert_eq!(
-                alsa_busy("AIR 192 6", user, request),
-                format!("AIR 192 6 is in use by {words}. {out}")
-            );
-        }
-        // A failed request does not show that a program has the card.
-        assert_eq!(
-            alsa_busy("AIR 192 6", None, CardRequest::Unanswered),
-            "AIR 192 6 did not open: the request for it got no answer. choose pulseaudio in \
-             OUTPUT to go on, or press play to try again."
-        );
+    fn an_output_nobody_chose_takes_no_used_card() {
+        let alsa = |id: &str| cpal::DeviceId::new(cpal::HostId::Alsa, id);
+        let devices = vec!["default", "hw:CARD=A6,DEV=0", "hw:CARD=PCH,DEV=0"];
+        let queried = permitted(
+            devices,
+            |name| Some(alsa(name)),
+            |id| (!id.id().contains("CARD=A6")).then_some(()).ok_or("used"),
+        )
+        .filter_map(Result::ok)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+        assert_eq!(queried, ["default", "hw:CARD=PCH,DEV=0"]);
     }
 
     #[test]
