@@ -20,6 +20,8 @@ use std::time::Duration;
 #[path = "plugin_moves.rs"]
 mod plugin_moves;
 use plugin_moves::Moves;
+#[path = "live_plugin_stand_in.rs"]
+mod stand_in;
 
 /// Set on a worker that serves playback. Its audio thread then asks for
 /// real-time priority. An export's worker does not get it: pipes carry both.
@@ -1201,6 +1203,10 @@ pub struct LivePluginEffect {
     next_output: Box<Option<LiveAudioBlock>>,
     prepared_output: bool,
     audible_latency: Option<u32>,
+    /// The latest sample `process` gave, for a stand-in to repeat.
+    sound: Arc<AtomicU64>,
+    /// Set on a stand-in: the running plug-in's `sound`.
+    lent: Option<Arc<AtomicU64>>,
     dry: Box<[StereoFrame]>,
     position: u64,
     sequence_base: u64,
@@ -1881,6 +1887,9 @@ impl LivePluginEffect {
     /// The unprocessed dry fallback uses the same negotiated bridge delay,
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
+        if let Some(lent) = &self.lent {
+            return stand_in::read(lent);
+        }
         let input_index = self.position as usize % LIVE_BLOCK;
         if input_index == 0 {
             self.transport = self.next_transport;
@@ -1957,6 +1966,7 @@ impl LivePluginEffect {
             StereoFrame::ZERO
         };
         self.dry[dry_index] = input;
+        stand_in::write(&self.sound, result);
         self.position = self.position.saturating_add(1);
         result
     }
@@ -2142,6 +2152,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         next_output: Box::new(None),
         prepared_output: false,
         audible_latency: None,
+        sound: Arc::default(),
+        lent: None,
         bridge_delay: LIVE_DELAY,
         base_bridge_delay: LIVE_DELAY,
         resume_at: 0,

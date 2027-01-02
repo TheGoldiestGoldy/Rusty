@@ -531,9 +531,11 @@ pub(super) fn rack_live_adoption_key(
 
 /// A silent stand-in for an insert whose running worker will be adopted at
 /// the next live swap. Its bridge half is discarded: at adoption the old
-/// graph's live effect (same key) moves in and this pair dies with the old
-/// graph. Before adoption it renders the same silence-then-dry fallback as
-/// any workerless bridge, so a swap that never happens cannot crash.
+/// graph's live effect (same key) moves in and this one takes its place in
+/// the old graph, where it repeats the running plug-in's delay and sound
+/// until that graph is freed. Before adoption it renders the same
+/// silence-then-dry fallback as any workerless bridge, so a swap that never
+/// happens cannot crash.
 pub(crate) fn live_adoption_placeholder(
     key: u64,
     insert_uid: u64,

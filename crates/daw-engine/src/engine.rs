@@ -3110,7 +3110,7 @@ impl RenderEngine {
 
     /// Frames that can render as one block from here: up to `limit`, cut at
     /// the next queued command, loop end, or end of the fade. Keep worker
-    /// transport and a stopped graph's MIDI-only fade on the frame path.
+    /// transport, a stopped MIDI fade and plug-in fades (new graph first) sample by sample.
     fn block_len(&self, limit: usize) -> usize {
         let mut len = limit.min(crate::graph::MAX_BLOCK) as u64;
         if let Some(old) = &self.fading {
@@ -4213,13 +4213,8 @@ mod tests {
         let (unswapped, _) = render_bridged(682, 40, true, None, 1);
         let (swapped, missed) = render_bridged(682, 40, true, Some(20), 1);
         assert_eq!(missed, 0);
-        // A swap itself changes 256 frames at any callback length. The
-        // bridge must be unchanged on both sides of that.
-        let swap = 20 * 682;
+        // The swap is unheard too: the fading graph goes on with the sound.
         for (n, (a, b)) in unswapped.iter().zip(&swapped).enumerate() {
-            if (swap..swap + 256).contains(&n) {
-                continue;
-            }
             assert!((a - b).abs() < 1e-6, "frame {n}: {a} != {b}");
         }
     }

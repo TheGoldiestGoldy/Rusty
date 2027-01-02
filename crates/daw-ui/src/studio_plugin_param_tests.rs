@@ -231,6 +231,31 @@ fn shared_clap_bridge_keeps_audio_block_sequence_and_sample_offsets() {
     });
 }
 
+/// One of three edits that change nothing that is heard on a playing track.
+fn structural_edit(studio: &mut Studio, edit: u64) {
+    match edit % 3 {
+        // Rename the track.
+        0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
+        // Add a native device to the SAME track's rack.
+        1 => studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
+        // Add a clip (a new source) to the track.
+        _ => studio.project.tracks[0].clips.push(Clip {
+            id: 100 + edit,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        }),
+    }
+}
+
 /// The brief's PR A acceptance: twenty structural edits while a real
 /// isolated worker runs must never respawn it. Each edit swaps a freshly
 /// compiled graph into a live engine, so the running effect is adopted
@@ -273,27 +298,7 @@ fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
     );
     let mut revision = 0_u64;
     for edit in 0..20 {
-        match edit % 3 {
-            // Rename the track.
-            0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
-            // Add a native device to the SAME track's rack.
-            1 => studio.project.tracks[0]
-                .effects
-                .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
-            // Add a clip (a new source) to the track.
-            _ => studio.project.tracks[0].clips.push(Clip {
-                id: 100 + edit,
-                start: MusicalTime::ZERO,
-                duration: MusicalTime::from_ticks(PPQ),
-                kind: ClipKind::Midi(MidiClip::new(Vec::new())),
-                scale_override: None,
-                envelopes: Vec::new(),
-                session_capture: None,
-                take_id: None,
-                groove: None,
-                color: None,
-            }),
-        }
+        structural_edit(&mut studio, edit);
         let graph = studio
             .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
             .unwrap();
@@ -320,6 +325,65 @@ fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
 #[test]
 fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
     with_fixture(|clap| assert_twenty_edits_retain_worker(fixture_insert(clap)));
+}
+
+/// Twenty edits while the song plays leave no gap in the sound of a running
+/// plug-in: the test CLAP's constant level is unchanged at every sample.
+#[test]
+fn twenty_edits_leave_a_running_plugin_whole() {
+    with_required_fixture(|clap| {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("edits cut nothing", Tempo::default());
+        studio.project.tracks.clear();
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Level", TrackKind::Audio));
+        studio.project.tracks[0].live_inserts = vec![fixture_insert(clap)];
+        let first = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        let uid = studio.project.tracks[0].live_inserts[0].uid;
+        let key = studio.live_plugin_controls[&(1, uid)];
+        let runtime = &studio.live_plugin_runtimes[&key];
+        let missed = std::sync::Arc::clone(&runtime.missed_blocks);
+        assert!(runtime.control.set_param(7, 0.75));
+        let (mut controller, mut engine) = daw_engine::create_engine(first);
+        controller.immediate(EngineCommand::Play).unwrap();
+        // Slower than real time, so the worker's replies are never late.
+        let mut play = || {
+            let mut output = [0.0_f32; 2 * LIVE_BLOCK];
+            engine.process_interleaved(&mut output, 2);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            output
+        };
+        let whole = |sample: &f32| (*sample - 0.5).abs() < 1e-6;
+        assert!(
+            (0..200).any(|_| play().iter().all(whole)),
+            "the plug-in never reached its level"
+        );
+        let missed_before = missed.load(Ordering::Relaxed);
+        for edit in 0..20 {
+            structural_edit(&mut studio, edit);
+            let graph = studio
+                .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+                .unwrap();
+            assert!(
+                controller.replace_graph_live(graph, edit + 1).is_ok(),
+                "the swap was rejected at edit {edit}"
+            );
+            for _ in 0..4 {
+                let output = play();
+                assert!(
+                    output.iter().all(whole),
+                    "edit {edit} cut the plug-in: {:?}",
+                    output.iter().find(|sample| !whole(sample))
+                );
+            }
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), missed_before);
+    });
 }
 
 #[test]

@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## Unreleased · An edit while the song plays does not cut plug-ins
+
+- Drawing a note, moving a clip, changing devices or Ctrl+Z while the song plays no longer silences channels that have a CLAP, VST3 or LV2 plug-in, on a channel or on a group. Before, each of them was silent for a moment (about 6 ms) at every such edit.
+- The other channels no longer jump in time at these edits when some channel has a plug-in.
+- Known issues: adding a channel's first device that delays the sound, or moving a channel into a new group, can still leave a short gap. An edit of an audio clip that is sounding on a channel with a plug-in is a hard change there, as before.
+
 ## Unreleased · ALSA never takes a sound card away from other programs
 
 - Choosing ALSA no longer silences your other programs. Rusty now uses ALSA only for a sound card that no other program uses. A card that your computer's sound program uses stays with it, also while nothing plays: Rusty leaves it alone and says, for example, "AIR 192 6 is used by pulseaudio, for all programs. rusty left it alone. choose pulseaudio in OUTPUT." Before, Rusty asked the sound program to let go of the card, and on one computer all sound stayed gone for a quarter of an hour.
