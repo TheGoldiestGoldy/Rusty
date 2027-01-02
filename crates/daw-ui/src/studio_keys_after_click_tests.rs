@@ -1414,3 +1414,220 @@ fn a_key_after_tab_presses_nothing_behind_a_window() {
         }
     }
 }
+
+// ---- number boxes in a menu
+
+/// A clip of one note on a track with no drums, or with them, shown below.
+fn menu_editor(kind: Option<BuiltinInstrument>) -> App {
+    let mut app = App::new(TrackKind::Midi, |track| {
+        track.instrument = kind;
+        track.clips.push(Clip {
+            id: 20,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 36,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(240),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        });
+    });
+    app.studio.select_arrangement_clip(TRACK, 20, false, false);
+    app.studio.detail = Detail::Clip;
+    app.wait(0.5);
+    app
+}
+
+fn right_click(app: &mut App, pos: Pos2) {
+    app.events(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        app.events(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    app.wait(0.2);
+}
+
+/// Each menu that holds a number box, open.
+fn menus_with_numbers() -> [(&'static str, fn() -> App); 5] {
+    [
+        ("lane tools", || {
+            let mut app = menu_editor(None);
+            app.width = 1100.0;
+            app.wait(0.5);
+            let tools = app.text("LANE TOOLS").center();
+            app.click(tools);
+            app.wait(0.2);
+            app
+        }),
+        ("velocity", || {
+            let mut app = menu_editor(None);
+            let lane = app.text("DRAW").center();
+            right_click(&mut app, lane + Vec2::new(200.0, 40.0));
+            app
+        }),
+        ("step", || {
+            let mut app = menu_editor(Some(BuiltinInstrument::drum_rack(default_drum_rack())));
+            let cell = app.studio.step_ui.geometry.cell_center(0, 0);
+            right_click(&mut app, cell);
+            app
+        }),
+        ("tempo point", || {
+            let mut app = menu_editor(None);
+            let show = egui::Id::new("show_arrangement_tempo");
+            app.ctx.data_mut(|data| data.insert_temp(show, true));
+            app.wait(0.5);
+            let point = egui::Id::new(("arrangement_tempo_point", 0_i64));
+            let point = app.ctx.read_response(point).expect("a tempo point").rect;
+            app.click(point.center());
+            app.click(point.center());
+            app.wait(0.2);
+            app
+        }),
+        ("tempo", || {
+            let mut app = menu_editor(None);
+            let show = egui::Id::new("show_arrangement_tempo");
+            app.ctx.data_mut(|data| data.insert_temp(show, true));
+            app.wait(0.5);
+            let lane = egui::Id::new("arrangement_tempo_lane");
+            let lane = app.ctx.read_response(lane).expect("the tempo lane").rect;
+            let zoom = app.studio.zoom;
+            right_click(&mut app, Pos2::new(lane.left() + 4.5 * zoom, lane.bottom() - 10.0));
+            app
+        }),
+    ]
+}
+
+/// The rows of the open menu, and which of them are number boxes.
+fn lines_of_the_menu(app: &App) -> Vec<(egui::WidgetRect, bool)> {
+    let thin = app.ctx.style().spacing.scroll.bar_width + 2.0;
+    let mut rows: Vec<_> = app.ctx.viewport(|view| {
+        let menus = view.prev_pass.widgets.layers();
+        menus
+            .filter(|(layer, _)| layer.order == egui::Order::Foreground)
+            .flat_map(|(layer, rects)| {
+                let ground = layer.id.with("move");
+                rects.iter().filter(move |rect| rect.id != ground)
+            })
+            .filter(|rect| {
+                rect.enabled && rect.sense.senses_click() && rect.sense.is_focusable()
+            })
+            .filter(|rect| rect.rect.width().min(rect.rect.height()) > thin)
+            .map(|rect| (*rect, rect.sense.senses_drag()))
+            .collect()
+    });
+    rows.sort_by(|a, b| a.0.rect.center().y.total_cmp(&b.0.rect.center().y));
+    rows
+}
+
+/// What the number boxes of the menu show.
+fn numbers(app: &App) -> Vec<String> {
+    let boxes = lines_of_the_menu(app);
+    let boxes = boxes.iter().filter(|(_, number)| *number);
+    let texts = app.texts();
+    boxes
+        .map(|(widget, _)| {
+            let shown = texts.iter().filter(|(_, at)| widget.rect.contains(at.center()));
+            let digits = shown.flat_map(|(text, _)| text.chars());
+            digits.filter(char::is_ascii_digit).collect()
+        })
+        .collect()
+}
+
+/// Tap `key` until the keyboard stays where it is, and say where it went.
+fn walk(app: &mut App, key: Key, what: &str) -> Vec<egui::Id> {
+    let mut way = vec![focused_widget(app).expect("a row")];
+    for _ in 0..40 {
+        app.tap(key, Modifiers::NONE);
+        app.wait(0.3);
+        let now = focused_widget(app).unwrap_or_else(|| panic!("{what}: a row"));
+        if way.last() == Some(&now) {
+            return way;
+        }
+        way.push(now);
+    }
+    panic!("{what}: no end");
+}
+
+#[test]
+fn the_arrows_walk_past_number_boxes() {
+    for (what, open) in menus_with_numbers() {
+        let mut app = open();
+        assert!(egui::Popup::is_any_open(&app.ctx), "{what} is open");
+        let lines = lines_of_the_menu(&app);
+        assert!(lines.iter().any(|line| line.1), "{what}: a number box");
+        let height = |id: &egui::Id| {
+            let line = lines.iter().find(|line| line.0.id == *id);
+            line.unwrap_or_else(|| panic!("{what}: left the menu")).0.rect.center().y
+        };
+        walk_to(&mut app, lines[0].0.id);
+        let down = walk(&mut app, Key::ArrowDown, what);
+        let last = lines.last().unwrap().0.rect.center().y;
+        assert_eq!(height(down.last().unwrap()), last, "{what}: to the last line");
+        let up = walk(&mut app, Key::ArrowUp, what);
+        let first = lines[0].0.rect.center().y;
+        assert_eq!(height(up.last().unwrap()), first, "{what}: to the first line");
+    }
+}
+
+#[test]
+fn an_arrow_never_changes_a_number_in_a_menu() {
+    for (what, open) in menus_with_numbers() {
+        let mut app = open();
+        let (shown, before) = (numbers(&app), app.studio.project.clone());
+        let lines = lines_of_the_menu(&app);
+        for &(widget, _) in lines.iter().filter(|line| line.1) {
+            for key in [Key::ArrowUp, Key::ArrowDown] {
+                walk_to(&mut app, widget.id);
+                app.wait(0.3);
+                app.tap(key, Modifiers::NONE);
+                app.wait(0.3);
+                assert_eq!(numbers(&app), shown, "{what}: {key:?}");
+                assert!(app.studio.project == before, "{what}: {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_number_typed_in_a_menu_counts_when_the_arrow_leads_on() {
+    for with_enter in [false, true] {
+        let mut app = menus_with_numbers()[1].1();
+        let lines = lines_of_the_menu(&app);
+        let at = lines.iter().position(|line| line.1).unwrap();
+        let set = lines[at].0.id;
+        // He comes to the box from the key beside it, as with the arrows.
+        let beside = lines.iter().find(|line| {
+            !line.1 && (line.0.rect.center().y - lines[at].0.rect.center().y).abs() < 1.0
+        });
+        walk_to(&mut app, beside.expect("SET").0.id);
+        app.tap(Key::ArrowLeft, Modifiers::NONE);
+        app.wait(0.3);
+        assert_eq!(focused_widget(&app), Some(set), "{with_enter}");
+        app.type_text("73");
+        if with_enter {
+            app.tap(Key::Enter, Modifiers::NONE);
+            app.wait(0.3);
+        }
+        app.tap(Key::ArrowDown, Modifiers::NONE);
+        app.wait(0.3);
+        assert_eq!(numbers(&app)[0], "73", "{with_enter}");
+        assert!(egui::Popup::is_any_open(&app.ctx), "{with_enter}");
+        let now = focused_widget(&app).expect("the walk goes on");
+        assert_ne!(now, set, "{with_enter}");
+        assert!(lines.iter().any(|line| line.0.id == now), "{with_enter}");
+    }
+}

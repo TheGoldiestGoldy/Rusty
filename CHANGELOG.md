@@ -10,7 +10,7 @@
 - The Devices window, the history, the marker list, the MIDI mappings, JUNE-6, the progress of an export and "export complete" stand beside your work, and the keys go on there.
 - Ctrl+Z and Delete work while the Devices window shows a built-in instrument, and while a song is exported. Before, Rusty said to close the window first.
 - Escape never throws away a recording into a Session slot. Before, one Escape did, even when it only closed a menu or left the search field. Now Escape calls off only a recording that has not begun yet, and only when no menu, window or text field took the key. The same holds for a recording that waits for its turn. If you do not want a take, press Stop and then Ctrl+Z.
-- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. At a number box, press Tab to go on. Before, they could leave the menu for a button behind it.
+- The arrow keys walk through a menu that you opened with the keyboard, down to the last row and back, also when you hold an arrow, and a long list scrolls along. They walk past a number box too: a number changes only when you type one or use the mouse. Before, they could leave the menu for a button behind it.
 - The library's list keeps the keyboard however often you press an arrow. Before, an arrow could take the keyboard to a button beside the list, and the next arrow moved the selected clip.
 - Ctrl+X takes a marker that is lit, as Delete does. Before, it cut the selected clip.
 - What you reached with Tab keeps Space, Enter, Tab and the arrows. A click with the mouse ends that.

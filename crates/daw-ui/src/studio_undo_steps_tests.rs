@@ -17,6 +17,8 @@ struct App {
     dropped: Vec<egui::DroppedFile>,
     /// The title of a window to draw as well.
     another_window: Option<&'static str>,
+    /// The width of the window.
+    width: f32,
 }
 
 impl App {
@@ -45,6 +47,7 @@ impl App {
             shapes: Vec::new(),
             dropped: Vec::new(),
             another_window: None,
+            width: 2400.0,
         };
         app.wait(1.0);
         app.studio.history = ProjectHistory::new(&app.studio.project);
@@ -61,7 +64,7 @@ impl App {
     fn step(&mut self, modifiers: Modifiers, events: Vec<Event>) {
         self.time += 0.02;
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(2400.0, 1100.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(self.width, 1100.0))),
             time: Some(self.time),
             focused: true,
             modifiers,

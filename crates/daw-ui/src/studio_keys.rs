@@ -538,6 +538,7 @@ impl Studio {
         }
         if !menu_open {
             state.opener = None;
+            state.walked_to = None;
         } else if !state.menu_open {
             let by_key = state.focused.filter(|focused| focused.clicked.is_none());
             state.opener = by_key.map(|focused| focused.widget);
@@ -598,13 +599,27 @@ impl Studio {
             KeyOwner::Front if ARROWS.contains(&key) && egui::Popup::is_any_open(ctx) => {
                 self.walk_in_the_menu(ctx, key);
             }
+            // A number box in a menu is a text field while it has the keyboard.
+            // Up and Down lead on from it all the same.
+            KeyOwner::Text if matches!(key, Key::ArrowUp | Key::ArrowDown) => {
+                let field = ctx.memory(|memory| memory.focused());
+                if field.is_some_and(|field| lies_in_a_menu(ctx, field)) {
+                    self.walk_in_the_menu(ctx, key);
+                }
+            }
             _ => {}
         }
     }
 
     fn walk_in_the_menu(&self, ctx: &egui::Context, key: Key) {
         let mut state = KeyState::load(ctx);
-        let Some(from) = ctx.memory(|memory| memory.focused()) else {
+        // Enter leaves a number box and the keyboard with it. The walk goes on
+        // from there.
+        let from = ctx.memory(|memory| memory.focused()).or_else(|| {
+            let (row, _) = state.walked_to?;
+            lies_in_a_menu(ctx, row).then_some(row)
+        });
+        let Some(from) = from else {
             return;
         };
         let row = lies_in_a_menu(ctx, from);
@@ -615,6 +630,13 @@ impl Studio {
             return;
         }
         ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        // The arrow is spent on the walk: a number box would count with it,
+        // also one that it has only just reached.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(event, egui::Event::Key { key: pressed, pressed: true, .. } if *pressed == key)
+            });
+        });
         if let Some(next) = next_row(ctx, from, key) {
             ctx.memory_mut(|memory| memory.request_focus(next.id));
             let frame = ctx.cumulative_frame_nr();
