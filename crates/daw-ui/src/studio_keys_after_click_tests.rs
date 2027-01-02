@@ -1105,6 +1105,42 @@ fn a_control_in_front_reached_with_tab_keeps_space() {
     }
 }
 
+/// Tab also comes to the ground of a menu or a window, where nothing is lit.
+/// That is no control, so Space still stops the song.
+#[test]
+fn space_stops_the_song_from_the_ground_of_what_is_in_front() {
+    let mut seen = Vec::new();
+    for front in fronts_with_an_answer().into_iter().chain(fronts()) {
+        let what = front.0;
+        let mut app = song();
+        open(&mut app, front);
+        let grounds: Vec<egui::Id> = app.ctx.viewport(|view| {
+            let layers = view.prev_pass.widgets.layers();
+            layers
+                .filter(|(layer, _)| layer.order != egui::Order::Background)
+                .flat_map(|(layer, rects)| {
+                    let ground = layer.id.with("move");
+                    rects.iter().filter(move |rect| rect.id == ground)
+                })
+                .filter(|rect| rect.enabled && rect.sense.is_focusable())
+                .map(|rect| rect.id)
+                .collect()
+        });
+        for ground in grounds {
+            walk_to(&mut app, ground);
+            assert_eq!(focused_widget(&app), Some(ground), "{what}");
+            let before = app.studio.project.clone();
+            app.studio.playing = true;
+            app.tap(Key::Space, Modifiers::NONE);
+            assert!(!app.studio.playing, "{what}: Space stops");
+            assert!(app.studio.something_in_front(&app.ctx), "{what}: open");
+            assert!(app.studio.project == before, "{what}: nothing is pressed");
+            seen.push(what);
+        }
+    }
+    assert!(seen.contains(&"file menu"), "{seen:?}");
+}
+
 /// What he types right after the window opens is the name, also its space: a
 /// take that runs goes on. Enter confirms the name and Escape leaves it.
 #[test]

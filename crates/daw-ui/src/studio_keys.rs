@@ -305,6 +305,12 @@ fn lies_in_a_menu(ctx: &egui::Context, widget: egui::Id) -> bool {
     place_of(ctx, widget).is_some_and(|rect| rect.layer_id.order == egui::Order::Foreground)
 }
 
+/// Whether it is the ground of a menu or a window. It takes clicks, so Tab
+/// comes to it too, but it is no control. egui names it so.
+fn is_ground(widget: &egui::WidgetRect) -> bool {
+    widget.id == widget.layer_id.id.with("move")
+}
+
 /// The row of an open menu that an arrow leads to from `from`, a row or the
 /// button that opened the menu. egui would take the nearest widget on the
 /// screen, which can lie behind the menu or be a row that is scrolled away.
@@ -324,13 +330,10 @@ fn next_row(ctx: &egui::Context, from: egui::Id, key: Key) -> Option<egui::Widge
             .layers()
             .filter(|(layer, _)| layer.order == egui::Order::Foreground && layer.id != preview);
         menus
-            .flat_map(|(layer, rects)| {
-                // The ground of a menu takes clicks too. egui names it so.
-                let ground = layer.id.with("move");
-                rects.iter().filter(move |rect| rect.id != ground)
-            })
+            .flat_map(|(_, rects)| rects.iter())
             .filter(|rect| {
                 rect.id != from
+                    && !is_ground(rect)
                     && rect.enabled
                     && rect.sense.is_focusable()
                     && rect.sense.senses_click()
@@ -435,9 +438,13 @@ impl Studio {
     /// Whether he walked with Tab to a control of what is in front, or to the
     /// button that opened the menu.
     fn tab_is_in_front(&self, ctx: &egui::Context) -> bool {
-        reached_with_tab(ctx)
-            && (keyboard_is_in_front(ctx)
-                || KeyState::load(ctx).opener == ctx.memory(|memory| memory.focused()))
+        let Some(widget) = focused(ctx).filter(|focused| focused.clicked.is_none()) else {
+            return false;
+        };
+        let widget = widget.widget;
+        let control = !lies_behind(ctx, widget)
+            && !place_of(ctx, widget).is_some_and(|place| is_ground(&place));
+        control || KeyState::load(ctx).opener == Some(widget)
     }
 
     /// Space for the song. The widget that was clicked last does not get it too.
