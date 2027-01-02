@@ -484,7 +484,7 @@ pub(super) struct TemplateUi {
 
 /// What a running Rusty writes beside its autosaves. A lock whose process is
 /// gone marks a session that did not close cleanly.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SessionLock {
     pub(super) pid: u32,
     /// `/proc/<pid>/stat` start time: PIDs are reused, start times are not.
@@ -497,6 +497,19 @@ pub(super) struct SessionLock {
 }
 
 impl SessionLock {
+    /// What says that this window holds the song now. None without /proc:
+    /// such a lock could never be told from a dead one.
+    pub(super) fn of_this_window(project: &str, path: Option<&Path>) -> Option<Self> {
+        Some(Self {
+            pid: std::process::id(),
+            start_time: process_start_time(std::process::id())?,
+            boot: THIS_BOOT.clone(),
+            project: project.to_string(),
+            path: lock_path(path),
+            written: unix_now(),
+        })
+    }
+
     pub(super) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "pid": self.pid,
@@ -765,18 +778,9 @@ pub(super) fn write_session_lock(
     path: Option<&Path>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
-    // Without /proc a lock could never be told from a dead one, so none is
-    // written rather than risk offering a live window's work for recovery.
-    let start_time =
-        process_start_time(std::process::id()).ok_or("process start time is unavailable")?;
-    let lock = SessionLock {
-        pid: std::process::id(),
-        start_time,
-        boot: THIS_BOOT.clone(),
-        project: project.to_string(),
-        path: lock_path(path),
-        written: unix_now(),
-    };
+    // Rather no lock than risk offering a live window's work for recovery.
+    let lock =
+        SessionLock::of_this_window(project, path).ok_or("process start time is unavailable")?;
     let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
     atomic_save_project(&dir.join("session.lock"), &bytes)
 }
@@ -1316,6 +1320,7 @@ impl Studio {
             values,
             revision,
             uncaptured,
+            takes,
         } = song;
         // Save As may move to a folder without a manifest. Carry the current
         // project's identity so a still-missing file keeps its checksum.
@@ -1466,6 +1471,7 @@ impl Studio {
             let _ = tx.send(result);
         });
         self.recovery.saves.started(&mut self.status, collect_media);
+        self.recovery.takes.save_begins(takes);
         self.save_job = Some(SaveJob {
             path,
             revision,
@@ -1557,6 +1563,12 @@ impl Studio {
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
+                self.recovery.takes.save_ended(true);
+                // Save As during a take may have moved the session to a folder
+                // without an autosave.
+                if self.audio_take_active() {
+                    self.want_autosave_for_take();
+                }
                 if job.uncaptured.is_empty() {
                     self.settle_recovered_session();
                 }
@@ -1577,6 +1589,7 @@ impl Studio {
                 self.close_after_save();
             }
             Err(error) => {
+                self.recovery.takes.save_ended(false);
                 self.pending_after_save = None;
                 self.save_failed(job.path, error);
                 self.start_next_save();
@@ -1622,6 +1635,12 @@ impl Studio {
             matches!(target, Some(NewProjectTarget::Autosave(_)))
         };
         if choosing(&self.new_project_prompt) || choosing(&self.pending_after_save) {
+            return;
+        }
+        // Also of a clean song: a running take needs one to be put into.
+        if self.recovery.take_autosave_due() {
+            self.start_autosave();
+            repaint::poll(ctx, Duration::from_millis(50));
             return;
         }
         if self.recovery.take_ended() {
@@ -1696,11 +1715,13 @@ impl Studio {
     /// take (`recording`) ended just now. The session lock then stays, and the
     /// next start offers the autosave whatever song is open.
     pub(super) fn close_session(&mut self, recording: bool) {
+        self.settle_take_note();
         // A take that ended just now is newer than any answer.
         let discarded = !recording && self.edits_discarded();
         let recoverable = !discarded && self.autosave_before_exit();
         if discarded {
             self.recovery.forget_autosaves(Duration::from_secs(10));
+            self.recovery.takes.forget_song();
         }
         // A clean exit releases this window's lock and its template media
         // copies; a crash leaves both for the next start to sweep.
@@ -1711,9 +1732,11 @@ impl Studio {
         } else {
             self.recovery.release_own_lock();
         }
+        self.recovery.takes.finish(Duration::from_secs(5));
     }
 
     pub(super) fn start_autosave(&mut self) {
+        self.settle_take_note();
         let values = self.pending_plugin_values();
         let snapshot = self
             .history

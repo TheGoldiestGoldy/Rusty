@@ -85,6 +85,14 @@ pub(super) struct RecoveryState {
     recovered_from: Option<StaleSession>,
     values_compared: Instant,
     closing: Closing,
+    /// The notes of takes that no file of the song holds yet.
+    pub(super) takes: TakeNotes,
+    /// When the open song was opened.
+    opened: u64,
+    /// A running take wants an autosave to start from, not before this time.
+    take_autosave: Option<Instant>,
+    /// The running autosave is the one a take wanted.
+    autosaving_for_take: bool,
     /// Saves that were asked for and have not started.
     pub(super) saves: SaveList,
 }
@@ -113,6 +121,10 @@ impl Default for RecoveryState {
             recovered_from: None,
             values_compared: Instant::now(),
             closing: Closing::No,
+            takes: TakeNotes::default(),
+            opened: unix_now(),
+            take_autosave: None,
+            autosaving_for_take: false,
             saves: SaveList::default(),
         }
     }
@@ -134,6 +146,11 @@ impl RecoveryState {
         self.values_in_autosave.clear();
         self.recovered_from = None;
         self.closing = Closing::No;
+        // The song that goes is saved, or the user gave up its edits.
+        self.takes.forget_song();
+        self.opened = unix_now();
+        self.take_autosave = None;
+        self.autosaving_for_take = false;
         self.saves = SaveList::default();
     }
 
@@ -153,6 +170,31 @@ impl RecoveryState {
                     .join(".local/share/rustie")
             })
             .join("autosaves")
+    }
+
+    /// Where the notes of running takes lie. Without an app state root none
+    /// are written.
+    pub(super) fn takes_folder(&self) -> Option<PathBuf> {
+        Some(self.state_root.as_ref()?.join("takes"))
+    }
+
+    pub(super) fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    /// Have an autosave in `dir` that holds the song of `revision`.
+    pub(super) fn want_autosave_for_take(&mut self, dir: &Path, revision: u64) {
+        let held = self.autosaved_revision == revision
+            && self
+                .last_autosave_file()
+                .is_some_and(|file| file.parent() == Some(dir));
+        if !held {
+            self.take_autosave = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn take_autosave_due(&self) -> bool {
+        self.autosave_job.is_none() && self.take_autosave.is_some_and(|at| at <= Instant::now())
     }
 
     /// Claim `dir` as this window's session, giving up any other one. Without
@@ -228,9 +270,16 @@ impl RecoveryState {
                 self.written.push(path);
                 self.autosaved_revision = revision;
                 self.values_in_autosave = std::mem::take(&mut self.values_being_written);
+                self.takes.autosave_ended(true);
                 AutosavePoll::Saved
             }
-            Err(error) => AutosavePoll::Failed(error),
+            Err(error) => {
+                self.takes.autosave_ended(false);
+                if self.autosaving_for_take {
+                    self.take_autosave = Some(Instant::now() + Duration::from_secs(60));
+                }
+                AutosavePoll::Failed(error)
+            }
         }
     }
 
@@ -259,6 +308,8 @@ impl RecoveryState {
         });
         self.last_autosave = Instant::now();
         self.take_ended = false;
+        self.autosaving_for_take = self.take_autosave.take().is_some();
+        self.takes.autosave_begins();
         std::thread::spawn(move || {
             // Compact JSON: autosaves are for recovery, not for reading.
             let result = (|| {
@@ -296,7 +347,9 @@ impl RecoveryState {
     /// Wait for the running autosave, if any, and return the file it wrote.
     pub(super) fn wait_for_autosave(&mut self, limit: Duration) -> Option<PathBuf> {
         let job = self.autosave_job.take()?;
-        let path = job.rx.recv_timeout(limit).ok()?.ok()?;
+        let path = job.rx.recv_timeout(limit).ok().and_then(Result::ok);
+        self.takes.autosave_ended(path.is_some());
+        let path = path?;
         if job.revision.is_some() {
             self.written.push(path.clone());
         }

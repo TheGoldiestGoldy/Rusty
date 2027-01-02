@@ -1286,7 +1286,11 @@ fn fixture_tags(rate: u32, take: u64, frames: usize) -> (Vec<f32>, Vec<f32>) {
     (left, right)
 }
 
-pub(in crate::studio) fn fixture_bytes(rate: u32, take: u64, frames: usize) -> (Vec<f32>, Vec<f32>, Vec<u8>) {
+pub(in crate::studio) fn fixture_bytes(
+    rate: u32,
+    take: u64,
+    frames: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<u8>) {
     let (left, right) = fixture_tags(rate, take, frames);
     let mut bytes = Vec::with_capacity(frames * 8);
     for index in 0..frames {
@@ -1599,7 +1603,12 @@ impl ManualCapture {
         }
     }
 
-    pub(in crate::studio) fn feed_blocks(&mut self, bytes: &[u8], blocks: &[usize], tail_bytes: usize) {
+    pub(in crate::studio) fn feed_blocks(
+        &mut self,
+        bytes: &[u8],
+        blocks: &[usize],
+        tail_bytes: usize,
+    ) {
         let stride = self.sink.physical_channels * 4;
         let mut offset = 0;
         let mut block = 0;
@@ -1700,7 +1709,10 @@ impl ManualCapture {
     }
 }
 
-pub(in crate::studio) fn two_armed_audio_studio(rate: u32, tag: &str) -> (Studio, TestTakeDir, Vec<CaptureSource>) {
+pub(in crate::studio) fn two_armed_audio_studio(
+    rate: u32,
+    tag: &str,
+) -> (Studio, TestTakeDir, Vec<CaptureSource>) {
     let take_dir = TestTakeDir::new(tag);
     let devices = vec![fake_capture_source("pulse-q01", "Q01 Interface", 2)];
     let mut studio = Studio::with_sample_rate(rate);

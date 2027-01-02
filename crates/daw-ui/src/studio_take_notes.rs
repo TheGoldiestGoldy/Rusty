@@ -16,6 +16,8 @@ pub(super) struct TakeNote {
     pub(super) version: u32,
     /// The window that records and its song, as its session lock names them.
     pub(super) owner: SessionLock,
+    /// The folder with the autosaves of that session.
+    pub(super) folder: PathBuf,
     /// When that song was opened. An older autosave holds another state of it.
     pub(super) opened: u64,
     pub(super) rate: u32,
@@ -254,12 +256,15 @@ impl Studio {
     /// Called in every frame of a take. Writes its note when it begins, and
     /// again when the input has said where it belongs.
     pub(super) fn note_running_take(&mut self) {
+        self.settle_take_note();
         let Some(take) = &self.recorder else {
             return;
         };
         let placed = take.start_is_known();
-        let first = !matches!(&self.recovery.takes.running, Some(note) if note.lanes[0] == take.path);
-        if !first && (!placed || matches!(&self.recovery.takes.running, Some(note) if note.placed)) {
+        let first =
+            !matches!(&self.recovery.takes.running, Some(note) if note.lanes[0] == take.path);
+        if !first && (!placed || matches!(&self.recovery.takes.running, Some(note) if note.placed))
+        {
             return;
         }
         let Some(folder) = self.recovery.takes_folder() else {
@@ -282,11 +287,14 @@ impl Studio {
         let note = TakeNote {
             version: NOTE_VERSION,
             owner,
+            folder: self.autosave_dir(),
             opened: self.recovery.opened(),
             rate: take.clock.sample_rate,
             lanes,
             loop_pass: take.timing.and_then(|plan| plan.loop_pass),
-            slot: self.session_record_target.map(|slot| (slot.scene, slot.bars)),
+            slot: self
+                .session_record_target
+                .map(|slot| (slot.scene, slot.bars)),
             followed: self.external_clock.applied.clone(),
             rescued: None,
         };
@@ -306,10 +314,17 @@ impl Studio {
             .want_autosave_for_take(&dir, self.history.revision());
     }
 
-    /// The take left the recorder. In the song it keeps its note until a file
-    /// holds it. Otherwise the note stays as long as there is sound.
+    /// Once the take has left the recorder: in the song it keeps its note until a file
+    /// holds it. Otherwise the note stays as long as there is sound. Called
+    /// before anything writes the song, so that it knows what it holds.
     pub(super) fn settle_take_note(&mut self) {
-        let Some(note) = self.recovery.takes.running.take() else {
+        let running = |note: &mut RunningNote| {
+            !self
+                .recorder
+                .as_ref()
+                .is_some_and(|take| take.path == note.lanes[0])
+        };
+        let Some(note) = self.recovery.takes.running.take_if(running) else {
             return;
         };
         let used = crate::project_media::referenced_paths(&self.project);

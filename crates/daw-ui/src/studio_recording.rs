@@ -7914,6 +7914,7 @@ impl Studio {
     /// the user gets an explicit "partial take saved" error instead of a
     /// recording that silently looks alive.
     pub(super) fn poll_recording_input(&mut self) {
+        self.note_running_take();
         self.poll_publication_live_rebuild();
         if self.recorder_is_finalizing() {
             // Never fold an asynchronous take into an unrelated open History
