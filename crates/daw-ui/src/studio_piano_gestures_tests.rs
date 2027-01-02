@@ -826,6 +826,8 @@ struct FastRoll {
     ctx: egui::Context,
     time: f64,
     width: f32,
+    /// Something that lies above the grid, as a menu does.
+    above: Option<Rect>,
 }
 
 impl FastRoll {
@@ -841,6 +843,7 @@ impl FastRoll {
             ctx,
             time: 10.0,
             width,
+            above: None,
         };
         for _ in 0..3 {
             roll.frame(1.0, vec![]);
@@ -861,12 +864,18 @@ impl FastRoll {
             ..Default::default()
         };
         let studio = &mut self.studio;
+        let above = self.above;
         self.ctx.run(input, |ctx| {
             studio.begin_paced_frame(ctx);
             studio.close_finished_undo_step(ctx);
             studio.editor_shortcuts(ctx);
             let clip = studio.piano_editable_clip().cloned().expect("an open clip");
             egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
+            if let Some(rect) = above {
+                egui::Area::new(egui::Id::new("above the grid"))
+                    .fixed_pos(rect.min)
+                    .show(ctx, |ui| ui.allocate_exact_size(rect.size(), egui::Sense::click()));
+            }
             let held = studio.undo_step_stays_open(ctx, Instant::now());
             let selection = studio.editor_selection();
             studio
@@ -1268,4 +1277,192 @@ fn a_double_click_counts_when_the_hand_leaves_before_it_lets_go() {
             assert_eq!(roll.studio.history.undo_len(), 1);
         }
     }
+}
+
+/// At a slow frame rate one frame holds the press and the way onto the next
+/// note. The note there must neither take the click nor be dragged along.
+#[test]
+fn a_double_click_counts_when_the_mouse_is_on_a_note_by_then() {
+    for up_in_the_same_frame in [true, false] {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+        let pos = roll.cell(62, 3);
+        let on_guide = roll.cell(GUIDE.0, GUIDE.1 / PPQ) + Vec2::new(-2.0, 0.0);
+        let mut events = vec![Event::PointerMoved(pos), button(pos, true)];
+        events.extend([button(pos, false), button(pos, true)]);
+        if up_in_the_same_frame {
+            events.extend([button(pos, false), Event::PointerMoved(on_guide)]);
+            roll.frame(0.125, events);
+        } else {
+            events.push(Event::PointerMoved(on_guide));
+            roll.frame(0.125, events);
+            roll.frame(0.066, vec![Event::PointerMoved(on_guide)]);
+            let off = on_guide + Vec2::new(40.0, 0.0);
+            roll.frame(0.066, vec![Event::PointerMoved(off), button(off, false)]);
+        }
+        roll.frame(0.066, vec![]);
+        assert_eq!(roll.made(), [(62, 3 * PPQ)], "{up_in_the_same_frame}");
+        let added = roll.studio.piano_selected.expect("the new note is lit");
+        let added = roll.studio.piano_note(added).unwrap();
+        assert_eq!((added.pitch, added.start.ticks()), (62, 3 * PPQ));
+        assert_eq!(roll.studio.history.undo_len(), 1, "{up_in_the_same_frame}");
+    }
+}
+
+/// A hand that never stops: it is on its way to the next place when each second
+/// button comes up, and other notes lie on that way.
+#[test]
+fn a_fast_hand_at_any_frame_rate_makes_every_note() {
+    const OLD: [(u8, i64, i64); 7] = [
+        GUIDE,
+        (62, PPQ, 240),
+        (62, 3 * PPQ, 240),
+        (62, 5 * PPQ, 240),
+        (59, PPQ, 240),
+        (59, 3 * PPQ, 240),
+        (59, 5 * PPQ, 240),
+    ];
+    let wanted: Vec<_> = [62, 59]
+        .into_iter()
+        .flat_map(|pitch| [0, 2, 4, 6].map(|beat| (pitch, beat)))
+        .collect();
+    for pairs_a_second in [5.0, 7.0, 10.0] {
+        for frame in [0.016, 0.033, 0.066, 0.125, 0.2] {
+            for phase in [0.0, 0.25, 0.5, 0.75] {
+                let mut roll = FastRoll::new(1400.0, &OLD);
+                let places: Vec<_> = wanted
+                    .iter()
+                    .map(|&(pitch, beat)| roll.cell(pitch, beat))
+                    .collect();
+                // What the hand does, each with its time.
+                let mut hand = Vec::new();
+                let period = 1.0 / pairs_a_second;
+                for (index, &pos) in places.iter().enumerate() {
+                    let start = index as f64 * period;
+                    let next = *places.get(index + 1).unwrap_or(&(pos + Vec2::X * 200.0));
+                    let leaving = pos + (next - pos).normalized() * 8.0;
+                    hand.extend([
+                        (start, Event::PointerMoved(pos)),
+                        (start, button(pos, true)),
+                        (start + 0.02, button(pos, false)),
+                        (start + 0.04, button(pos, true)),
+                        (start + 0.06, Event::PointerMoved(leaving)),
+                        (start + 0.06, button(leaving, false)),
+                    ]);
+                    let rest = period - 0.06;
+                    for step in 1..=20 {
+                        let part = step as f32 / 21.0;
+                        let time = start + 0.06 + rest * f64::from(part);
+                        hand.push((time, Event::PointerMoved(leaving.lerp(next, part))));
+                    }
+                }
+                let mut sent = 0;
+                let mut time = frame * phase;
+                while sent < hand.len() {
+                    let due = hand[sent..].iter().take_while(|(at, _)| *at <= time).count();
+                    let events = hand[sent..sent + due].iter().map(|(_, e)| e.clone());
+                    roll.frame(frame, events.collect());
+                    sent += due;
+                    time += frame;
+                }
+                roll.frame(frame, vec![]);
+                let how = format!("{pairs_a_second} a second, {frame} s a frame, {phase}");
+                let made = clip_notes(&roll.studio, roll.clip);
+                let missing: Vec<_> = wanted
+                    .iter()
+                    .filter(|&&(pitch, beat)| {
+                        !made
+                            .iter()
+                            .any(|n| n.pitch == pitch && n.start.ticks() == beat * PPQ)
+                    })
+                    .collect();
+                assert!(missing.is_empty(), "{how}: no note at {missing:?}");
+                assert_eq!(made.len(), OLD.len() + wanted.len(), "{how}");
+                assert_eq!(roll.studio.history.undo_len(), wanted.len(), "{how}");
+            }
+        }
+    }
+}
+
+/// A box that he wants, begun on the spot that he has just clicked.
+#[test]
+fn a_slow_drag_right_after_a_click_still_selects() {
+    for frame in [0.016, 0.066] {
+        let mut roll = FastRoll::new(1400.0, &[GUIDE, (62, 5 * PPQ, 240)]);
+        let pos = roll.cell(62, 3);
+        let end = roll.cell(62, 6) + Vec2::new(0.0, 5.0);
+        roll.click(pos);
+        roll.frame(0.067, vec![button(pos, true)]);
+        let mut boxed = false;
+        let steps = (0.4 / frame) as usize;
+        for step in 1..=steps {
+            let at = pos.lerp(end, step as f32 / steps as f32);
+            boxed |= shows_box(&roll.frame(frame, vec![Event::PointerMoved(at)]));
+        }
+        roll.frame(frame, vec![button(end, false)]);
+        roll.frame(frame, vec![]);
+        assert!(boxed, "{frame}");
+        assert_eq!(roll.made(), [(62, 5 * PPQ)], "{frame}: no note was made");
+        let lit: Vec<_> = roll.studio.piano_selection.iter().collect();
+        assert_eq!(lit.len(), 1, "{frame}");
+        assert_eq!(
+            roll.studio.piano_note(*lit[0]).unwrap().start.ticks(),
+            5 * PPQ
+        );
+    }
+}
+
+#[test]
+fn escape_still_drops_a_box() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE, (62, 5 * PPQ, 240)]);
+    let pos = roll.cell(62, 3);
+    let end = roll.cell(62, 6) + Vec2::new(0.0, 5.0);
+    roll.frame(0.5, vec![Event::PointerMoved(pos), button(pos, true)]);
+    roll.frame(0.3, vec![Event::PointerMoved(end)]);
+    assert!(shows_box(&roll.frame(0.03, vec![])));
+    let escape = key_event(Key::Escape, true, Modifiers::NONE);
+    roll.frame(0.03, vec![escape]);
+    assert!(!shows_box(&roll.frame(0.03, vec![Event::PointerMoved(pos)])));
+    assert!(!shows_box(&roll.frame(0.03, vec![Event::PointerMoved(end)])));
+    roll.frame(0.03, vec![button(end, false)]);
+    assert_eq!(roll.made(), [(62, 5 * PPQ)]);
+}
+
+#[test]
+fn a_note_is_still_dragged_right_after_a_click_on_it() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE, (62, 3 * PPQ, PPQ)]);
+    let pos = roll.cell(62, 3) + Vec2::new(30.0, 0.0);
+    let end = pos + Vec2::new(184.0, 0.0);
+    roll.click(pos);
+    roll.frame(0.067, vec![button(pos, true)]);
+    roll.frame(0.03, vec![Event::PointerMoved(pos + Vec2::new(92.0, 0.0))]);
+    roll.frame(0.03, vec![Event::PointerMoved(end)]);
+    roll.frame(0.03, vec![button(end, false)]);
+    roll.frame(0.5, vec![]);
+    assert_eq!(roll.made(), [(62, 5 * PPQ)], "the note moved two beats");
+}
+
+#[test]
+fn a_click_on_a_note_and_then_beside_it_makes_no_note() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE, (62, 3 * PPQ, PPQ)]);
+    // The note is one beat wide, and `cell` is ten points into it.
+    let edge = roll.cell(62, 3) + Vec2::new(82.0, 0.0);
+    let beside = roll.cell(62, 4) + Vec2::new(-6.0, 0.0);
+    assert!(beside.x - edge.x <= 6.0);
+    roll.click(edge);
+    roll.frame(0.05, vec![]);
+    roll.click(beside);
+    roll.frame(0.5, vec![]);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
+}
+
+#[test]
+fn a_press_on_something_above_the_grid_makes_no_note() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    roll.above = Some(Rect::from_center_size(pos, Vec2::splat(30.0)));
+    roll.frame(0.03, vec![]);
+    roll.frame(0.03, vec![]);
+    roll.double_click(pos, 0.5);
+    assert!(!roll.leaving(pos, Vec2::new(86.0, 48.0), 0.066, false));
+    assert_eq!(roll.made(), []);
 }
