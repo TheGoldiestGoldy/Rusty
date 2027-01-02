@@ -1107,6 +1107,7 @@ pub(super) struct GuidedOutput {
 
 struct OpenedOutput {
     stream: Option<cpal::Stream>,
+    card: Option<Arc<daw_engine::alsa_reserve::CardReservation>>,
     shared: Arc<PreviewShared>,
     error: Arc<std::sync::atomic::AtomicU64>,
     generation: u64,
@@ -1114,6 +1115,8 @@ struct OpenedOutput {
 
 pub(super) struct SamplePreviewer {
     pub(super) stream: Option<cpal::Stream>,
+    /// Held while `stream` may have a card open itself.
+    card: Option<Arc<daw_engine::alsa_reserve::CardReservation>>,
     pub(super) rate: u32,
     pub(super) shared: Arc<PreviewShared>,
     pub(super) loading: Option<(PathBuf, PreviewLoad)>,
@@ -1167,6 +1170,7 @@ impl Default for SamplePreviewer {
             .store(0.7_f32.to_bits(), Ordering::Relaxed);
         Self {
             stream: None,
+            card: None,
             rate: 0,
             shared,
             loading: None,
@@ -1233,6 +1237,9 @@ impl SamplePreviewer {
         let device = host
             .default_output_device()
             .ok_or("no audio output for audition")?;
+        // Before anything opens its PCM.
+        let id = device.id().map_err(|e| e.to_string())?;
+        let card = daw_engine::alsa_reserve::reserve(&id).map_err(|refusal| refusal.to_string())?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         if config.sample_format() != cpal::SampleFormat::F32 {
             return Err("audition needs a float output".into());
@@ -1256,6 +1263,7 @@ impl SamplePreviewer {
         stream.play().map_err(|e| e.to_string())?;
         self.rate = rate;
         self.stream = Some(stream);
+        self.card = card;
         Ok(())
     }
 
@@ -1291,6 +1299,7 @@ impl SamplePreviewer {
                 rate: worker.rate,
                 opened: Some(OpenedOutput {
                     stream: worker.stream.take(),
+                    card: worker.card.take(),
                     shared: Arc::clone(&worker.shared),
                     error: Arc::clone(&worker.stream_error),
                     generation: worker.stream_generation,
@@ -1309,6 +1318,7 @@ impl SamplePreviewer {
             opened.shared.looping.store(self.looping, Ordering::Relaxed);
             self.shared = opened.shared;
             self.stream = opened.stream;
+            self.card = opened.card;
             self.stream_generation = opened.generation;
             self.stream_error = opened.error;
             self.rate = output.rate;
@@ -1447,6 +1457,7 @@ impl SamplePreviewer {
 
     fn drop_stream(&mut self) {
         self.stream = None;
+        self.card = None;
         self.stream_generation = self.stream_generation.wrapping_add(1);
     }
 

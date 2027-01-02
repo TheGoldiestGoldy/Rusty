@@ -4849,8 +4849,9 @@ impl Studio {
                     ui.label(no_copy);
                 }
                 ui.separator();
-                if self.others_are_silent() {
-                    ui.label(egui::RichText::new("other programs are silent").color(EG_ASH));
+                if let Some(card) = self.card_of_its_own() {
+                    let line = format!("{card} belongs to rusty while alsa is on.");
+                    ui.label(egui::RichText::new(line).color(EG_ASH));
                     ui.separator();
                 }
                 if let Some(driver) = &self.driver {

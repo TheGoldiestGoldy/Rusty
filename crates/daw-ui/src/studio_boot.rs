@@ -10,6 +10,9 @@
 use super::*;
 
 const BOOT_WINDOW_SIZE: Vec2 = Vec2::new(420.0, 140.0);
+/// Where the detail or error text starts, and what the keys under it take.
+const BOOT_TEXT_TOP: f32 = 91.0;
+const BOOT_KEYS_ROOM: f32 = 40.0;
 const MAIN_WINDOW_SIZE: Vec2 = Vec2::new(1540.0, 940.0);
 const MAIN_WINDOW_MIN: Vec2 = Vec2::new(980.0, 640.0);
 /// The loading window stays up at least this long, so it reads as a
@@ -983,7 +986,13 @@ impl Boot {
                         resolved: BootStage::ALL.map(|s| self.seq.resolved(s)),
                     },
                 );
-                if failure.is_some() {
+                if let Some((_, message)) = &failure {
+                    let size = boot_failure_size(ctx, message);
+                    if rect.height() < size.y {
+                        // The loading window is fixed-size: raise its maximum too.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
                     let key = Vec2::new(92.0, 24.0);
                     let right = rect.right() - 16.0;
                     let y = rect.bottom() - 16.0 - key.y;
@@ -1325,17 +1334,24 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
     }
 
     // Detail or error text.
-    let text_top = bar.bottom() + 14.0;
+    let text_top = rect.top() + BOOT_TEXT_TOP;
     if let Some(message) = view.failure {
+        // A window grown for the message has it above the keys.
+        let tall = rect.height() > BOOT_WINDOW_SIZE.y;
         let keys = if view.stage == BootStage::AudioEngine {
             3.0
         } else {
             2.0
         };
-        let width = (right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0).max(1.0);
+        let beside = (right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0).max(1.0);
+        let (width, height) = if tall {
+            (right - left, rect.bottom() - BOOT_KEYS_ROOM - text_top)
+        } else {
+            (beside, 26.0)
+        };
         let galley = painter.layout(message.to_string(), eg_mono(9.5), EG_BONE, width);
-        // Two lines at most; the full text is in the main window's error bar.
-        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width, 26.0));
+        // A window that cannot grow keeps two lines beside the keys.
+        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width, height));
         painter
             .with_clip_rect(clip)
             .galley(clip.min, galley, EG_BONE);
@@ -1355,6 +1371,15 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
             EG_SMOKE,
         );
     }
+}
+
+/// The loading window that shows a whole failure message above its keys.
+fn boot_failure_size(ctx: &egui::Context, message: &str) -> Vec2 {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let width = BOOT_WINDOW_SIZE.x - 32.0;
+    let text = painter.layout(message.to_string(), eg_mono(9.5), EG_BONE, width);
+    let height = (BOOT_TEXT_TOP + text.size().y + 8.0 + BOOT_KEYS_ROOM).ceil();
+    Vec2::new(BOOT_WINDOW_SIZE.x, height.max(BOOT_WINDOW_SIZE.y))
 }
 
 /// Where the main window's last size is kept between launches.

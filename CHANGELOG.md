@@ -1,11 +1,21 @@
 # Rusty changelog
 
+## Unreleased · ALSA never takes a sound card away from other programs
+
+- Choosing ALSA no longer silences your other programs. Rusty now uses ALSA only for a sound card that no other program uses. A card that your computer's sound program uses stays with it, also while nothing plays: Rusty leaves it alone and says, for example, "AIR 192 6 is used by pulseaudio, for all programs. rusty left it alone. choose pulseaudio in OUTPUT." Before, Rusty asked the sound program to let go of the card, and on one computer all sound stayed gone for a quarter of an hour.
+- This holds for playback, for recording inputs and for the list of inputs, also when you chose no output yourself and also when PulseAudio fails. If Rusty cannot find out whether a card is in use, it leaves it alone and says so.
+- The OUTPUT menu and Settings say "alsa: only for a sound card that no other program uses.", and a card in use is greyed in the ALSA output list with the name of the program that uses it. While Rusty has a card, the line at the bottom says "AIR 192 6 belongs to rusty while alsa is on."
+- If your saved ALSA output is a card in use, Rusty opens without sound and shows why. It does not change the driver by itself.
+- Some ALSA entries do not say which sound card they open, for example lavrate, samplerate, speexrate, upmix, vdownmix, sysdefault without a card and names you defined yourself. Rusty now opens one of them only while no sound card in the computer is in use. While your sound program uses a card, such an entry stays in the list, and choosing it says "rusty cannot tell whether lavrate reaches a card in use, so it left it alone. choose pulseaudio in OUTPUT." pulse, pipewire and jack are not affected. The system default works as before while your sound program answers, and with no sound program running. While one runs and does not answer Rusty, the default is left alone like the entries above.
+- With no sound server running, and with a card that no program uses, ALSA works as before.
+- When audio cannot start as Rusty opens, the small loading window grows so that you can read the whole reason. Before, only its first words showed.
+
 ## Unreleased · An export has the sound you set
 
 - What you set last in a plug-in is in the exported file, in a bounce and in a frozen channel: a knob on Rusty's own card, and a knob or a preset in the plug-in's own window. It no longer matters whether the song played or stood still when you set it. Before, once the song had been played and stopped, the file had the plug-in's earlier sound, and the line at the bottom still said "exported 1 file(s)". Only Play and Stop before the export helped. With a MIDI keyboard connected it did not happen.
 - This holds for the whole song, a range, stems, plug-ins inside a rack, and for CLAP, VST3 and LV2. The file is the same as one you export after Play, Stop and Ctrl+S.
 - The file has that sound from its first sample. A plug-in that glides to a new value does not glide at the start of the file, and automation of the same knob still wins.
-- What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either.
+- What you have undone is not in the file, also when it was a knob you dragged in the plug-in's own window. Unfreeze does not bring it back either. One exception: after an undo in a plug-in's own window, Ctrl+S or a knob you turn there next can bring the undone value back.
 - You can press Play or Ctrl+S while a bounce or a freeze renders. Rusty storing the plug-ins' settings in the song then no longer stops the render.
 - A bounce or a freeze has the sound from the moment you started it. If you change a plug-in while it renders, render again: Rusty often asks you to, but not always.
 - If a plug-in that is heard in the file does not answer, nothing is exported, bounced or frozen. Rusty names the plug-in and its channel, for example "can't export: TubeEqBtw on KNOB did not answer. press play and try again, or turn it off.", and no file or folder is made. Before, the export went on with the earlier sound when the song was stopped, and refused with "kept previous plug-in state" when it played. A plug-in on a muted channel, or on a channel that is not part of the stem or the bounce, stops nothing.
@@ -20,6 +30,7 @@
   - A change that moves no knob and that the plug-in does not report, such as a sample loaded in its window, made while a bounce or a freeze renders, can be missing from it without a warning.
   - After you undo something you set in a plug-in's own window, a preset you choose there next can be lost at the next Play. With the song stopped and no MIDI input it can be missing from the file too.
   - Ctrl+S after you undo a drag in a plug-in's own window can put the dragged value back into the song.
+  - If you undo something in a plug-in's own window and then turn another knob there, the undone value can be in the file too, as you hear it.
 
 ## Unreleased · The keys work after any click
 
@@ -48,8 +59,7 @@
 - Cords you move by hand in a patchbay while nothing plays stay where you put them, and after Play the line at the bottom says where the sound goes now. Before, Rusty put the old ones back. A recorder you add beside your output stays linked too, also when your output was away for a moment.
 - If the same port leaves again within half a minute, Rusty says how often it has happened and what helps: choose pulseaudio in OUTPUT, or restart the program behind that port. A changed sample rate and a closed connection to JACK have words of their own.
 - After a cable pull while the song was stopped, the first Play works. Before, it stopped at once and only the second one played. A port that was missing when Rusty opened is used by the next Play, too.
-- When another program keeps the sound card, Rusty names the program and what you can do. Before, it said the output was busy and to free it "in the other app". The log says how Rusty's request for the card ended.
-- The OUTPUT menu and Settings tell you before you choose ALSA that other programs go silent while it is on. While Rusty has the card, the line at the bottom says it too. They say so only if your ALSA output is a sound card. The system default goes through the sound server and silences nothing.
+- When another program uses the sound card, Rusty names the program and what you can do. Before, it said the output was busy and to free it "in the other app".
 - Rusty still does not start the song again by itself after an output was lost.
 
 ## Unreleased · Notes as fast as you click

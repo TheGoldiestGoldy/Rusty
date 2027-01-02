@@ -244,6 +244,47 @@ fn boot_window_paints_every_stage_and_the_failure() {
 }
 
 #[test]
+fn the_loading_window_shows_the_whole_reason_above_its_keys() {
+    let ctx = eg_test_context();
+    let message = audio_open_failure_message(
+        "AIR 192 6 is used by pulseaudio, for all programs. rusty left it alone. \
+         choose pulseaudio in OUTPUT.",
+    );
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    let mut rect = Rect::NOTHING;
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        rect = Rect::from_min_size(Pos2::ZERO, boot_failure_size(ctx, &message));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            paint_boot_window(
+                ui.painter(),
+                rect,
+                &BootView {
+                    progress: 0.7,
+                    stage: BootStage::AudioEngine,
+                    detail: "",
+                    failure: Some(&message),
+                    resolved: [false; 7],
+                },
+            );
+        });
+    });
+    let (clip, text) = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == message => Some((
+                shape.clip_rect,
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            _ => None,
+        })
+        .expect("the reason is not painted");
+    assert!(clip.contains_rect(text), "cut off: {text:?} in {clip:?}");
+    let keys_top = rect.bottom() - 16.0 - 24.0;
+    assert!(text.bottom() <= keys_top, "behind the keys: {text:?}");
+}
+
+#[test]
 fn closing_the_loading_window_offers_nothing_to_recover() {
     let dir = std::env::temp_dir().join(format!("rusty-boot-close-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
