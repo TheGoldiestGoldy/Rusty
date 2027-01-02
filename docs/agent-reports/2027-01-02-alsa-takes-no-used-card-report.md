@@ -28,7 +28,7 @@ The gate results on the delivered head are in `~/.local/state/rusty-launch-run/n
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
-| Rule on a private bus and server | `reservation.sh` (body of `scripts/test-alsa-reservation.sh`) | Passed; each new test was seen failing first except the three that came with the rule |
+| Rule on a private bus and server | `reservation.sh` (body of `scripts/test-alsa-reservation.sh`) | Passed. Seen failing first: never asked, output nobody chose, input list, loading window. Not seen failing: server lists an idle card, server does not answer, free card, greyed row, and looking claims nothing (its one failure was a clash between two tests) |
 | 20 times ALSA and back | `go.sh twenty o11_new.py twenty` | Rusty opened nothing of the card, server never suspended, no stop in the call, no gap over 0.11 s |
 | Card in use: second Rusty, cable, server restart, Rusty killed | `o11_new.py used` | All as required |
 | No server, and a card set to Off | `o11_new.py free`, `off` | ALSA plays; card and claim are let go |
@@ -48,7 +48,7 @@ P0: the owner's check with music in the browser. P1: give the card back when a r
 
 ## 6. Git state and deliverables
 
-- Branch `claude/n2-alsa-takes-no-used-card`, base `3ec9823`. Committed: yes. Pushed: no.
+- Branch `claude/n2-alsa-takes-no-used-card`, base `3ec9823`, with `main` at `db86959` merged in. Committed: yes. Pushed: no.
 - Removed: `tools/reserve-holder.py`, which stood in for a server that hands a card over.
 - Secret/privacy checks: no credentials or user files in the change.
 
