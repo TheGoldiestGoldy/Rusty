@@ -2,6 +2,7 @@
 // Arrangement track renders use the existing offline sequencer and isolated
 // plug-in workers. The project is edited only after the WAV is complete.
 
+use super::studio_export_sound::PrintSounds;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,12 +344,7 @@ impl Studio {
             self.take_plugin_sounds(&mut render, &heard, job)?;
         }
         if purpose == TrackPrint::Freeze {
-            // Its running plug-ins end with the freeze, and unfreeze brings them
-            // back as they sound now.
-            self.capture_live_plugin_states(Some(id));
-            if let Some(error) = self.error.take() {
-                return Err(error);
-            }
+            self.keep_sounds_for_unfreeze(id)?;
         }
         let name = render
             .tracks
@@ -519,6 +515,9 @@ impl Studio {
                 let _ = fs::remove_file(output);
             }
         });
+        // What a plug-in has told since the last frame is older than the render.
+        self.poll_native_plugin_edits();
+        self.plugin_starts.printing = Some(PrintSounds::new(&render));
         self.track_print_job = Some(TrackPrintJob {
             result,
             original: self.project.clone(),
@@ -546,7 +545,11 @@ impl Studio {
                 Err("track render worker disconnected".into())
             }
         };
-        let pending = self.track_print_job.take().unwrap();
+        let mut pending = self.track_print_job.take().unwrap();
+        // What Play or a save stored of the plug-ins meanwhile is no edit.
+        if let Some(sounds) = self.plugin_starts.printing.take() {
+            sounds.follow(&mut pending.original);
+        }
         if let Err(error) = result.and_then(|span| self.apply_track_print(&pending, span)) {
             let _ = fs::remove_file(&pending.wav);
             self.status = "track render failed".into();

@@ -51,6 +51,16 @@ fn samples(path: &Path) -> Vec<f32> {
 /// The left and right samples of every file of an export, in the order of the
 /// channels. The new plug-ins may start, whatever the next Play has to wait for.
 fn export(studio: &mut Studio, folder: &Folder, options: ExportOptions) -> Vec<Vec<f32>> {
+    export_while(studio, folder, options, |_| ())
+}
+
+/// The same with something that happens after the export began.
+fn export_while(
+    studio: &mut Studio,
+    folder: &Folder,
+    options: ExportOptions,
+    meanwhile: impl FnOnce(&mut Studio),
+) -> Vec<Vec<f32>> {
     let held = folder.hold().exists();
     if held {
         folder.release();
@@ -67,6 +77,7 @@ fn export(studio: &mut Studio, folder: &Folder, options: ExportOptions) -> Vec<V
         .iter()
         .map(|output| output.name.clone())
         .collect();
+    meanwhile(studio);
     wait_until("the export never ended", || {
         studio.poll_arrangement_export();
         studio.export_job.is_none()
@@ -152,20 +163,125 @@ fn with_clip(studio: &mut Studio, folder: &Folder, track: u64) -> u64 {
 /// What a bounce or a freeze of channel 1 wrote.
 fn print(studio: &mut Studio, folder: &Folder, purpose: TrackPrint) -> Vec<f32> {
     let held = folder.hold().exists();
+    let file = print_while(studio, folder, 1, purpose, |_| ()).unwrap();
     if held {
+        fs::write(folder.hold(), "").unwrap();
+    }
+    file
+}
+
+/// What a render of `track` wrote, with something that happens after it began. Or
+/// what Rusty said instead, and then no file is left.
+fn print_while(
+    studio: &mut Studio,
+    folder: &Folder,
+    track: u64,
+    purpose: TrackPrint,
+    meanwhile: impl FnOnce(&mut Studio),
+) -> Result<Vec<f32>, String> {
+    if folder.hold().exists() {
         folder.release();
     }
-    studio.print_track(1, purpose).unwrap();
+    studio.print_track(track, purpose).unwrap();
     let wav = studio.track_print_job.as_ref().unwrap().wav.clone();
+    meanwhile(studio);
+    assert_eq!(studio.error, None, "before the render ended");
     wait_until("the render never ended", || {
         studio.poll_track_print();
         studio.track_print_job.is_none()
     });
-    assert_eq!(studio.error, None);
-    if held {
-        fs::write(folder.hold(), "").unwrap();
+    match studio.error.take() {
+        Some(error) => {
+            assert!(!wav.exists(), "{error}: a file is left");
+            Err(error)
+        }
+        None => Ok(samples(&wav)),
     }
-    samples(&wav)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Engine {
+    Parked,
+    /// It runs beside the stopped song, as with a MIDI keyboard connected.
+    Beside,
+    Plays,
+}
+
+/// Bring the engine there, with the plug-in's window open.
+fn with_engine(studio: &mut Studio, folder: &Folder, engine: Engine) {
+    match engine {
+        Engine::Parked => return,
+        Engine::Beside => studio.start_monitor_driver(),
+        Engine::Plays => studio.start_playback(),
+    }
+    until_it_runs(studio, folder);
+    assert!(studio.driver.is_some());
+    assert_eq!(studio.playing, engine == Engine::Plays);
+    let control = studio.plugin_control(1, 0).unwrap();
+    control.set_editor_state(EditorState::Open);
+}
+
+/// Play, and wait until the song has everything that Play takes over. The new
+/// plug-in starts only after the old one has answered.
+fn play_and_store(studio: &mut Studio, folder: &Folder) {
+    fs::write(folder.hold(), "").unwrap();
+    press_play(studio);
+    until_answered(studio);
+    until_it_runs(studio, folder);
+    let ctx = egui::Context::default();
+    wait_until("the song never got the values", || {
+        studio.poll_native_plugin_edits();
+        studio.poll_plugin_starts(&ctx);
+        studio.pending_plugin_values().is_empty()
+    });
+    assert!(studio.playing, "{:?}", studio.error);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undone {
+    /// A knob dragged in the window. The song holds only which knob it was.
+    Drag,
+    /// Another knob of the window after that one. Parked only: while the engine
+    /// runs, the test plug-in tells of that one as of a preset, which is no step.
+    SecondKnob,
+    /// A preset of the window that a save had put into the song.
+    SavedPreset,
+}
+
+const UNDONE: [(Undone, Engine); 6] = [
+    (Undone::Drag, Engine::Parked),
+    (Undone::Drag, Engine::Beside),
+    (Undone::Drag, Engine::Plays),
+    (Undone::SecondKnob, Engine::Parked),
+    (Undone::SavedPreset, Engine::Beside),
+    (Undone::SavedPreset, Engine::Plays),
+];
+
+/// Set something in the window and take it back with one undo. The song has Level
+/// 0.2 then, and the plug-in still has the other sound.
+fn set_and_undo(studio: &mut Studio, folder: &Folder, what: Undone) {
+    note_history(studio);
+    let steps = studio.history.undo_len();
+    if what == Undone::SavedPreset {
+        choose(studio, folder, "0.8 preset says", 0.9);
+        saved_file(studio, folder);
+        assert_level(project_level(&studio.project), 0.9, "the saved preset");
+    } else {
+        choose(studio, folder, "0.2 0.5 0.8 end", 0.9);
+    }
+    note_history(studio);
+    if what == Undone::SecondKnob {
+        turn_in_window(folder, "f0.4");
+        wait_until("Rusty never heard of the second knob", || {
+            studio.poll_native_plugin_edits();
+            studio.project.tracks[0].live_inserts[0].last_touched == Some(8)
+        });
+        note_history(studio);
+    }
+    let made = 1 + usize::from(what == Undone::SecondKnob);
+    assert_eq!(studio.history.undo_len(), steps + made, "{what:?}");
+    studio.history_step(false);
+    assert_level(project_level(&studio.project), 0.2, "after the undo");
 }
 
 #[test]
@@ -523,7 +639,7 @@ fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
         // The healthy one beside it answered and is not named.
         assert_eq!(
             error,
-            "can't export: silent on Audio did not answer. press play, then try again."
+            "can't export: silent on Audio did not answer. press play and try again, or turn it off."
         );
         assert!(studio.export_job.is_none());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -539,7 +655,27 @@ fn an_export_after_stop_with_a_silent_plugin_is_refused_by_name() {
             assert!(error.starts_with(&said), "{error}");
             assert!(studio.track_print_job.is_none());
         }
+        // Neither answers.
+        let mut runtimes = studio.live_plugin_runtimes.values();
+        let healthy = runtimes.find(|runtime| runtime.uid == 42).unwrap();
+        let window = window_in(folder, healthy.pid.load(Ordering::Relaxed));
+        fs::write(window.join("silent"), "").unwrap();
+        let error = studio
+            .start_arrangement_export(mix(), Some(target.clone()))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "can't export: window on Audio and silent on Audio did not answer. press play and try again, or turn them off."
+        );
+        fs::remove_file(window.join("silent")).unwrap();
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        // What the line names helps at once.
+        studio.project.tracks[0].live_inserts[1].enabled = false;
+        wait_until("the healthy one never answered again", || {
+            let control = studio.plugin_control(1, 0).unwrap();
+            control.capture_state(Duration::from_millis(500)).is_ok()
+        });
+        assert_plays(&export(studio, folder, mix())[0], 0.9, "the silent one off");
     });
 }
 
@@ -703,6 +839,187 @@ fn an_export_after_an_undo_has_the_undone_sound() {
             turn_knob(studio, place, &[0.7]);
             let file = export(studio, folder, mix());
             assert_plays(&file[0], 0.7, &format!("{place:?}: turned after the undo"));
+        });
+    }
+}
+
+/// The plug-in goes on with what was undone, parked or running. The file has what
+/// the next Play has. Of two knobs the first is gone as well: undo drops all that
+/// the song did not hold yet of a plug-in, at Play too.
+#[test]
+fn what_was_undone_in_the_window_is_not_in_an_export() {
+    for (what, engine) in UNDONE {
+        with_open_window(|studio, folder| {
+            bracket(studio);
+            with_engine(studio, folder, engine);
+            set_and_undo(studio, folder, what);
+            let file = leaves_the_song_alone(studio, |studio| export(studio, folder, mix()));
+            let what = format!("{what:?}, {engine:?}");
+            assert_plays(&file[0], 0.2, &what);
+            studio.stop_playback();
+            press_play(studio);
+            heard_and_saved(studio, folder, 0.2, &what);
+        });
+    }
+}
+
+/// For a freeze the song must not take it over from the running plug-in either:
+/// unfreeze would bring it back.
+#[test]
+fn what_was_undone_in_the_window_is_not_in_a_bounce_or_a_freeze() {
+    for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
+        for (what, engine) in UNDONE {
+            with_open_window(|studio, folder| {
+                with_clip(studio, folder, 1);
+                with_engine(studio, folder, engine);
+                set_and_undo(studio, folder, what);
+                let file = print(studio, folder, purpose);
+                let what = format!("{purpose:?}, {what:?}, {engine:?}");
+                assert_plays(&file, 0.2, &what);
+                assert_level(project_level(&studio.project), 0.2, &what);
+            });
+        }
+    }
+}
+
+/// What Play and Ctrl+S put into the song while it renders is the sound that the
+/// render has. He has edited nothing.
+#[test]
+fn a_bounce_and_a_freeze_survive_play_and_a_save() {
+    for engine in [Engine::Parked, Engine::Beside] {
+        for (purpose, save) in [
+            (TrackPrint::Bounce, false),
+            (TrackPrint::Bounce, true),
+            (TrackPrint::Freeze, false),
+            (TrackPrint::Consolidate, false),
+        ] {
+            with_open_window(|studio, folder| {
+                let clip = with_clip(studio, folder, 1);
+                studio.arrangement_selection = vec![clip];
+                studio.selected_clip = Some(clip);
+                with_engine(studio, folder, engine);
+                choose(studio, folder, "0.2 0.5 0.8 end", 0.9);
+                let what = format!("{purpose:?}, save {save}, {engine:?}");
+                let file = print_while(studio, folder, 1, purpose, |studio| {
+                    if save {
+                        saved_file(studio, folder);
+                    } else {
+                        play_and_store(studio, folder);
+                    }
+                    assert_level(project_level(&studio.project), 0.9, &what);
+                });
+                let file = file.unwrap_or_else(|error| panic!("{what}: {error}"));
+                // Consolidate renders the silent clip without the plug-in.
+                let level = if purpose == TrackPrint::Consolidate {
+                    0.5
+                } else {
+                    0.9
+                };
+                assert_plays(&file, level, &what);
+                assert_level(project_level(&studio.project), 0.9, &what);
+            });
+        }
+    }
+}
+
+/// The plug-in sits on a channel that the bounce does not hold.
+#[test]
+fn a_bounce_survives_what_play_stores_on_another_channel() {
+    with_open_window(|studio, folder| {
+        studio
+            .project
+            .tracks
+            .push(Track::new(2, "Other", TrackKind::Audio));
+        with_clip(studio, folder, 2);
+        choose(studio, folder, "0.8 preset says", 0.9);
+        let file = print_while(studio, folder, 2, TrackPrint::Bounce, |studio| {
+            play_and_store(studio, folder);
+            assert_level(project_level(&studio.project), 0.9, "stored meanwhile");
+        });
+        assert_plays(&file.unwrap(), 0.5, "the clip alone");
+    });
+}
+
+/// A stopped plug-in takes nothing from Rusty's card. Play hands the value to the
+/// new one, and from there it gets into the song.
+#[test]
+fn a_bounce_and_a_freeze_survive_a_card_knob_that_play_hands_over() {
+    for place in [Place::Channel, Place::Rack] {
+        for purpose in [TrackPrint::Bounce, TrackPrint::Freeze] {
+            with_stopped(place, |studio, folder| {
+                with_clip(studio, folder, 1);
+                turn_knob(studio, place, &[0.5, 0.9]);
+                let what = format!("{place:?} {purpose:?}");
+                let file = print_while(studio, folder, 1, purpose, |studio| {
+                    play_and_store(studio, folder);
+                    assert_level(project_level(&studio.project), 0.9, &what);
+                });
+                let file = file.unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_plays(&file, 0.9, &what);
+            });
+        }
+    }
+}
+
+/// What he does to the plug-in while it renders still counts, also when only its
+/// state tells of it: the same knob again, or a preset that Play took over, undone.
+#[test]
+fn a_bounce_is_refused_when_he_sets_the_plugin_meanwhile() {
+    for what in ["window", "card", "undo"] {
+        for engine in [Engine::Parked, Engine::Beside] {
+            with_open_window(|studio, folder| {
+                with_clip(studio, folder, 1);
+                with_engine(studio, folder, engine);
+                let window = window_of(folder);
+                note_history(studio);
+                let first = if what == "undo" {
+                    "0.8 preset says"
+                } else {
+                    "0.2 0.5 0.8 end"
+                };
+                choose(studio, folder, first, 0.9);
+                let file = print_while(studio, folder, 1, TrackPrint::Bounce, |studio| {
+                    match what {
+                        "window" => choose_in(studio, &window, "0.2 0.4 end", 0.7),
+                        "card" => turn_knob(studio, Place::Channel, &[0.5, 0.7]),
+                        _ => {}
+                    }
+                    play_and_store(studio, folder);
+                    if what == "undo" {
+                        note_history(studio);
+                        studio.history_step(false);
+                    }
+                    let level = if what == "undo" { 0.2 } else { 0.7 };
+                    assert_level(project_level(&studio.project), level, what);
+                });
+                assert_eq!(
+                    file.map(|file| file.len()),
+                    Err(
+                        "the project changed while the track was rendering. render it again."
+                            .into()
+                    ),
+                    "{what}, {engine:?}"
+                );
+                assert_eq!(studio.project.tracks.len(), 1, "{what}");
+            });
+        }
+    }
+}
+
+/// An export works on a copy of its own, and its plug-ins start only after Play
+/// here.
+#[test]
+fn play_and_a_save_during_an_export_change_nothing_in_it() {
+    for engine in [Engine::Parked, Engine::Beside] {
+        with_open_window(|studio, folder| {
+            bracket(studio);
+            with_engine(studio, folder, engine);
+            choose(studio, folder, "0.2 0.5 0.8 end", 0.9);
+            let files = export_while(studio, folder, stems(&[1]), |studio| {
+                play_and_store(studio, folder);
+                saved_file(studio, folder);
+            });
+            assert_plays(&files[0], 0.9, &format!("{engine:?}"));
         });
     }
 }

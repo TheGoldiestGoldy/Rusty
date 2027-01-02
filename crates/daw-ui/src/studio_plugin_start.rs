@@ -36,6 +36,7 @@
 //! request go first, and never captures, because its job is valid only for the
 //! project it was made from.
 
+use super::studio_export_sound::PrintSounds;
 use super::*;
 use daw_core::plugin_state::PluginStateBlob;
 use std::sync::Condvar;
@@ -189,6 +190,7 @@ pub(super) fn capture_insert(
     let by_itself = runtime.changed_by_itself() && !for_automation;
     runtime.state_stored();
     runtime.continues.replace(insert.state.clone());
+    starts.sound_stored(at, &before, insert);
     if insert.state.is_none() {
         // The plug-in keeps no state, so its values stay beside the project.
         return Ok(());
@@ -294,6 +296,8 @@ pub(super) struct PluginStarts {
     /// counts once per wait, because some say so for automation too.
     pub(super) announced: HashMap<InsertAt, bool>,
     pub(super) kept: KeptValues,
+    /// While a bounce or a freeze renders.
+    pub(super) printing: Option<PrintSounds>,
     pub(super) decode: PlayDecode,
     running: Arc<(Mutex<usize>, Condvar)>,
     /// A live edit or monitor start gave way to `waiting`. It runs if that
@@ -375,6 +379,43 @@ impl PluginStarts {
         self.waiting.is_some() && *runtime.continues.borrow() != insert.state
     }
 
+    /// Whether the plug-in that runs may say what `insert` sounds like in the
+    /// song. Play and every render go by this, so that both have the same sound.
+    /// No while it only has what undo or a preset of Rusty's own has replaced, and
+    /// no while it is being replaced: it speaks for an older state. Without a
+    /// stream (`streams`) it never plays what those restored.
+    pub(super) fn speaks_for(
+        &self,
+        insert: &ClapLiveInsert,
+        runtime: &LivePluginRuntime,
+        streams: bool,
+    ) -> bool {
+        !runtime.has_only_what_was_replaced()
+            && !self.replaced_state(insert, runtime)
+            && (streams || *runtime.continues.borrow() == insert.state)
+    }
+
+    /// He has set something in this plug-in: on its card, in its window or from a
+    /// MIDI control.
+    pub(super) fn set_by_hand(&mut self, at: InsertAt) {
+        if let Some(printing) = &mut self.printing {
+            printing.set(at);
+        }
+    }
+
+    /// The song has taken over what the plug-in sounds like. `before` is the state
+    /// it held until now.
+    pub(super) fn sound_stored(
+        &mut self,
+        at: InsertAt,
+        before: &Option<PluginStateBlob>,
+        insert: &ClapLiveInsert,
+    ) {
+        if let Some(printing) = &mut self.printing {
+            printing.stored(at, before, insert);
+        }
+    }
+
     /// The project has a newer state of this insert. A worker started for it
     /// stays good when it gets every value that differs: automation moves the
     /// others, and `unsaved` are those set by hand. None when the plug-in may
@@ -414,7 +455,11 @@ impl PluginStarts {
     }
 
     /// The plug-in said that its state changed.
-    pub(super) fn state_announced(&mut self, at: InsertAt) {
+    pub(super) fn state_announced(&mut self, at: InsertAt, runtime: &LivePluginRuntime) {
+        // Some say so for automation too, or for the values they start with.
+        if !runtime.only_says_so() {
+            self.set_by_hand(at);
+        }
         if self.slots.iter().any(|slot| slot.at == at) {
             self.announced.entry(at).or_insert(true);
         }
