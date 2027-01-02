@@ -2009,6 +2009,11 @@ impl Studio {
             repaint::after(ctx, Duration::from_millis(100));
             return;
         }
+        // Rows that came late do not cover a take he has started since.
+        let late = self.recovery.looked_late();
+        if late && self.audio_take_active() {
+            return;
+        }
         if !self.recovery.sessions_open() || self.recovery.sessions().is_empty() {
             return;
         }
@@ -2226,6 +2231,16 @@ impl Studio {
             });
         close |= modal.is_top_modal
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // Nor does a copy replace what he has changed while it was made.
+        if late
+            && self.dirty
+            && self.history.can_undo()
+            && matches!(action, Some("recover" | "save_as" | "read_only"))
+        {
+            self.error =
+                Some("save your changes first. this offer is back at the next start.".into());
+            action = None;
+        }
         if !close && let Some(what) = action {
             let session = self.recovery.sessions()[index].clone();
             // Return to the editor after opening a project. A second action

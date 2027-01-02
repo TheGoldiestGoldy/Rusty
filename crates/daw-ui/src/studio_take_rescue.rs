@@ -355,7 +355,7 @@ fn rescue(file: &Path, mut note: TakeNote, folder: &Path, owned: bool) -> Option
         lanes,
     });
     // Before anything changes: a start after a kill goes on from here.
-    let written = write_note(file, &note).and_then(|()| {
+    let written = write_note(file, &note).and_then(|()| -> Result<(), String> {
         let map = note.followed.as_ref().unwrap_or(&project.tempo_map).clone();
         let mut id = project.next_object_id().ok_or("the song has no free id")?;
         for lane in &found {
