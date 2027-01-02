@@ -1146,6 +1146,45 @@ fn space_stops_the_song_from_the_ground_of_what_is_in_front() {
     assert!(seen.contains(&"file menu"), "{seen:?}");
 }
 
+/// Settings closed while a note of the key layout waits for its key.
+fn settings_closed_with_a_note_armed() -> App {
+    let mut app = song();
+    app.studio.open_settings(SettingsSection::Midi);
+    app.wait(0.1);
+    app.studio.computer_key_remap = Some(0);
+    app.wait(0.1);
+    app.tap(Key::Comma, Modifiers::COMMAND);
+    app.wait(0.1);
+    assert!(!app.studio.settings.open);
+    app
+}
+
+#[test]
+fn a_note_that_waited_for_its_key_leaves_the_keyboard_to_the_song() {
+    let mut app = settings_closed_with_a_note_armed();
+    let layout = app.studio.computer_key_map;
+    app.tap(Key::M, Modifiers::NONE);
+    assert_eq!(app.studio.project.markers.len(), 1, "M");
+    app.studio.playing = true;
+    app.tap(Key::Space, Modifiers::NONE);
+    assert!(!app.studio.playing, "Space stops");
+    app.tap(Key::Space, Modifiers::NONE);
+    assert!(app.studio.playing, "and starts");
+    assert_eq!(app.studio.computer_key_map, layout);
+}
+
+/// The next key after Settings opens again is not taken for that note.
+#[test]
+fn a_note_that_waited_for_its_key_is_forgotten_when_settings_close() {
+    let mut app = settings_closed_with_a_note_armed();
+    let layout = app.studio.computer_key_map;
+    app.studio.open_settings(SettingsSection::Midi);
+    app.wait(0.1);
+    app.tap(Key::Q, Modifiers::NONE);
+    assert_eq!(app.studio.computer_key_map, layout);
+    assert_eq!(app.studio.computer_key_remap, None);
+}
+
 /// What he types right after the window opens is the name, also its space: a
 /// take that runs goes on. Enter confirms the name and Escape leaves it.
 #[test]

@@ -117,6 +117,7 @@ Existing tests that changed: `history_noop_and_failed_steps_do_not_reject_pendin
 - While a file window is open, Rusty takes no key but Escape, as before. So Space does not stop the song there.
 - At a number box in a menu, up and down stay in the box, and Tab goes on. That is B44.
 - In a menu opened with the mouse, the first Tab reaches the ground of the menu and not a row, as before. Space stops a playing song there, because the ground is no control. Until this head it did nothing there, in menus and in questions (`logs/red-9.log`). The next Tab reaches the first row.
+- A note of the key layout in Settings that waits for its key is forgotten when Settings closes. Before this head it went on waiting: no key worked with nothing open, and the first key after Settings opened again became that note's (`logs/red-10.log`).
 - Device knobs take no arrow keys after a click, as before. An arrow then moves the selected clip.
 - Tab with nothing lit switches the view and also lights the first control, as before.
 - A plug-in's own window gets every key there. Not tried.

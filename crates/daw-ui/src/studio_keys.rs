@@ -475,7 +475,6 @@ impl Studio {
             || self.settings.open
             || self.marker_rename.is_some()
             || self.track_rename.is_some()
-            || self.computer_key_remap.is_some()
             || self.file_window.is_some()
     }
 

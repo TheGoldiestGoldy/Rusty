@@ -668,6 +668,8 @@ impl Studio {
         if !self.settings.open {
             // The next time the window opens it rescans the template folder once.
             self.settings.templates_loaded = false;
+            // Or the first key after it opens again would become that note's.
+            self.computer_key_remap = None;
             return;
         }
         let mut open = true;
