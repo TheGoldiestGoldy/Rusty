@@ -176,14 +176,17 @@ pub(super) fn read_clicks(ctx: &egui::Context) {
 }
 
 /// The widget that a press at `pos` is for, and the place in its coordinates:
-/// egui's rule for a press right on a widget, for each press by itself.
+/// egui's rule for a press right on a widget, for each press by itself. But a
+/// help bubble has nothing to click and comes up by itself, also just where the
+/// next note goes, so a press goes through it.
 fn widget_at(ctx: &egui::Context, pos: Pos2) -> Option<(egui::Id, Pos2)> {
-    let layer = ctx
+    let mut layer = ctx
         .layer_id_at(pos)
         .unwrap_or_else(egui::LayerId::background);
-    let at = ctx
-        .layer_transform_from_global(layer)
-        .map_or(pos, |transform| transform * pos);
+    if layer.order == egui::Order::Tooltip {
+        layer = layer_under_the_bubbles(ctx, pos);
+    }
+    let at = in_layer(ctx, layer, pos);
     ctx.viewport(|viewport| {
         viewport
             .prev_pass
@@ -197,6 +200,31 @@ fn widget_at(ctx: &egui::Context, pos: Pos2) -> Option<(egui::Id, Pos2)> {
             .last()
             .map(|widget| (widget.id, at))
     })
+}
+
+fn in_layer(ctx: &egui::Context, layer: egui::LayerId, pos: Pos2) -> Pos2 {
+    ctx.layer_transform_from_global(layer)
+        .map_or(pos, |transform| transform * pos)
+}
+
+/// The front layer at `pos` that is no bubble. The panels, the ground of all
+/// others, are not among the areas.
+fn layer_under_the_bubbles(ctx: &egui::Context, pos: Pos2) -> egui::LayerId {
+    let areas: Vec<_> = ctx.memory(|memory| {
+        let solid = memory
+            .layer_ids()
+            .filter(|layer| layer.order != egui::Order::Tooltip);
+        solid.collect()
+    });
+    let there = |layer: &egui::LayerId| {
+        let at = in_layer(ctx, *layer, pos);
+        ctx.viewport(|viewport| {
+            let mut widgets = viewport.prev_pass.widgets.get_layer(*layer);
+            widgets.any(|widget| widget.interact_rect.contains(at))
+        })
+    };
+    let front = areas.into_iter().rev().find(there);
+    front.unwrap_or_else(egui::LayerId::background)
 }
 
 /// The clicks that went down on `response` and ended in this frame, also when

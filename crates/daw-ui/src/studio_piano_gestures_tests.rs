@@ -826,8 +826,8 @@ struct FastRoll {
     ctx: egui::Context,
     time: f64,
     width: f32,
-    /// Something that lies above the grid, as a menu does.
-    above: Option<Rect>,
+    /// Something that lies above the grid, as a menu or a help bubble does.
+    above: Option<(Rect, egui::Order)>,
 }
 
 impl FastRoll {
@@ -871,10 +871,17 @@ impl FastRoll {
             studio.editor_shortcuts(ctx);
             let clip = studio.piano_editable_clip().cloned().expect("an open clip");
             egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
-            if let Some(rect) = above {
+            if let Some((rect, order)) = above {
+                // A help bubble takes no click of its own.
+                let sense = if order == egui::Order::Tooltip {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                };
                 egui::Area::new(egui::Id::new("above the grid"))
+                    .order(order)
                     .fixed_pos(rect.min)
-                    .show(ctx, |ui| ui.allocate_exact_size(rect.size(), egui::Sense::click()));
+                    .show(ctx, |ui| ui.allocate_exact_size(rect.size(), sense));
             }
             let held = studio.undo_step_stays_open(ctx, Instant::now());
             let selection = studio.editor_selection();
@@ -1459,10 +1466,25 @@ fn a_click_on_a_note_and_then_beside_it_makes_no_note() {
 fn a_press_on_something_above_the_grid_makes_no_note() {
     let mut roll = FastRoll::new(1400.0, &[GUIDE]);
     let pos = roll.cell(62, 3);
-    roll.above = Some(Rect::from_center_size(pos, Vec2::splat(30.0)));
+    let menu = Rect::from_center_size(pos, Vec2::splat(30.0));
+    roll.above = Some((menu, egui::Order::Foreground));
     roll.frame(0.03, vec![]);
     roll.frame(0.03, vec![]);
     roll.double_click(pos, 0.5);
     assert!(!roll.leaving(pos, Vec2::new(86.0, 48.0), 0.066, false));
     assert_eq!(roll.made(), []);
+}
+
+/// In the app, the help of the grid can come up just where the next note goes.
+/// The first click of the pair fell on it, and the note was lost.
+#[test]
+fn a_help_bubble_does_not_take_a_click_from_the_grid() {
+    let mut roll = FastRoll::new(1400.0, &[GUIDE]);
+    let pos = roll.cell(62, 3);
+    let bubble = Rect::from_center_size(pos, Vec2::new(300.0, 40.0));
+    roll.above = Some((bubble, egui::Order::Tooltip));
+    roll.frame(0.03, vec![]);
+    roll.frame(0.03, vec![]);
+    roll.double_click(pos, 0.5);
+    assert_eq!(roll.made(), [(62, 3 * PPQ)]);
 }
